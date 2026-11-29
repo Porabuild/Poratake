@@ -1,6 +1,23 @@
 #!/bin/sh
 set -e
 
+find_bun() {
+  command -v bun > /dev/null 2>&1 && return 0
+  for DIR in "${BUN_INSTALL:-$HOME/.bun}/bin" /opt/homebrew/bin /usr/local/bin; do
+    if [ -x "$DIR/bun" ]; then
+      PATH="$DIR:$PATH"
+      export PATH
+      return 0
+    fi
+  done
+  return 1
+}
+
+if ! find_bun; then
+  echo "pre-commit: bun was not found on PATH or in its standard install locations. Install bun or add it to PATH." >&2
+  exit 1
+fi
+
 ROOT="$(git rev-parse --show-toplevel)"
 TMP_DIR="$ROOT/.poratake-fast-check.$$"
 FAILED=0
