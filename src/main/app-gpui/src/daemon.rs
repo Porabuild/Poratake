@@ -8,7 +8,7 @@ use std::io::{BufRead as _, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::Duration;
@@ -44,6 +44,7 @@ use serde_json::{json, Value};
 const REQUEST_TIMEOUT_MS: u64 = 30_000;
 const MAX_RESTART_ATTEMPTS: u32 = 5;
 const RESTART_BACKOFF_BASE_MS: u64 = 1_000;
+const QUIT_GRACE_MS: u64 = 500;
 #[cfg(any(windows, test))]
 pub(crate) const DAEMON_SUBPROCESS_ARG: &str = "--daemon";
 
@@ -94,6 +95,7 @@ struct DaemonInner {
     startup: Mutex<Option<SyncSender<DaemonStartup>>>,
     child: Mutex<Option<Child>>,
     stdin: Mutex<Option<std::process::ChildStdin>>,
+    output_closed: Mutex<Option<Receiver<()>>>,
     pending: Mutex<HashMap<String, Pending>>,
     next_id: AtomicU64,
     shutting_down: AtomicBool,
@@ -229,6 +231,7 @@ impl DaemonHandle {
                 startup: Mutex::new(None),
                 child: Mutex::new(None),
                 stdin: Mutex::new(None),
+                output_closed: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
                 next_id: AtomicU64::new(1),
                 shutting_down: AtomicBool::new(false),
@@ -340,7 +343,9 @@ impl DaemonHandle {
         let outcome = if cancelled {
             Ok(DaemonStartup::Cancelled)
         } else {
-            self.spawn_reader(stdout, startup_tx.clone());
+            let (output_open, output_closed) = std::sync::mpsc::channel();
+            *self.inner.output_closed.lock() = Some(output_closed);
+            self.spawn_reader(stdout, startup_tx.clone(), output_open);
             self.watch_child_by_pid(pid, startup_tx);
             startup_rx.recv_timeout(Duration::from_secs(10))
         };
@@ -367,7 +372,12 @@ impl DaemonHandle {
         Err(anyhow!(failure))
     }
 
-    fn spawn_reader(&self, stdout: std::process::ChildStdout, startup: SyncSender<DaemonStartup>) {
+    fn spawn_reader(
+        &self,
+        stdout: std::process::ChildStdout,
+        startup: SyncSender<DaemonStartup>,
+        output_open: Sender<()>,
+    ) {
         let inner = self.inner.clone();
         thread::Builder::new()
             .name("daemon-reader".into())
@@ -382,6 +392,7 @@ impl DaemonHandle {
                         Err(_) => break,
                     }
                 }
+                drop(output_open);
             })
             .ok();
     }
@@ -434,8 +445,9 @@ impl DaemonHandle {
             "module": "system",
             "method": "quit"
         })) {
-            thread::sleep(Duration::from_millis(500));
+            self.wait_for_output_close(Duration::from_millis(QUIT_GRACE_MS));
         }
+        *self.inner.output_closed.lock() = None;
 
         let mut guard = self.inner.child.lock();
         if let Some(child) = guard.as_mut() {
@@ -448,6 +460,13 @@ impl DaemonHandle {
         *guard = None;
         *self.inner.stdin.lock() = None;
         self.inner.reject_all_pending("Daemon stopped");
+    }
+
+    fn wait_for_output_close(&self, grace: Duration) {
+        let Some(output_closed) = self.inner.output_closed.lock().take() else {
+            return;
+        };
+        let _ = output_closed.recv_timeout(grace);
     }
 
     /// Calls `module.method`, returning the parsed `result`.
@@ -1954,6 +1973,30 @@ done
         assert!(!wait_for_child_exit(pid).unwrap());
         #[cfg(not(target_os = "macos"))]
         let _ = pid;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_daemon_that_quits_returns_before_the_grace_period_ends() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::Instant;
+
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = directory.path().join("daemon");
+        std::fs::write(
+            &fixture,
+            "#!/bin/sh\nprintf '%s\\n' '{\"event\":\"system:ready\"}'\nIFS= read -r request\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let daemon = DaemonHandle::with_binary(fixture);
+        daemon.start().unwrap();
+        let started = Instant::now();
+        daemon.stop();
+
+        assert!(started.elapsed() < Duration::from_millis(QUIT_GRACE_MS));
+        assert!(!daemon.is_running());
     }
 
     #[test]
