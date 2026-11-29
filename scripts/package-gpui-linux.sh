@@ -50,7 +50,7 @@ mkdir -p "$STAGING/daemon" "$STAGING/licenses" "$STAGING/sounds" "$STAGING/share
 cp "$GPUI" "$STAGING/poratake-gpui"
 cp "$DAEMON" "$STAGING/daemon/poratake-daemon-linux"
 chmod 755 "$STAGING/poratake-gpui" "$STAGING/daemon/poratake-daemon-linux"
-cp -R "$ROOT_DIR/public/sounds/." "$STAGING/sounds/"
+cp "$ROOT_DIR/public/sounds/capture.wav" "$STAGING/sounds/capture.wav"
 
 if [[ -f "$ROOT_DIR/build/icon.png" ]]; then
   cp "$ROOT_DIR/build/icon.png" "$STAGING/share/icons/hicolor/256x256/apps/poratake.png"

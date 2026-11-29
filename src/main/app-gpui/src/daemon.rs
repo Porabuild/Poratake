@@ -3,13 +3,13 @@ use std::io::{BufRead as _, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 #[cfg(target_os = "linux")]
 use poratake_daemon_common::contract::ScreenshotLinuxMethod;
 use poratake_daemon_common::contract::{
@@ -69,6 +69,25 @@ enum DaemonStartup {
     Cancelled,
 }
 
+#[derive(Default)]
+struct ExitSignal {
+    exited: Mutex<bool>,
+    notify: Condvar,
+}
+
+impl ExitSignal {
+    fn signal(&self) {
+        *self.exited.lock() = true;
+        self.notify.notify_all();
+    }
+
+    fn wait(&self, grace: Duration) {
+        let mut exited = self.exited.lock();
+        self.notify
+            .wait_while_for(&mut exited, |done| !*done, grace);
+    }
+}
+
 #[derive(Debug)]
 struct DaemonExitedBeforeReady;
 
@@ -90,7 +109,7 @@ struct DaemonInner {
     startup: Mutex<Option<SyncSender<DaemonStartup>>>,
     child: Mutex<Option<Child>>,
     stdin: Mutex<Option<std::process::ChildStdin>>,
-    output_closed: Mutex<Option<Receiver<()>>>,
+    exit_signal: Mutex<Option<Arc<ExitSignal>>>,
     pending: Mutex<HashMap<String, Pending>>,
     next_id: AtomicU64,
     shutting_down: AtomicBool,
@@ -226,7 +245,7 @@ impl DaemonHandle {
                 startup: Mutex::new(None),
                 child: Mutex::new(None),
                 stdin: Mutex::new(None),
-                output_closed: Mutex::new(None),
+                exit_signal: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
                 next_id: AtomicU64::new(1),
                 shutting_down: AtomicBool::new(false),
@@ -335,26 +354,36 @@ impl DaemonHandle {
             }
             cancelled
         };
-        let outcome = if cancelled {
+        let outcome: Result<DaemonStartup> = if cancelled {
             Ok(DaemonStartup::Cancelled)
         } else {
-            let (output_open, output_closed) = std::sync::mpsc::channel();
-            *self.inner.output_closed.lock() = Some(output_closed);
-            self.spawn_reader(stdout, startup_tx.clone(), output_open);
-            self.watch_child_by_pid(pid, startup_tx);
-            startup_rx.recv_timeout(Duration::from_secs(10))
+            let exit_signal = Arc::new(ExitSignal::default());
+            *self.inner.exit_signal.lock() = Some(exit_signal.clone());
+            self.spawn_reader(stdout, startup_tx.clone())
+                .and_then(|()| self.watch_child_by_pid(pid, startup_tx, exit_signal))
+                .and_then(|()| {
+                    startup_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .map_err(|_| anyhow!("Daemon ready timeout"))
+                })
         };
         *self.inner.startup.lock() = None;
 
         let failure = match outcome {
-            Ok(DaemonStartup::Ready) => {
+            Ok(DaemonStartup::Ready) if !self.inner.shutting_down.load(Ordering::SeqCst) => {
                 self.inner.restart_attempts.store(0, Ordering::SeqCst);
                 return Ok(());
             }
-            Ok(DaemonStartup::Exited) => return Err(DaemonExitedBeforeReady.into()),
-            Ok(DaemonStartup::Cancelled) => "Daemon is shutting down",
-            Err(_) => "Daemon ready timeout",
+            Ok(DaemonStartup::Ready) | Ok(DaemonStartup::Cancelled) => {
+                "Daemon is shutting down".to_string()
+            }
+            Ok(DaemonStartup::Exited) => {
+                *self.inner.exit_signal.lock() = None;
+                return Err(DaemonExitedBeforeReady.into());
+            }
+            Err(error) => error.to_string(),
         };
+        *self.inner.exit_signal.lock() = None;
         let child = self.inner.child.lock().take();
         if let Some(mut child) = child {
             *self.inner.stdin.lock() = None;
@@ -363,7 +392,7 @@ impl DaemonHandle {
         } else if !self.inner.shutting_down.load(Ordering::SeqCst) {
             return Err(DaemonExitedBeforeReady.into());
         }
-        self.inner.reject_all_pending(failure);
+        self.inner.reject_all_pending(&failure);
         Err(anyhow!(failure))
     }
 
@@ -371,8 +400,7 @@ impl DaemonHandle {
         &self,
         stdout: std::process::ChildStdout,
         startup: SyncSender<DaemonStartup>,
-        output_open: Sender<()>,
-    ) {
+    ) -> Result<()> {
         let inner = self.inner.clone();
         thread::Builder::new()
             .name("daemon-reader".into())
@@ -387,12 +415,17 @@ impl DaemonHandle {
                         Err(_) => break,
                     }
                 }
-                drop(output_open);
             })
-            .ok();
+            .map(|_| ())
+            .map_err(|error| anyhow!("failed to spawn daemon reader: {error}"))
     }
 
-    fn watch_child_by_pid(&self, pid: u32, startup: SyncSender<DaemonStartup>) {
+    fn watch_child_by_pid(
+        &self,
+        pid: u32,
+        startup: SyncSender<DaemonStartup>,
+        exit_signal: Arc<ExitSignal>,
+    ) -> Result<()> {
         let inner = self.inner.clone();
         thread::Builder::new()
             .name("daemon-watchdog".into())
@@ -400,7 +433,7 @@ impl DaemonHandle {
                 #[cfg(target_os = "macos")]
                 match wait_for_child_exit(pid) {
                     Ok(true) => {
-                        inner.handle_exit(pid, &startup);
+                        inner.handle_exit(pid, &startup, &exit_signal);
                         return;
                     }
                     Ok(false) => return,
@@ -421,12 +454,13 @@ impl DaemonHandle {
                         break;
                     };
                     if exited {
-                        inner.handle_exit(pid, &startup);
+                        inner.handle_exit(pid, &startup, &exit_signal);
                         break;
                     }
                 }
             })
-            .ok();
+            .map(|_| ())
+            .map_err(|error| anyhow!("failed to spawn daemon watcher: {error}"))
     }
 
     pub fn stop(&self) {
@@ -440,9 +474,12 @@ impl DaemonHandle {
             "module": "system",
             "method": "quit"
         })) {
-            self.wait_for_output_close(Duration::from_millis(QUIT_GRACE_MS));
+            let exit_signal = self.inner.exit_signal.lock().take();
+            if let Some(exit_signal) = exit_signal {
+                exit_signal.wait(Duration::from_millis(QUIT_GRACE_MS));
+            }
         }
-        *self.inner.output_closed.lock() = None;
+        *self.inner.exit_signal.lock() = None;
 
         let mut guard = self.inner.child.lock();
         if let Some(child) = guard.as_mut() {
@@ -455,13 +492,6 @@ impl DaemonHandle {
         *guard = None;
         *self.inner.stdin.lock() = None;
         self.inner.reject_all_pending("Daemon stopped");
-    }
-
-    fn wait_for_output_close(&self, grace: Duration) {
-        let Some(output_closed) = self.inner.output_closed.lock().take() else {
-            return;
-        };
-        let _ = output_closed.recv_timeout(grace);
     }
 
     /// Calls `module.method`, returning the parsed `result`.
@@ -1499,8 +1529,16 @@ impl DaemonInner {
         };
 
         if let Some(event) = message.get("event").and_then(Value::as_str) {
-            if let Some(startup) = startup.filter(|_| event == "system:ready") {
-                let _ = startup.try_send(DaemonStartup::Ready);
+            if event == "system:ready" {
+                if self.shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Some(startup) = startup {
+                    let _ = startup.try_send(DaemonStartup::Ready);
+                }
+                if self.shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
             }
             let data = message.get("data").cloned().unwrap_or(Value::Null);
             self.dispatch_event(event, &data);
@@ -1540,7 +1578,12 @@ impl DaemonInner {
         }
     }
 
-    fn handle_exit(self: &Arc<Self>, pid: u32, startup: &SyncSender<DaemonStartup>) {
+    fn handle_exit(
+        self: &Arc<Self>,
+        pid: u32,
+        startup: &SyncSender<DaemonStartup>,
+        exit_signal: &ExitSignal,
+    ) {
         {
             let mut child = self.child.lock();
             let Some(exited) = child.as_mut().filter(|child| child.id() == pid) else {
@@ -1553,6 +1596,7 @@ impl DaemonInner {
             self.reject_all_pending("Daemon exited");
             *child = None;
         }
+        exit_signal.signal();
         let _ = startup.try_send(DaemonStartup::Exited);
         self.dispatch_event(
             poratake_daemon_common::contract::SYSTEM_EXIT_EVENT,
@@ -1992,6 +2036,116 @@ done
 
         assert!(started.elapsed() < Duration::from_millis(QUIT_GRACE_MS));
         assert!(!daemon.is_running());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_daemon_that_closes_stdout_waits_for_cleanup_within_grace() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::Instant;
+
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = directory.path().join("daemon");
+        std::fs::write(
+            &fixture,
+            r#"#!/bin/sh
+printf '%s
+' '{"event":"system:ready"}'
+while IFS= read -r request; do
+    case "$request" in
+        *'"method":"quit"'*)
+            exec >&-
+            : > "$0.closed"
+            while [ ! -f "$0.allow" ]; do sleep 0.01; done
+            : > "$0.done"
+            exit 0
+            ;;
+    esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let daemon = DaemonHandle::with_binary(fixture);
+        let (events, received) = std::sync::mpsc::channel();
+        let _subscription = daemon.subscribe(Arc::new(move |event, _| {
+            let _ = events.send(event.to_owned());
+        }));
+
+        daemon.start().unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "system:ready"
+        );
+        let pid = daemon.inner.child.lock().as_ref().unwrap().id();
+        let stopping = daemon.clone();
+        let stop_thread = thread::spawn(move || stopping.stop());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !directory.path().join("daemon.closed").is_file() {
+            assert!(Instant::now() < deadline, "fixture did not close stdout");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(daemon.is_running());
+        assert!(!stop_thread.is_finished());
+        assert!(!directory.path().join("daemon.done").is_file());
+
+        std::fs::write(directory.path().join("daemon.allow"), b"1").unwrap();
+        stop_thread.join().unwrap();
+
+        assert!(directory.path().join("daemon.done").is_file());
+        assert!(!daemon.is_running());
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            poratake_daemon_common::contract::SYSTEM_EXIT_EVENT
+        );
+        #[cfg(target_os = "macos")]
+        assert!(!wait_for_child_exit(pid).unwrap());
+        #[cfg(not(target_os = "macos"))]
+        let _ = pid;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_daemon_that_ignores_quit_force_kills_after_grace() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = directory.path().join("daemon");
+        std::fs::write(
+            &fixture,
+            r#"#!/bin/sh
+printf '%s
+' '{"event":"system:ready"}'
+while IFS= read -r request; do
+    case "$request" in
+        *'"method":"quit"'*)
+            exec >&-
+            : > "$0.quit"
+            while IFS= read -r _; do :; done
+            : > "$0.clean"
+            exit 0
+            ;;
+    esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let daemon = DaemonHandle::with_binary(fixture);
+        daemon.start().unwrap();
+        let pid = daemon.inner.child.lock().as_ref().unwrap().id();
+        daemon.stop();
+
+        assert!(directory.path().join("daemon.quit").is_file());
+        assert!(!directory.path().join("daemon.clean").is_file());
+        assert!(!daemon.is_running());
+        #[cfg(target_os = "macos")]
+        assert!(!wait_for_child_exit(pid).unwrap());
+        #[cfg(not(target_os = "macos"))]
+        let _ = pid;
     }
 
     #[test]
