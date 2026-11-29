@@ -670,29 +670,6 @@ fn focus_picker(
         .into_any_element()
 }
 
-#[allow(dead_code)]
-fn segment_row(title: &str, trailing: &str, theme: &ThemeVars) -> AnyElement {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.muted_background)
-        .px(px(8.0))
-        .py(px(6.0))
-        .text_size(px(11.0))
-        .child(div().text_color(theme.foreground).child(title.to_string()))
-        .child(
-            div()
-                .text_color(theme.muted_foreground)
-                .child(trailing.to_string()),
-        )
-        .into_any_element()
-}
-
 fn drawing_panel(
     view: &VideoEditorWindow,
     state: &VideoEditorState,

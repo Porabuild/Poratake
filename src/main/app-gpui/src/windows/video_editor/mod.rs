@@ -2573,19 +2573,6 @@ impl VideoEditorWindow {
         });
     }
 
-    #[allow(dead_code)]
-    pub fn toggle_music_track(&mut self, id: SharedString, cx: &mut Context<Self>) {
-        self.commit(cx, move |state| {
-            if let Some(track) = state
-                .music_tracks
-                .iter_mut()
-                .find(|track| track.id.as_str() == id.as_ref())
-            {
-                track.enabled = !track.enabled;
-            }
-        });
-    }
-
     /// Opens the JSON editor for one of the project's sidecars.
     pub fn open_data_editor(&mut self, kind: data_editor::DataKind, cx: &mut Context<Self>) {
         let Some(project) = self.path.clone() else {
@@ -3261,12 +3248,6 @@ impl VideoEditorWindow {
         if let Some(url) = &self.uploaded_url {
             crate::system::desktop::open_url(url);
         }
-        cx.notify();
-    }
-
-    #[allow(dead_code)]
-    pub fn set_transcription_prompt(&mut self, value: String, cx: &mut Context<Self>) {
-        self.transcription_prompt = value;
         cx.notify();
     }
 

@@ -63,11 +63,8 @@ pub struct CanvasSnapshot {
     pub annotations: Vec<Annotation>,
     /// Annotation currently being drawn, in image coordinates.
     pub draft: Option<Annotation>,
-    #[allow(dead_code)]
     pub tool: Tool,
-    #[allow(dead_code)]
     pub color_hex: String,
-    #[allow(dead_code)]
     pub stroke_width: f64,
     /// The pending crop rectangle in image coordinates.
     pub crop: Option<(f64, f64, f64, f64)>,

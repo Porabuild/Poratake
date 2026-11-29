@@ -12,7 +12,6 @@
 /// stock Tailwind number; derive it here.
 pub const ROOT_RADIUS: f32 = 2.0;
 /// `rounded-sm` — `calc(var(--radius) * 0.5)`.
-#[allow(dead_code)]
 pub const RADIUS_SM: f32 = ROOT_RADIUS * 0.5;
 /// `rounded-md` — `calc(var(--radius) * 0.75)`.
 pub const RADIUS_MD: f32 = ROOT_RADIUS * 0.75;

@@ -9,11 +9,7 @@ mod data {
     include!("icons_data.rs");
 }
 
-#[allow(dead_code)]
-pub const ICON_SM: f32 = 14.0;
 pub const ICON_MD: f32 = 16.0;
-#[allow(dead_code)]
-pub const ICON_LG: f32 = 20.0;
 
 const STROKE_WIDTH: f32 = 2.0;
 const SPIN_MS: u64 = 1000;
@@ -72,7 +68,6 @@ impl Icon {
         self
     }
 
-    #[allow(dead_code)]
     pub fn stroke_width(mut self, width: f32) -> Self {
         self.stroke_width = Some(width);
         self

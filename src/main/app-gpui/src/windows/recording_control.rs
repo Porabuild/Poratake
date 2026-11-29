@@ -74,7 +74,6 @@ pub(crate) fn set_pre_recording_escape(enabled: bool, cx: &App) {
 pub struct RecordingControl {
     mode: Mode,
     preference_scope: PreferenceScope,
-    #[allow(dead_code)]
     target: RecordingTarget,
     target_name: Option<SharedString>,
     rect: ScreenRect,

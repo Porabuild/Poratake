@@ -1042,7 +1042,7 @@ fn estimated_menu_height(entries: &[MenuEntry]) -> f32 {
         .iter()
         .map(|entry| match entry {
             MenuEntry::Separator => SEPARATOR_HEIGHT,
-            MenuEntry::Item(_) | MenuEntry::Label(_) => ITEM_HEIGHT,
+            MenuEntry::Item(_) => ITEM_HEIGHT,
         })
         .sum::<f32>()
         + MENU_PADDING

@@ -10,8 +10,6 @@ use crate::windows::video_editor::VideoEditorWindow;
 use herogpui::components::{Button, Size, Tooltip, TooltipPlacement, Variant};
 
 pub const TAB_RAIL_WIDTH: f32 = chrome::VIDEO_TAB_RAIL_WIDTH;
-#[allow(dead_code)]
-pub const PANEL_WIDTH: f32 = chrome::VIDEO_SIDEBAR_WIDTH;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SidebarTab {

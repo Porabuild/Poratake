@@ -65,7 +65,6 @@ fn framed_composite_required(
 
 /// Renders the base image plus every annotation into a fresh RGBA buffer at
 /// natural size, on its wallpaper backdrop when one is set.
-#[allow(dead_code)]
 pub fn compose(
     base: Option<&image::DynamicImage>,
     width: u32,

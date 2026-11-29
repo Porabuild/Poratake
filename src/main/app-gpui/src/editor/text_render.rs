@@ -188,7 +188,6 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    #[allow(dead_code)]
     pub fn height(&self) -> f32 {
         self.ascent + self.descent
     }

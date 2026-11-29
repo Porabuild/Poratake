@@ -5,7 +5,6 @@ use crate::system::tray::intent::Intent;
 use crate::ui::menu::{MenuEntry, MenuItem};
 
 #[derive(Clone, Debug, Default, PartialEq)]
-#[allow(dead_code)]
 pub enum UpdateStatus {
     #[default]
     Idle,

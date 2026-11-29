@@ -57,17 +57,6 @@ pub enum RecordingTarget {
     Window,
 }
 
-impl RecordingTarget {
-    #[allow(dead_code)]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Screen => "Screen",
-            Self::Area => "Area",
-            Self::Window => "Window",
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct RecordingConfig {
     pub x: i32,
