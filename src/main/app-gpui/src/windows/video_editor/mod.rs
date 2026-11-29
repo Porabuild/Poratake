@@ -1,9 +1,12 @@
 pub mod data_editor;
 pub mod drawing_overlay;
 pub mod drawing_paint;
+mod layout;
+mod media;
 pub mod model;
 pub mod panel_kit;
 pub mod panels;
+mod playback;
 pub mod preview;
 pub mod sidebar;
 pub mod styles;
@@ -31,7 +34,16 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use layout::{
+    should_persist_video_editor_size, sidebar_animation_visibility, video_editor_window_geometry,
+};
+use media::{
+    first_frame_duration, format_export_duration, materialize_builtin_audio_tracks,
+    subtitle_summary, tween_progress,
+};
+use playback::PlaybackClock;
 
 use gpui::{
     canvas, div, img, prelude::*, px, size, App, Bounds, Context, DispatchPhase, Entity,
@@ -125,18 +137,6 @@ enum TranscriptionEvent {
     Download(u8),
     Generate(u8),
     Finished(Result<usize, String>),
-}
-
-#[derive(Clone, Copy)]
-struct PlaybackClock {
-    started: Instant,
-    playhead: f64,
-}
-
-impl PlaybackClock {
-    fn position(self, now: Instant) -> f64 {
-        self.playhead + now.saturating_duration_since(self.started).as_secs_f64()
-    }
 }
 
 pub struct VideoEditorWindow {
@@ -4514,163 +4514,6 @@ fn loading_preview(theme: &crate::theme::vars::ThemeVars) -> gpui::AnyElement {
         ))
         .child("Loading recording...")
         .into_any_element()
-}
-
-fn tween_progress(current: f32, target: f32, tick_ms: u64) -> f32 {
-    let factor = 1.0 - (-(tick_ms as f32) / PROGRESS_TWEEN_MS as f32).exp();
-    match (target - current).abs() < 0.001 {
-        true => target,
-        false => current + (target - current) * factor,
-    }
-}
-
-fn subtitle_summary(data: &crate::video::sidecars::SubtitleData) -> String {
-    let mut summary = format!("{} segments", data.segments.len());
-    if !data.meta.model.is_empty() {
-        summary.push_str(&format!(" \u{b7} Generated with {} model", data.meta.model));
-    }
-    if data
-        .meta
-        .prompt
-        .as_deref()
-        .is_some_and(|prompt| !prompt.trim().is_empty())
-    {
-        summary.push_str(" \u{b7} Using custom prompt");
-    }
-    summary
-}
-
-fn format_export_duration(seconds: f64) -> String {
-    let total = seconds.round().max(0.0) as u64;
-    let minutes = total / 60;
-    let rest = total % 60;
-    match minutes {
-        0 => format!("{rest}s"),
-        _ => format!("{minutes}m {rest}s"),
-    }
-}
-
-fn first_frame_duration(state: &VideoEditorState) -> f64 {
-    if !state.first_frame.enabled || state.first_frame.image_data.is_none() {
-        return 0.0;
-    }
-    1.0 / crate::video::export::frame_rate(state).max(1) as f64
-}
-
-fn materialize_builtin_audio_tracks(
-    state: &mut VideoEditorState,
-    project: &std::path::Path,
-    include_embedded: bool,
-) -> bool {
-    let duration = state.source_duration.unwrap_or_else(|| {
-        state
-            .segments
-            .iter()
-            .map(|segment| segment.original_end)
-            .fold(0.0, f64::max)
-    });
-    if duration <= 0.0 {
-        return false;
-    }
-    let sources = crate::video::audio_tracks::Sources::resolve(project);
-    let mut built_in = Vec::new();
-    if sources.system.is_some() && (!sources.system_is_embedded || include_embedded) {
-        let name = match sources.system_is_embedded {
-            true => "Audio",
-            false => "System Audio",
-        };
-        built_in.push((
-            crate::video::audio_tracks::SYSTEM_TRACK_ID,
-            crate::video::audio_tracks::SYSTEM_SOURCE,
-            name,
-        ));
-    }
-    if sources.mic.is_some() {
-        built_in.push((
-            crate::video::audio_tracks::MIC_TRACK_ID,
-            crate::video::audio_tracks::MIC_SOURCE,
-            "Microphone",
-        ));
-    }
-
-    let mut added = false;
-    for (index, (id, source, name)) in built_in.into_iter().enumerate() {
-        if state
-            .music_tracks
-            .iter()
-            .any(|track| track.source == source)
-        {
-            continue;
-        }
-        state.music_tracks.insert(
-            index.min(state.music_tracks.len()),
-            model::MusicTrack {
-                id: id.to_string(),
-                group_id: id.to_string(),
-                name: name.to_string(),
-                source: source.to_string(),
-                file_name: String::new(),
-                volume: 1.0,
-                enabled: true,
-                start_time: 0.0,
-                end_time: duration,
-                original_duration: duration,
-                trim_start: 0.0,
-                trim_end: 0.0,
-                speed: 1.0,
-            },
-        );
-        added = true;
-    }
-    added
-}
-
-fn video_editor_window_geometry(
-    work_area: Bounds<gpui::Pixels>,
-    saved_size: Option<(f32, f32)>,
-) -> (Bounds<gpui::Pixels>, gpui::Size<gpui::Pixels>) {
-    let area_width = f32::from(work_area.size.width);
-    let area_height = f32::from(work_area.size.height);
-    let max_width = (area_width - VIDEO_EDITOR_WORK_AREA_GAP * 2.0).max(1.0);
-    let max_height = (area_height - VIDEO_EDITOR_WORK_AREA_GAP * 2.0).max(1.0);
-    let (preferred_width, preferred_height) = saved_size
-        .filter(|(width, height)| {
-            width.is_finite() && height.is_finite() && *width > 0.0 && *height > 0.0
-        })
-        .unwrap_or((VIDEO_EDITOR_DEFAULT_WIDTH, VIDEO_EDITOR_DEFAULT_HEIGHT));
-    let width = preferred_width.min(max_width);
-    let height = preferred_height.min(max_height);
-    let bounds = Bounds {
-        origin: gpui::point(
-            work_area.origin.x + px(((area_width - width) / 2.0).max(0.0)),
-            work_area.origin.y + px(((area_height - height) / 2.0).max(0.0)),
-        ),
-        size: size(px(width), px(height)),
-    };
-    let min_size = size(
-        px(VIDEO_EDITOR_MIN_WIDTH.min(width)),
-        px(VIDEO_EDITOR_MIN_HEIGHT.min(height)),
-    );
-    (bounds, min_size)
-}
-
-fn should_persist_video_editor_size(
-    last_size: &mut gpui::Size<gpui::Pixels>,
-    current_size: gpui::Size<gpui::Pixels>,
-    is_maximized: bool,
-) -> bool {
-    if is_maximized || *last_size == current_size {
-        return false;
-    }
-    *last_size = current_size;
-    true
-}
-
-fn sidebar_animation_visibility(open: bool, delta: f32) -> f32 {
-    if open {
-        return delta;
-    }
-    1.0 - delta
 }
 
 fn play_keyboard_demo_loop(kind: &str, stop: Arc<AtomicBool>) {

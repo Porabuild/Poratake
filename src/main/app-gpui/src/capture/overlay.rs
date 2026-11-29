@@ -16,6 +16,14 @@ use poratake_daemon_common::geometry::{CaptureRect, DisplayOrigin};
 use crate::capture::selection;
 use crate::capture::CaptureService;
 
+mod geometry;
+mod render_helpers;
+
+pub(crate) use geometry::capture_coordinate_scale;
+use geometry::physical_selection_rect;
+pub use geometry::{display_capture, display_scale_factor, physical_rect};
+use render_helpers::{crosshair_guides, point, prompt, scrim_around, size};
+
 actions!(overlay, [Cancel]);
 
 pub fn init_bindings(cx: &mut App) {
@@ -1010,69 +1018,6 @@ fn set_overlay_hole(window: &Window, hole: Option<selection::Rect>) {
     }
     #[cfg(not(windows))]
     let _ = (window, hole);
-}
-
-pub fn display_scale_factor(display: &dyn gpui::PlatformDisplay, cx: &mut App) -> f32 {
-    for handle in cx.windows() {
-        let scale = handle
-            .update(cx, |_, window, cx| {
-                window
-                    .display(cx)
-                    .filter(|current| current.id() == display.id())
-                    .map(|_| window.scale_factor())
-            })
-            .ok()
-            .flatten();
-        if let Some(scale) = scale {
-            return scale;
-        }
-    }
-    crate::system::work_area::capture_scale_factor(display, cx)
-}
-
-pub fn physical_rect(bounds: Bounds<Pixels>, scale: f32) -> ScreenRect {
-    let scale = capture_coordinate_scale(scale);
-    ScreenRect {
-        x: (f32::from(bounds.origin.x) * scale).round() as i32,
-        y: (f32::from(bounds.origin.y) * scale).round() as i32,
-        width: (f32::from(bounds.size.width) * scale).round() as i32,
-        height: (f32::from(bounds.size.height) * scale).round() as i32,
-    }
-}
-
-fn physical_selection_rect(bounds: Bounds<Pixels>, scale: f32) -> ScreenRect {
-    let mut rect = physical_rect(bounds, scale);
-    let scale = capture_coordinate_scale(scale);
-    let right = (f32::from(bounds.right()) * scale).round() as i32;
-    let bottom = (f32::from(bounds.bottom()) * scale).round() as i32;
-    rect.width = right.saturating_sub(rect.x);
-    rect.height = bottom.saturating_sub(rect.y);
-    rect
-}
-
-pub fn display_capture(
-    bounds: Bounds<Pixels>,
-    scale: f32,
-    display_id: Option<u32>,
-) -> crate::capture::DisplayCapture {
-    let rect = physical_rect(bounds, scale);
-    crate::capture::DisplayCapture::new(
-        rect,
-        f64::from(scale),
-        DisplayOrigin {
-            x: rect.x,
-            y: rect.y,
-        },
-        display_id,
-    )
-}
-
-pub(crate) fn capture_coordinate_scale(scale: f32) -> f32 {
-    if cfg!(target_os = "macos") {
-        1.0
-    } else {
-        scale.max(0.01)
-    }
 }
 
 fn overlay_options(
@@ -2926,115 +2871,6 @@ impl AreaOverlay {
             });
         });
     }
-}
-
-/// The hint the Electron overlay shows while nothing is selected yet.
-fn prompt(text: &'static str, toolbar: bool) -> gpui::AnyElement {
-    use crate::ui::chrome;
-    let top = chrome::overlay_prompt_top(toolbar);
-    div()
-        .absolute()
-        .top(px(top))
-        .left_0()
-        .right_0()
-        .flex()
-        .justify_center()
-        .child(
-            div()
-                .rounded_full()
-                .bg(crate::ui::colors::black(0.7))
-                .px(px(chrome::OVERLAY_PROMPT_PX))
-                .py(px(chrome::OVERLAY_PROMPT_PY))
-                .text_size(px(chrome::OVERLAY_PROMPT_SIZE))
-                .text_color(crate::ui::colors::white(1.0))
-                .shadow_lg()
-                .child(text),
-        )
-        .into_any_element()
-}
-
-fn point(x: Pixels, y: Pixels) -> Point<Pixels> {
-    gpui::point(x, y)
-}
-
-/// `CrosshairGuides`: two 1px `bg-primary/70` rules through the pointer, shown
-/// while nothing is selected and no drag is in progress.
-fn crosshair_guides(pointer: Point<Pixels>, accent: gpui::Hsla) -> gpui::AnyElement {
-    let rule = accent.opacity(0.7);
-    div()
-        .absolute()
-        .inset_0()
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(pointer.x)
-                .w(px(1.0))
-                .bg(rule),
-        )
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(pointer.y)
-                .h(px(1.0))
-                .bg(rule),
-        )
-        .into_any_element()
-}
-
-/// `SelectionScrim` with a rect: four dim bars around the hole, leaving the
-/// selected (or hovered) region undimmed.
-fn scrim_around(
-    origin: Point<Pixels>,
-    hole: gpui::Size<Pixels>,
-    window: &Window,
-    dim: gpui::Hsla,
-) -> Vec<gpui::AnyElement> {
-    let left = window.pixel_snap(origin.x);
-    let top = window.pixel_snap(origin.y);
-    let right = window.pixel_snap(origin.x + hole.width);
-    let bottom = window.pixel_snap(origin.y + hole.height);
-    vec![
-        div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .top_0()
-            .h(top.max(px(0.0)))
-            .bg(dim)
-            .into_any_element(),
-        div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .top(bottom)
-            .bottom_0()
-            .bg(dim)
-            .into_any_element(),
-        div()
-            .absolute()
-            .left_0()
-            .top(top)
-            .w(left.max(px(0.0)))
-            .h((bottom - top).max(px(0.0)))
-            .bg(dim)
-            .into_any_element(),
-        div()
-            .absolute()
-            .left(right)
-            .right_0()
-            .top(top)
-            .h((bottom - top).max(px(0.0)))
-            .bg(dim)
-            .into_any_element(),
-    ]
-}
-
-fn size(width: Pixels, height: Pixels) -> gpui::Size<Pixels> {
-    gpui::size(width, height)
 }
 
 fn accepts_window_list(
