@@ -60,7 +60,12 @@ class FreezeScreenModule: Module {
             self.stopKeyMonitor()
             self.removeOverlays()
             self.respond(id: requestId, result: ["frozen": false])
+            Self.scheduleMemoryRelief()
         }
+    }
+
+    static func scheduleMemoryRelief(relieve: @escaping () -> Void = { _ = malloc_zone_pressure_relief(nil, 0) }) {
+        DispatchQueue.global(qos: .utility).async(execute: relieve)
     }
     
     static func prewarmDisplay(hasAccess: () -> Bool = CGPreflightScreenCaptureAccess, capture: () -> Bool) -> Bool {

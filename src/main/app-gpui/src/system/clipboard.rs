@@ -37,7 +37,7 @@ impl ClipboardService {
 
     pub fn write_png(cx: &gpui::App, bytes: Vec<u8>) {
         let image = Image::from_bytes(ImageFormat::Png, bytes);
-        cx.write_to_clipboard(ClipboardItem::new_image(&image));
+        cx.write_to_clipboard(ClipboardItem::from(image));
     }
 
     #[cfg(feature = "parity")]

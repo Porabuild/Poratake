@@ -678,8 +678,27 @@ struct RecordingOutlineLifecycleTest {
         print("freeze prewarm requires existing permission and reports capture availability")
     }
 
+    static func verifyFreezeReleaseMemoryRelief() {
+        let gate = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        var reliefQoS = QOS_CLASS_UNSPECIFIED
+        var reliefOnMain = true
+        FreezeScreenModule.scheduleMemoryRelief {
+            gate.wait()
+            reliefQoS = qos_class_self()
+            reliefOnMain = Thread.isMainThread
+            finished.signal()
+        }
+        gate.signal()
+        precondition(finished.wait(timeout: .now() + 5) == .success, "memory relief never ran")
+        precondition(reliefQoS == QOS_CLASS_UTILITY && !reliefOnMain)
+        FreezeScreenModule.scheduleMemoryRelief()
+        print("freeze release: memory relief runs asynchronously at utility QoS off the main thread")
+    }
+
     static func main() {
         verifyFreezePrewarm()
+        verifyFreezeReleaseMemoryRelief()
         if CommandLine.arguments.contains("--freeze-prewarm") { return }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)

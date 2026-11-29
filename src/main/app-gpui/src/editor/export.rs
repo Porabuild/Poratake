@@ -871,6 +871,17 @@ pub fn clear_caches() {
     gradient::clear_image_cache();
 }
 
+#[cfg(test)]
+pub(crate) fn has_cached_pure_background(wallpaper: &WallpaperSettings) -> bool {
+    let key = pure_background_key(wallpaper, 1, 1, wallpaper.noise);
+    PURE_BACKGROUND_CACHE.lock().is_ok_and(|cache| {
+        cache
+            .entries
+            .iter()
+            .any(|(cached, _)| cached.gradient == key.gradient)
+    })
+}
+
 fn pure_background_key(
     wallpaper: &WallpaperSettings,
     width: u32,
