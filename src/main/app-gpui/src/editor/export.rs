@@ -14,6 +14,7 @@ use crate::render::canvas::{paint_rounded_shadow, rounded_rect_path, Canvas, Sha
 use crate::render::color_detection::balance_pixmap;
 use crate::render::{annotations as annotation_renderer, color, gradient};
 
+#[cfg(any(test, feature = "parity"))]
 pub use crate::render::color_detection::balance_rgba as balance_bounds;
 
 #[derive(Clone)]
@@ -94,20 +95,44 @@ pub fn compose_with_layers(
     layers: &[crate::editor::layers::ImageLayer],
     frame_scale: f64,
 ) -> RgbaImage {
-    let (width, height) = match base {
-        Some(image) => (image.width().max(1), image.height().max(1)),
+    compose_base(
+        base.map(CompositionBase::Decoded),
+        width,
+        height,
+        annotations,
+        wallpaper,
+        layers,
+        frame_scale,
+    )
+}
+
+pub(crate) enum CompositionBase<'a> {
+    Decoded(&'a image::DynamicImage),
+    Editor(&'a crate::editor::base_image::BaseImage),
+}
+
+pub(crate) fn compose_base(
+    base: Option<CompositionBase<'_>>,
+    width: u32,
+    height: u32,
+    annotations: &[Annotation],
+    wallpaper: &WallpaperSettings,
+    layers: &[crate::editor::layers::ImageLayer],
+    frame_scale: f64,
+) -> RgbaImage {
+    let (width, height) = match base.as_ref() {
+        Some(CompositionBase::Decoded(image)) => (image.width().max(1), image.height().max(1)),
+        Some(CompositionBase::Editor(image)) => (image.width().max(1), image.height().max(1)),
         None => (width.max(1), height.max(1)),
     };
 
-    let (mut annotated, mut annotated_opaque) = match base {
-        Some(image) => match gradient::premultiply_dynamic_image(image) {
-            Some((pixmap, opaque)) => (pixmap, opaque),
-            None => return RgbaImage::new(width, height),
-        },
-        None => match Pixmap::new(width, height) {
-            Some(pixmap) => (pixmap, false),
-            None => return RgbaImage::new(width, height),
-        },
+    let primary = match base.as_ref() {
+        Some(CompositionBase::Decoded(image)) => gradient::premultiply_dynamic_image(image),
+        Some(CompositionBase::Editor(image)) => image.premultiplied(),
+        None => Pixmap::new(width, height).map(|pixmap| (pixmap, false)),
+    };
+    let Some((mut annotated, mut annotated_opaque)) = primary else {
+        return RgbaImage::new(width, height);
     };
     let mut canvas = Canvas::from_pixmap(annotated);
     let original_balance = wallpaper
@@ -139,7 +164,7 @@ pub fn compose_with_layers(
             offset,
             original_inset_color.clone().flatten(),
         ) {
-            return to_rgba(&composed);
+            return into_rgba(composed);
         }
     }
     let layered_wallpaper = if !layers.is_empty() && wallpaper.supports_edge_preview(true) {
@@ -153,7 +178,7 @@ pub fn compose_with_layers(
         None
     };
     if let Some(composed) = layered_wallpaper {
-        return to_rgba(&composed);
+        return into_rgba(composed);
     }
 
     let composited_primary = base.is_some() && composites_primary_backdrop(wallpaper, layers);
@@ -175,7 +200,7 @@ pub fn compose_with_layers(
     }
 
     if !wallpaper.is_active(!layers.is_empty()) {
-        return to_rgba(&annotated);
+        return into_rgba(annotated);
     }
 
     // `balance` trims the uniform border away before the image is placed, so
@@ -197,9 +222,10 @@ pub fn compose_with_layers(
         frame_scale,
         original_inset_color,
         !layers.is_empty(),
+        1.0,
     );
     if !composited_primary {
-        return to_rgba(&composed);
+        return into_rgba(composed);
     }
     let (_, (offset_x, offset_y, _, _)) = crate::editor::wallpaper::layout(
         wallpaper,
@@ -217,7 +243,7 @@ pub fn compose_with_layers(
         (offset_y.round() + title_bar) as f32 - crop.top as f32,
     );
     annotation_renderer::draw_all_screenshot(&mut canvas, annotations, frame_scale);
-    to_rgba(canvas.pixmap())
+    into_rgba(canvas.into_pixmap())
 }
 
 /// Lays the primary image and its attached layers out on one surface.
@@ -636,7 +662,6 @@ fn opaque_occluded_rect(
     Some((left, top, right - left, bottom - top))
 }
 
-/// Draws the annotated image onto the wallpaper backdrop at export size.
 fn compose_wallpaper(
     image: &Pixmap,
     image_opaque: bool,
@@ -644,6 +669,7 @@ fn compose_wallpaper(
     frame_scale: f64,
     original_inset_color: Option<Option<String>>,
     has_layers: bool,
+    raster_scale: f64,
 ) -> Pixmap {
     let (image_width, image_height) = (image.width() as f64, image.height() as f64);
     let ((canvas_width, canvas_height), (offset_x, offset_y, _, _)) =
@@ -655,16 +681,20 @@ fn compose_wallpaper(
             has_layers,
         );
     let (canvas_width, canvas_height) = (
-        canvas_width.round().max(1.0) as u32,
-        canvas_height.round().max(1.0) as u32,
+        (canvas_width.round() * raster_scale).round().max(1.0) as u32,
+        (canvas_height.round() * raster_scale).round().max(1.0) as u32,
     );
 
     let Some(mut canvas) = Canvas::new(canvas_width, canvas_height) else {
         return image.clone();
     };
 
-    let radius = wallpaper.corners.max(0.0) as f32;
-    let (offset_x, offset_y) = (offset_x.round() as f32, offset_y.round() as f32);
+    let radius = (wallpaper.corners.max(0.0) * raster_scale) as f32;
+    let (offset_x, offset_y) = (
+        (offset_x.round() * raster_scale) as f32,
+        (offset_y.round() * raster_scale) as f32,
+    );
+    let (image_width, image_height) = (image_width * raster_scale, image_height * raster_scale);
 
     // An inset lays the image on a band of its own dominant border colour, so
     // a screenshot with a light background does not float on the wallpaper.
@@ -746,7 +776,7 @@ fn compose_wallpaper(
             image.as_ref(),
             (offset_x, offset_y, image_width as f32, image_height as f32),
             radius,
-            image_shadow(wallpaper.shadow),
+            image_shadow_at_scale(wallpaper.shadow, raster_scale),
             image_opaque,
         );
         return canvas.into_pixmap();
@@ -1275,6 +1305,25 @@ pub fn backdrop_needs_primary_pixmap(
         || (wallpaper.supports_edge_preview(!layers.is_empty()) && !layers.is_empty())
 }
 
+pub(crate) fn preview_backdrop_scale(
+    wallpaper: &WallpaperSettings,
+    size: (u32, u32),
+    layers: &[crate::editor::layers::ImageLayer],
+    physical_zoom: f64,
+) -> f64 {
+    if !composites_primary_backdrop(wallpaper, layers)
+        || wallpaper.balance
+        || wallpaper.inset > 0.0
+        || wallpaper.background_blur > 0.0
+        || wallpaper.noise > 0.0
+        || crate::render::window_frame::theme(&wallpaper.window_frame.style).is_some()
+        || size.0.max(size.1) > 16384
+    {
+        return 1.0;
+    }
+    (physical_zoom * 8.0).ceil().clamp(2.0, 8.0) / 8.0
+}
+
 /// Renders just the wallpaper backdrop at `width` x `height`, for the editor
 /// preview to show behind the image.
 #[cfg(test)]
@@ -1309,6 +1358,7 @@ pub fn render_backdrop(
         frame_scale,
         stage_background,
         false,
+        1.0,
     )?;
     Some((
         rendered.backdrop,
@@ -1332,6 +1382,7 @@ pub fn render_backdrop_cached(
     frame_scale: f64,
     stage_background: [u8; 3],
     include_live_background: bool,
+    raster_scale: f64,
 ) -> Option<BackdropRender> {
     let resolve_balance = |primary: &Pixmap| {
         if !wallpaper.balance {
@@ -1361,6 +1412,7 @@ pub fn render_backdrop_cached(
             frame_scale,
             Some(inset_color),
             false,
+            raster_scale,
         );
         let tiles = if composite.width() > 16384 || composite.height() > 16384 {
             composite_tiles(&composite, stage_background, 8192)?
@@ -1671,27 +1723,17 @@ fn wallpaper_backdrop(
 }
 
 #[cfg(target_os = "macos")]
-pub fn render_rounded_preview(
-    base: &image::DynamicImage,
-    wallpaper: &WallpaperSettings,
-    frame_scale: f64,
-) -> Option<std::sync::Arc<gpui::RenderImage>> {
-    let (primary, opaque) = gradient::premultiply_dynamic_image(base)?;
-    let composed = compose_wallpaper(&primary, opaque, wallpaper, frame_scale, None, false);
-    Some(render_image(&composed))
-}
-
-#[cfg(target_os = "macos")]
 pub fn render_rounded_preview_with_pixmap(
     primary: &Pixmap,
     opaque: bool,
     wallpaper: &WallpaperSettings,
     frame_scale: f64,
 ) -> Option<std::sync::Arc<gpui::RenderImage>> {
-    let composed = compose_wallpaper(primary, opaque, wallpaper, frame_scale, None, false);
+    let composed = compose_wallpaper(primary, opaque, wallpaper, frame_scale, None, false, 1.0);
     Some(render_image(&composed))
 }
 
+#[cfg(test)]
 pub fn from_dynamic_image(source: &image::DynamicImage) -> Option<Pixmap> {
     gradient::premultiply_dynamic_image(source).map(|(pixmap, _)| pixmap)
 }
@@ -1711,24 +1753,33 @@ pub fn to_rgba(source: &Pixmap) -> RgbaImage {
         .iter()
         .zip(target.as_chunks_mut::<4>().0.iter_mut())
     {
-        let alpha = pixel[3];
-        *output = if alpha == 0 {
-            [0, 0, 0, 0]
-        } else if alpha == 255 {
-            *pixel
-        } else {
-            let unpremultiply = |value: u8| -> u8 {
-                ((value as u32 * 255 + alpha as u32 / 2) / alpha as u32).min(255) as u8
-            };
-            [
-                unpremultiply(pixel[0]),
-                unpremultiply(pixel[1]),
-                unpremultiply(pixel[2]),
-                alpha,
-            ]
-        };
+        *output = straight_alpha(*pixel);
     }
     target
+}
+
+fn into_rgba(source: Pixmap) -> RgbaImage {
+    let (width, height) = (source.width(), source.height());
+    let mut pixels = source.take();
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        if pixel[3] != 255 {
+            *pixel = straight_alpha(*pixel);
+        }
+    }
+    RgbaImage::from_raw(width, height, pixels).expect("pixmap has four bytes per pixel")
+}
+
+fn straight_alpha([r, g, b, alpha]: [u8; 4]) -> [u8; 4] {
+    match alpha {
+        0 => [0, 0, 0, 0],
+        255 => [r, g, b, alpha],
+        _ => {
+            let alpha_u32 = u32::from(alpha);
+            let channel =
+                |value| ((u32::from(value) * 255 + alpha_u32 / 2) / alpha_u32).min(255) as u8;
+            [channel(r), channel(g), channel(b), alpha]
+        }
+    }
 }
 
 /// Applies a redaction to a standalone RGBA region. The editor uses this to
@@ -1759,7 +1810,7 @@ pub fn redact_region(
         },
         native_scale,
     );
-    *canvas = to_rgba(surface.pixmap());
+    *canvas = into_rgba(surface.into_pixmap());
 }
 
 #[cfg(test)]
@@ -2442,6 +2493,22 @@ mod tests {
     }
 
     #[test]
+    fn composed_rgba_reuses_the_pixmap_storage_with_the_same_pixels() {
+        let source = RgbaImage::from_raw(
+            3,
+            1,
+            vec![200, 100, 50, 255, 10, 20, 30, 128, 40, 50, 60, 0],
+        )
+        .unwrap();
+        let pixmap = from_rgba(&source).unwrap();
+        let allocation = pixmap.data().as_ptr();
+        let expected = to_rgba(&pixmap);
+        let actual = into_rgba(pixmap);
+        assert_eq!(actual.as_raw().as_ptr(), allocation);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn wallpaper_grows_the_export_canvas() {
         let mut settings = WallpaperSettings::default();
         settings.set_gradient(preset("ocean"));
@@ -2456,6 +2523,27 @@ mod tests {
         assert_eq!(composed.dimensions(), (80, 70));
         assert_eq!(composed.get_pixel(40, 35).0, [255, 0, 0, 255]);
         assert_ne!(composed.get_pixel(2, 2).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn fitted_wallpaper_rasters_keep_the_composition_geometry() {
+        let mut settings = WallpaperSettings::default();
+        settings.set_gradient(preset("ocean"));
+        settings.padding = 8.0;
+        settings.corners = 4.0;
+        settings.shadow = 20.0;
+        let mut source = Pixmap::new(120, 80).unwrap();
+        source.fill(Color::from_rgba8(200, 40, 50, 255));
+        let full = compose_wallpaper(&source, true, &settings, 1.0, None, false, 1.0);
+        let dimensions = (full.width(), full.height());
+        let scale = preview_backdrop_scale(&settings, dimensions, &[], 0.5);
+        let preview = compose_wallpaper(&source, true, &settings, 1.0, None, false, scale);
+        assert_eq!((preview.width() * 2, preview.height() * 2), dimensions);
+        assert_eq!(full.pixel(64, 48), preview.pixel(32, 24));
+        assert_ne!(preview.pixel(0, 0), preview.pixel(32, 24));
+        assert_eq!(preview_backdrop_scale(&settings, dimensions, &[], 1.0), 1.0);
+        settings.noise = 1.0;
+        assert_eq!(preview_backdrop_scale(&settings, dimensions, &[], 0.5), 1.0);
     }
 
     #[test]
@@ -3999,8 +4087,8 @@ mod tests {
             } else {
                 settings.set_background_image(Some(data_url.clone()));
             }
-            let occluded = compose_wallpaper(&primary, true, &settings, 1.0, None, false);
-            let full = compose_wallpaper(&primary, false, &settings, 1.0, None, false);
+            let occluded = compose_wallpaper(&primary, true, &settings, 1.0, None, false, 1.0);
+            let full = compose_wallpaper(&primary, false, &settings, 1.0, None, false, 1.0);
             let w = full.width() as usize;
             for (idx, (a, b)) in occluded
                 .data()
@@ -4056,6 +4144,7 @@ mod tests {
                 1.0,
                 [24, 24, 27],
                 false,
+                1.0,
             )
             .unwrap();
             assert_eq!(a.0.as_bytes(0), b.backdrop.as_bytes(0));

@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod annotations;
 pub mod background;
+pub(crate) mod base_image;
 pub mod canvas;
 pub mod export;
 pub mod filename;

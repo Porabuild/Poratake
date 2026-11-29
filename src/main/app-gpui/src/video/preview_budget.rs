@@ -6,6 +6,7 @@ pub const PREVIEW_QUALITY_RAISE_FRAMES: u16 = 30;
 
 const MIN_VIEWPORT_PREVIEW_EDGE: u32 = 320;
 const FALLBACK_ACTIVE_PREVIEW_SIZE: (u32, u32) = (1920, 1080);
+const DECODE_SIZE_STEP: u64 = 256;
 
 fn scale_edge(edge: u32, scale: f32) -> u32 {
     if scale >= 1.0 {
@@ -33,6 +34,31 @@ pub fn preview_max_dimensions(
     let scale = ACTIVE_PREVIEW_SCALES[quality_index.min(ACTIVE_PREVIEW_SCALES.len() - 1)];
     let (base_w, base_h) = viewport.unwrap_or(FALLBACK_ACTIVE_PREVIEW_SIZE);
     Some((scale_edge(base_w, scale), scale_edge(base_h, scale)))
+}
+
+pub(crate) fn preview_decode_size(
+    source: (u32, u32),
+    composition: (u32, u32),
+    viewport: (u32, u32),
+) -> Option<(u32, u32)> {
+    let scale = (f64::from(viewport.0) / f64::from(composition.0))
+        .min(f64::from(viewport.1) / f64::from(composition.1));
+    if scale >= 1.0 {
+        return None;
+    }
+    let long_edge = source.0.max(source.1);
+    let target = ((f64::from(long_edge) * scale).ceil() as u64)
+        .max(1)
+        .next_multiple_of(DECODE_SIZE_STEP);
+    if target >= u64::from(long_edge) {
+        return None;
+    }
+    let scale_edge = |edge| {
+        (u64::from(edge) * target)
+            .div_ceil(u64::from(long_edge))
+            .max(1) as u32
+    };
+    Some((scale_edge(source.0), scale_edge(source.1)))
 }
 
 pub fn adjust_preview_quality(
@@ -111,5 +137,28 @@ mod tests {
             preview_max_dimensions(true, 0, Some((400, 340))),
             Some((MIN_VIEWPORT_PREVIEW_EDGE, MIN_VIEWPORT_PREVIEW_EDGE))
         );
+    }
+
+    #[test]
+    fn decoder_size_rounds_up_to_cover_the_viewport_and_stays_stable_within_a_step() {
+        let source = (3840, 2160);
+        assert_eq!(
+            preview_decode_size(source, source, (1200, 800)),
+            Some((1280, 720))
+        );
+        assert_eq!(
+            preview_decode_size(source, source, (1240, 820)),
+            Some((1280, 720))
+        );
+        assert_eq!(
+            preview_decode_size((2160, 3840), (2160, 3840), (800, 1200)),
+            Some((720, 1280))
+        );
+        assert_eq!(
+            preview_decode_size(source, (4800, 2700), (1200, 800)),
+            Some((1024, 576))
+        );
+        assert_eq!(preview_decode_size(source, source, (3800, 2160)), None);
+        assert_eq!(preview_decode_size(source, source, (4096, 4096)), None);
     }
 }

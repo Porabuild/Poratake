@@ -26,7 +26,7 @@ pub struct Settings {
     pub has_audio: bool,
 }
 
-const ENCODER_QUEUE_CAPACITY: usize = 3;
+const ENCODER_QUEUE_CAPACITY: usize = 1;
 
 enum Command {
     Video {

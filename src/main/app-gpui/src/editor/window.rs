@@ -16,6 +16,7 @@ use herogpui::gpui;
 
 use crate::editor::actions;
 use crate::editor::annotations::{self, Annotation, AnnotationHistory, Point, ResizeHandle};
+use crate::editor::base_image::BaseImage;
 use crate::editor::canvas::{CanvasSnapshot, EditorCanvas, LiveBackground};
 use crate::editor::options::{
     EditorAction, EditorHandlers, EditorOption, MAX_ZOOM, MIN_ZOOM, ZOOM_STEP,
@@ -174,7 +175,7 @@ impl EditorStateWriter {
 }
 
 struct PreCropState {
-    base_image: Arc<image::DynamicImage>,
+    base_image: Arc<BaseImage>,
     width: f32,
     height: f32,
     annotations: Vec<Annotation>,
@@ -284,6 +285,7 @@ type BackdropKey = (
     Option<[u8; 3]>,
     Option<gpui::ImageId>,
     f64,
+    f64,
 );
 
 #[derive(Clone, PartialEq)]
@@ -334,6 +336,7 @@ fn backdrop_layout_changed(previous: &BackdropKey, next: &BackdropKey) -> bool {
         || previous.3 != next.3
         || previous.6 != next.6
         || previous.7 != next.7
+        || (previous.8 < 1.0 && next.8 == 1.0)
 }
 
 fn backdrop_source_changed(previous: &BackdropKey, next: &BackdropKey) -> bool {
@@ -342,12 +345,8 @@ fn backdrop_source_changed(previous: &BackdropKey, next: &BackdropKey) -> bool {
 
 pub struct EditorWindow {
     pub image: Option<Arc<gpui::RenderImage>>,
-    pub base_image: Option<Arc<image::DynamicImage>>,
-    base_pixmap: Option<(
-        std::sync::Weak<image::DynamicImage>,
-        Arc<tiny_skia::Pixmap>,
-        bool,
-    )>,
+    pub(crate) base_image: Option<Arc<BaseImage>>,
+    base_pixmap: Option<(std::sync::Weak<BaseImage>, Arc<tiny_skia::Pixmap>, bool)>,
     pub is_copied: bool,
     copy_pending: bool,
     pin_pending: bool,
@@ -463,18 +462,16 @@ struct PresetDraft {
 pub type SnapshotCell = Rc<RefCell<CanvasSnapshot>>;
 
 pub(crate) struct PreparedScreenshot {
-    base: Arc<image::DynamicImage>,
-    image: Arc<gpui::RenderImage>,
+    base: Arc<BaseImage>,
     tiles: Vec<crate::editor::export::PreviewEdgeImage>,
 }
 
 impl PreparedScreenshot {
     pub(crate) fn open(path: &str) -> image::ImageResult<Self> {
         let decoded = crate::render::images::open_rgba8(path)?;
-        let base = Arc::new(image::DynamicImage::ImageRgba8(decoded));
-        let image = render_image_from_base(&base);
-        let tiles = crate::editor::image_tiles::create(&image);
-        Ok(Self { base, image, tiles })
+        let base = Arc::new(BaseImage::new(decoded));
+        let tiles = crate::editor::image_tiles::create(&base.render_image());
+        Ok(Self { base, tiles })
     }
 
     pub(crate) fn dimensions(&self) -> (f32, f32) {
@@ -512,7 +509,10 @@ impl EditorWindow {
             .map_or((0., 0.), PreparedScreenshot::dimensions);
         let (base_image, image, image_tiles) = prepared.map_or_else(
             || (None, None, Vec::new()),
-            |prepared| (Some(prepared.base), Some(prepared.image), prepared.tiles),
+            |prepared| {
+                let image = prepared.base.render_image();
+                (Some(prepared.base), Some(image), prepared.tiles)
+            },
         );
         let prefs = crate::state::try_state(cx)
             .map(|service| service.config.get().editor)
@@ -525,10 +525,7 @@ impl EditorWindow {
             .filter_map(|id| id.parse::<u32>().ok())
             .max()
             .unwrap_or(0);
-        let image_opaque = image
-            .as_ref()
-            .and_then(|image| image.as_bytes(0))
-            .is_some_and(|bytes| bytes.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
+        let image_opaque = base_image.as_deref().is_some_and(BaseImage::is_opaque);
         let mut editor = Self {
             image,
             base_image,
@@ -860,10 +857,7 @@ impl EditorWindow {
         let Some(base) = self.base_image.as_ref() else {
             return;
         };
-        let bounds = match base.as_rgba8() {
-            Some(rgba) => crate::editor::export::balance_bounds(rgba),
-            None => crate::editor::export::balance_bounds(&base.to_rgba8()),
-        };
+        let bounds = base.balance_bounds();
         let crop = bounds.map(|bounds| {
             (
                 bounds.left as f32,
@@ -929,18 +923,7 @@ impl EditorWindow {
         self.inset_color = self
             .base_image
             .as_ref()
-            .and_then(|base| match base.as_rgba8() {
-                Some(rgba) => {
-                    crate::render::color_detection::dominant_inset_color_rgba(rgba, balance_crop)
-                }
-                None => {
-                    let pixmap = crate::editor::export::from_dynamic_image(base)?;
-                    crate::render::color_detection::dominant_inset_color(
-                        pixmap.as_ref(),
-                        balance_crop,
-                    )
-                }
-            });
+            .and_then(|base| base.inset_color(balance_crop));
     }
 
     fn balance_crop_bounds(&self) -> Option<crate::render::color_detection::ContentBounds> {
@@ -1107,6 +1090,16 @@ impl EditorWindow {
         let background = gpui::Rgba::from(active_theme(cx).background);
         let stage_background = [background.r, background.g, background.b]
             .map(|channel| (channel * 255.0).round() as u8);
+        let raster_scale = if self.tool == Tool::Wallpaper && self.history.current().is_empty() {
+            crate::editor::export::preview_backdrop_scale(
+                &wallpaper,
+                size,
+                &self.layers,
+                f64::from(self.zoom) * self.window_scale,
+            )
+        } else {
+            1.0
+        };
         let key = (
             wallpaper.clone(),
             size.0,
@@ -1132,6 +1125,7 @@ impl EditorWindow {
             .then(|| self.image.as_ref().map(|image| image.id))
             .flatten(),
             self.window_scale,
+            raster_scale,
         );
         Some((
             key,
@@ -1156,6 +1150,7 @@ impl EditorWindow {
         };
         let wallpaper = key.0.clone();
         let size = (key.1, key.2);
+        let raster_scale = key.8;
         self.ensure_inset_color();
         if !wallpaper.has_background() {
             self.retire_live_background();
@@ -1227,7 +1222,7 @@ impl EditorWindow {
             let computed_base_pixmap = if cached_base_pixmap.is_none() && needs_primary_pixmap {
                 base_image
                     .as_deref()
-                    .and_then(crate::render::gradient::premultiply_dynamic_image)
+                    .and_then(BaseImage::premultiplied)
                     .map(|(pixmap, opaque)| (Arc::new(pixmap), opaque))
             } else {
                 None
@@ -1243,12 +1238,13 @@ impl EditorWindow {
                 image_height,
                 inset_color.clone(),
                 &layers,
-                base_image.as_deref(),
+                None,
                 primary_pixmap.map(|(pixmap, opaque)| (pixmap.as_ref(), *opaque)),
                 balance_bounds.map(Some),
                 frame_scale,
                 stage_background,
                 include_live_background,
+                raster_scale,
             );
             #[cfg(target_os = "macos")]
             let (rendered, rounded_matte) = {
@@ -1269,12 +1265,16 @@ impl EditorWindow {
                         (Some(result), None, Some(base))
                             if !result.composite && !result.preview_edges.is_empty() =>
                         {
-                            crate::editor::export::render_rounded_preview(
-                                base,
-                                &wallpaper,
-                                frame_scale,
-                            )
-                            .map(|composed| std::mem::replace(&mut result.backdrop, composed))
+                            base.premultiplied()
+                                .and_then(|(primary, opaque)| {
+                                    crate::editor::export::render_rounded_preview_with_pixmap(
+                                        &primary,
+                                        opaque,
+                                        &wallpaper,
+                                        frame_scale,
+                                    )
+                                })
+                                .map(|composed| std::mem::replace(&mut result.backdrop, composed))
                         }
                         _ => None,
                     }
@@ -2364,20 +2364,17 @@ impl EditorWindow {
         });
 
         if let Some(base) = &self.base_image {
-            let cropped = image::imageops::crop_imm(
-                base.as_ref(),
+            let cropped = base.crop(
                 left.max(0.0) as u32,
                 top.max(0.0) as u32,
                 crop_width as u32,
                 crop_height as u32,
-            )
-            .to_image();
+            );
             self.image_width = cropped.width() as f32;
             self.image_height = cropped.height() as f32;
 
-            let base = image::DynamicImage::ImageRgba8(cropped);
-            self.replace_image(render_image_from_base(&base));
-            self.base_image = Some(Arc::new(base));
+            self.replace_image(cropped.render_image());
+            self.base_image = Some(Arc::new(cropped));
             self.inset_color = None;
             self.balance_crop = None;
             self.refresh_balance_crop();
@@ -2721,7 +2718,7 @@ impl EditorWindow {
 }
 
 fn render_redact_patch(
-    base: &image::DynamicImage,
+    base: &BaseImage,
     rect: (f64, f64, f64, f64),
     style: &str,
     intensity: f64,
@@ -2749,10 +2746,7 @@ fn render_redact_patch(
         return None;
     }
 
-    let mut patch = match base.as_rgba8() {
-        Some(rgba) => image::imageops::crop_imm(rgba, x0, y0, w, h).to_image(),
-        None => image::imageops::crop_imm(&base.to_rgba8(), x0, y0, w, h).to_image(),
-    };
+    let mut patch = base.rgba_crop(x0, y0, w, h);
     crate::editor::export::redact_region(
         &mut patch,
         (0, 0, w as i64, h as i64),
@@ -4288,7 +4282,7 @@ impl EditorWindow {
         if let Some(pre) = self.pre_crop.take() {
             self.image_width = pre.width;
             self.image_height = pre.height;
-            self.replace_image(render_image_from_base(&pre.base_image));
+            self.replace_image(pre.base_image.render_image());
             self.base_image = Some(pre.base_image);
             self.inset_color = None;
             self.balance_crop = None;
@@ -4373,7 +4367,7 @@ struct EditorCopyGeneration(u64);
 impl gpui::Global for EditorCopyGeneration {}
 
 struct ScreenshotComposition {
-    base_image: Option<Arc<image::DynamicImage>>,
+    base_image: Option<Arc<BaseImage>>,
     width: u32,
     height: u32,
     annotations: Vec<Annotation>,
@@ -4384,8 +4378,10 @@ struct ScreenshotComposition {
 
 impl ScreenshotComposition {
     fn render(self) -> image::RgbaImage {
-        crate::editor::export::compose_with_layers(
-            self.base_image.as_deref(),
+        crate::editor::export::compose_base(
+            self.base_image
+                .as_deref()
+                .map(crate::editor::export::CompositionBase::Editor),
             self.width,
             self.height,
             &self.annotations,
@@ -4398,18 +4394,14 @@ impl ScreenshotComposition {
     fn encode(self, jpeg: bool) -> anyhow::Result<Vec<u8>> {
         if !jpeg {
             return match self.opaque_png_source() {
-                Some(source) => crate::render::images::encode_srgb_png(source),
+                Some(source) => source.encode_png(),
                 None => crate::render::images::encode_srgb_png(&self.render()),
             };
         }
-        let image = self.render();
-        let image = image::DynamicImage::ImageRgba8(image).into_rgb8();
-        let mut bytes = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 92).encode_image(&image)?;
-        Ok(bytes)
+        Ok(crate::render::images::encode_jpeg(&self.render(), 92)?)
     }
 
-    fn opaque_png_source(&self) -> Option<&image::RgbaImage> {
+    fn opaque_png_source(&self) -> Option<&BaseImage> {
         if !self.annotations.is_empty()
             || !self.layers.is_empty()
             || self.wallpaper.is_active(false)
@@ -4417,17 +4409,11 @@ impl ScreenshotComposition {
         {
             return None;
         }
-        let image = self.base_image.as_deref()?.as_rgba8()?;
+        let image = self.base_image.as_deref()?;
         if image.width() == 0 || image.height() == 0 {
             return None;
         }
-        image
-            .as_raw()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|pixel| pixel[3] == 255)
-            .then_some(image)
+        image.is_opaque().then_some(image)
     }
 
     fn write(self, path: &Path, jpeg: bool) -> anyhow::Result<Option<String>> {
@@ -4458,8 +4444,10 @@ impl EditorWindow {
     #[cfg(any(test, feature = "parity"))]
     pub fn export_png(&self) -> anyhow::Result<Vec<u8>> {
         let wallpaper = self.wallpaper.for_scale(self.native_scale);
-        let canvas = crate::editor::export::compose_with_layers(
-            self.base_image.as_deref(),
+        let canvas = crate::editor::export::compose_base(
+            self.base_image
+                .as_deref()
+                .map(crate::editor::export::CompositionBase::Editor),
             self.image_width as u32,
             self.image_height as u32,
             self.history.current(),

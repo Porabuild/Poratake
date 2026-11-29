@@ -45,16 +45,74 @@ pub fn load_source(source: &str) -> Option<DynamicImage> {
 
 pub fn encode_srgb_png(image: &RgbaImage) -> anyhow::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    let mut encoder = png::Encoder::new(&mut bytes, image.width(), image.height());
+    let mut writer = srgb_png_writer(&mut bytes, image.width(), image.height())?;
+    writer.write_image_data(image.as_raw())?;
+    writer.finish()?;
+    Ok(bytes)
+}
+
+pub(crate) fn encode_bgra_srgb_png(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Write;
+
+    let mut bytes = Vec::new();
+    let mut writer = srgb_png_writer(&mut bytes, width, height)?;
+    let mut rgba = vec![0; width as usize * 4];
+    let mut stream = writer.stream_writer()?;
+    for row in bgra.chunks_exact(rgba.len()) {
+        for (source, target) in row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rgba.as_chunks_mut::<4>().0)
+        {
+            let [blue, green, red, alpha] = *source;
+            *target = [red, green, blue, alpha];
+        }
+        stream.write_all(&rgba)?;
+    }
+    stream.finish()?;
+    writer.finish()?;
+    Ok(bytes)
+}
+
+fn srgb_png_writer<W: std::io::Write>(
+    output: W,
+    width: u32,
+    height: u32,
+) -> Result<png::Writer<W>, png::EncodingError> {
+    let mut encoder = png::Encoder::new(output, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fast);
     encoder.set_filter(png::Filter::Adaptive);
     encoder.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
-    let mut writer = encoder.write_header()?;
-    writer.write_image_data(image.as_raw())?;
-    writer.finish()?;
+    encoder.write_header()
+}
+
+pub(crate) fn encode_jpeg(image: &RgbaImage, quality: u8) -> ImageResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
+        .encode_image(&RgbView(image))?;
     Ok(bytes)
+}
+
+struct RgbView<'a>(&'a RgbaImage);
+
+impl image::GenericImageView for RgbView<'_> {
+    type Pixel = image::Rgb<u8>;
+
+    fn dimensions(&self) -> (u32, u32) {
+        self.0.dimensions()
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+        let [red, green, blue, _] = self.0.get_pixel(x, y).0;
+        image::Rgb([red, green, blue])
+    }
 }
 
 fn decode_reader(

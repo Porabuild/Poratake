@@ -159,13 +159,21 @@ impl Source {
         max_dimensions: Option<(u32, u32)>,
     ) -> Option<Pixmap> {
         let mut decode_wait = Duration::ZERO;
-        self.compose_measured(timeline_time, max_dimensions, &mut decode_wait, None, None)
+        self.compose_measured(
+            timeline_time,
+            max_dimensions,
+            max_dimensions,
+            &mut decode_wait,
+            None,
+            None,
+        )
     }
 
     pub(super) fn compose_measured(
         &mut self,
         timeline_time: f64,
         max_dimensions: Option<(u32, u32)>,
+        viewport: Option<(u32, u32)>,
         decode_wait: &mut Duration,
         cancelled: Option<&FrameCancellation>,
         camera_wait: Option<(&FrameCancellation, &BackgroundExecutor)>,
@@ -196,8 +204,29 @@ impl Source {
             warmup.cancel.close();
         }
 
+        let native_size = self.video.as_ref().map(|decoder| {
+            let info = decoder.info();
+            (info.width, info.height)
+        });
+        let decode_size = native_size.and_then(|native_size| {
+            screen_decode_size(
+                &self.engine.config().state,
+                native_size,
+                self.engine.dimensions(),
+                viewport,
+            )
+        });
+        if let Some(expected_size) = decode_size.or(native_size) {
+            drop(
+                self.video_frame.take_if(|frame| {
+                    (frame.pixmap.width(), frame.pixmap.height()) != expected_size
+                }),
+            );
+        }
         let video = cached_frame(&mut self.video_frame, video_time, decode_wait, || {
-            decode_frame(self.video.as_ref(), video_time, cancelled, None)
+            self.video
+                .as_ref()?
+                .frame_at_size(video_time, decode_size, cancelled)
         })?;
         let camera = if self.engine.camera_visible_at(timeline_time) {
             let camera_wait_superseded = camera_wait.map(|(superseded, _)| superseded);
@@ -318,6 +347,28 @@ impl Source {
             None => self.engine.render_frame(timeline_time, frames),
         }
     }
+}
+
+fn screen_decode_size(
+    state: &VideoEditorState,
+    native_size: (u32, u32),
+    composition: (u32, u32),
+    viewport: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    if !cfg!(any(target_os = "macos", target_os = "linux"))
+        || !state.zoom_segments.is_empty()
+        || state.drawing_segments.iter().any(|segment| {
+            segment.annotations.iter().any(|annotation| {
+                matches!(
+                    annotation,
+                    crate::editor::annotations::Annotation::Redact { .. }
+                )
+            })
+        })
+    {
+        return None;
+    }
+    crate::video::preview_budget::preview_decode_size(native_size, composition, viewport?)
 }
 
 fn decode_frame(
@@ -508,6 +559,39 @@ mod tests {
     fn opening_a_missing_project_yields_no_source() {
         let missing = crate::util::test_paths::unique_temp("poratake-missing.poratake");
         assert!(Source::open(&missing, VideoEditorState::default()).is_none());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn preview_keeps_source_pixels_for_zoom_and_redaction() {
+        use crate::editor::annotations::Annotation;
+        use crate::windows::video_editor::model::{DrawingSegment, ZoomSegment};
+
+        let native = (3840, 2160);
+        let viewport = Some((1200, 800));
+        let mut state = VideoEditorState::default();
+        assert_eq!(
+            screen_decode_size(&state, native, native, viewport),
+            Some((1280, 720))
+        );
+
+        state.zoom_segments.push(ZoomSegment::default());
+        assert_eq!(screen_decode_size(&state, native, native, viewport), None);
+        state.zoom_segments.clear();
+
+        state.drawing_segments.push(DrawingSegment {
+            annotations: vec![Annotation::Redact {
+                id: String::new(),
+                x: 20.0,
+                y: 20.0,
+                width: 100.0,
+                height: 100.0,
+                style: "pixelate".into(),
+                intensity: 50.0,
+            }],
+            ..Default::default()
+        });
+        assert_eq!(screen_decode_size(&state, native, native, viewport), None);
     }
 
     #[test]
@@ -785,7 +869,7 @@ mod tests {
         let dimensions = Some((160, 90));
         let mut decode_wait = Duration::ZERO;
         assert!(source
-            .compose_measured(0., dimensions, &mut decode_wait, None, None)
+            .compose_measured(0., dimensions, dimensions, &mut decode_wait, None, None)
             .is_some());
         assert_eq!(decode_wait, Duration::ZERO);
         assert!(source.video_frame.is_none());
@@ -797,7 +881,14 @@ mod tests {
         assert!(source.camera.is_none());
         let mut decode_wait = Duration::ZERO;
         assert!(source
-            .compose_measured(still + 0.75, dimensions, &mut decode_wait, None, None)
+            .compose_measured(
+                still + 0.75,
+                dimensions,
+                dimensions,
+                &mut decode_wait,
+                None,
+                None
+            )
             .is_some());
         assert_eq!(decode_wait, Duration::ZERO);
         assert!(source.compose(still + 0.25, dimensions).is_some());

@@ -104,16 +104,28 @@ pub(crate) fn image_source_key(source: &str) -> ImageSourceKey {
 }
 
 pub fn premultiply_rgba(source: &image::RgbaImage) -> Option<(Pixmap, bool)> {
-    let mut pixmap = Pixmap::new(source.width().max(1), source.height().max(1))?;
+    premultiply_pixels::<false>(source.width(), source.height(), source.as_raw())
+}
+
+pub(crate) fn premultiply_bgra(width: u32, height: u32, bytes: &[u8]) -> Option<(Pixmap, bool)> {
+    premultiply_pixels::<true>(width, height, bytes)
+}
+
+fn premultiply_pixels<const BGRA: bool>(
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+) -> Option<(Pixmap, bool)> {
+    let mut pixmap = Pixmap::new(width.max(1), height.max(1))?;
     let mut opaque = true;
-    for (src, dst) in source
-        .as_raw()
+    for (src, dst) in bytes
         .as_chunks::<4>()
         .0
         .iter()
         .zip(pixmap.data_mut().as_chunks_mut::<4>().0.iter_mut())
     {
-        let [r, g, b, a] = *src;
+        let [first, g, third, a] = *src;
+        let (r, b) = if BGRA { (third, first) } else { (first, third) };
         if a == 255 {
             *dst = [r, g, b, 255];
         } else if a == 0 {
