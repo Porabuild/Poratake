@@ -11,7 +11,8 @@ pub struct Outcome {
 pub fn recognize_text(daemon: &DaemonHandle, image: &Path) -> Outcome {
     let processed = preprocessed_image(image);
     let source = processed.as_deref().unwrap_or(image);
-    let outcome = match daemon.ocr().recognize(source) {
+    let languages = crate::capture::ocr::request_languages();
+    let outcome = match daemon.ocr().recognize(source, languages) {
         Ok(text) if !text.trim().is_empty() => Outcome {
             title: "Text copied",
             body: "Recognized text has been copied to the clipboard".to_string(),

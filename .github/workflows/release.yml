@@ -340,6 +340,20 @@ jobs:
       - name: Install native dependencies
         uses: ./.github/actions/linux-capture-deps
 
+      - name: Cache Whisper binary
+        if: ${{ !inputs.skip_cache }}
+        uses: actions/cache@v5
+        with:
+          path: src/main/binaries/whisper
+          key: ${{ runner.os }}-${{ matrix.arch }}-whisper-${{ hashFiles('scripts/build-whisper.sh') }}
+
+      - name: Cache Tesseract engine
+        if: ${{ !inputs.skip_cache }}
+        uses: actions/cache@v5
+        with:
+          path: src/main/binaries/tesseract
+          key: ${{ runner.os }}-${{ matrix.arch }}-tesseract-${{ hashFiles('scripts/build-tesseract.sh') }}
+
       - name: Cache Rust build
         if: ${{ !inputs.skip_cache }}
         uses: ./.github/actions/rust-cache
@@ -347,7 +361,16 @@ jobs:
           shared-key: linux-${{ matrix.arch }}-gpui-release
 
       - name: Build GPUI Linux package
-        run: bun run build:gpui:linux
+        run: |
+          bun run build:gpui:linux
+          WHISPER=src/main/binaries/whisper/whisper
+          test -x "$WHISPER"
+          WHISPER_HELP="$("$WHISPER" --help 2>&1 || true)"
+          grep -qF -- "-ojf" <<<"$WHISPER_HELP"
+          TESSERACT=src/main/binaries/tesseract/tesseract
+          test -x "$TESSERACT"
+          TESSERACT_LANGUAGES="$("$TESSERACT" --list-langs --tessdata-dir src/main/binaries/tesseract/tessdata 2>&1)"
+          grep -qx "eng" <<<"$TESSERACT_LANGUAGES"
 
       - name: Package GPUI Linux archive and package
         run: |
@@ -358,7 +381,18 @@ jobs:
           test -f "$RELEASE_DIR/Poratake-$VERSION-linux-${{ matrix.arch }}.tar.gz"
           test -f "$RELEASE_DIR/Poratake-$VERSION-linux-${{ matrix.arch }}.deb"
           dpkg-deb --info "$RELEASE_DIR/Poratake-$VERSION-linux-${{ matrix.arch }}.deb" >/dev/null
-          dpkg-deb --contents "$RELEASE_DIR/Poratake-$VERSION-linux-${{ matrix.arch }}.deb" >/dev/null
+          DEB_CONTENTS="$(dpkg-deb --contents "$RELEASE_DIR/Poratake-$VERSION-linux-${{ matrix.arch }}.deb")"
+          grep -qE '^-rwxr-xr-x .* \./opt/Poratake/binaries/whisper/whisper$' <<<"$DEB_CONTENTS"
+          grep -qE '^-rwxr-xr-x .* \./opt/Poratake/binaries/tesseract/tesseract$' <<<"$DEB_CONTENTS"
+          grep -qE '^-rw-r--r-- .* \./opt/Poratake/binaries/tesseract/tessdata/eng\.traineddata$' <<<"$DEB_CONTENTS"
+          grep -qE ' \./opt/Poratake/licenses/Tesseract-Apache-2\.0\.txt$' <<<"$DEB_CONTENTS"
+          grep -qE ' \./opt/Poratake/licenses/Leptonica-BSD-2-Clause\.txt$' <<<"$DEB_CONTENTS"
+          ARCHIVE_CONTENTS="$(tar -tvzf "$ARCHIVE")"
+          grep -qE '^-rwxr-xr-x .* \./binaries/whisper/whisper$' <<<"$ARCHIVE_CONTENTS"
+          grep -qE '^-rwxr-xr-x .* \./binaries/tesseract/tesseract$' <<<"$ARCHIVE_CONTENTS"
+          grep -qE '^-rw-r--r-- .* \./binaries/tesseract/tessdata/eng\.traineddata$' <<<"$ARCHIVE_CONTENTS"
+          grep -qE ' \./licenses/Tesseract-Apache-2\.0\.txt$' <<<"$ARCHIVE_CONTENTS"
+          grep -qE ' \./licenses/Leptonica-BSD-2-Clause\.txt$' <<<"$ARCHIVE_CONTENTS"
           test "$ARCHIVE" = "$RELEASE_DIR/Poratake-$VERSION-linux-${{ matrix.arch }}.tar.gz"
 
       - name: Upload Linux release assets

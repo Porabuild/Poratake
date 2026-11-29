@@ -539,6 +539,7 @@ pub mod color_picker;
 pub mod coordinator;
 pub mod desktop_icons;
 pub mod intent;
+pub mod ocr;
 pub mod overlay;
 pub mod scroll;
 pub mod selection;

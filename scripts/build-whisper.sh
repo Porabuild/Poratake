@@ -7,7 +7,6 @@ PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 BUILD_DIR="$PROJECT_ROOT/build-whisper"
 OUTPUT_PATH="$PROJECT_ROOT/src/main/binaries/whisper/whisper"
 STAMP_PATH="$PROJECT_ROOT/src/main/binaries/whisper/.whisper-build"
-BUILD_ID="$(shasum -a 256 "$SCRIPT_DIR/build-whisper.sh" | awk '{print $1}'):universal"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -17,6 +16,22 @@ NC='\033[0m'
 WHISPER_VERSION="v1.9.2"
 WHISPER_REPO="https://github.com/ggml-org/whisper.cpp.git"
 WHISPER_COMMIT="306c88f4d1286aec1bf96e544632897886af5501"
+
+HOST_OS="$(uname -s)"
+case "$HOST_OS" in
+    Darwin)
+        BUILD_TARGET="universal"
+        ;;
+    Linux)
+        BUILD_TARGET="linux-$(uname -m)"
+        ;;
+    *)
+        echo -e "${RED}Error: unsupported host OS: $HOST_OS${NC}"
+        exit 1
+        ;;
+esac
+
+BUILD_ID="$(shasum -a 256 "$SCRIPT_DIR/build-whisper.sh" | awk '{print $1}'):$BUILD_TARGET"
 
 if [ -f "$OUTPUT_PATH" ] && [ "$(cat "$STAMP_PATH" 2>/dev/null || true)" = "$BUILD_ID" ]; then
     echo -e "${GREEN}whisper already built, skipping.${NC}"
@@ -32,7 +47,77 @@ cleanup() {
 
 trap cleanup EXIT
 
-echo -e "${YELLOW}Building whisper.cpp for macOS (universal binary)...${NC}"
+build_macos() {
+    echo -e "${YELLOW}Building for arm64 with Metal support...${NC}"
+    cmake -B build-arm64 \
+        -DCMAKE_OSX_ARCHITECTURES=arm64 \
+        -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+        -DGGML_METAL=ON \
+        -DWHISPER_COREML=OFF \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DWHISPER_BUILD_TESTS=OFF \
+        -DWHISPER_BUILD_EXAMPLES=ON
+    cmake --build build-arm64 --config Release -j
+
+    echo -e "${YELLOW}Building for x86_64...${NC}"
+    cmake -B build-x86_64 \
+        -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+        -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+        -DCMAKE_C_FLAGS="-march=x86-64" \
+        -DCMAKE_CXX_FLAGS="-march=x86-64" \
+        -DGGML_NATIVE=OFF \
+        -DGGML_METAL=OFF \
+        -DWHISPER_COREML=OFF \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DWHISPER_BUILD_TESTS=OFF \
+        -DWHISPER_BUILD_EXAMPLES=ON
+    cmake --build build-x86_64 --config Release -j
+
+    echo -e "${YELLOW}Creating universal binary...${NC}"
+    lipo -create \
+        build-arm64/bin/whisper-cli \
+        build-x86_64/bin/whisper-cli \
+        -output "$CANDIDATE_PATH"
+}
+
+build_linux() {
+    echo -e "${YELLOW}Building CPU-only binary for $(uname -m)...${NC}"
+    cmake -B build-linux \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_EXE_LINKER_FLAGS="-static-libgcc -static-libstdc++" \
+        -DGGML_NATIVE=OFF \
+        -DGGML_OPENMP=OFF \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DWHISPER_BUILD_TESTS=OFF \
+        -DWHISPER_BUILD_EXAMPLES=ON
+    cmake --build build-linux --config Release -j
+
+    cp build-linux/bin/whisper-cli "$CANDIDATE_PATH"
+}
+
+verify_macos() {
+    ARCHS=$(lipo -archs "$CANDIDATE_PATH")
+    if [[ "$ARCHS" == *"arm64"* ]] && [[ "$ARCHS" == *"x86_64"* ]]; then
+        echo -e "${GREEN}Successfully built universal binary${NC}"
+        echo "  Architectures: $ARCHS"
+    else
+        echo -e "${RED}Error: Binary is not universal. Architectures: $ARCHS${NC}"
+        exit 1
+    fi
+}
+
+verify_linux() {
+    LINKED_LIBRARIES=$(ldd "$CANDIDATE_PATH")
+    if echo "$LINKED_LIBRARIES" | grep -qE 'libgomp|libstdc\+\+'; then
+        echo -e "${RED}Error: whisper-cli links a shared GNU runtime:${NC}"
+        echo "$LINKED_LIBRARIES"
+        exit 1
+    fi
+    echo -e "${GREEN}Successfully built Linux binary${NC}"
+    echo "$LINKED_LIBRARIES"
+}
+
+echo -e "${YELLOW}Building whisper.cpp for $HOST_OS ($BUILD_TARGET)...${NC}"
 echo "  Version: $WHISPER_VERSION"
 
 mkdir -p "$BUILD_DIR"
@@ -46,37 +131,11 @@ git -C "$BUILD_DIR/whisper.cpp" checkout --detach FETCH_HEAD
 
 cd "$BUILD_DIR/whisper.cpp"
 
-echo -e "${YELLOW}Building for arm64 with Metal support...${NC}"
-cmake -B build-arm64 \
-    -DCMAKE_OSX_ARCHITECTURES=arm64 \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
-    -DGGML_METAL=ON \
-    -DWHISPER_COREML=OFF \
-    -DBUILD_SHARED_LIBS=OFF \
-    -DWHISPER_BUILD_TESTS=OFF \
-    -DWHISPER_BUILD_EXAMPLES=ON
-cmake --build build-arm64 --config Release -j
-
-echo -e "${YELLOW}Building for x86_64...${NC}"
-cmake -B build-x86_64 \
-    -DCMAKE_OSX_ARCHITECTURES=x86_64 \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
-    -DCMAKE_C_FLAGS="-march=x86-64" \
-    -DCMAKE_CXX_FLAGS="-march=x86-64" \
-    -DGGML_NATIVE=OFF \
-    -DGGML_METAL=OFF \
-    -DWHISPER_COREML=OFF \
-    -DBUILD_SHARED_LIBS=OFF \
-    -DWHISPER_BUILD_TESTS=OFF \
-    -DWHISPER_BUILD_EXAMPLES=ON
-cmake --build build-x86_64 --config Release -j
-
-echo -e "${YELLOW}Creating universal binary...${NC}"
 CANDIDATE_PATH="$BUILD_DIR/whisper"
-lipo -create \
-    build-arm64/bin/whisper-cli \
-    build-x86_64/bin/whisper-cli \
-    -output "$CANDIDATE_PATH"
+case "$HOST_OS" in
+    Darwin) build_macos ;;
+    Linux) build_linux ;;
+esac
 
 chmod +x "$CANDIDATE_PATH"
 
@@ -90,14 +149,10 @@ if ! echo "$HELP_OUTPUT" | grep -qF -- "-ojf"; then
     exit 1
 fi
 
-ARCHS=$(lipo -archs "$CANDIDATE_PATH")
-if [[ "$ARCHS" == *"arm64"* ]] && [[ "$ARCHS" == *"x86_64"* ]]; then
-    echo -e "${GREEN}Successfully built universal binary${NC}"
-    echo "  Architectures: $ARCHS"
-else
-    echo -e "${RED}Error: Binary is not universal. Architectures: $ARCHS${NC}"
-    exit 1
-fi
+case "$HOST_OS" in
+    Darwin) verify_macos ;;
+    Linux) verify_linux ;;
+esac
 
 NEXT_OUTPUT="$(dirname "$OUTPUT_PATH")/.whisper-next-$$"
 NEXT_STAMP="$(dirname "$OUTPUT_PATH")/.whisper-stamp-next-$$"

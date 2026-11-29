@@ -70,6 +70,7 @@ pub const LINUX_X11_FEATURES: &[Feature] = &[
     Feature::ScreenshotScreen,
     Feature::ScreenshotArea,
     Feature::ScreenshotWindow,
+    Feature::Ocr,
     Feature::QrCode,
     Feature::TimerCapture,
     Feature::ScrollCapture,
@@ -80,6 +81,7 @@ pub const LINUX_X11_FEATURES: &[Feature] = &[
     Feature::DisplaySelector,
     Feature::Print,
     Feature::DesktopWallpaper,
+    Feature::Transcription,
     Feature::CaptureSound,
     Feature::ColorPicker,
 ];
@@ -88,10 +90,12 @@ pub const LINUX_X11_FEATURES: &[Feature] = &[
 pub const LINUX_WAYLAND_FEATURES: &[Feature] = &[
     Feature::ScreenshotScreen,
     Feature::ScreenshotArea,
+    Feature::Ocr,
     Feature::QrCode,
     Feature::AllInOne,
     Feature::VideoEditor,
     Feature::Print,
+    Feature::Transcription,
     Feature::CaptureSound,
 ];
 

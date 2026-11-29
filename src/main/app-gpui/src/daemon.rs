@@ -318,7 +318,11 @@ impl DaemonHandle {
         {
             command
                 .arg("--session")
-                .arg(crate::system::linux_session::current().id());
+                .arg(crate::system::linux_session::current().id())
+                .env(
+                    crate::config::store::CONFIG_DIR_ENV,
+                    crate::config::store::config_dir(),
+                );
             // The shell resolves FFmpeg with bundle-aware fallbacks the
             // standalone daemon cannot see; hand the answer over so both
             // processes agree on one binary.
@@ -326,6 +330,7 @@ impl DaemonHandle {
             if ffmpeg.is_file() {
                 command.env("PORATAKE_FFMPEG_PATH", &ffmpeg);
             }
+            crate::capture::ocr::export_to_daemon(&mut command);
         }
         #[cfg(windows)]
         let stderr = Stdio::null();
@@ -699,10 +704,11 @@ pub struct OcrClient<'a> {
 }
 
 impl OcrClient<'_> {
-    pub fn recognize(&self, image_path: &Path) -> Result<String> {
+    pub fn recognize(&self, image_path: &Path, languages: Vec<String>) -> Result<String> {
         self.daemon.ensure_running()?;
         let request = OcrRecognizeRequest {
             image_path: image_path.to_path_buf(),
+            languages,
         };
         let response = self.daemon.call(
             OCR_MODULE,

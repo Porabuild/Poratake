@@ -77,6 +77,7 @@ describe('native daemon contract', () => {
     ).toEqual([
       'desktop-wallpaper',
       'freeze-screen',
+      'ocr',
       'print',
       'qrcode',
       'screen-recorder',
@@ -157,6 +158,25 @@ describe('native daemon contract', () => {
         deviceName: 'nullable-string',
       },
     });
+  });
+
+  it('keeps OCR language selection optional and Linux-only', () => {
+    const ocr = contract().modules.ocr;
+
+    expect(ocr.platforms).toEqual(['macos', 'windows', 'linux']);
+    expect(ocr.requestSchemas?.recognize).toEqual({
+      fields: ['imagePath', 'languages'],
+      required: ['imagePath'],
+      types: {
+        imagePath: 'path',
+        languages: 'tesseract-language-code-array-linux-only',
+      },
+    });
+    expect(ocr.errors).toEqual([
+      'INVALID_PARAMS',
+      'FILE_NOT_FOUND',
+      'OCR_FAILED',
+    ]);
   });
 
   it('keeps shared scroll and timer behavior in the schema', () => {

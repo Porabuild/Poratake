@@ -99,10 +99,20 @@ static FFMPEG_ENCODER: LazyProbe = LazyProbe {
     probe: poratake_daemon_common::ffmpeg::h264_available,
 };
 
+static OCR_ENGINE: LazyProbe = LazyProbe {
+    value: AtomicBool::new(false),
+    in_flight: AtomicBool::new(false),
+    announced: AtomicBool::new(false),
+    last: Mutex::new(None),
+    label: "Tesseract OCR engine",
+    probe: crate::capture::ocr::is_available,
+};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LinuxCapabilities {
     pub screen_cast: bool,
     pub ffmpeg_encoder: bool,
+    pub ocr_engine: bool,
 }
 
 pub struct DisplayEnvironment {
@@ -140,10 +150,16 @@ pub fn configure() -> DisplayEnvironment {
         "Linux session configured twice"
     );
     match session {
-        LinuxSession::Wayland => SCREEN_CAST.seed(),
+        LinuxSession::Wayland => {
+            SCREEN_CAST.seed();
+            OCR_ENGINE.seed();
+        }
         // Recording is an X11 feature on Linux, so the encoder only matters
         // there; probing it on Wayland would log a warning nothing consumes.
-        LinuxSession::X11 => FFMPEG_ENCODER.seed(),
+        LinuxSession::X11 => {
+            FFMPEG_ENCODER.seed();
+            OCR_ENGINE.seed();
+        }
         LinuxSession::Headless => {}
     }
     DisplayEnvironment {
@@ -165,6 +181,11 @@ pub fn capabilities() -> LinuxCapabilities {
         },
         ffmpeg_encoder: if session == Some(&LinuxSession::X11) {
             FFMPEG_ENCODER.get()
+        } else {
+            false
+        },
+        ocr_engine: if matches!(session, Some(LinuxSession::X11 | LinuxSession::Wayland)) {
+            OCR_ENGINE.get()
         } else {
             false
         },
@@ -247,5 +268,6 @@ mod tests {
         let capabilities = capabilities();
         assert!(!capabilities.screen_cast);
         assert!(!capabilities.ffmpeg_encoder);
+        assert!(!capabilities.ocr_engine);
     }
 }

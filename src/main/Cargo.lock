@@ -5517,17 +5517,19 @@ name = "poratake-daemon-linux"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ashpd 0.13.13",
+ "async-io",
  "base64 0.23.1",
  "glib",
  "global-hotkey",
  "gtk",
  "image",
  "libc",
+ "pipewire",
  "poratake-daemon-common",
  "serde",
  "serde_json",
  "xcb",
- "zed-scap",
 ]
 
 [[package]]
@@ -9112,10 +9114,8 @@ dependencies = [
  "anyhow",
  "cocoa 0.25.0",
  "core-graphics-helmer-fork",
- "dbus",
  "log",
  "objc",
- "pipewire",
  "rand 0.8.7",
  "screencapturekit",
  "screencapturekit-sys",

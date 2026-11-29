@@ -56,9 +56,12 @@ bun run package:gpui:win
 Install the GPUI dependencies listed in `.github/actions/linux-capture-deps/action.yml` (used by `.github/workflows/checks.yml`), then:
 
 ```bash
+bun run build-native-linux
 cargo build --locked --manifest-path src/main/Cargo.toml --package poratake-daemon-linux --package poratake-gpui
 bun run dev:gpui
 ```
+
+`build-native-linux` builds a CPU-only whisper.cpp for transcription with CMake and the system C/C++ toolchain.
 
 Omarchy 4.5 installation and the Wayland feature matrix are documented in
 [docs/omarchy.md](docs/omarchy.md).

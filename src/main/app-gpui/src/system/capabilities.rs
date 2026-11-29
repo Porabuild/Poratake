@@ -7,13 +7,12 @@ pub fn is_supported(feature: Feature) -> bool {
     return WINDOWS_FEATURES.contains(&feature);
     #[cfg(target_os = "linux")]
     return match crate::system::linux_session::current() {
-        crate::system::linux_session::LinuxSession::X11 => x11_supported(feature, || {
-            crate::system::linux_session::capabilities().ffmpeg_encoder
-        }),
-        crate::system::linux_session::LinuxSession::Wayland => wayland_supported(
-            feature,
-            crate::system::linux_session::capabilities().screen_cast,
-        ),
+        crate::system::linux_session::LinuxSession::X11 => {
+            x11_supported(feature, crate::system::linux_session::capabilities)
+        }
+        crate::system::linux_session::LinuxSession::Wayland => {
+            wayland_supported(feature, crate::system::linux_session::capabilities)
+        }
         crate::system::linux_session::LinuxSession::Headless => {
             HEADLESS_FEATURES.contains(&feature)
         }
@@ -23,19 +22,21 @@ pub fn is_supported(feature: Feature) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn wayland_supported(feature: Feature, screen_cast: bool) -> bool {
+fn wayland_supported(
+    feature: Feature,
+    probes: impl FnOnce() -> crate::system::linux_session::LinuxCapabilities,
+) -> bool {
     if !LINUX_WAYLAND_FEATURES.contains(&feature) {
         return false;
     }
-    // Print, the video editor and the capture sound never touch the screen,
-    // so they are the only features exempt from the portal probe.
     if matches!(
         feature,
-        Feature::Print | Feature::VideoEditor | Feature::CaptureSound
+        Feature::Print | Feature::VideoEditor | Feature::Transcription | Feature::CaptureSound
     ) {
         return true;
     }
-    screen_cast
+    let capabilities = probes();
+    capabilities.screen_cast && runtime_dependency(feature).is_none_or(|met| met(&capabilities))
 }
 
 /// X11 capture reaches the daemon's native X11 paths, but recording also
@@ -43,14 +44,25 @@ fn wayland_supported(feature: Feature, screen_cast: bool) -> bool {
 /// The encoder verdict is a closure so routine feature checks never pay for
 /// the probe subprocess.
 #[cfg(target_os = "linux")]
-fn x11_supported(feature: Feature, ffmpeg_encoder: impl FnOnce() -> bool) -> bool {
+fn x11_supported(
+    feature: Feature,
+    probes: impl FnOnce() -> crate::system::linux_session::LinuxCapabilities,
+) -> bool {
     if !LINUX_X11_FEATURES.contains(&feature) {
         return false;
     }
-    if feature == Feature::Recording {
-        return ffmpeg_encoder();
+    runtime_dependency(feature).is_none_or(|met| met(&probes()))
+}
+
+#[cfg(target_os = "linux")]
+fn runtime_dependency(
+    feature: Feature,
+) -> Option<fn(&crate::system::linux_session::LinuxCapabilities) -> bool> {
+    match feature {
+        Feature::Recording => Some(|capabilities| capabilities.ffmpeg_encoder),
+        Feature::Ocr => Some(|capabilities| capabilities.ocr_engine),
+        _ => None,
     }
-    true
 }
 
 pub fn has_native_daemon() -> bool {
@@ -72,6 +84,23 @@ pub fn global_shortcuts_supported() -> bool {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::system::linux_session::LinuxCapabilities;
+
+    fn probes(
+        screen_cast: bool,
+        ffmpeg_encoder: bool,
+        ocr_engine: bool,
+    ) -> impl FnOnce() -> LinuxCapabilities {
+        move || LinuxCapabilities {
+            screen_cast,
+            ffmpeg_encoder,
+            ocr_engine,
+        }
+    }
+
+    fn unprobed() -> LinuxCapabilities {
+        panic!("this feature must not wait for a runtime probe")
+    }
 
     #[test]
     fn linux_capabilities_match_the_session_backends() {
@@ -92,41 +121,63 @@ mod tests {
         assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::Print));
         assert!(LINUX_X11_FEATURES.contains(&Feature::DesktopWallpaper));
         assert!(!LINUX_WAYLAND_FEATURES.contains(&Feature::DesktopWallpaper));
-        assert!(LINUX_X11_FEATURES.contains(&Feature::CaptureSound));
-        assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::CaptureSound));
-        assert!(wayland_supported(Feature::ScreenshotArea, true));
-        assert!(!wayland_supported(Feature::ScreenshotArea, false));
-        assert!(wayland_supported(Feature::Print, false));
-        assert!(wayland_supported(Feature::CaptureSound, false));
-        assert!(!wayland_supported(Feature::Recording, true));
-        assert!(!wayland_supported(Feature::Recording, false));
-        assert!(wayland_supported(Feature::VideoEditor, false));
+        assert!(wayland_supported(
+            Feature::ScreenshotArea,
+            probes(true, false, false)
+        ));
+        assert!(!wayland_supported(
+            Feature::ScreenshotArea,
+            probes(false, false, false)
+        ));
+        assert!(wayland_supported(Feature::Print, unprobed));
+        assert!(!wayland_supported(
+            Feature::Recording,
+            probes(true, true, true)
+        ));
+        assert!(!wayland_supported(
+            Feature::Recording,
+            probes(false, false, false)
+        ));
+        assert!(wayland_supported(Feature::VideoEditor, unprobed));
         assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::VideoEditor));
         assert!(!LINUX_WAYLAND_FEATURES.contains(&Feature::Recording));
         assert!(LINUX_X11_FEATURES.contains(&Feature::VideoEditor));
-        assert!(x11_supported(Feature::Recording, || true));
-        assert!(!x11_supported(Feature::Recording, || false));
-        assert!(x11_supported(Feature::Print, || false));
-        assert!(x11_supported(Feature::CaptureSound, || false));
+        assert!(LINUX_X11_FEATURES.contains(&Feature::Transcription));
+        assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::Transcription));
+        assert!(wayland_supported(Feature::Transcription, unprobed));
+        assert!(x11_supported(Feature::Transcription, unprobed));
+        assert!(x11_supported(
+            Feature::Recording,
+            probes(false, true, false)
+        ));
+        assert!(!x11_supported(
+            Feature::Recording,
+            probes(true, false, true)
+        ));
+        assert!(x11_supported(Feature::Print, unprobed));
+    }
+
+    #[test]
+    fn capture_sound_is_available_without_runtime_probes() {
+        assert!(wayland_supported(Feature::CaptureSound, unprobed));
+        assert!(x11_supported(Feature::CaptureSound, unprobed));
+    }
+
+    #[test]
+    fn ocr_requires_a_resolvable_engine_on_every_linux_session() {
+        assert!(LINUX_X11_FEATURES.contains(&Feature::Ocr));
+        assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::Ocr));
+        assert!(x11_supported(Feature::Ocr, probes(false, false, true)));
+        assert!(!x11_supported(Feature::Ocr, probes(true, true, false)));
+        assert!(wayland_supported(Feature::Ocr, probes(true, false, true)));
+        assert!(!wayland_supported(Feature::Ocr, probes(false, false, true)));
+        assert!(!wayland_supported(Feature::Ocr, probes(true, true, false)));
+        assert!(!HEADLESS_FEATURES.contains(&Feature::Ocr));
     }
 }
 
-#[cfg(test)]
-mod capture_sound_tests {
-    use super::*;
-
-    #[test]
-    fn capture_sound_is_supported_on_every_platform() {
-        #[cfg(target_os = "macos")]
-        assert!(is_supported(Feature::CaptureSound));
-        #[cfg(target_os = "windows")]
-        assert!(is_supported(Feature::CaptureSound));
-        #[cfg(target_os = "linux")]
-        {
-            assert!(LINUX_X11_FEATURES.contains(&Feature::CaptureSound));
-            assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::CaptureSound));
-            assert!(x11_supported(Feature::CaptureSound, || false));
-            assert!(wayland_supported(Feature::CaptureSound, false));
-        }
-    }
+#[cfg(all(test, any(target_os = "macos", windows)))]
+#[test]
+fn capture_sound_is_available_on_macos_and_windows() {
+    assert!(is_supported(Feature::CaptureSound));
 }

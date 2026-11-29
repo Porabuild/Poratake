@@ -9,6 +9,8 @@ mod gtk_runtime;
 #[cfg(target_os = "linux")]
 mod hotkeys;
 #[cfg(target_os = "linux")]
+mod ocr;
+#[cfg(target_os = "linux")]
 mod print;
 #[cfg(target_os = "linux")]
 mod qrcode;
@@ -18,6 +20,8 @@ mod recording_input;
 mod recording_tracks;
 #[cfg(target_os = "linux")]
 mod screen_recorder;
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+mod screencast;
 #[cfg(target_os = "linux")]
 mod screenshot;
 #[cfg(target_os = "linux")]
@@ -69,6 +73,7 @@ fn main() {
         backend,
         frozen.clone(),
     )));
+    router.register(Box::new(ocr::OcrModule));
     router.register(Box::new(qrcode::QrCodeModule::new()));
     router.register(Box::new(print::PrintModule::new(gtk.clone())));
     router.register(Box::new(screenshot::ScreenshotModule::new(backend, frozen)));

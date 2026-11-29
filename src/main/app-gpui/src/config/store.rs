@@ -18,7 +18,7 @@ const CONFIG_WRITE_DEBOUNCE_MS: u64 = 150;
 /// Overrides the profile directory. A parity or smoke run can point the app at
 /// a scratch profile instead of the developer's real config, history and
 /// thumbnails.
-pub const CONFIG_DIR_ENV: &str = "PORATAKE_CONFIG_DIR";
+pub const CONFIG_DIR_ENV: &str = poratake_daemon_common::platform::CONFIG_DIR_ENV;
 
 pub fn config_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os(CONFIG_DIR_ENV) {
