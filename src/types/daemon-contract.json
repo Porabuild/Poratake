@@ -130,15 +130,18 @@
       }
     },
     "ocr": {
-      "platforms": ["macos", "windows"],
+      "platforms": ["macos", "windows", "linux"],
       "shared": ["recognize"],
       "linux": [],
       "methodRequests": { "recognize": "recognize" },
       "requestSchemas": {
         "recognize": {
-          "fields": ["imagePath"],
+          "fields": ["imagePath", "languages"],
           "required": ["imagePath"],
-          "types": { "imagePath": "path" }
+          "types": {
+            "imagePath": "path",
+            "languages": "tesseract-language-code-array-linux-only"
+          }
         }
       },
       "result": {

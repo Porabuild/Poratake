@@ -75,20 +75,34 @@ overlay code, but they still need a pass on a real Hyprland session:
 - Single instance, file handoff, cloud upload, and theme following
 - aarch64 and x86_64 builds
 
+Local transcription runs in the video editor on files already on disk, so it
+does not need the ScreenCast portal. Releases bundle a CPU-only `whisper-cli`
+for x86_64 and aarch64; the speech models are downloaded on first use. OCR uses
+the bundled Tesseract engine with the English model and automatically adds the
+locale language when its tessdata file is installed. Both still need a pass on
+a real Linux session.
+
 ## Not available on Wayland yet
 
 - Screen, area, and window recording
-- Window screenshots, OCR, timer capture, scroll capture, freeze screen,
-  display selection, desktop wallpaper, and the color picker
+- Window screenshots, timer capture, scroll capture, freeze screen, display
+  selection, desktop wallpaper, and the color picker
 - Application-level global shortcuts (use Hyprland bindings above)
 
-The Wayland recorder is deliberately disabled. `zed-scap` reports a zero output
-size on Linux and does not expose the portal stream's source type, position, or
-size, so an area recording cannot be cropped or passed to FFmpeg correctly. The
+The Wayland recorder is deliberately disabled. The daemon now reads the portal
+stream's source type, position, and logical size, negotiates the PipeWire frame
+size, and crops area recordings through the same mapping as screenshots, but
+that path has not been verified on a real Wayland session yet. The
 `linuxWayland` target in `src/types/platform-capabilities.json` omits recording,
 and `src/main/app-gpui/src/system/capabilities.rs` applies the runtime
 Wayland/ScreenCast feature gating. Re-enable recording only after source-aware
 stream selection and area mapping have been verified on a real Hyprland session.
+
+The first Wayland capture shows the desktop's screen-sharing prompt. Poratake
+asks the portal to remember that choice and keeps the restore token in
+`screencast-monitor.token` in its config directory, so later captures skip the
+prompt when the desktop's portal supports restoring the choice. Deleting the
+file brings the prompt back.
 
 X11 sessions keep the full Linux feature set, including recording and window
 capture.
@@ -101,6 +115,7 @@ rm -f "${XDG_BIN_HOME:-$HOME/.local/bin}/poratake-gpui"
 rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/com.porabuild.poratake.desktop"
 rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps/poratake.png"
 rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/com.porabuild.poratake-gpui.desktop"
+rm -f "$HOME/.config/poratake/screencast-"*.token
 ```
 
 Remove the managed block from `~/.config/hypr/autostart.conf` if it is still

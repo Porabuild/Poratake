@@ -179,6 +179,8 @@ pub struct IosDeviceList {
 #[serde(rename_all = "camelCase")]
 pub struct OcrRecognizeRequest {
     pub image_path: std::path::PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -677,9 +679,26 @@ mod tests {
         assert_eq!(
             serde_json::to_value(OcrRecognizeRequest {
                 image_path: "capture.png".into(),
+                languages: Vec::new(),
             })
             .expect("ocr request"),
             serde_json::json!({ "imagePath": "capture.png" })
+        );
+        assert_eq!(
+            serde_json::to_value(OcrRecognizeRequest {
+                image_path: "capture.png".into(),
+                languages: vec!["rus".into(), "eng".into()],
+            })
+            .expect("ocr request with languages"),
+            serde_json::json!({ "imagePath": "capture.png", "languages": ["rus", "eng"] })
+        );
+        assert_eq!(
+            serde_json::from_value::<OcrRecognizeRequest>(
+                serde_json::json!({ "imagePath": "capture.png" })
+            )
+            .expect("ocr request without languages")
+            .languages,
+            Vec::<String>::new()
         );
         assert_eq!(
             serde_json::to_value(RecordingOverlayShowWindowRequest {

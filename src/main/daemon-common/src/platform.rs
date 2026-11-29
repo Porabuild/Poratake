@@ -1,5 +1,7 @@
 use std::str::FromStr;
 
+pub const CONFIG_DIR_ENV: &str = "PORATAKE_CONFIG_DIR";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinuxBackend {
     Wayland,

@@ -14,7 +14,7 @@ Poratake bundles an FFmpeg binary built from the unmodified FFmpeg 9.0.1 release
 
 ## whisper.cpp
 
-Poratake bundles a `whisper-cli` binary built from [whisper.cpp](https://github.com/ggml-org/whisper.cpp) v1.9.2 at commit `306c88f4d1286aec1bf96e544632897886af5501` using `scripts/build-whisper.sh` and `scripts/build-whisper-win.ps1`. Speech-recognition models are not distributed with Poratake; they are downloaded from Hugging Face at the user's request.
+Poratake bundles a `whisper-cli` binary built from [whisper.cpp](https://github.com/ggml-org/whisper.cpp) v1.9.2 at commit `306c88f4d1286aec1bf96e544632897886af5501` using `scripts/build-whisper.sh` and `scripts/build-whisper-win.ps1`. On Linux, `scripts/build-whisper.sh` builds a CPU-only binary for the host architecture with OpenMP disabled, and statically links the GNU C++ runtime (`libstdc++` and `libgcc` from GCC), which is licensed under the GNU General Public License v3 with the GCC Runtime Library Exception 3.1; the exception permits distributing the compiled binary under the terms of its own license. Speech-recognition models are not distributed with Poratake; they are downloaded from Hugging Face at the user's request.
 
 MIT License
 
@@ -25,6 +25,14 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+## Tesseract OCR
+
+Linux builds bundle a `tesseract` binary built from the unmodified [Tesseract](https://github.com/tesseract-ocr/tesseract) 5.5.5 release archive with SHA-256 `b02cf6f37cfc95be5bf7e4b2d39e51997b1ac41f7beb4e2bd16777bb67561c79`, using `scripts/build-tesseract.sh`. Tesseract is licensed under Apache-2.0; the full license text ships with Linux packages at `licenses/Tesseract-Apache-2.0.txt`. The binary statically links the GNU C++ runtime (`libstdc++` and `libgcc` from GCC), licensed under the GNU General Public License v3 with the GCC Runtime Library Exception 3.1; the exception permits distributing the compiled binary under the terms of its own license.
+
+The same binary statically links [Leptonica](https://github.com/DanBloomberg/leptonica) 1.87.0, built from the unmodified release archive with SHA-256 `c73363397f96eb1295602bf44d708a994ad42046c791bf03ea0505d829bdb6a7` and all external image libraries disabled. Leptonica is licensed under the BSD 2-Clause License; the full license text ships with Linux packages at `licenses/Leptonica-BSD-2-Clause.txt`.
+
+Linux builds also bundle the unmodified `eng.traineddata` English model from [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) 4.1.0 with SHA-256 `7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2`, licensed under Apache-2.0. No other OCR language models are distributed with Poratake.
 
 ## SuperFastHash
 
@@ -95,6 +103,8 @@ The GPUI image pipeline also uses `moxcms` 0.8.1 (BSD-3-Clause OR Apache-2.0) an
 | Crate                      |         Version | License                   |
 | -------------------------- | --------------: | ------------------------- |
 | `anyhow`                   |         1.0.104 | MIT OR Apache-2.0         |
+| `ashpd`                    |         0.13.13 | MIT                       |
+| `async-io`                 |           2.6.0 | Apache-2.0 OR MIT         |
 | `base64`                   |          0.23.1 | MIT OR Apache-2.0         |
 | `chrono`                   |          0.4.45 | MIT OR Apache-2.0         |
 | `cocoa`                    |          0.26.0 | MIT OR Apache-2.0         |
@@ -117,6 +127,7 @@ The GPUI image pipeline also uses `moxcms` 0.8.1 (BSD-3-Clause OR Apache-2.0) an
 | `objc2-foundation`         |           0.3.2 | MIT                       |
 | `objc2-user-notifications` |           0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | `parking_lot`              |          0.12.5 | MIT OR Apache-2.0         |
+| `pipewire`                 |           0.8.0 | MIT                       |
 | `raw-window-handle`        |           0.6.2 | MIT OR Apache-2.0 OR Zlib |
 | `resvg`                    |          0.45.1 | Apache-2.0 OR MIT         |
 | `rfd`                      |          0.15.4 | MIT                       |
@@ -132,7 +143,6 @@ The GPUI image pipeline also uses `moxcms` 0.8.1 (BSD-3-Clause OR Apache-2.0) an
 | `velopack`                 | 1.3.39-g8d2844f | MIT                       |
 | `windows`                  |          0.61.3 | MIT OR Apache-2.0         |
 | `xcb`                      |           1.7.1 | MIT                       |
-| `zed-scap`                 |       0.0.8-zed | MIT                       |
 | `serde`                    |         1.0.229 | MIT OR Apache-2.0         |
 | `serde_json`               |         1.0.151 | MIT OR Apache-2.0         |
 
@@ -224,7 +234,7 @@ HeroGPUI also introduces ICU4X calendar and date/time components and compiled lo
 
 On Linux, `tray-icon` uses its GTK/AppIndicator backend. The locked runtime closure adds `atk`/`atk-sys` 0.18.2, `cairo-rs` 0.18.5/`cairo-sys-rs` 0.18.2, `gdk`/`gdk-sys` 0.18.2, `gdk-pixbuf` 0.18.5/`gdk-pixbuf-sys` 0.18.0, `gio` 0.18.4/`gio-sys` 0.18.1, `glib` 0.18.5/`glib-sys` 0.18.1, `gobject-sys` 0.18.0, `gtk`/`gtk-sys` 0.18.2, and `pango` 0.18.3/`pango-sys` 0.18.0 (all MIT); `libappindicator`/`libappindicator-sys` 0.9.0 (Apache-2.0 OR MIT); and `libloading` 0.7.4 (ISC). Its build-only closure adds `cfg-expr` 0.15.8, `field-offset` 0.3.6, `proc-macro-crate` 1.3.1 and 2.0.0, `proc-macro-error`/`proc-macro-error-attr` 1.0.4, `system-deps` 6.2.2, and `toml_edit` 0.19.15 and 0.20.7 (MIT OR Apache-2.0); `gtk3-macros` 0.18.2 and `glib-macros` 0.18.5 (MIT); `target-lexicon` 0.12.16 (Apache-2.0 WITH LLVM-exception); and `version-compare` 0.2.1 and `winnow` 0.5.40 (MIT).
 
-On Linux, `poratake-daemon-linux` captures and presents exact physical X11 frames through `xcb`, captures Wayland through `zed-scap`, the desktop portal and PipeWire, and uses an event-driven GTK runtime for timer control and printing. The Wayland runtime closure adds `dbus` 0.9.12 and `libdbus-sys` 0.2.7 (Apache-2.0 OR MIT), `pipewire`/`pipewire-sys`/`libspa`/`libspa-sys` 0.8.0 (MIT), `cookie-factory` 0.3.3 (MIT), and `nix` 0.27.1 (MIT). Its build closure adds `annotate-snippets` 0.9.2 (Apache-2.0 OR MIT), `bindgen` 0.69.5 (BSD-3-Clause), `convert_case` 0.6.0 (MIT), `itertools` 0.12.1 (MIT OR Apache-2.0), `lazycell` 1.3.0 (MIT OR Apache-2.0), `unicode-width` 0.1.14 (MIT OR Apache-2.0), and `yansi-term` 0.1.2 (MIT).
+On Linux, `poratake-daemon-linux` captures and presents exact physical X11 frames through `xcb`, captures Wayland through its own ScreenCast portal client and PipeWire stream, and uses an event-driven GTK runtime for timer control and printing. The portal client uses `ashpd` 0.13.13 with its `async-io` backend, the same `zbus` 5.19.0 D-Bus stack the GPUI Linux backend already ships. The Wayland runtime closure adds `pipewire`/`pipewire-sys`/`libspa`/`libspa-sys` 0.8.0 (MIT), `cookie-factory` 0.3.3 (MIT), and `nix` 0.27.1 (MIT). Its build closure adds `annotate-snippets` 0.9.2 (Apache-2.0 OR MIT), `bindgen` 0.69.5 (BSD-3-Clause), `convert_case` 0.6.0 (MIT), `itertools` 0.12.1 (MIT OR Apache-2.0), `lazycell` 1.3.0 (MIT OR Apache-2.0), `unicode-width` 0.1.14 (MIT OR Apache-2.0), and `yansi-term` 0.1.2 (MIT).
 
 The application requests only the PNG, JPEG, and GIF codecs from `image`, but GPUI (`gpui-pre` 0.3.11) also enables its BMP, DDS, OpenEXR, Farbfeld, Radiance HDR, ICO, PNM, QOI, TGA, TIFF, and WebP codecs. The locked closure therefore includes `exr` 1.74.2 (BSD-3-Clause), `image-webp` 0.2.4 (MIT OR Apache-2.0), `qoi` 0.4.1 (MIT OR Apache-2.0), and `tiff` 0.11.3 (MIT). The GIF codec pulls in `gif` 0.14.2 and `weezl` 0.1.12 (both MIT OR Apache-2.0) and `color_quant` 1.1.0 (MIT).
 

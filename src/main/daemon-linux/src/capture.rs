@@ -4,18 +4,14 @@ use anyhow::{Context as _, Result, anyhow};
 use image::{DynamicImage, Rgba, RgbaImage};
 use poratake_daemon_common::geometry::fit_rect_pixels;
 use poratake_daemon_common::geometry::{
-    CaptureAreaRequest, CaptureRect, CaptureWindowRequest, DisplayInfo, DisplayOrigin,
-    WindowBounds, WindowInfo,
+    CaptureAreaRequest, CaptureRect, CaptureWindowRequest, DisplayCaptureContext, DisplayInfo,
+    DisplayOrigin, WindowBounds, WindowInfo,
 };
 use xcb::{
     Xid, XidNew, composite,
     randr::{GetCrtcInfo, GetOutputInfo, GetOutputPrimary, GetScreenResources},
     x,
 };
-#[cfg(feature = "wayland")]
-use zed_scap::capturer::{Capturer, Options, Resolution};
-#[cfg(feature = "wayland")]
-use zed_scap::frame::{Frame, FrameType};
 
 use crate::Backend;
 
@@ -161,14 +157,16 @@ pub fn capture_area_to_file(
         return save_png(image, &capture.path);
     }
 
-    let (image, origin) = match backend {
-        Backend::Wayland => (capture_wayland_frame()?, capture.capture.display_origin()),
-        Backend::X11 => capture_x11_frame(rect)?,
+    let cropped = match backend {
+        Backend::Wayland => capture_wayland_area(&capture.capture)?,
+        Backend::X11 => {
+            let (image, origin) = capture_x11_frame(rect)?;
+            crop_on_display(&image, rect, origin)?
+        }
         Backend::Headless => {
             return Err(anyhow!("Linux capture needs an X11 or Wayland session"));
         }
     };
-    let cropped = crop_on_display(&image, rect, origin)?;
 
     save_png(cropped, &capture.path)
 }
@@ -345,37 +343,12 @@ fn present_frozen_frames_on(
 }
 
 #[cfg(feature = "wayland")]
-fn capture_wayland_frame() -> Result<RgbaImage> {
-    let mut capturer = wayland_capturer(1)?;
-    let frame = capturer.get_next_frame();
-    capturer.stop_capture();
-    frame_to_rgba(
-        frame.map_err(|error| anyhow!("could not capture a Linux screen frame: {error}"))?,
-    )
-}
-
-/// Builds a persistent Wayland capturer for the recorder's frame pump. The
-/// first frame arrives through the portal session this opens; `get_next_frame`
-/// then blocks on the compositor's push, so the pump never polls.
-#[cfg(feature = "wayland")]
-pub(crate) fn wayland_capturer(fps: u32) -> Result<Capturer> {
-    let mut capturer = Capturer::build(Options {
-        fps: fps.max(1),
-        show_cursor: false,
-        show_highlight: false,
-        target: None,
-        crop_area: None,
-        output_type: FrameType::BGRAFrame,
-        output_resolution: Resolution::Captured,
-        excluded_targets: None,
-    })
-    .context("could not start Linux screen capture")?;
-    capturer.start_capture();
-    Ok(capturer)
+fn capture_wayland_area(capture: &DisplayCaptureContext) -> Result<RgbaImage> {
+    crate::screencast::capture_area(capture)
 }
 
 #[cfg(not(feature = "wayland"))]
-fn capture_wayland_frame() -> Result<RgbaImage> {
+fn capture_wayland_area(_: &DisplayCaptureContext) -> Result<RgbaImage> {
     Err(anyhow!(
         "Wayland capture support was not included in this build"
     ))
@@ -1376,87 +1349,6 @@ fn contains_region(
         && region.y + region.height <= display_origin.y + display_size.1
 }
 
-#[cfg(feature = "wayland")]
-pub(crate) fn frame_to_rgba(frame: Frame) -> Result<RgbaImage> {
-    match frame {
-        Frame::RGB(frame) => rgb_to_rgba(frame.width, frame.height, &frame.data),
-        Frame::RGBx(frame) => rgbx_to_rgba(frame.width, frame.height, frame.data),
-        Frame::XBGR(frame) => xbgr_to_rgba(frame.width, frame.height, frame.data),
-        Frame::BGRx(frame) => bgrx_to_rgba(frame.width, frame.height, frame.data),
-        Frame::BGR0(frame) => bgrx_to_rgba(frame.width, frame.height, frame.data),
-        Frame::BGRA(frame) => bgra_to_rgba(frame.width, frame.height, frame.data),
-        Frame::YUVFrame(_) => Err(anyhow!("Linux capture returned an unsupported YUV frame")),
-    }
-}
-
-#[cfg(feature = "wayland")]
-fn dimensions(width: i32, height: i32, channels: usize, length: usize) -> Result<(u32, u32)> {
-    let width = u32::try_from(width).context("capture frame width was invalid")?;
-    let height = u32::try_from(height).context("capture frame height was invalid")?;
-    let expected = width as usize * height as usize * channels;
-    if length < expected {
-        return Err(anyhow!(
-            "capture frame contained {length} bytes, expected at least {expected}"
-        ));
-    }
-    Ok((width, height))
-}
-
-#[cfg(feature = "wayland")]
-fn rgb_to_rgba(width: i32, height: i32, data: &[u8]) -> Result<RgbaImage> {
-    let (width, height) = dimensions(width, height, 3, data.len())?;
-    let rgba = data
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .take(width as usize * height as usize)
-        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
-        .collect();
-    RgbaImage::from_raw(width, height, rgba).ok_or_else(|| anyhow!("capture frame was invalid"))
-}
-
-#[cfg(feature = "wayland")]
-fn rgbx_to_rgba(width: i32, height: i32, mut data: Vec<u8>) -> Result<RgbaImage> {
-    let (width, height) = dimensions(width, height, 4, data.len())?;
-    data.truncate(width as usize * height as usize * 4);
-    for pixel in data.as_chunks_mut::<4>().0 {
-        pixel[3] = 255;
-    }
-    RgbaImage::from_raw(width, height, data).ok_or_else(|| anyhow!("capture frame was invalid"))
-}
-
-#[cfg(feature = "wayland")]
-fn xbgr_to_rgba(width: i32, height: i32, mut data: Vec<u8>) -> Result<RgbaImage> {
-    let (width, height) = dimensions(width, height, 4, data.len())?;
-    data.truncate(width as usize * height as usize * 4);
-    for pixel in data.as_chunks_mut::<4>().0 {
-        let channels = *pixel;
-        pixel.copy_from_slice(&[channels[3], channels[2], channels[1], 255]);
-    }
-    RgbaImage::from_raw(width, height, data).ok_or_else(|| anyhow!("capture frame was invalid"))
-}
-
-#[cfg(feature = "wayland")]
-fn bgrx_to_rgba(width: i32, height: i32, mut data: Vec<u8>) -> Result<RgbaImage> {
-    let (width, height) = dimensions(width, height, 4, data.len())?;
-    data.truncate(width as usize * height as usize * 4);
-    for pixel in data.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-        pixel[3] = 255;
-    }
-    RgbaImage::from_raw(width, height, data).ok_or_else(|| anyhow!("capture frame was invalid"))
-}
-
-#[cfg(feature = "wayland")]
-fn bgra_to_rgba(width: i32, height: i32, mut data: Vec<u8>) -> Result<RgbaImage> {
-    let (width, height) = dimensions(width, height, 4, data.len())?;
-    data.truncate(width as usize * height as usize * 4);
-    for pixel in data.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    RgbaImage::from_raw(width, height, data).ok_or_else(|| anyhow!("capture frame was invalid"))
-}
-
 fn crop(image: &RgbaImage, rect: CaptureRect) -> Result<RgbaImage> {
     let x = u32::try_from(rect.x).context("capture area starts outside the selected display")?;
     let y = u32::try_from(rect.y).context("capture area starts outside the selected display")?;
@@ -1563,13 +1455,6 @@ mod tests {
             width,
             height,
         }
-    }
-
-    #[cfg(feature = "wayland")]
-    #[test]
-    fn bgrx_frames_convert_to_opaque_rgba() {
-        let image = bgrx_to_rgba(1, 1, vec![3, 2, 1, 0]).expect("convert frame");
-        assert_eq!(image.into_raw(), vec![1, 2, 3, 255]);
     }
 
     #[test]

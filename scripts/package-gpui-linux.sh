@@ -30,6 +30,9 @@ esac
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/src/main/target}"
 GPUI="$TARGET_DIR/release/poratake-gpui"
 DAEMON="$TARGET_DIR/release/poratake-daemon-linux"
+WHISPER="$ROOT_DIR/src/main/binaries/whisper/whisper"
+TESSERACT="$ROOT_DIR/src/main/binaries/tesseract/tesseract"
+TESSDATA="$ROOT_DIR/src/main/binaries/tesseract/tessdata"
 
 if [[ ! -x "$GPUI" ]]; then
   echo "Missing GPUI binary: $GPUI" >&2
@@ -39,6 +42,18 @@ if [[ ! -x "$DAEMON" ]]; then
   echo "Missing Linux daemon: $DAEMON" >&2
   exit 1
 fi
+if [[ ! -x "$WHISPER" ]]; then
+  echo "Missing whisper binary: $WHISPER (run bun run build-native-linux)" >&2
+  exit 1
+fi
+if [[ ! -x "$TESSERACT" ]]; then
+  echo "Missing tesseract binary: $TESSERACT (run bun run build-native-linux)" >&2
+  exit 1
+fi
+if [[ ! -f "$TESSDATA/eng.traineddata" ]]; then
+  echo "Missing tesseract language data: $TESSDATA/eng.traineddata (run bun run build-native-linux)" >&2
+  exit 1
+fi
 
 STAGING="$(mktemp -d "${TMPDIR:-/tmp}/poratake-linux-XXXXXX")"
 cleanup() {
@@ -46,10 +61,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$STAGING/daemon" "$STAGING/licenses" "$STAGING/share/applications" "$STAGING/share/icons/hicolor/256x256/apps"
+mkdir -p "$STAGING/daemon" "$STAGING/binaries/whisper" "$STAGING/binaries/tesseract" "$STAGING/licenses" "$STAGING/share/applications" "$STAGING/share/icons/hicolor/256x256/apps"
 cp "$GPUI" "$STAGING/poratake-gpui"
 cp "$DAEMON" "$STAGING/daemon/poratake-daemon-linux"
-chmod 755 "$STAGING/poratake-gpui" "$STAGING/daemon/poratake-daemon-linux"
+cp "$WHISPER" "$STAGING/binaries/whisper/whisper"
+cp "$TESSERACT" "$STAGING/binaries/tesseract/tesseract"
+cp -R "$TESSDATA" "$STAGING/binaries/tesseract/tessdata"
+chmod 755 "$STAGING/poratake-gpui" "$STAGING/daemon/poratake-daemon-linux" "$STAGING/binaries/whisper/whisper" "$STAGING/binaries/tesseract/tesseract"
+chmod 644 "$STAGING/binaries/tesseract/tessdata/"*.traineddata
 
 if [[ -f "$ROOT_DIR/build/icon.png" ]]; then
   cp "$ROOT_DIR/build/icon.png" "$STAGING/share/icons/hicolor/256x256/apps/poratake.png"
@@ -74,16 +93,13 @@ cp "$ROOT_DIR/licenses/FFmpeg-LGPL-2.1.txt" "$STAGING/licenses/FFmpeg-LGPL-2.1.t
 cp "$ROOT_DIR/licenses/HeroGPUI-Apache-2.0.txt" "$STAGING/licenses/HeroGPUI-Apache-2.0.txt"
 cp "$ROOT_DIR/licenses/ZXing-LICENSE.txt" "$STAGING/licenses/ZXing-LICENSE.txt"
 cp "$ROOT_DIR/licenses/Geist-OFL-1.1.txt" "$STAGING/licenses/Geist-OFL-1.1.txt"
+cp "$ROOT_DIR/licenses/Tesseract-Apache-2.0.txt" "$STAGING/licenses/Tesseract-Apache-2.0.txt"
+cp "$ROOT_DIR/licenses/Leptonica-BSD-2-Clause.txt" "$STAGING/licenses/Leptonica-BSD-2-Clause.txt"
 
 if [[ -f "$ROOT_DIR/src/main/binaries/ffmpeg/ffmpeg" ]]; then
   mkdir -p "$STAGING/binaries/ffmpeg"
   cp "$ROOT_DIR/src/main/binaries/ffmpeg/ffmpeg" "$STAGING/binaries/ffmpeg/ffmpeg"
   chmod 755 "$STAGING/binaries/ffmpeg/ffmpeg"
-fi
-if [[ -f "$ROOT_DIR/src/main/binaries/whisper/whisper" ]]; then
-  mkdir -p "$STAGING/binaries/whisper"
-  cp "$ROOT_DIR/src/main/binaries/whisper/whisper" "$STAGING/binaries/whisper/whisper"
-  chmod 755 "$STAGING/binaries/whisper/whisper"
 fi
 
 mkdir -p "$OUTPUT_DIR"
@@ -100,9 +116,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   cp "$STAGING/poratake-gpui" "$DEB_ROOT/opt/Poratake/poratake-gpui"
   cp -R "$STAGING/daemon" "$DEB_ROOT/opt/Poratake/daemon"
   cp -R "$STAGING/licenses" "$DEB_ROOT/opt/Poratake/licenses"
-  if [[ -d "$STAGING/binaries" ]]; then
-    cp -R "$STAGING/binaries" "$DEB_ROOT/opt/Poratake/binaries"
-  fi
+  cp -R "$STAGING/binaries" "$DEB_ROOT/opt/Poratake/binaries"
   ln -sf /opt/Poratake/poratake-gpui "$DEB_ROOT/usr/bin/poratake-gpui"
   cp "$STAGING/share/applications/com.porabuild.poratake.desktop" "$DEB_ROOT/usr/share/applications/com.porabuild.poratake.desktop"
   if [[ -f "$STAGING/share/icons/hicolor/256x256/apps/poratake.png" ]]; then

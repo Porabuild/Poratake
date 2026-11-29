@@ -64,6 +64,7 @@
       "screenshot-screen",
       "screenshot-area",
       "screenshot-window",
+      "ocr",
       "qrcode",
       "timer-capture",
       "scroll-capture",
@@ -74,15 +75,18 @@
       "display-selector",
       "print",
       "desktop-wallpaper",
+      "transcription",
       "color-picker"
     ],
     "linuxWayland": [
       "screenshot-screen",
       "screenshot-area",
+      "ocr",
       "qrcode",
       "all-in-one",
       "video-editor",
-      "print"
+      "print",
+      "transcription"
     ],
     "headless": []
   }
