@@ -8,6 +8,12 @@ use windows::Win32::Graphics::Imaging::IWICImagingFactory;
 use crate::config::store::config_dir;
 use crate::history_store::HistoryItemType;
 
+#[cfg(any(target_os = "macos", test))]
+mod cover;
+
+#[cfg(target_os = "macos")]
+pub use cover::decode_cover_rgba;
+
 const THUMBNAIL_WIDTH: u32 = 300;
 const THUMBNAIL_QUALITY: u8 = 80;
 
@@ -370,7 +376,7 @@ pub fn decode_cover_rgba(
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn decode_cover_rgba(
     _path: &Path,
     _target_width: u32,

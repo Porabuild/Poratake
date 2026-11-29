@@ -595,9 +595,9 @@ impl Coordinator {
                 async move {
                     let bytes = std::fs::read(&captured).ok();
                     let size = bytes
-                        .as_ref()
-                        .and_then(|bytes| image::load_from_memory(bytes).ok())
-                        .map(|image| (image.width() as f64, image.height() as f64));
+                        .as_deref()
+                        .and_then(crate::render::images::dimensions)
+                        .map(|(width, height)| (f64::from(width), f64::from(height)));
                     let _ = std::fs::remove_file(&captured);
                     bytes.zip(size)
                 }

@@ -60,7 +60,7 @@ pub fn reclaim_idle_memory() {
 
 pub fn clear_transient_caches() {
     crate::editor::wallpaper_svg::clear_caches();
-    crate::render::gradient::clear_image_cache();
+    crate::editor::export::clear_caches();
     crate::video::composition::cursor_sprites::clear_caches();
     crate::editor::preview_raster::clear_cache();
 }
@@ -162,7 +162,28 @@ mod tests {
         let _ = crate::editor::wallpaper_svg::pixmap("crimson-wave", 64, 48);
         let _ =
             crate::video::composition::cursor_sprites::sprite("arrow", "#000000", "#ffffff", 32);
+        let wallpaper = crate::editor::wallpaper::WallpaperSettings {
+            gradient: Some(crate::editor::wallpaper::GradientOption {
+                id: "idle-reclaim-test".into(),
+                colors: vec!["#102030".into(), "#405060".into(), "#708090".into()],
+                angle: 17.,
+            }),
+            background_blur: 12.,
+            ..Default::default()
+        };
+        let base = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            40,
+            30,
+            image::Rgba([200, 100, 50, 255]),
+        ));
+        crate::editor::export::compose(Some(&base), 40, 30, &[], &wallpaper, 1.);
+        assert!(crate::editor::export::has_cached_pure_background(
+            &wallpaper
+        ));
         clear_transient_caches();
+        assert!(!crate::editor::export::has_cached_pure_background(
+            &wallpaper
+        ));
     }
 
     #[cfg(windows)]

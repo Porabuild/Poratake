@@ -1,11 +1,12 @@
 use std::io::{BufRead, Cursor, Seek};
 use std::path::Path;
+use std::sync::Arc;
 
 use base64::Engine as _;
-use image::{
-    ColorType, DynamicImage, ImageBuffer, ImageDecoder, ImageReader, ImageResult, Limits, RgbaImage,
-};
-use moxcms::{ColorProfile, DataColorSpace, Layout, TransformExecutor};
+use image::{ColorType, DynamicImage, ImageDecoder, ImageReader, ImageResult, Limits, RgbaImage};
+use moxcms::{ColorProfile, DataColorSpace, Layout, Transform8BitExecutor, TransformExecutor};
+
+const CONVERSION_CHUNK_BYTES: usize = 1 << 20;
 
 pub fn open(path: impl AsRef<Path>) -> ImageResult<DynamicImage> {
     decode_reader(ImageReader::open(path)?.with_guessed_format()?, false)
@@ -21,6 +22,14 @@ pub fn decode(bytes: &[u8]) -> ImageResult<DynamicImage> {
         ImageReader::new(Cursor::new(bytes)).with_guessed_format()?,
         false,
     )
+}
+
+pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
 }
 
 pub fn load_source(source: &str) -> Option<DynamicImage> {
@@ -66,7 +75,7 @@ fn decode_reader(
         .icc_profile()
         .ok()
         .flatten()
-        .and_then(|bytes| ColorProfile::new_from_slice(&bytes).ok());
+        .and_then(|bytes| rgb_profile(&bytes));
     let decoded = if expand_rgb {
         let (width, height) = decoder.dimensions();
         let count = decoded_bytes as usize / 3;
@@ -83,48 +92,70 @@ fn decode_reader(
         DynamicImage::from_decoder(decoder)?
     };
     Ok(match profile {
-        Some(profile)
-            if profile.color_space == DataColorSpace::Rgb && decoded.color().has_color() =>
-        {
-            convert_rgb_profile(decoded, &profile)
-        }
+        Some(profile) if decoded.color().has_color() => convert_rgb_profile(decoded, &profile),
         _ => decoded,
     })
 }
 
-fn convert_rgb_profile(decoded: DynamicImage, profile: &ColorProfile) -> DynamicImage {
-    let srgb = ColorProfile::new_srgb();
-    if matches!(decoded.color(), ColorType::Rgb16 | ColorType::Rgba16) {
-        let Ok(transform) =
-            profile.create_transform_16bit(Layout::Rgba, &srgb, Layout::Rgba, Default::default())
-        else {
-            return decoded;
-        };
-        let rgba = decoded.into_rgba16();
-        let (width, height) = rgba.dimensions();
-        let pixels = convert_channels(rgba.into_raw(), transform.as_ref());
-        return DynamicImage::ImageRgba16(ImageBuffer::from_raw(width, height, pixels).unwrap());
-    }
-
-    let Ok(transform) =
-        profile.create_transform_8bit(Layout::Rgba, &srgb, Layout::Rgba, Default::default())
+#[cfg(any(target_os = "macos", test))]
+pub fn convert_icc_rgba8_to_srgb(pixels: &mut [u8], icc_profile: &[u8]) {
+    let Some(transform) =
+        rgb_profile(icc_profile).and_then(|profile| srgb_transform_8bit(&profile))
     else {
-        return decoded;
+        return;
     };
-    let rgba = decoded.into_rgba8();
-    let (width, height) = rgba.dimensions();
-    let pixels = convert_channels(rgba.into_raw(), transform.as_ref());
-    DynamicImage::ImageRgba8(ImageBuffer::from_raw(width, height, pixels).unwrap())
+    convert_channels(pixels, transform.as_ref());
 }
 
-fn convert_channels<T: Copy + Default>(
-    source: Vec<T>,
-    transform: &dyn TransformExecutor<T>,
-) -> Vec<T> {
-    let mut converted = vec![T::default(); source.len()];
-    match transform.transform(&source, &mut converted) {
-        Ok(()) => converted,
-        Err(_) => source,
+fn rgb_profile(bytes: &[u8]) -> Option<ColorProfile> {
+    ColorProfile::new_from_slice(bytes)
+        .ok()
+        .filter(|profile| profile.color_space == DataColorSpace::Rgb)
+}
+
+fn srgb_transform_8bit(profile: &ColorProfile) -> Option<Arc<Transform8BitExecutor>> {
+    profile
+        .create_transform_8bit(
+            Layout::Rgba,
+            &ColorProfile::new_srgb(),
+            Layout::Rgba,
+            Default::default(),
+        )
+        .ok()
+}
+
+fn convert_rgb_profile(decoded: DynamicImage, profile: &ColorProfile) -> DynamicImage {
+    if matches!(decoded.color(), ColorType::Rgb16 | ColorType::Rgba16) {
+        let Ok(transform) = profile.create_transform_16bit(
+            Layout::Rgba,
+            &ColorProfile::new_srgb(),
+            Layout::Rgba,
+            Default::default(),
+        ) else {
+            return decoded;
+        };
+        let mut rgba = decoded.into_rgba16();
+        convert_channels(&mut rgba, transform.as_ref());
+        return DynamicImage::ImageRgba16(rgba);
+    }
+
+    let Some(transform) = srgb_transform_8bit(profile) else {
+        return decoded;
+    };
+    let mut rgba = decoded.into_rgba8();
+    convert_channels(&mut rgba, transform.as_ref());
+    DynamicImage::ImageRgba8(rgba)
+}
+
+fn convert_channels<T: Copy + Default>(pixels: &mut [T], transform: &dyn TransformExecutor<T>) {
+    let chunk_len = CONVERSION_CHUNK_BYTES / size_of::<T>() / 4 * 4;
+    let mut scratch = vec![T::default(); chunk_len.min(pixels.len())];
+    for chunk in pixels.chunks_mut(chunk_len) {
+        let source = &mut scratch[..chunk.len()];
+        source.copy_from_slice(chunk);
+        if transform.transform(source, chunk).is_err() {
+            return;
+        }
     }
 }
 
@@ -189,6 +220,15 @@ mod tests {
     }
 
     #[test]
+    fn reads_dimensions_from_the_header_only() {
+        let image = RgbaImage::from_pixel(37, 19, image::Rgba([1, 2, 3, 255]));
+        let bytes = encode_srgb_png(&image).unwrap();
+        assert_eq!(dimensions(&bytes), Some((37, 19)));
+        assert_eq!(dimensions(&bytes[..64]), Some((37, 19)));
+        assert_eq!(dimensions(b"not an image"), None);
+    }
+
+    #[test]
     fn writes_the_srgb_profile_with_the_original_alpha_and_pixels() {
         let pixel = [39, 207, 86, 128];
         let image = RgbaImage::from_pixel(1, 1, image::Rgba(pixel));
@@ -200,6 +240,63 @@ mod tests {
         );
         assert_eq!(bytes, encode_srgb_png(&image).unwrap());
         assert_eq!(decode(&bytes).unwrap().into_rgba8(), image);
+    }
+
+    fn whole_buffer_conversion<T: Copy + Default>(
+        source: &[T],
+        transform: &dyn TransformExecutor<T>,
+    ) -> Vec<T> {
+        let mut converted = vec![T::default(); source.len()];
+        transform.transform(source, &mut converted).unwrap();
+        converted
+    }
+
+    #[test]
+    fn chunked_conversion_matches_whole_buffer_conversion_for_odd_sizes() {
+        let p3 = ColorProfile::new_display_p3();
+        let srgb = ColorProfile::new_srgb();
+        let eight = p3
+            .create_transform_8bit(Layout::Rgba, &srgb, Layout::Rgba, Default::default())
+            .unwrap();
+        let sixteen = p3
+            .create_transform_16bit(Layout::Rgba, &srgb, Layout::Rgba, Default::default())
+            .unwrap();
+        for (width, height) in [(613usize, 457usize), (1, 3), (1031, 1)] {
+            let len = width * height * 4;
+            let source8: Vec<u8> = (0..len).map(|index| (index * 37 % 251) as u8).collect();
+            let mut chunked8 = source8.clone();
+            convert_channels(&mut chunked8, eight.as_ref());
+            assert_eq!(chunked8, whole_buffer_conversion(&source8, eight.as_ref()));
+
+            let source16: Vec<u16> = (0..len)
+                .map(|index| (index * 4099 % 65_521) as u16)
+                .collect();
+            let mut chunked16 = source16.clone();
+            convert_channels(&mut chunked16, sixteen.as_ref());
+            assert_eq!(
+                chunked16,
+                whole_buffer_conversion(&source16, sixteen.as_ref())
+            );
+        }
+    }
+
+    #[test]
+    fn converts_icc_tagged_rgba8_pixels_like_the_decoder() {
+        let pixel = [100, 204, 101, 128];
+        let bytes = tagged_pixel(Some(ColorProfile::new_display_p3()), pixel);
+        let mut pixels = pixel;
+        convert_icc_rgba8_to_srgb(
+            &mut pixels,
+            &ColorProfile::new_display_p3().encode().unwrap(),
+        );
+        assert_eq!(
+            pixels,
+            decode(&bytes).unwrap().into_rgba8().get_pixel(0, 0).0
+        );
+
+        let mut untouched = pixel;
+        convert_icc_rgba8_to_srgb(&mut untouched, b"not a profile");
+        assert_eq!(untouched, pixel);
     }
 
     #[test]
