@@ -1,7 +1,3 @@
-//! OCR and QR-code recognition — ports of `capture/ocr/index.ts` and
-//! `capture/qrcode/index.ts`: capture the selection to a temp file, hand it to
-//! the daemon, copy the result and clean the file up.
-
 use std::path::Path;
 
 use crate::daemon::DaemonHandle;
@@ -64,11 +60,6 @@ pub fn scan_qr_code(daemon: &DaemonHandle, image: &Path) -> Outcome {
     }
 }
 
-/// `preprocessImageForOcr` (`utils/ffmpeg.ts`): upscale so the longer side
-/// reaches 1300px, grayscale, sharpen. Electron runs it through FFmpeg on
-/// non-mac only; the `image` crate port keeps this shell FFmpeg-free.
-/// Returns the processed path, or `None` when preprocessing is skipped or
-/// fails — the caller falls back to the raw capture either way.
 fn preprocessed_image(image: &Path) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "macos")]
     {

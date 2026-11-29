@@ -1,6 +1,3 @@
-//! Port of `composition/zoom-logic.ts` and `zoom-canvas-renderer.ts` — the
-//! auto-zoom transform, including the cursor-following viewport simulation.
-
 use std::collections::HashMap;
 
 use crate::video::composition::cursor;
@@ -9,7 +6,6 @@ use crate::video::sidecars::CursorData;
 use crate::windows::video_editor::model::ZoomSegment;
 use crate::windows::video_editor::styles::ZoomSettings;
 
-/// `BOUNDING_RATIO` in `types/zoom.ts`.
 const BOUNDING_RATIO: f64 = 0.5;
 const KEYFRAME_INTERVAL: f64 = 0.1;
 const EDGE_MARGIN: f64 = 0.05;
@@ -87,7 +83,6 @@ fn apply_easing(t: f64) -> f64 {
     }
 }
 
-/// Port of `getZoomState`.
 pub fn zoom_state<'a>(
     timeline_time: f64,
     zoom_segments: &'a [ZoomSegment],
@@ -474,9 +469,6 @@ struct CachedViewport {
     keyframes: Vec<Keyframe>,
 }
 
-/// The per-segment keyframe and optimal-centre caches the renderer keeps in
-/// module scope. Simulating a segment walks its whole duration, so this is what
-/// keeps scrubbing cheap.
 #[derive(Default)]
 pub struct ZoomCache {
     keyframes: HashMap<String, CachedViewport>,
@@ -703,7 +695,6 @@ fn cursor_follow_viewport(
     )
 }
 
-/// Port of `calculateZoomTransform`.
 #[allow(clippy::too_many_arguments)]
 pub fn calculate_transform(
     cache: &mut ZoomCache,

@@ -1,17 +1,3 @@
-//! Native Windows toast notifications.
-//!
-//! Electron raises the real OS notification with `new Notification(...).show()`
-//! in `src/main/utils/notification.ts`; this is the GPUI shell's equivalent,
-//! delivered through the WinRT `ToastNotificationManager` so the toast lands in
-//! the Action Center and respects Focus Assist and per-app notification
-//! settings instead of being a borderless popup only the shell knows about.
-//!
-//! `show` matches `showNotification`. `show_transient` matches
-//! `showTransientNotification`: silent, dismissed after 5s — on Windows by
-//! removing the toast's tag from the notification history on a main-thread
-//! timer (the JS-timer `close()` equivalent), on macOS by removing the
-//! delivered identifier, on Linux through the Notify `expire_timeout`.
-
 #[cfg(target_os = "macos")]
 use block2::RcBlock;
 #[cfg(target_os = "macos")]
@@ -30,11 +16,6 @@ use windows::Data::Xml::Dom::XmlDocument;
 #[cfg(windows)]
 use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 
-/// The AppUserModelID read from the installed Start Menu shortcut's
-/// `System.AppUserModel.ID`. It is `electron.app.Poratake`, NOT the
-/// electron-builder appId `com.porabuild.poratake`: the notification is
-/// registered under the AUMID, and `CreateToastNotifier` with the appId
-/// succeeds while the toast silently never appears.
 #[cfg(windows)]
 const APP_USER_MODEL_ID: &str = "electron.app.Poratake";
 
@@ -80,7 +61,6 @@ pub fn show(title: &str, body: &str) {
     let _ = (title, body);
 }
 
-/// Electron's `TRANSIENT_NOTIFICATION_DURATION_MS`.
 const TRANSIENT_DURATION: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// `showTransientNotification`: silent like `show`, dismissed after 5s. The
@@ -268,8 +248,6 @@ fn remove_toast(tag: &str) -> windows::core::Result<()> {
     ToastNotificationManager::History()?.Remove(&HSTRING::from(tag))
 }
 
-/// A ToastGeneric toast with the title and body as the two `<text>` nodes and
-/// `<audio silent="true"/>` matching Electron's `silent: true`.
 #[cfg(windows)]
 fn toast_xml(title: &str, body: &str) -> String {
     format!(

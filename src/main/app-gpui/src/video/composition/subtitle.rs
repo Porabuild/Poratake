@@ -1,6 +1,3 @@
-//! Port of `composition/subtitle-canvas-renderer.ts` — the word-by-word
-//! caption box.
-
 use tiny_skia::{Color, FillRule};
 
 use crate::render::canvas::{rounded_rect_path, Canvas};
@@ -9,7 +6,6 @@ use crate::video::composition::segments::{map_timeline_to_video_time, VideoSegme
 use crate::video::sidecars::SubtitleData;
 use crate::windows::video_editor::styles::SubtitleStyle;
 
-/// `CANVAS_CONSTANTS` in `components/video-editor/constants.ts`.
 pub const PADDING_VERTICAL: f64 = 32.0;
 pub const PADDING_HORIZONTAL: f64 = 48.0;
 pub const MARGIN_EDGE: f64 = 40.0;
@@ -24,8 +20,6 @@ pub fn font_size(size: &str) -> f64 {
     }
 }
 
-/// The renderer asks for the platform UI font; the export resolves the same
-/// family through `render::text`.
 const FONT_FAMILY: &str = "sans";
 const FONT_WEIGHT: text::Weight = text::Weight::Bold;
 
@@ -163,7 +157,6 @@ pub struct RenderConfig<'a> {
     pub video_height: f64,
 }
 
-/// Port of `renderSubtitle`.
 pub fn render(canvas: &mut Canvas, timeline_time: f64, config: &RenderConfig<'_>) {
     if !config.subtitle_style.visible {
         return;

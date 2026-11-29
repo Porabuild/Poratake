@@ -1,6 +1,3 @@
-//! Port of `composition/keyboard-canvas-renderer.ts` — the shortcut pills that
-//! appear when a recording captured modifier combinations.
-
 use tiny_skia::{Color, FillRule};
 
 use crate::render::canvas::{rounded_rect_path, Canvas};
@@ -144,7 +141,6 @@ pub struct RenderConfig<'a> {
     pub subtitle_bounds: Option<Bounds>,
 }
 
-/// Port of `renderKeyboard`.
 pub fn render(canvas: &mut Canvas, timeline_time: f64, config: &RenderConfig<'_>) {
     if !config.keyboard_style.visible {
         return;

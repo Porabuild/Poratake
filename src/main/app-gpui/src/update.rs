@@ -1,17 +1,7 @@
-//! Checking for a newer release.
-//!
-//! `src/main/update/index.ts` drives `electron-updater` against the GitHub
-//! releases of `UPDATE_OWNER/UPDATE_REPOSITORY` with `autoDownload = false`, then
-//! calls `downloadUpdate()` from the `update-available` handler. About renders
-//! the same states. This shell checks the releases feed, starts the verified
-//! download as soon as a newer installer exists, and hands off to that installer
-//! from Ready.
-
 use std::sync::{Arc, Mutex};
 
 use crate::system::tray::UpdateStatus;
 
-/// The states `about-tab.tsx` renders.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub enum Status {
     #[default]
@@ -37,15 +27,10 @@ pub enum Status {
     Error {
         message: String,
     },
-    /// `status: 'unsupported'` — Electron Linux, and any OS without a
-    /// published installer suffix.
     Unsupported,
 }
 
 impl Status {
-    /// The status a fresh window starts from: Electron sets `unsupported` at
-    /// init on platforms without an updater, and stays `idle` elsewhere. This
-    /// shell is idle wherever `installer_suffix` names a published artifact.
     pub fn initial() -> Self {
         if installer_suffix().is_empty() || !install_directory_is_writable() {
             Self::Unsupported
@@ -54,7 +39,6 @@ impl Status {
         }
     }
 
-    /// `getStatusText` in `about-tab.tsx`.
     pub fn text(&self) -> &'static str {
         match self {
             Self::Checking => "Checking for updates...",
@@ -99,7 +83,6 @@ impl Status {
         }
     }
 
-    /// The "What's New" text Electron renders for `available` and `ready`.
     pub fn notes(&self) -> Option<&str> {
         match self {
             Self::Available { notes, .. } | Self::Ready { notes, .. } => notes.as_deref(),
@@ -137,12 +120,6 @@ impl UpdateCell {
         self.status = status;
     }
 
-    /// The tray row for the current status when it differs from the last
-    /// published one, marking it published. Mirrors Electron's rebuild rule:
-    /// available/ready transitions rebuild, download progress rebuilds on 10%
-    /// bucket crossings (the first 10% still shows the available row), and an
-    /// error never touches the tray — the stale row keeps the update
-    /// discoverable and opens About, which shows the failure.
     pub fn take_tray_refresh(&mut self) -> Option<UpdateStatus> {
         if matches!(self.status, Status::Error { .. }) {
             return None;
@@ -183,9 +160,6 @@ pub fn current_status(cx: &gpui::App) -> Status {
         .unwrap_or_else(Status::initial)
 }
 
-/// Rebuilds the tray menu when the update row changed — the `rebuildTrayMenu`
-/// half of Electron's `setStatus`. Silent without a cell or bridge (headless
-/// tests).
 pub fn sync_tray_status(cx: &mut gpui::App) {
     let status = {
         let Some(state) = cx.try_global::<crate::state::UpdateState>() else {
@@ -256,9 +230,6 @@ fn install_directory_is_writable() -> bool {
     true
 }
 
-/// `init()` in `main/update/index.ts`: one check shortly after launch, then
-/// every 30 minutes. Results publish into the shared cell; the tray follows
-/// through `sync_tray_status` and an open About page is repainted.
 pub fn spawn_auto_check(cx: &mut gpui::App) {
     let packaged = std::env::current_exe().is_ok_and(|exe| path_is_packaged(&exe));
     if !auto_check_enabled(packaged, dev_update_forced()) {
@@ -303,11 +274,6 @@ async fn auto_check_once(cx: &mut gpui::AsyncApp) {
     cx.update(|cx| publish_check(result, cx));
 }
 
-/// What both check entry points do with a finished check — Electron's
-/// `setStatus`: the result lands in the cell and reaches the tray and an
-/// open About page, and a found update starts downloading straight away. It
-/// has to run at app level, because repainting About updates the settings
-/// window and GPUI aborts on updating it from inside its own update.
 pub fn publish_check(result: Status, cx: &mut gpui::App) {
     if let Some(state) = cx.try_global::<crate::state::UpdateState>() {
         if let Ok(mut cell) = state.0.lock() {
@@ -569,10 +535,6 @@ fn notes_from_release(release: &serde_json::Value) -> Option<String> {
         .filter(|notes| !notes.is_empty())
 }
 
-/// `releaseNotesToText` in `main/update/release-notes.ts`: the GitHub release
-/// body is markdown with embedded HTML, and the About card shows it as plain
-/// text. Block tags become line breaks, everything else is stripped, entities
-/// are decoded, and runs of blank lines collapse to one.
 pub fn release_notes_text(notes: &str) -> String {
     let decoded = decode_entities(&strip_html(notes));
     let collapsed: Vec<String> = decoded
@@ -588,10 +550,6 @@ fn starts_with_name(inner: &str, name: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
 }
 
-/// The tag-stripping half: `<br>` becomes a break, `<li>` a bullet, block
-/// closers a break, `script`/`style` blocks vanish with their content, and any
-/// other `<...>` span is removed. Electron's patterns are prefix matches
-/// (`<br[^>]*>` also eats `<breakfast>`), so this is too.
 fn strip_html(notes: &str) -> String {
     const BLOCKS: [&str; 15] = [
         "h1",
@@ -1070,10 +1028,6 @@ pub struct Artifact {
     pub size: u64,
 }
 
-/// The installer this OS installs from the GitHub release:
-/// Windows NSIS `*-win-${arch}.exe`, macOS `*-universal-mac.zip` (the zip
-/// `electron-updater` applies; the dmg sits beside it in the same feed),
-/// Linux GPUI `*-linux-${arch}.tar.gz`.
 pub fn installer_suffix() -> &'static str {
     if cfg!(target_os = "macos") {
         "-universal-mac.zip"
@@ -1113,10 +1067,6 @@ pub fn find_installer(assets: &serde_json::Value, suffix: &str) -> Option<Artifa
     })
 }
 
-/// `latest.yml` is electron-builder's manifest: a `files:` list of `- url:` /
-/// `sha512:` pairs, plus a top-level `path`/`sha512` for the primary artifact.
-/// This reads the digest belonging to `name` without pulling in a YAML parser
-/// for four lines of it.
 pub fn sha512_for(manifest: &str, name: &str) -> Option<String> {
     let mut current: Option<&str> = None;
     for line in manifest.lines() {
@@ -1281,10 +1231,6 @@ fn installer_path(name: &str) -> Result<std::path::PathBuf, String> {
     Ok(std::env::temp_dir().join(path))
 }
 
-/// `quitAndInstall`: hand over to the installer and leave. The caller quits
-/// afterwards, because a running binary cannot replace itself. Windows launches
-/// NSIS. macOS unpacks the electron-updater zip and opens `Poratake.app`. Linux
-/// unpacks the GPUI tarball next to this binary after the process exits.
 pub fn launch_installer(path: &std::path::Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {

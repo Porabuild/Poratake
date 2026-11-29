@@ -365,8 +365,6 @@ impl Coordinator {
     }
 }
 
-/// Port of `capture/screenshot/finalize.ts`: record the capture in history,
-/// honour the clipboard settings, then open the preview or the editor.
 async fn finalize_capture(path: std::path::PathBuf, silent: bool, cx: &mut gpui::AsyncApp) {
     let (history, play_sound, screenshot) = cx.update(|cx| {
         let service = &cx.global::<crate::state::AppState>().service;
@@ -1083,8 +1081,6 @@ impl Coordinator {
         .detach();
     }
 
-    /// Shows the daemon countdown above the selection, then captures it from
-    /// live pixels when the countdown finishes (`timer-capture.ts` captures
     fn run_countdown(
         &mut self,
         capture: DisplayCapture,

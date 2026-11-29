@@ -1,6 +1,3 @@
-//! Separable box blur, the standard three-pass approximation of the Gaussian
-//! that `ctx.filter = blur()` and `ctx.shadowBlur` apply in the renderer.
-
 use tiny_skia::Pixmap;
 
 /// Canvas maps `shadowBlur` to a Gaussian with `sigma = blur / 2`.

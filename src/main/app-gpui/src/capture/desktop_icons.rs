@@ -1,6 +1,3 @@
-//! Port of `src/main/capture/desktop-icons/index.ts` — reference-counted
-//! hiding so a capture that hides the icons cannot un-hide a menu request.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -38,9 +35,6 @@ pub fn supported() -> bool {
     is_supported(Feature::DesktopIcons)
 }
 
-/// `shouldHideDesktopIconsForCapture` (`desktop-icons/preference.ts`): the
-/// setting plus the capability gate, with the macOS accessibility check that
-/// flips the setting off when trust is missing.
 pub fn should_hide_for_capture(config: &ConfigStore) -> bool {
     if !config.get().screenshot.hide_desktop_icons || !supported() {
         return false;

@@ -1,8 +1,3 @@
-//! Port of `src/main/daemon/index.ts` — spawns the platform daemon
-//! (`poratake-daemon`) and speaks the same newline-delimited JSON-RPC
-//! protocol over stdin/stdout, with timeouts, event fan-out and restart
-//! backoff.
-
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Write};
 use std::path::{Path, PathBuf};

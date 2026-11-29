@@ -1,7 +1,3 @@
-//! Port of `components/video-editor/composition/video-composition-engine.ts`.
-//! One engine composites a frame for the preview and for the export, so what
-//! the editor shows is what the file contains.
-
 pub mod camera;
 pub mod cursor;
 pub mod cursor_sprites;
@@ -223,7 +219,6 @@ impl Engine {
         redaction::apply(self, canvas.into_pixmap(), timeline_time, frames)
     }
 
-    /// Port of `renderFrame`.
     pub fn render_into(&mut self, canvas: &mut Canvas, timeline_time: f64, frames: Frames<'_>) {
         let first_frame_duration = self.first_frame_duration();
         if first_frame_duration > 0.0 && timeline_time < first_frame_duration {
@@ -360,8 +355,6 @@ impl Engine {
         canvas.restore();
     }
 
-    /// The clipped, optionally shadowed video rect. A shadow needs an opaque
-    /// shape behind the frame, which is what the renderer's offscreen copy is.
     fn draw_video_rect(
         &mut self,
         canvas: &mut Canvas,

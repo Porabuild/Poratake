@@ -1,16 +1,7 @@
-//! Port of `getNativeBinaryPath` and `getPublicAssetPath`
-//! (`main/utils/paths.ts`): a packaged build keeps bundled files in the
-//! package resources, beside the executable or in `Contents/Resources` of a
-//! macOS bundle, and a dev build keeps them in the checkout that built the
-//! executable.
-
 #[cfg(target_os = "macos")]
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
-/// `getNativeBinaryPath`: `directory` is relative to the package resources
-/// (`daemon`, `binaries/ffmpeg`) and maps onto `src/main/<directory>` in a
-/// checkout. `None` when no build on this machine ships the binary.
 pub fn native_binary_path(directory: &str, file_name: &str) -> Option<PathBuf> {
     locate(
         &under(Path::new(directory), Path::new(file_name)),

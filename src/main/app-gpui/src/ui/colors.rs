@@ -1,6 +1,3 @@
-//! Shared annotation colors — port of
-//! `renderer/components/editor/shared/colors.ts` and `types/editor.ts`.
-
 use std::sync::LazyLock;
 
 pub const COLOR_PALETTE: &[&str] = &[
@@ -8,7 +5,6 @@ pub const COLOR_PALETTE: &[&str] = &[
     "#6366f1", "#64748b", "#000000", "#ffffff",
 ];
 
-/// types/editor.ts HIGHLIGHT_COLORS.
 pub const HIGHLIGHT_COLORS: &[&str] = &["#FFFF00", "#00FF00", "#FF69B4", "#00BFFF", "#FFA500"];
 
 pub fn palette_for_tool(tool: Tool) -> &'static [&'static str] {

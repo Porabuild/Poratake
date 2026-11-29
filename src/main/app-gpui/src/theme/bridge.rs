@@ -1,12 +1,3 @@
-//! Bridge from the app's resolved theme tokens to HeroGPUI's `Theme`.
-//!
-//! The app computes its palette in `theme::vars::ThemeVars`, a port of
-//! `app-theme.ts` resolving the CSS custom properties the design system is
-//! built on. HeroGPUI components read their colours from the `ThemeProvider`
-//! global, so every time the app's tokens change (`init_theme` / `update_theme`)
-//! we rebuild the equivalent `herogpui::theme::Theme` and publish it with
-//! `set_theme`. The two layers then agree on every token the components touch.
-
 use super::vars::ThemeVars;
 use herogpui::gpui;
 use herogpui::theme::{
@@ -331,11 +322,6 @@ mod tests {
     use gpui::px;
     use herogpui::gpui;
 
-    /// The whole point of the bridge: HeroGPUI resolves its radii from
-    /// `--radius`, so the app's `base.css` override has to arrive with it. If
-    /// this drifts, every HeroGPUI corner in the shell silently becomes a
-    /// quarter of a stock-Tailwind scale too large — the exact defect the first
-    /// pass of this audit found in the hand-rolled components.
     #[test]
     fn the_app_radius_override_reaches_herogpui() {
         let vars = ThemeVars::for_preset(
@@ -591,10 +577,6 @@ mod tests {
         assert_eq!(theme.id.as_ref(), "poratake");
     }
 
-    /// `base.css` shows an arrow where HeroUI shows a hand. Both sides are
-    /// asserted: the app's override, and the stock default it diverges from —
-    /// without the second the first would pass even if HeroGPUI changed its
-    /// default to `Arrow`, and the divergence would have silently disappeared.
     #[test]
     fn the_app_cursor_override_reaches_herogpui() {
         let vars = ThemeVars::for_preset(
@@ -611,9 +593,6 @@ mod tests {
         );
     }
 
-    /// The renderer opens tooltips at 150ms; HeroUI's own default is 1500. This
-    /// is a token rather than a per-tooltip argument so every tooltip in the
-    /// shell moves together.
     #[test]
     fn tooltips_open_on_the_renderers_delay() {
         let vars = ThemeVars::for_preset(

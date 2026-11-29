@@ -1,5 +1,3 @@
-//! macOS scroll-capture session UI — port of `scroll-capture-window.ts`
-
 use std::sync::Arc;
 
 use gpui::{

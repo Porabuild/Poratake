@@ -1,8 +1,3 @@
-//! Port of `renderer/components/settings/shortcut-input.tsx` — click to
-//! record, press a combination, Escape to cancel, Backspace to clear. Settings
-//! and onboarding both record shortcuts, so the widget is generic over the
-//! window that owns the recording state.
-
 use gpui::{
     div, prelude::*, px, AnyElement, Context, KeyDownEvent, Render, SharedString, Styled, Window,
 };
@@ -143,12 +138,6 @@ pub fn render_sized<V: ShortcutRecorder>(
     .into_any_element()
 }
 
-/// Builds the Electron accelerator string for a keystroke, or `None` while the
-/// user is still holding only modifiers.
-///
-/// `single_key` fields take a bare alphanumeric key and nothing else; every
-/// other field is a global accelerator, which the renderer refuses to record
-/// without at least one modifier.
 pub fn combination_from(event: &KeyDownEvent, single_key: bool) -> Option<String> {
     let key = event.keystroke.key.as_str();
     if matches!(key, "shift" | "control" | "alt" | "platform" | "function") {

@@ -39,10 +39,6 @@ pub fn is_configured(config: &CloudConfig) -> bool {
     config.enabled && provider_fields_complete(config)
 }
 
-/// `isActiveProviderConfigured` in `setting-item-renderer.tsx`: whether the
-/// active provider has every field it needs, regardless of whether uploads are
-/// switched on. The Test Connection button gates on this rather than on
-/// [`is_configured`].
 pub fn provider_fields_complete(config: &CloudConfig) -> bool {
     match config.active_provider.as_str() {
         "rest" => {

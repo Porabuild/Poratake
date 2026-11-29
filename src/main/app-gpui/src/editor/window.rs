@@ -180,8 +180,6 @@ struct PreCropState {
     annotations: Vec<Annotation>,
 }
 
-/// The in-progress custom background — port of `BackgroundEditor`'s state,
-/// gradient or image, blank or loaded from a saved custom for editing.
 pub struct BackgroundDraft {
     pub id: Option<String>,
     pub draft_type: BackgroundDraftType,
@@ -386,12 +384,7 @@ pub struct EditorWindow {
     text_editor: Option<(String, gpui::Entity<InlineTextState>)>,
     /// The pending crop rectangle in image coordinates.
     crop: Option<(f64, f64, f64, f64)>,
-    /// An in-progress crop move or corner resize, mirroring `DragState` in
-    /// `svg-crop-overlay.tsx`. Set on mousedown so the move path runs ahead
-    /// of the new-rectangle drag.
     crop_drag: Option<CropDrag>,
-    /// Pre-crop pixels, dimensions and annotations — port of Electron's
-    /// `lastCropStateRef`, so undo after crop restores the image too.
     pre_crop: Option<PreCropState>,
     /// The zoom control's measured rect, so its `backdrop-blur-md` can sample
     /// the capture underneath it. Measured rather than computed because the
@@ -2346,8 +2339,6 @@ impl EditorWindow {
         }
     }
 
-    /// Port of `applyCrop`: crops the base image and shifts every annotation
-    /// into the new coordinate space.
     pub fn apply_crop(&mut self, cx: &mut Context<Self>) {
         self.commit_text(cx);
         self.finish_active_transform(cx);
@@ -2617,8 +2608,6 @@ impl EditorWindow {
         )
     }
 
-    /// Port of `getNextNumberValue`: badges count up from the configured
-    /// start value in creation order.
     fn next_number_value(&self) -> f64 {
         let placed = self
             .history
@@ -4322,8 +4311,6 @@ impl EditorWindow {
         self.sync_snapshot(cx);
     }
 
-    /// Port of `renumberAnnotations`: number badges count up from the start
-    /// value in list order.
     fn renumber_annotations(&self, annotations: &mut [Annotation]) {
         let mut value = self.number_start_value;
         for annotation in annotations.iter_mut() {
@@ -4341,8 +4328,6 @@ impl EditorWindow {
         }
     }
 
-    /// Port of the auto-renumber effect: style/start changes resequence
-    /// badges in place, without pushing an undo step.
     fn renumber_current_without_history(&mut self, cx: &mut Context<Self>) {
         self.finish_active_transform(cx);
         let mut annotations = self.history.current().to_vec();
@@ -4354,8 +4339,6 @@ impl EditorWindow {
         }
     }
 
-    /// Pushes an annotation revision from an add/delete path, dropping the
-    /// pre-crop state the way Electron clears `lastCropStateRef` there.
     fn push_annotations(&mut self, annotations: Vec<Annotation>, cx: &mut Context<Self>) {
         self.finish_active_transform(cx);
         self.pre_crop = None;

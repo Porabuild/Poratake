@@ -1,9 +1,7 @@
-/// Port of `formatDuration` in the recording control bar: `M:SS`.
 pub fn format_elapsed(seconds: u64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-/// Port of `formatTime` in `video-editor/utils.ts`.
 pub fn format_time(seconds: f64) -> String {
     let total = seconds.max(0.0);
     let minutes = (total / 60.0).floor() as i64;
@@ -11,7 +9,6 @@ pub fn format_time(seconds: f64) -> String {
     format!("{minutes}:{secs:02}")
 }
 
-/// Port of `formatDuration` in `video-editor/utils.ts`.
 pub fn format_duration(seconds: f64) -> String {
     if seconds < 60.0 {
         return format!("{}s", (seconds * 10.0).round() / 10.0);

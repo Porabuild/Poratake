@@ -713,7 +713,6 @@ pub struct SettingsConfig {
     pub scroll_capture: ScrollCaptureConfig,
 }
 
-/// Appearance (types/settings.ts `AppearanceConfig`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Appearance {
@@ -744,9 +743,6 @@ fn ap_theme() -> String {
 mod tests {
     use super::*;
 
-    /// The GPUI shell reads and writes the same `config.json` as the Electron
-    /// shell, so every serialized key has to match `src/types/settings.ts`
-    /// exactly — including the ones camelCase cannot derive.
     #[test]
     fn serializes_the_keys_the_electron_shell_writes() {
         let json = serde_json::to_value(SettingsConfig::default()).expect("settings");

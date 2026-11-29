@@ -1,7 +1,3 @@
-//! Port of `renderDrawings` in `composition/drawing-canvas-renderer.ts`. The
-//! annotations themselves are drawn by the shared renderer, so a video drawing
-//! looks exactly like the same annotation in the image editor.
-
 use crate::editor::annotations::Annotation;
 use crate::render::annotations as annotation_renderer;
 use crate::render::canvas::Canvas;

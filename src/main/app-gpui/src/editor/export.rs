@@ -770,7 +770,6 @@ fn compose_wallpaper(
     canvas.into_pixmap()
 }
 
-/// Port of `applyImageShadow` in `renderer/utils/wallpaper-render.ts`.
 pub fn image_shadow(shadow: f64) -> Option<Shadow> {
     if shadow <= 0.0 {
         return None;

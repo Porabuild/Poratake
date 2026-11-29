@@ -85,10 +85,6 @@ fn brand_logo(theme: &ThemeVars) -> AnyElement {
         .into_any_element()
 }
 
-/// `renderUpdateSection` in `about-tab.tsx`: a status line with its icon, a
-/// `Check` button for the resting states, and a card naming the new version when
-/// there is one. Download starts on `Available` the same way Electron calls
-/// `downloadUpdate()`; the button remains for the brief window before that.
 fn update_section(
     theme: &ThemeVars,
     status: crate::update::Status,

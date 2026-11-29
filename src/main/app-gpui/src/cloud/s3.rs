@@ -1,6 +1,3 @@
-//! S3-compatible upload — port of `src/main/cloud/s3-client.ts` and
-//! `buildS3PublicUrl` in `src/main/cloud/index.ts`.
-
 use crate::cloud::sigv4::{self, SigningInput, EMPTY_PAYLOAD_HASH, UNSIGNED_PAYLOAD};
 use crate::config::schema::S3ProviderConfig;
 
@@ -22,7 +19,6 @@ fn base_url(endpoint: &str) -> String {
     }
 }
 
-/// Port of `buildS3PublicUrl`.
 pub fn public_url(config: &S3ProviderConfig, key: &str) -> String {
     if !config.custom_domain.trim().is_empty() {
         let domain = config.custom_domain.trim_end_matches('/');

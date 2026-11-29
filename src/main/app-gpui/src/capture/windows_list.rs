@@ -1,6 +1,3 @@
-//! Port of `capture/window-selector/index.ts` — the daemon's window list, used
-//! by the overlay's window-pick mode.
-
 use crate::daemon::DaemonHandle;
 
 #[cfg(test)]

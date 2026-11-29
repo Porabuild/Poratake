@@ -1,6 +1,3 @@
-//! Pin window — a borderless always-on-top image viewer, port of the Electron
-//! `pin-window` (screenshot pinned to desktop).
-
 use std::path::PathBuf;
 use std::sync::Arc;
 

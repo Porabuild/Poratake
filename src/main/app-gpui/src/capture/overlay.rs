@@ -1,7 +1,3 @@
-//! Area selection overlay — a fullscreen transparent window per the ported
-//! `area-overlay` flow: dimmed screen, drag to draw the selection, Esc to
-//! cancel, release to confirm and capture.
-
 use gpui::{
     div, prelude::*, px, AnyWindowHandle, App, Bounds, Context, DisplayId, Global, KeyBinding,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Styled,
@@ -30,8 +26,6 @@ pub fn init_bindings(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("escape", Cancel, Some("AreaOverlay"))]);
 }
 
-/// Which pointer gesture is in flight, mirroring the `Interaction` union in
-/// `use-area-selection.ts`.
 #[derive(Clone, Copy, Debug)]
 enum Interaction {
     Creating { start: selection::Point },
@@ -1760,8 +1754,6 @@ pub struct AreaOverlay {
     display_bounds: Bounds<Pixels>,
     scale: f32,
     intent: crate::capture::intent::CaptureIntent,
-    /// Non-empty in window-pick mode: hovering highlights a window and a
-    /// click captures it, mirroring the Electron overlay's pick targets.
     windows: Vec<crate::capture::windows_list::WindowListItem>,
     picking_windows: bool,
     window_list_generation: u64,
@@ -1770,8 +1762,6 @@ pub struct AreaOverlay {
     pointer: Option<Point<Pixels>>,
     #[cfg(target_os = "macos")]
     pointer_inside: bool,
-    /// The live selection, which stays editable after it is drawn — the
-    /// renderer keeps a box the user can move, resize and re-capture.
     rect: Option<selection::Rect>,
     interaction: Option<Interaction>,
     cursor: gpui::CursorStyle,
@@ -2645,7 +2635,6 @@ impl AreaOverlay {
         }
     }
 
-    /// `dragTo` in `use-area-selection.ts`.
     fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(interaction) = self.interaction else {
             return;

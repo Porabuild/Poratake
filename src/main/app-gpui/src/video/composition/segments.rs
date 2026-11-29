@@ -1,7 +1,3 @@
-//! Port of `convertSegmentsToVideoSegments` and `mapTimelineToVideoTime` in
-//! `composition/types.ts`. Trimming and per-segment speed mean timeline time
-//! and video time differ, and every overlay is sampled in video time.
-
 use crate::windows::video_editor::model::Segment;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -29,8 +25,6 @@ pub fn to_video_segments(segments: &[Segment]) -> Vec<VideoSegment> {
     result
 }
 
-/// Returns the video time a timeline position maps to, or `None` when the
-/// position falls in a gap — the renderer skips overlays there.
 pub fn map_timeline_to_video_time(timeline_time: f64, segments: &[VideoSegment]) -> Option<f64> {
     for segment in segments {
         let speed = if segment.speed == 0.0 {

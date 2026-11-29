@@ -1,7 +1,3 @@
-//! Lucide icon rendering. Icons are stroked (not filled) SVGs, so they are
-//! painted through `canvas()` + `PathBuilder::stroke` with round caps and
-//! joins — the same look `lucide-react` produces in the Electron renderer.
-
 use gpui::{canvas, div, prelude::*, px, App, Pixels, RenderOnce, Window};
 use herogpui::gpui;
 
@@ -73,8 +69,6 @@ impl Icon {
         self
     }
 
-    /// Half turn about the viewBox centre — the `rotate-180` the renderer puts
-    /// on open select indicators and popover chevrons.
     pub fn rotate_180(mut self, rotate: bool) -> Self {
         self.rotation = if rotate { 0.5 } else { 0.0 };
         self
@@ -198,8 +192,6 @@ pub fn icon_element(name: &str, size: Pixels) -> gpui::AnyElement {
     }
 }
 
-/// A `loader-2` glyph spinning once per second, matching Tailwind's
-/// `animate-spin` (`1s linear infinite`) on the renderer's spinners.
 pub fn spinner_element(id: impl Into<gpui::ElementId>, size: Pixels) -> gpui::AnyElement {
     Loader {
         id: id.into(),
@@ -229,9 +221,6 @@ impl RenderOnce for Loader {
     }
 }
 
-/// The select / popover indicator: `chevron-down`, carrying the renderer's
-/// `rotate-180` while the menu is open. Opening animates a half turn; closing
-/// snaps back so a first paint of a closed chevron does not spin from 180.
 pub fn chevron_element(size: Pixels, open: bool) -> gpui::AnyElement {
     use gpui::AnimationExt;
     use herogpui::gpui;

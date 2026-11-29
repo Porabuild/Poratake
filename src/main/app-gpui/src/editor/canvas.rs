@@ -1,7 +1,3 @@
-//! Editor canvas — displays the screenshot and hosts annotation drawing.
-//! Port of `editor/editor-canvas.tsx` (image + overlay) with the pointer
-//! state machine from the editor window entity.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -102,8 +98,6 @@ pub struct CanvasSnapshot {
 pub struct EditorCanvas {
     pub snapshot: SnapshotCell,
     pub bounds_cell: Rc<RefCell<Option<gpui::Bounds<Pixels>>>>,
-    /// The stage scrolls when the zoomed image is larger than the window, the
-    /// way `overflow-auto` does in the renderer.
     pub scroll: ScrollHandle,
     pub text_overlay: Option<gpui::AnyElement>,
 }
@@ -2737,8 +2731,6 @@ fn finish_fill(builder: PathBuilder, window: &mut gpui::Window, fill_hex: &str) 
     }
 }
 
-/// Port of `capture-edge-overlay.tsx` — four hover strips that attach an
-/// image to the corresponding edge of the capture.
 pub fn capture_edge_overlay(
     theme: &crate::theme::vars::ThemeVars,
     on_edge: std::rc::Rc<dyn Fn(crate::editor::layers::Edge, &mut gpui::Window, &mut App)>,
@@ -2833,8 +2825,6 @@ pub fn capture_edge_overlay(
     overlay.into_any_element()
 }
 
-/// Port of `drop-zone-overlay.tsx` — the dashed frame shown while an image
-/// drag hovers the stage, with the hovered edge's quarter tinted.
 pub fn drop_zone_overlay(
     edge: Option<crate::editor::layers::Edge>,
     theme: &crate::theme::vars::ThemeVars,
@@ -2937,8 +2927,6 @@ const CROP_HINT_EST_WIDTH: f32 = 136.0;
 const CROP_HINT_EDGE_PAD: f32 = 8.0;
 const CROP_HINT_FONT_SIZE: f32 = crate::ui::chrome::TEXT_XS;
 
-/// Dims everything outside the pending crop and outlines the kept region,
-/// matching `svg-crop-overlay.tsx`.
 fn crop_overlay(
     crop: (f64, f64, f64, f64),
     origin: (f32, f32),

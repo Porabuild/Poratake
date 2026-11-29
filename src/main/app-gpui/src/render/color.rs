@@ -1,7 +1,3 @@
-//! CSS colour parsing. Both shells persist colours as CSS strings, so the
-//! rasterizer accepts exactly what the renderer writes: `#rgb`, `#rrggbb`,
-//! `#rrggbbaa`, `rgb()`, `rgba()` and the handful of keywords the editor uses.
-
 use tiny_skia::{Color, ColorU8};
 
 pub fn parse(value: &str) -> Option<Color> {
@@ -97,7 +93,6 @@ fn parse_rgb(value: &str) -> Option<Color> {
     Some(Color::from_rgba8(r, g, b, a))
 }
 
-/// Port of `getContrastColor` in `renderer/utils/color.ts`.
 pub fn contrast_color(background: &str) -> Color {
     let color = parse_or(background, Color::from_rgba8(0, 0, 0, 255)).to_color_u8();
     if relative_luminance(color) > 0.5 {

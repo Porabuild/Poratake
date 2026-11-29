@@ -26,10 +26,6 @@ pub struct Segment {
 }
 
 impl Segment {
-    /// `defaultSegments` in `video-editor-window.tsx`: one segment covering the
-    /// whole recording, seeded as soon as the duration is known and there is no
-    /// saved project. Without it the timeline has no clip to lay out -- the
-    /// ruler is drawn and the lane is empty.
     pub fn spanning(duration: f64) -> Self {
         Self {
             id: format!("segment-{}", duration.to_bits()),
@@ -101,8 +97,6 @@ pub struct DrawingSegment {
 }
 
 impl DrawingSegment {
-    /// The timeline label comes from the first annotation's tool, the way
-    /// `getAnnotationLabel` in `timeline/drawing-track.tsx` picks it.
     pub fn kind(&self) -> &'static str {
         self.annotations
             .first()
@@ -111,9 +105,6 @@ impl DrawingSegment {
     }
 }
 
-/// Port of `MusicTrack` in `types/music.ts`. A track is a placed slice of an
-/// audio file: `start_time`/`end_time` are timeline positions and
-/// `trim_start`/`trim_end` are the source offsets they play from.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MusicTrack {
@@ -422,10 +413,6 @@ pub fn save_state_with_camera_segments_presence(
     true
 }
 
-/// `getFileNameFromPath` in `video-editor/utils.ts`: a recording inside a
-/// `.poratake` directory is named after the directory, and anything else is the
-/// file name with its extension removed. This used to strip only the project
-/// extension, so a plain recording kept its `.mp4` in the title bar.
 pub fn project_display_name(path: &Path) -> String {
     // `parts[parts.length - 2]` -- the containing directory.
     if let Some(parent) = path

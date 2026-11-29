@@ -1,22 +1,14 @@
-//! Port of `components/video-editor/timeline-split.ts` and the segment
-//! operations the timeline's context menus expose: split, delete, move and
-//! resize on every track.
-
 use crate::windows::video_editor::model::{
     CameraSegment, DrawingSegment, MusicTrack, Segment, VideoEditorState, ZoomSegment,
 };
 
 pub const MIN_SPLIT_DURATION: f64 = 0.1;
-/// `MIN_DRAWING_SEGMENT_DURATION` in `types/drawing.ts`.
 pub const MIN_DRAWING_SEGMENT_DURATION: f64 = 0.3;
 pub const MIN_RESIZE_DURATION: f64 = 0.3;
 pub const DEFAULT_DRAWN_DURATION: f64 = 3.0;
 pub const DRAW_CLICK_THRESHOLD: f64 = 0.1;
-/// `minDuration` in `use-segment-operations.ts`.
 pub const MIN_VIDEO_TRIM_DURATION: f64 = 0.5;
 
-/// Ids are derived from the cut so a split is reproducible; the renderer uses
-/// `crypto.randomUUID`, which only has to be unique within the document.
 fn split_id(id: &str, cut_time: f64, exists: impl Fn(&str) -> bool) -> String {
     let base = format!("{id}-{}", (cut_time * 1000.0).round() as i64);
     if !exists(&base) {
@@ -378,12 +370,6 @@ fn adjust_ranges_for_speed<T: TimelineRange>(
     });
 }
 
-/// Port of `handleTrimMove` in `use-segment-operations.ts`: drags one edge of
-/// a video segment to the pointer's timeline time. The pointer time is
-/// converted back to source time through the segment's timeline offset and
-/// speed — the exact form of Electron's `(deltaX / pixelsPerSecond) * speed`
-/// delta — then clamped to the neighbor bounds with Electron's nesting
-/// (`Math.min(hi, v)` first, then `Math.max(lo, ...)`).
 pub fn trim_video(segments: &mut [Segment], id: &str, time: f64, start_edge: bool) -> bool {
     let Some(index) = segments.iter().position(|segment| segment.id == id) else {
         return false;

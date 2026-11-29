@@ -2937,11 +2937,6 @@ fn stale_preview_viewport_cannot_reveal() {
     assert!(preview_viewport_ready(bounds.size, bounds));
 }
 
-/// `capture-preview-window.tsx` styles the two destructive controls with
-/// `hover:bg-destructive` and everything else with `hover:bg-primary`. A
-/// single shared hover colour reads as a bug only when you hover a delete
-/// button and it lights up the same as copy, which no test would notice --
-/// hence checking the source.
 #[test]
 fn destructive_controls_hover_destructive_and_the_rest_hover_primary() {
     let source = include_str!("../capture_preview.rs");

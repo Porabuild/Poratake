@@ -1,14 +1,9 @@
-//! Music tracks — port of `main/capture/video/ipc/music-handlers.ts`. A picked
-//! file is copied into the project's `music/` folder so the project stays
-//! self-contained, and its duration is probed by decoding it.
-
 use std::path::Path;
 
 use crate::video::encoder::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use crate::video::project;
 use crate::windows::video_editor::model::MusicTrack;
 
-/// `SUPPORTED_MUSIC_EXTENSIONS` in `types/music.ts`.
 pub const SUPPORTED_EXTENSIONS: [&str; 5] = ["mp3", "m4a", "wav", "aac", "ogg"];
 
 /// `DEFAULT_MUSIC_TRACK_VOLUME`.

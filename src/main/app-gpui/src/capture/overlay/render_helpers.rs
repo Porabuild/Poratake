@@ -1,7 +1,6 @@
 use gpui::{div, prelude::*, px, Pixels, Point, Styled, Window};
 use herogpui::gpui;
 
-/// The hint the Electron overlay shows while nothing is selected yet.
 pub(super) fn prompt(text: &'static str, toolbar: bool) -> gpui::AnyElement {
     use crate::ui::chrome;
     let top = chrome::overlay_prompt_top(toolbar);

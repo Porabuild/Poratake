@@ -116,11 +116,6 @@ enum PreviewStatus {
     Unavailable,
 }
 
-/// The subtitle panel's generation state — the `downloadStatus` /
-/// `generationStatus` pair in `subtitle-settings-panel.tsx` merged into one.
-/// The readiness check is synchronous here (two file-exists probes), so the
-/// Electron `checking` flash has no equivalent: the panel renders the model
-/// metadata and the button jumps straight to `Downloading` or `Generating`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum TranscriptionStatus {
     #[default]
@@ -193,8 +188,6 @@ pub struct VideoEditorWindow {
     /// permille and cancellation is a flag the render loop checks per frame.
     export_progress_permille: Arc<AtomicU32>,
     export_cancelled: Arc<AtomicBool>,
-    /// When the running export started, and the smoothed ETA the progress
-    /// footer shows — port of `useExportProgress`.
     export_started_at: Option<std::time::Instant>,
     export_remaining: Option<f64>,
     clip_drag: Option<ClipDrag>,
@@ -811,8 +804,6 @@ impl VideoEditorWindow {
         .detach();
     }
 
-    /// Port of the ETA half of `useExportProgress`: below 5% the estimate
-    /// is withheld, above it the raw projection is smoothed at 0.1.
     fn update_export_eta(&mut self, cx: &App) {
         let Some(started) = self.export_started_at else {
             self.export_remaining = None;
@@ -1397,8 +1388,6 @@ impl VideoEditorWindow {
         cx.notify();
     }
 
-    /// Slider drags land many changes per second, so writes are debounced the
-    /// same way `use-editor-state-persistence.ts` does.
     fn persist(&mut self, cx: &mut Context<Self>) {
         if self.path.is_none() {
             return;
@@ -2195,8 +2184,6 @@ impl VideoEditorWindow {
         )
     }
 
-    /// The generate button's label — the same `Downloading model (N%)` /
-    /// `Generating (N%)` strings the Electron panel renders.
     pub fn transcription_label(&self) -> String {
         match &self.transcription {
             TranscriptionStatus::Downloading(percent) => {
@@ -2263,10 +2250,6 @@ impl VideoEditorWindow {
         self.subtitle_summary.clone()
     }
 
-    /// Downloads the model if it is missing, transcribes the recording and
-    /// writes `subtitle.json`, then reloads the composition so the captions
-    /// show in the preview. Progress streams through one ordered channel, so
-    /// the button shows the same download/generate percents as Electron.
     pub fn generate_subtitles(&mut self, cx: &mut Context<Self>) {
         if self.is_transcribing() {
             return;

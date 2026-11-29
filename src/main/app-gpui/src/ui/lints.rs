@@ -58,10 +58,6 @@ mod tests {
         );
     }
 
-    /// The renderer's corner radii come from `--radius`, so a `rounded-*` class
-    /// is never the stock Tailwind pixel value. Writing one of those numbers as
-    /// a literal radius is how the whole GPUI shell ended up with pill-shaped
-    /// buttons, so the scale has to be referenced through `chrome`.
     #[test]
     fn radii_are_taken_from_the_scale_rather_than_written_out() {
         const STOCK: [&str; 4] = [

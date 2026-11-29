@@ -1,27 +1,3 @@
-//! The "Start on login" setting on Windows.
-//!
-//! The entry lives in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-//! under the value name `electron.app.Poratake`. That name is the contract
-//! between the two shells and it is **not** the product name: Electron's
-//! `app.setLoginItemSettings({ openAtLogin })` defaults the Run value name to
-//! the app's AppUserModelID, which is `electron.app.<name>`.
-//!
-//! Verified on this machine rather than assumed -- `HKCU\...\Run` already
-//! contains `electron.app.Loom` pointing at an Electron app's exe, and the
-//! same `electron.app.Poratake` string is the AUMID the toast notifications
-//! are delivered under (see `system/notification.rs`).
-//!
-//! Getting this wrong is invisible until it bites: a name of `Poratake` here
-//! would sit *alongside* Electron's entry rather than replacing it, so the app
-//! would auto-start twice and turning the setting off in one shell would leave
-//! the other shell's entry behind.
-
-/// Writes or removes the Run entry so the app starts when the user logs in.
-///
-/// Mirror of Electron's `app.setLoginItemSettings({ openAtLogin })` at the
-/// call sites in `updateConfig` and `applyLoginItemSetting`: the value holds
-/// the executable path, quoted when it contains spaces, exactly the shape
-/// `setLoginItemSettings` produces.
 #[cfg(windows)]
 pub fn set_open_at_login(enabled: bool) {
     use windows::core::w;

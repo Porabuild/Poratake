@@ -1,6 +1,3 @@
-//! Editor actions and key bindings — port of `useEditorToolShortcuts` and the
-//! editor command shortcuts in `screenshot-window.tsx`.
-
 use std::rc::Rc;
 
 use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, Modifiers};
@@ -85,9 +82,6 @@ pub fn action_bindings(shortcuts: &EditorActionShortcuts, cx: &App) -> Vec<KeyBi
         .collect()
 }
 
-/// The tool bindings, taken from the user's settings so a rebound tool key
-/// works here exactly as it does in the Electron editor. The command bindings
-/// below are fixed, as they are there.
 pub fn tool_bindings(shortcuts: &EditorShortcuts, cx: &App) -> Vec<KeyBinding> {
     let context = editor_context();
     let mut bindings = Vec::new();

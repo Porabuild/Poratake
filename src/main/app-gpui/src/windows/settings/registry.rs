@@ -1,8 +1,3 @@
-//! 1:1 port of `renderer/components/settings/settings-registry.ts` and the
-//! per-category item tables it composes. Keeping settings as data rather than
-//! hand-written rows is what makes search, section grouping and feature
-//! gating work the same way in both shells.
-
 use crate::config::schema::SettingsConfig;
 use crate::system::capabilities::{is_supported, Feature};
 
@@ -46,9 +41,6 @@ impl Category {
         }
     }
 
-    /// The inverse of [`Category::id`]. `settings-window.tsx` reads the tab from
-    /// `window.location.hash`, so a category is addressable by name there; this
-    /// is what makes it addressable here.
     pub fn from_id(id: &str) -> Option<Self> {
         Self::supported()
             .into_iter()
@@ -150,9 +142,6 @@ pub enum Control {
     Shortcut {
         get: fn(&SettingsConfig) -> String,
         set: fn(&mut SettingsConfig, &str),
-        /// `singleKey` in `registry/shortcuts.ts`: the editor tool and video
-        /// editor sidebar bindings are bare keys, everything else is a global
-        /// accelerator and needs at least one modifier.
         single_key: bool,
     },
     PathPicker {

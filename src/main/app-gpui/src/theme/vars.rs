@@ -1,6 +1,3 @@
-//! 1:1 port of `src/renderer/theme/app-theme.ts` — resolves the CSS custom
-//! properties the whole design system is built on into concrete colors.
-
 use gpui::{App, Hsla};
 use herogpui::gpui;
 
@@ -75,7 +72,6 @@ fn mix_oklab_parsed_color_mix(
 }
 
 impl ThemeVars {
-    /// Port of `applyVariant` in app-theme.ts.
     pub fn resolve(variant: &ThemeVariant, mode: ThemeMode) -> Self {
         let dark = matches!(mode, ThemeMode::Dark);
 

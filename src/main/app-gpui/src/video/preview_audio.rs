@@ -1,14 +1,3 @@
-//! Preview audio for the video editor — the GPUI equivalent of the
-//! `<video>`/`<audio>` elements in `native-video-player.tsx` and the per-track
-//! elements in `use-music-playback.ts`. Stems are rendered with the same
-//! `audio::decode` / `apply_segments` / `place_music_track` pipeline the
-//! export uses, so the preview hears exactly what the export writes; one
-//! rodio player per stem keeps volumes live without re-rendering the mix.
-//! The playhead timer stays the master clock and the transport re-anchors
-//! whenever it jumps or drifts past Electron's 0.3s seek threshold. Without
-//! an audio device (headless CI, failing backend) everything degrades to a
-//! silent no-op.
-
 use std::collections::HashMap;
 use std::num::NonZero;
 use std::ops::Range;

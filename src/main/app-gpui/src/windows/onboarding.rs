@@ -1,5 +1,3 @@
-//! Onboarding window — port of `renderer/windows/onboarding-window.tsx`.
-
 use std::time::Duration;
 
 use gpui::{
@@ -41,7 +39,6 @@ fn steps() -> &'static [Step] {
     }
 }
 
-/// The shortcut fields the step offers, in the renderer's order.
 const SHORTCUT_FIELDS: [(&str, &str); 3] = [
     ("onboarding-shortcut-area", "Capture Area"),
     ("onboarding-shortcut-window", "Capture Window"),

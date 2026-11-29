@@ -16,7 +16,6 @@ use crate::video::encoder::{Encoder, Settings, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE
 use crate::video::{audio, audio_tracks, keyboard_audio, project, sidecars};
 use crate::windows::video_editor::model::VideoEditorState;
 
-/// `MAX_H264_DIMENSION` / `MAX_H264_PIXELS` in `export/export-types.ts`.
 const MAX_H264_DIMENSION: u32 = 4096;
 const MAX_H264_PIXELS: u32 = 8_847_360;
 
@@ -38,8 +37,6 @@ fn resolution_height(resolution: &str) -> Option<u32> {
     }
 }
 
-/// Port of `calculateExportDimensions`: pick the target height, keep the
-/// composition's aspect, round to even, and stay inside H.264's limits.
 pub fn export_dimensions(
     composition_width: u32,
     composition_height: u32,
@@ -112,7 +109,6 @@ pub fn gif_dimensions(
     }
 }
 
-/// Port of `calculateBitrate`.
 pub fn bitrate(width: u32, height: u32, fps: u32, quality: &str, has_camera: bool) -> u32 {
     let (factor, min_mbps, max_mbps) = match quality {
         "social" => (0.07, 8.0, 16.0),

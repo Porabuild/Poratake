@@ -1,10 +1,3 @@
-//! A Canvas2D-shaped surface over `tiny_skia`. The video composition and the
-//! image editor's export are direct ports of renderer code written against
-//! `CanvasRenderingContext2D`, so they need the same primitives: a transform
-//! and clip stack, `globalAlpha`, and shadowed fills. Keeping that shape here
-//! means both ports read like the TypeScript they mirror and share one
-//! rasterizer, which is what makes "preview equals export" hold.
-
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -690,8 +683,6 @@ impl Canvas {
         );
     }
 
-    /// Copies a device-space region out of the surface, which the blur and
-    /// pixelate redactions read back the way the renderer reads its canvas.
     pub fn read_region(&self, x: i32, y: i32, width: u32, height: u32) -> Option<Pixmap> {
         if width == 0 || height == 0 {
             return None;

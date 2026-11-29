@@ -8,8 +8,6 @@ pub enum Weight {
     Bold,
 }
 
-/// Mirrors `FONT_FAMILIES` in `renderer/components/editor/text/text-utils.ts`
-/// plus the `system-ui` default the renderer falls back to.
 const CANDIDATES: &[(&str, Weight, &[(&str, u32)])] = &[
     (
         "sans",

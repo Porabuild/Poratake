@@ -42,8 +42,6 @@ pub(super) fn point_in_crop_rect(rect: (f64, f64, f64, f64), point: Point) -> bo
     px >= x && px <= x + width && py >= y && py <= y + height
 }
 
-/// Port of `getDropEdge` in `useImageDrop.ts`: the dragged image attaches to
-/// whichever edge of the stage the pointer is nearest to.
 pub(super) fn drop_edge_for_point(
     position: gpui::Point<Pixels>,
     bounds: gpui::Bounds<Pixels>,
@@ -172,9 +170,6 @@ pub(super) fn resize_crop_rect(
     rect
 }
 
-/// Port of the rectangle and circle branches of `useDrawingTools`: a
-/// rectangle keeps the signed drag extent, a circle takes the drag's midpoint
-/// and half its diagonal.
 pub(super) fn build_shape(
     tool: Tool,
     id: String,

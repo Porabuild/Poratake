@@ -1,11 +1,3 @@
-//! The microphone and camera tests on the Devices settings page.
-//!
-//! `devices/index.ts` drives both from the settings window: the mic test calls
-//! `media-devices startMicTest` and streams levels back on the
-//! `media-devices:mic-level` event, and the camera test shows the same floating
-//! preview window that appears while recording, through `camera-preview show`.
-//! Neither had a client here, so both buttons were simply missing from the page.
-
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
 

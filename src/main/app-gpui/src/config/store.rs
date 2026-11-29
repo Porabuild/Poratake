@@ -1,8 +1,3 @@
-//! Port of `src/main/settings/store.ts` — loads, merges, debounces and
-//! atomically persists `config.json` in the same directory the Electron shell
-//! uses (`~/.config/poratake[-dev]/config.json`), keeping both shells
-//! interchangeable.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender, TryRecvError};
@@ -68,8 +63,6 @@ pub struct ConfigStore {
 }
 
 impl ConfigStore {
-    /// Loads the config from disk, falling back to defaults and preserving a
-    /// corrupt file for recovery — mirroring the Electron store.
     pub fn load() -> Result<Self> {
         Self::load_at(config_file_path())
     }

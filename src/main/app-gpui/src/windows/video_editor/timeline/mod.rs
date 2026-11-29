@@ -101,8 +101,6 @@ pub fn clamp_zoom(pixels_per_second: f32) -> f32 {
     pixels_per_second.clamp(MIN_PIXELS_PER_SECOND, MAX_PIXELS_PER_SECOND)
 }
 
-/// Port of `useTimelineZoom`'s fit-to-view: pick the scale that shows the whole
-/// timeline in the available width.
 pub fn fit_zoom(total_duration: f64, available_width: f32) -> f32 {
     if total_duration <= 0.0 || available_width <= 0.0 {
         return DEFAULT_PIXELS_PER_SECOND;

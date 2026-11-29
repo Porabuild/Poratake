@@ -1,7 +1,3 @@
-//! Port of `cursor-data-editor-dialog.tsx` and `subtitle-data-editor-dialog.tsx`
-//! — a JSON editor over one of the project's sidecars, with the same template
-//! and example the renderer offers and the same validation before saving.
-
 use std::path::PathBuf;
 
 use gpui::Focusable as _;
@@ -144,8 +140,6 @@ impl DataKind {
         }
     }
 
-    /// `validateCursorData` / `validateSubtitleData`, returning the normalized
-    /// document the renderer would have written.
     pub fn validate(self, value: &str) -> Result<String, String> {
         match self {
             Self::Cursor => {

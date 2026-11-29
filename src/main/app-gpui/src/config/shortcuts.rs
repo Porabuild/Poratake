@@ -1,7 +1,3 @@
-//! 1:1 port of `src/types/settings.ts` (and the type files it folds in) as
-//! serde structures that read and write the exact same `config.json` the
-//! Electron shell uses, so both shells stay interchangeable.
-
 use serde::{Deserialize, Serialize};
 
 fn default_true() -> bool {

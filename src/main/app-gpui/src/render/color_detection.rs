@@ -1,6 +1,3 @@
-//! Port of `renderer/utils/color-detection.ts` — the edge-colour sampling the
-//! wallpaper's balance crop and inset band are derived from.
-
 use tiny_skia::PixmapRef;
 
 /// How far apart two colours may be and still count as the same background.

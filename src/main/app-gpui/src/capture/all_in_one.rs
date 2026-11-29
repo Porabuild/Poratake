@@ -1,8 +1,3 @@
-//! All-in-one — port of `capture/all-in-one` and
-//! `renderer/components/area-overlay/all-in-one-toolbar.tsx`. One overlay that
-//! switches between screenshot, recording and OCR over area, window or screen,
-//! remembering the last choice when the setting is on.
-
 use crate::config::store::ConfigStore;
 use crate::system::capabilities::{is_supported, Feature};
 
@@ -106,8 +101,6 @@ pub struct Choices {
     pub target: Target,
 }
 
-/// Port of `allInOne.rememberChoices`: the last mode and target are restored
-/// only when the setting is on.
 pub fn restore(store: &ConfigStore) -> Choices {
     let config = store.get();
     if !config.all_in_one.remember_choices {

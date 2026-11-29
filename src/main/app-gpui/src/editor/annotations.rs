@@ -1,9 +1,3 @@
-//! Annotation model — a 1:1 port of the `Annotation` union in
-//! `types/editor.ts`, including its wire shape. Video drawing segments persist
-//! annotations inside `state.json`, so this has to serialize exactly what the
-//! Electron shell writes and reads: flat `points` arrays, a centre-and-radius
-//! circle, and signed rectangle extents.
-
 use serde::{Deserialize, Serialize};
 
 use super::options::EditorOption;
@@ -125,15 +119,12 @@ pub enum Annotation {
     },
 }
 
-/// `TEXT_BG_*` in `renderer/components/editor/text/text-utils.ts`.
 pub const TEXT_BG_COLOR: &str = "rgba(0, 0, 0, 0.75)";
 pub const TEXT_BG_PADDING_X: f64 = 8.0;
 pub const TEXT_BG_PADDING_Y: f64 = 4.0;
 pub const TEXT_BG_RADIUS: f64 = 4.0;
-/// The family the renderer resolves for an unset `fontFamily`.
 pub const DEFAULT_TEXT_FONT: &str = "sans";
 
-/// `NUMBER_SIZE_CONFIG` in `renderer/utils/annotation-geometry.ts`.
 pub fn number_size_config(size: &str) -> (f64, f64) {
     match size {
         "small" => (14.0, 14.0),
@@ -142,8 +133,6 @@ pub fn number_size_config(size: &str) -> (f64, f64) {
     }
 }
 
-/// `REDACT_INTENSITY_MAP` in `renderer/utils/redact.ts`, returning
-/// `(pixelSize, blurRadius)`.
 pub fn redact_intensity(intensity: f64) -> (f64, f64) {
     match intensity.round().clamp(1.0, 10.0) as u32 {
         1 => (2.0, 4.0),
@@ -184,7 +173,6 @@ const ARROW_HEAD_ANGLE: f64 = std::f64::consts::PI / 6.0;
 const ARROW_CURVE_RATIO: f64 = 0.2;
 const ARROW_BEND_THRESHOLD: f64 = 1.0;
 
-/// `arrowHeadSize` in `renderer/utils/annotation-geometry.ts`.
 pub fn arrow_head_size(stroke_width: f64) -> f64 {
     (stroke_width * 5.0).max(16.0)
 }
@@ -461,9 +449,6 @@ impl Annotation {
         true
     }
 
-    /// Port of the Shift branch in `useDrawingTools.updateAnnotation`:
-    /// rebuilds a freehand stroke as an axis-locked line from its first
-    /// point to the constrained cursor.
     pub fn constrain_to_axis(&mut self, point: Point) {
         let (Self::Pen { points, .. } | Self::Highlight { points, .. }) = self else {
             return;
@@ -774,7 +759,6 @@ pub enum ResizeHandle {
     Rotate,
 }
 
-/// Undo/redo history over the annotation list — port of `useHistory`.
 #[derive(Default)]
 pub struct AnnotationHistory {
     stack: Vec<Vec<Annotation>>,

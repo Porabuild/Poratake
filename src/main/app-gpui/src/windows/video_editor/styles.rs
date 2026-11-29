@@ -1,8 +1,3 @@
-//! 1:1 ports of the video editor style types (`src/types/cursor.ts`,
-//! `camera.ts`, `keyboard.ts`, `subtitle.ts`, `audio.ts`,
-//! `video-wallpaper.ts`, `first-frame.ts` and the export settings in
-//! `video.ts`) so `state.json` round-trips between both shells.
-
 use serde::{Deserialize, Serialize};
 
 macro_rules! default_value {

@@ -1,7 +1,3 @@
-//! Capture preview — port of `renderer/windows/capture-preview-window.tsx`
-//! and `main/capture/capture-preview/index.ts`. A 200×140 thumbnail docks in
-//! the configured corner, stacks up to four deep, and reveals hover chrome.
-
 #[cfg(any(target_os = "macos", all(feature = "parity", any(windows, test))))]
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -51,8 +47,6 @@ use layout::{preview_stack_height, preview_stack_size};
 static NEXT_PREVIEW_ID: AtomicU64 = AtomicU64::new(1);
 const UPLOAD_DONE_DISPLAY_MS: u64 = 800;
 const PREVIEW_MOVE_MS: u64 = 120;
-/// Video previews autoplay the recording muted and looped, like the Electron
-/// `<video>` tag. 8fps keeps the thumbnail alive without decoding full rate.
 const VIDEO_PLAYBACK_TICK: Duration = Duration::from_millis(125);
 
 #[derive(Clone)]
@@ -102,9 +96,6 @@ enum PreviewKind {
     Video,
 }
 
-/// The `capture-preview:start-drag` payload: dragging a screenshot preview out
-/// of the window hands the file to the OS, like Electron's `startDrag`.
-/// Videos are excluded on both shells.
 struct PreviewDrag {
     path: PathBuf,
     image: Option<Arc<gpui::RenderImage>>,
@@ -180,8 +171,6 @@ struct CapturePreview {
     thumbnail_ready: Option<smol::channel::Receiver<()>>,
     video: Option<VideoPlayback>,
     export_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
-    /// Electron's scrim is `backdrop-blur-md` over the thumbnail; gpui cannot
-    /// blur a region, so the blur is baked once here instead of per frame.
     blurred: Option<Arc<gpui::RenderImage>>,
     /// How far through the 200ms hover transition we are, 0.0 to 1.0.
     /// `transition-transform duration-200` animates in *and* out, so this
@@ -513,9 +502,6 @@ impl CapturePreviewWindow {
         .detach();
     }
 
-    /// Recording counterpart of `open`: the stack shows the project's video
-    /// with play/export actions (`recording-actions.ts` shows a `'video'`
-    /// preview when `recording.showPreview` is on).
     pub(crate) fn open_video(
         cx: &mut App,
         project: PathBuf,
@@ -1717,9 +1703,6 @@ fn render_bgra_thumbnail(image: image::RgbaImage) -> Arc<gpui::RenderImage> {
     Arc::new(gpui::RenderImage::new(smallvec::smallvec![frame]))
 }
 
-/// The preset the user starred, which is what `usePolishCopy` looks up via
-/// `wallpaper.defaultPresetId`. `None` -- the default -- means Electron shows no
-/// Polish button either, so neither does this.
 pub(crate) fn starred_wallpaper_preset(
     wallpaper: &crate::config::schema::WallpaperConfig,
 ) -> Option<&crate::config::schema::WallpaperPreset> {

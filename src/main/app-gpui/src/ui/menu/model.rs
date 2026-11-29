@@ -5,8 +5,6 @@ use herogpui::gpui;
 
 pub type MenuAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// Renders custom leading content for an item (thickness bars, arrow and
-/// number previews) the way the renderer's `ListBox.Item` children do.
 pub type MenuDecoration = Rc<dyn Fn(&mut App) -> AnyElement>;
 
 #[derive(Clone)]
@@ -67,8 +65,6 @@ impl MenuItem {
         self
     }
 
-    /// A trailing check indicator, matching HeroUI's `ListBox.ItemIndicator`
-    /// used by the renderer's select popover.
     pub fn trailing_check(mut self, checked: bool) -> Self {
         self.trailing_check = checked;
         self

@@ -1,6 +1,3 @@
-//! Port of `src/main/devices/index.ts` — the daemon's microphone and camera
-//! lists, used by the Devices settings page and the recording control bar.
-
 pub use poratake_daemon_common::contract::{
     MediaDevice, MediaDeviceKind as DeviceKind, MediaDeviceLists,
 };

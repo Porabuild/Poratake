@@ -1,6 +1,3 @@
-//! Screen recording — port of `capture/video/recorder.ts`: project creation,
-//! the daemon `screen-recorder` contract and the recorder state machine.
-
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -78,7 +75,6 @@ pub struct RecordingConfig {
     pub output_path: PathBuf,
 }
 
-/// Port of `getRecordingsDir`.
 pub fn recordings_dir(store: &ConfigStore) -> PathBuf {
     let config = store.get();
     let custom = config.storage.recordings_path.clone();
@@ -90,7 +86,6 @@ pub fn recordings_dir(store: &ConfigStore) -> PathBuf {
         .join("Poratake")
 }
 
-/// Port of `generateRecordingProjectName`.
 pub fn project_name(store: &ConfigStore, at: chrono::DateTime<chrono::Local>) -> String {
     let config = store.get();
     let pattern = if config.storage.naming_pattern.is_empty() {
@@ -103,7 +98,6 @@ pub fn project_name(store: &ConfigStore, at: chrono::DateTime<chrono::Local>) ->
     format!("{base}{PROJECT_EXTENSION}")
 }
 
-/// Port of `createRecordingProject`: a uniquely named `.poratake` folder.
 pub fn create_project(store: &ConfigStore) -> std::io::Result<PathBuf> {
     let directory = recordings_dir(store);
     let with_directory = |error: std::io::Error| {
@@ -294,9 +288,6 @@ pub fn restore_after_failed_stop(previous: RecorderState) {
     }
 }
 
-/// Forces idle after a terminal daemon failure, mirroring Electron's
-/// `handleTerminalRecordingError` state reset. The daemon already errored
-/// out, so no stop call is issued.
 pub fn force_idle() {
     store_state(RecorderState::Idle);
 }

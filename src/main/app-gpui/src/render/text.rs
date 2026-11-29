@@ -33,7 +33,6 @@ impl Metrics {
     }
 }
 
-/// `ctx.measureText` for the family the renderer would have resolved.
 pub fn measure(text: &str, family: &str, size: f32) -> Metrics {
     measure_weighted(text, family, size, Weight::Regular)
 }
@@ -55,8 +54,6 @@ pub fn measure_weighted(text: &str, family: &str, size: f32, weight: Weight) -> 
     }
 }
 
-/// `ctx.fillText`. `x`/`y` are in user space and interpreted per `align` and
-/// `baseline`, matching the renderer's `textAlign`/`textBaseline` settings.
 pub fn fill_text(
     canvas: &mut Canvas,
     text: &str,

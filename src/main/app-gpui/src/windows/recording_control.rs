@@ -1,8 +1,3 @@
-//! The recording control bar — port of
-//! `capture/video/recording-control-window.tsx`. One frameless always-on-top
-//! surface anchored at the top centre of the recorded display, in both the
-//! pre-recording and recording modes.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -2316,8 +2311,6 @@ impl RecordingControl {
             .saturating_sub(self.paused_total + current_pause)
     }
 
-    /// Port of the `screen-recorder:error` listener in `recorder.ts`: a closed
-    /// target ends the take normally, any other daemon failure tears it down.
     fn watch_recorder_errors(
         &mut self,
         window: &mut Window,

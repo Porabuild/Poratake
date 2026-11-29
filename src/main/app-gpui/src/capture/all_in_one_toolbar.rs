@@ -1,6 +1,3 @@
-//! The all-in-one toolbar drawn on top of the area overlay — port of
-//! `renderer/components/area-overlay/all-in-one-toolbar.tsx`.
-
 use gpui::{div, prelude::*, px, AnyElement, Context, SharedString, Styled, Window};
 use herogpui::components::{TabItem, Tabs};
 use herogpui::gpui;

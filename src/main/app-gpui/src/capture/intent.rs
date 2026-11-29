@@ -1,7 +1,3 @@
-//! What a confirmed area selection is for. The overlay is one surface shared
-//! by the screenshot, OCR, QR and timer flows, exactly as the Electron
-//! `area-overlay` is.
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum CaptureIntent {
     #[default]
@@ -17,16 +13,11 @@ pub enum CaptureIntent {
 /// `'Drag to select an area \u{b7} Esc to cancel'`.
 pub const DRAG_PROMPT: &str = "Drag to select an area \u{b7} Esc to cancel";
 
-/// `window-pick-targets.ts`.
 pub const WINDOW_PICK_PROMPT: &str = "Click a window to select it \u{b7} Esc to cancel";
 
 pub const DISPLAY_PICK_PROMPT: &str = "Click a display to select it \u{b7} Esc to cancel";
 
 impl CaptureIntent {
-    /// `area-overlay-window.tsx` hard-codes one line for dragging, whatever the
-    /// capture is for -- there is no per-intent wording in Electron, and the
-    /// hint names the key that cancels. This used to return six invented
-    /// strings, none of which appear anywhere in the reference.
     pub fn prompt(self) -> &'static str {
         DRAG_PROMPT
     }
