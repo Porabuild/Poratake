@@ -71,7 +71,7 @@ These paths are verified on GNOME Wayland and use the same ScreenCast and
 overlay code, but they still need a pass on a real Hyprland session:
 
 - Screen and area screenshots through the ScreenCast portal
-- The screenshot editor, all-in-one panel, history, pin, print, and video editor
+- The screenshot editor, all-in-one panel, history, pin, print, capture sound, and video editor
 - Single instance, file handoff, cloud upload, and theme following
 - aarch64 and x86_64 builds
 
