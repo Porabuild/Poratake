@@ -5,14 +5,16 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+use gpui::size;
 #[cfg(any(windows, test))]
 use gpui::Entity;
+#[cfg(any(target_os = "macos", test))]
+use gpui::Pixels;
 use gpui::{
     div, img, prelude::*, px, AnyWindowHandle, App, Bounds, Context, MouseButton, Render, Styled,
     Window,
 };
-#[cfg(any(target_os = "macos", test))]
-use gpui::{size, Pixels};
 use herogpui::components::TooltipPlacement;
 use herogpui::gpui;
 
