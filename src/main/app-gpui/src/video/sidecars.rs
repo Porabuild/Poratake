@@ -1,8 +1,3 @@
-//! The recording sidecars a project carries next to `recording.mov`:
-//! `cursor.json`, `keys.json`, `subtitle.json` and `camera.json`. These are
-//! ports of `types/cursor.ts`, `keyboard.ts`, `subtitle.ts` and `camera.ts`,
-//! so both shells read and write the same files.
-
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -226,8 +221,6 @@ pub fn load_camera_meta(project_or_video: &Path) -> Option<CameraRecordingMeta> 
     serde_json::from_str(&contents).ok()
 }
 
-/// Port of `mapVideoRangesToCameraSegments` in `types/camera.ts`: the camera's
-/// on-periods are recorded in video time and mapped onto the timeline.
 pub fn map_visible_ranges_to_segments(
     ranges: Option<&[CameraVisibleRange]>,
     segments: &[crate::windows::video_editor::model::Segment],
@@ -290,7 +283,6 @@ pub fn map_visible_ranges_to_segments(
     result
 }
 
-/// Port of `isCameraVisibleAt`.
 pub fn is_camera_visible_at(
     segments: Option<&[crate::windows::video_editor::model::CameraSegment]>,
     timeline_time: f64,

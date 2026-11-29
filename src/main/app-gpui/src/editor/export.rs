@@ -65,7 +65,6 @@ fn framed_composite_required(
 
 /// Renders the base image plus every annotation into a fresh RGBA buffer at
 /// natural size, on its wallpaper backdrop when one is set.
-#[allow(dead_code)]
 pub fn compose(
     base: Option<&image::DynamicImage>,
     width: u32,
@@ -771,7 +770,6 @@ fn compose_wallpaper(
     canvas.into_pixmap()
 }
 
-/// Port of `applyImageShadow` in `renderer/utils/wallpaper-render.ts`.
 pub fn image_shadow(shadow: f64) -> Option<Shadow> {
     if shadow <= 0.0 {
         return None;

@@ -1,7 +1,3 @@
-//! Port of `composition/cursor-svg-data.ts`. The renderer builds an SVG per
-//! cursor type and colour pair and rasterizes it; the same SVG markup is used
-//! here and rendered with `resvg`, so the drawn pointer is identical.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -19,8 +15,6 @@ struct Definition {
     body: &'static str,
 }
 
-/// `{fill}` and `{stroke}` stand in for the two colour placeholders the
-/// renderer interpolates.
 const ARROW: &str = r#"
       <g stroke-linejoin="round" stroke-linecap="round">
         <polygon fill="{stroke}" stroke="{stroke}" stroke-width="1.1" points="8.2,20.9 8.2,4.9 19.8,16.5 13,16.5 12.6,16.6"/>
@@ -155,8 +149,6 @@ pub fn clear_caches() {
     }
 }
 
-/// Rasterizes a cursor sprite at `size` pixels square, caching by type, colour
-/// pair and size the way the renderer caches its `Image` objects.
 pub fn sprite(cursor_type: &str, fill: &str, stroke: &str, size: u32) -> Option<Arc<Pixmap>> {
     let size = size.clamp(1, 1024);
     let key = format!("{cursor_type}:{fill}:{stroke}:{size}");

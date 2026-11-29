@@ -1,9 +1,3 @@
-//! The shared row vocabulary the video editor's side panels are built from —
-//! `SettingsPanelHeader`, `Label`, the small selects, sliders and switches in
-//! `renderer/components/video-editor/components`. The row atoms live in
-//! `ui::rows` and are shared with the settings window; this module keeps the
-//! panel layouts and the `VideoEditorWindow`-bound wiring on top of them.
-
 use gpui::{div, prelude::*, px, AnyElement, Context, ElementId, SharedString, Styled};
 
 use crate::theme::vars::ThemeVars;
@@ -307,8 +301,6 @@ fn color_swatch(color: gpui::Hsla) -> gpui::Div {
         .bg(color)
 }
 
-/// A segmented control — the renderer's `TabSelector`, used for the small
-/// enumerations (sizes, shapes, positions) instead of a dropdown.
 pub fn tab_row(
     id: &'static str,
     text: &'static str,

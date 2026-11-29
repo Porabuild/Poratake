@@ -1,6 +1,3 @@
-//! Filename generation — port of `main/utils/filename-generator.ts` for the
-//! default naming pattern tokens.
-
 #[cfg(test)]
 use chrono::TimeZone as _;
 use chrono::{Datelike as _, Timelike as _};
@@ -56,7 +53,6 @@ pub struct TokenInfo {
     pub example: String,
 }
 
-/// Port of `getAvailableTokens`.
 pub fn available_tokens(at: chrono::DateTime<chrono::Local>) -> Vec<TokenInfo> {
     vec![
         TokenInfo {
@@ -97,7 +93,6 @@ pub fn available_tokens(at: chrono::DateTime<chrono::Local>) -> Vec<TokenInfo> {
     ]
 }
 
-/// Port of `validateNamingPattern`.
 pub fn validate_naming_pattern(pattern: &str) -> Option<&'static str> {
     if pattern.trim().is_empty() {
         return Some("Pattern cannot be empty");

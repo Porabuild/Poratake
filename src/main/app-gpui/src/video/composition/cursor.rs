@@ -1,6 +1,3 @@
-//! Port of `composition/cursor-logic.ts` and `cursor-canvas-renderer.ts` — the
-//! recorded pointer, its click bounce, idle fade and motion blur.
-
 use std::sync::Arc;
 
 use tiny_skia::Pixmap;
@@ -292,7 +289,6 @@ fn motion_blur_offset(
     }
 }
 
-/// Port of `renderCursor`.
 pub fn render(canvas: &mut Canvas, timeline_time: f64, config: &RenderConfig<'_>) {
     let Some(video_time) = map_timeline_to_video_time(timeline_time, config.segments) else {
         return;

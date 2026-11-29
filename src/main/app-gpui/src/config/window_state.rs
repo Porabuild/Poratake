@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use crate::config::store;
 
 pub const SCREENSHOT_EDITOR: &str = "screenshot-editor";
-#[allow(dead_code)]
 pub const VIDEO_EDITOR: &str = "video-editor";
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]

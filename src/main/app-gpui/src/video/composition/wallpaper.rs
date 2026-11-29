@@ -1,6 +1,3 @@
-//! Port of `composition/wallpaper-canvas-renderer.ts` and the geometry in
-//! `types/video-wallpaper.ts`.
-
 use tiny_skia::Color;
 
 use crate::render::canvas::{Canvas, Shadow};
@@ -15,7 +12,6 @@ pub struct Dimensions {
     pub video_y: f64,
 }
 
-/// An `AspectRatio` from `types/aspect-ratio.ts` as it is persisted.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AspectRatio {
     pub width: f64,
@@ -34,7 +30,6 @@ pub fn gradient_option(settings: &VideoWallpaperSettings) -> Option<GradientOpti
     GradientOption::deserialize(settings.gradient.as_ref()?).ok()
 }
 
-/// Port of `calculateWallpaperDimensions`.
 pub fn calculate_dimensions(
     video_width: f64,
     video_height: f64,
@@ -69,7 +64,6 @@ pub fn calculate_dimensions(
     }
 }
 
-/// Port of `calculateShadowConfig`.
 pub fn shadow_config(shadow: f64) -> Option<Shadow> {
     if shadow == 0.0 {
         return None;
@@ -94,8 +88,6 @@ pub struct Layout {
     pub shadow: Option<Shadow>,
 }
 
-/// Port of `renderWallpaper`: clears the surface, paints the background and
-/// reports where the video goes.
 pub fn render(
     canvas: &mut Canvas,
     wallpaper: Option<&VideoWallpaperSettings>,

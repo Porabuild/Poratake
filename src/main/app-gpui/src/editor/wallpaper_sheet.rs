@@ -194,8 +194,6 @@ fn sheet_shell(content: AnyElement, closing: bool, theme: &ThemeVars) -> AnyElem
         .into_any_element()
 }
 
-/// Port of `background-editor.tsx` — authors a custom gradient (up to five
-/// colors, angle, palette picker, live preview) or picks a custom image.
 fn background_editor_panel(
     draft: &BackgroundDraft,
     background_picker_open: bool,

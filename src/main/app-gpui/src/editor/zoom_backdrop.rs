@@ -1,16 +1,3 @@
-//! The blurred backdrop behind the editor's zoom control.
-//!
-//! `zoom/index.tsx` is `bg-surface/90 backdrop-blur-md`: a 90% surface over a
-//! blurred copy of whatever is behind it. gpui composites the 10% for real, so
-//! the only missing piece is the low-pass on the canvas showing through.
-//!
-//! There is no composited canvas buffer to sample — the canvas is an element
-//! tree — so this samples the source capture instead. That is exact wherever the
-//! bar sits over the capture, and blur is the identity over the flat stage
-//! background elsewhere, so the fallback (no backdrop, as before) is already
-//! correct there. The one case it does not cover is an annotation directly under
-//! the bar, which the blur would smear and this does not.
-
 use std::sync::Arc;
 
 use gpui::{Bounds, Pixels};

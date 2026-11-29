@@ -1,9 +1,3 @@
-//! Port of `perfect-freehand` 1.2.3 (`getStrokePoints` +
-//! `getStrokeOutlinePoints`), the pressure-simulating stroke outliner the
-//! renderer draws pen annotations with. Both editors call it with the same
-//! options — `thinning 0.5`, `smoothing 0.6`, `streamline 0.5`, simulated
-//! pressure, round caps, no taper — so those are the options modelled here.
-
 pub type Vec2 = (f64, f64);
 
 const RATE_OF_PRESSURE_CHANGE: f64 = 0.275;

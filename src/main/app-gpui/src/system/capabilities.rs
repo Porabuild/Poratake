@@ -31,7 +31,7 @@ fn wayland_supported(
     }
     if matches!(
         feature,
-        Feature::Print | Feature::VideoEditor | Feature::Transcription
+        Feature::Print | Feature::VideoEditor | Feature::Transcription | Feature::CaptureSound
     ) {
         return true;
     }
@@ -158,6 +158,12 @@ mod tests {
     }
 
     #[test]
+    fn capture_sound_is_available_without_runtime_probes() {
+        assert!(wayland_supported(Feature::CaptureSound, unprobed));
+        assert!(x11_supported(Feature::CaptureSound, unprobed));
+    }
+
+    #[test]
     fn ocr_requires_a_resolvable_engine_on_every_linux_session() {
         assert!(LINUX_X11_FEATURES.contains(&Feature::Ocr));
         assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::Ocr));
@@ -168,4 +174,10 @@ mod tests {
         assert!(!wayland_supported(Feature::Ocr, probes(true, true, false)));
         assert!(!HEADLESS_FEATURES.contains(&Feature::Ocr));
     }
+}
+
+#[cfg(all(test, any(target_os = "macos", windows)))]
+#[test]
+fn capture_sound_is_available_on_macos_and_windows() {
+    assert!(is_supported(Feature::CaptureSound));
 }

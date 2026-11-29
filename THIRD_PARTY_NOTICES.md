@@ -247,3 +247,9 @@ The application requests only the PNG, JPEG, and GIF codecs from `image`, but GP
 On Windows, the GPUI shell decodes and encodes video with the operating system's own Media Foundation, reached through the `windows` crate. On macOS, the GPUI shell uses the LGPL-configured FFmpeg binary described above. The Linux shell uses FFmpeg and the Linux daemon handles X11 recording. See [Linux support](docs/omarchy.md) for Wayland limitations.
 
 Poratake embeds Lucide v1.32.0 icon paths in `src/main/app-gpui/src/ui/icons_data.rs`. The app also embeds its tray artwork derived from Lucide in `public/tray-icon.png` and `src/main/app-gpui/src/system/tray/recording-icon.png`. The Lucide and Feather licenses are reproduced above.
+
+## Sounds
+
+Poratake synthesizes `public/sounds/capture.wav` (PCM mono, 44,100 Hz, 16-bit signed WAV, 240 ms) procedurally without external samples via `scripts/generate-capture-sound.py` using only the Python standard library. Both `scripts/generate-capture-sound.py` (maintained as the preferred source form) and `public/sounds/capture.wav` are first-party Poratake assets distributed under the repository license (GNU AGPL-3.0-only, `LICENSE`) and bundled in macOS, Windows, and Linux packages.
+
+The twelve keyboard switch MP3 recordings under `public/sounds/keyboard/` (`cherry-blue/press-1.mp3` through `press-4.mp3`, `cherry-brown/press-1.mp3` through `press-4.mp3`, and `cherry-red/press-1.mp3` through `press-4.mp3`) are unchanged from the upstream Capty source tree at local initial commit `17682580a65612b06da03e6722d814029556f6e5` (`17682580`). These inherited assets ship in macOS and Windows packages and are omitted from Linux packages (which formerly copied all of `public/sounds/`); neither the upstream tree nor their embedded metadata (each file contains only an FFmpeg `Lavf` `TSSE` encoder tag) identifies per-recording authors, original sources, or standalone license terms.

@@ -1,6 +1,3 @@
-//! Timer capture — port of `capture/timer-capture.ts`: pick an area, run the
-//! daemon's countdown panel above it, then capture when it finishes.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::Hsla;

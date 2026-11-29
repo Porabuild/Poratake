@@ -168,7 +168,6 @@ mod tests {
             .map(|entry| match entry {
                 MenuEntry::Item(item) => item.label.to_string(),
                 MenuEntry::Separator => "-".to_string(),
-                MenuEntry::Label(label) => label.to_string(),
             })
             .collect()
     }

@@ -1,5 +1,3 @@
-//! Port of `renderer/components/settings/registry/shortcuts.ts`.
-
 use crate::config::schema::SettingsConfig;
 use crate::system::capabilities::Feature;
 use crate::windows::settings::registry::{Category, Control, Item};
@@ -414,8 +412,6 @@ mod tests {
         }
     }
 
-    /// `registry/shortcuts.ts` marks exactly the editor tool and video editor
-    /// sidebar bindings `singleKey: true` — 22 of the 36 shortcut items.
     #[test]
     fn only_the_bare_key_bindings_are_single_key() {
         let single: Vec<&str> = items()

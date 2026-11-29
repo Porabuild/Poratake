@@ -75,6 +75,9 @@ overlay code, but they still need a pass on a real Hyprland session:
 - Single instance, file handoff, cloud upload, and theme following
 - aarch64 and x86_64 builds
 
+The optional capture sound uses local audio playback on Wayland. The Linux
+package includes `sounds/capture.wav`.
+
 Local transcription runs in the video editor on files already on disk, so it
 does not need the ScreenCast portal. Releases bundle a CPU-only `whisper-cli`
 for x86_64 and aarch64; the speech models are downloaded on first use. OCR uses

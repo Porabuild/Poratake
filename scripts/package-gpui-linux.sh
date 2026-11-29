@@ -61,9 +61,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$STAGING/daemon" "$STAGING/binaries/whisper" "$STAGING/binaries/tesseract" "$STAGING/licenses" "$STAGING/share/applications" "$STAGING/share/icons/hicolor/256x256/apps"
+mkdir -p "$STAGING/daemon" "$STAGING/binaries/whisper" "$STAGING/binaries/tesseract" "$STAGING/licenses" "$STAGING/sounds" "$STAGING/share/applications" "$STAGING/share/icons/hicolor/256x256/apps"
 cp "$GPUI" "$STAGING/poratake-gpui"
 cp "$DAEMON" "$STAGING/daemon/poratake-daemon-linux"
+cp "$ROOT_DIR/public/sounds/capture.wav" "$STAGING/sounds/capture.wav"
 cp "$WHISPER" "$STAGING/binaries/whisper/whisper"
 cp "$TESSERACT" "$STAGING/binaries/tesseract/tesseract"
 cp -R "$TESSDATA" "$STAGING/binaries/tesseract/tessdata"
@@ -116,6 +117,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   cp "$STAGING/poratake-gpui" "$DEB_ROOT/opt/Poratake/poratake-gpui"
   cp -R "$STAGING/daemon" "$DEB_ROOT/opt/Poratake/daemon"
   cp -R "$STAGING/licenses" "$DEB_ROOT/opt/Poratake/licenses"
+  cp -R "$STAGING/sounds" "$DEB_ROOT/opt/Poratake/sounds"
   cp -R "$STAGING/binaries" "$DEB_ROOT/opt/Poratake/binaries"
   ln -sf /opt/Poratake/poratake-gpui "$DEB_ROOT/usr/bin/poratake-gpui"
   cp "$STAGING/share/applications/com.porabuild.poratake.desktop" "$DEB_ROOT/usr/share/applications/com.porabuild.poratake.desktop"

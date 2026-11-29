@@ -58,6 +58,7 @@
       "print",
       "desktop-wallpaper",
       "transcription",
+      "capture-sound",
       "color-picker"
     ],
     "linuxX11": [
@@ -76,6 +77,7 @@
       "print",
       "desktop-wallpaper",
       "transcription",
+      "capture-sound",
       "color-picker"
     ],
     "linuxWayland": [
@@ -86,7 +88,8 @@
       "all-in-one",
       "video-editor",
       "print",
-      "transcription"
+      "transcription",
+      "capture-sound"
     ],
     "headless": []
   }

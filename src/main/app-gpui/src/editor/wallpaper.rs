@@ -1,6 +1,3 @@
-//! Wallpaper backdrop — port of `types/editor.ts` `WallpaperSettings` and the
-//! geometry in `renderer/utils/wallpaper-render.ts`.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -136,8 +133,6 @@ impl WallpaperSettings {
                 || (!framed && (has_layers || self.corners > 0.0 || self.shadow > 0.0)))
     }
 
-    /// Selecting a gradient with no padding yet opens the frame up, matching
-    /// `setGradient` in `useWallpaperState.ts`.
     pub fn set_gradient(&mut self, gradient: Option<GradientOption>) {
         if gradient.is_some() && self.padding == 0.0 {
             self.padding = 50.0;
@@ -156,8 +151,6 @@ impl WallpaperSettings {
         self.background_image = source;
     }
 
-    /// Whether a background is set at all, which gates the blur and noise
-    /// controls the way the renderer's panel does.
     pub fn has_background(&self) -> bool {
         self.gradient.is_some() || self.background_image.is_some()
     }
@@ -215,7 +208,6 @@ pub const WINDOW_FRAMES: [(&str, &str); 5] = [
     ("windows-dark", "Windows Dark"),
 ];
 
-/// The renderer's built-in gradient presets.
 pub const GRADIENT_PRESETS: [(&str, [&str; 2], f64); 8] = [
     ("sunset", ["#f97316", "#db2777"], 135.0),
     ("ocean", ["#0ea5e9", "#2563eb"], 135.0),

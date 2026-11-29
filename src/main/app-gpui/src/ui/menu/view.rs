@@ -141,7 +141,6 @@ impl Render for MenuView {
             menu = menu.indicator_content(move |key, _, _| {
                 let item = indicators.get(key);
                 match item {
-                    Some(item) if item.toggle == Some(true) => icon_element("check", px(14.0)),
                     Some(item) if item.radio == Some(true) => icon_element("circle", px(8.0)),
                     _ => div().into_any_element(),
                 }

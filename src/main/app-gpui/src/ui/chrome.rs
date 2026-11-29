@@ -1,18 +1,5 @@
-//! Layout tokens taken from the Electron Tailwind spec so GPUI chrome
-//! stays 1:1 with the renderer (`h-10`, `size-7`, `size-8`, `rounded-lg`,
-//! `p-1`, `gap-0.5`, `rounded-4xl`).
-
-/// `--radius` from `src/renderer/styles/base.css`, in pixels (0.125rem).
-///
-/// HeroUI's `@theme inline` in `themes/shared/theme.css` rebinds the whole
-/// Tailwind radius scale onto this variable, and the app's `:root` is unlayered
-/// so it beats HeroUI's own `@layer theme` default of `0.5rem`. Every
-/// `rounded-*` utility in the renderer is therefore a multiple of 2px — a
-/// quarter of the stock Tailwind value. Never write a `rounded-*` radius as the
-/// stock Tailwind number; derive it here.
 pub const ROOT_RADIUS: f32 = 2.0;
 /// `rounded-sm` — `calc(var(--radius) * 0.5)`.
-#[allow(dead_code)]
 pub const RADIUS_SM: f32 = ROOT_RADIUS * 0.5;
 /// `rounded-md` — `calc(var(--radius) * 0.75)`.
 pub const RADIUS_MD: f32 = ROOT_RADIUS * 0.75;
@@ -63,10 +50,6 @@ pub const BUTTON_RADIUS: f32 = RADIUS_3XL;
 pub const BUTTON_SM_PAD_X: f32 = 12.0;
 pub const BUTTON_XS_TEXT: f32 = 12.0;
 pub const BUTTON_XS_ICON: f32 = 14.0;
-/// `button.css` presses scale the button: `0.97` at `md`, `0.98` at `sm`,
-/// `0.96` at `lg`.
-/// `shortcut-input.tsx`: `gap-1` compact, `min-w-36` / `min-w-16` for the
-/// record button.
 pub const SHORTCUT_GAP: f32 = 4.0;
 pub const SHORTCUT_MIN_WIDTH: f32 = 144.0;
 pub const SHORTCUT_MIN_WIDTH_SINGLE: f32 = 64.0;
@@ -99,8 +82,6 @@ pub const OVERLAY_BUTTON_RADIUS: f32 = RADIUS_3XL;
 pub const OVERLAY_BORDER_WIDTH: f32 = 2.0;
 pub const OVERLAY_HAIRLINE_HEIGHT: f32 = 20.0;
 pub const OVERLAY_HAIRLINE_INSET: f32 = 2.0;
-/// `capture-target-menu.tsx`: `h-8 w-12 min-w-12 gap-1 px-1.5` with a
-/// `size-3` chevron.
 pub const OVERLAY_TARGET_TRIGGER_WIDTH: f32 = 48.0;
 #[cfg(test)]
 pub const OVERLAY_TARGET_TRIGGER_PAD_X: f32 = 6.0;
@@ -221,9 +202,6 @@ pub const RECORDING_DEVICE_MENU_WIDTH: f32 = 300.0;
 pub const RECORDING_WINDOW_HEIGHT: f32 = 52.0;
 pub const RECORDING_BAR_PAD_TOP: f32 = 4.0;
 
-/// Electron's `CONTROL_TOP_MARGIN`: the bar sits 24px below the work-area top
-/// on every platform — the work area already excludes the menu bar and taskbar,
-/// so no per-OS offset is needed.
 pub const RECORDING_TOP_MARGIN: f32 = 24.0;
 
 pub const PIN_PAD: f32 = 0.0;
@@ -517,11 +495,6 @@ mod tests {
     use crate::windows::video_editor::timeline::TRACK_HEIGHT;
     use herogpui::components::Size;
 
-    /// The renderer's corner radii are not the stock Tailwind scale: HeroUI
-    /// rebinds `--radius-*` onto `--radius`, which `base.css` pins at
-    /// 0.125rem. Anchoring the scale here means a constant written as a stock
-    /// Tailwind number (24 for `rounded-3xl`, 32 for `rounded-4xl`, …) fails
-    /// the build instead of shipping a pill where the DOM draws a square.
     #[test]
     fn radius_scale_follows_the_css_custom_property() {
         assert_eq!(ROOT_RADIUS, 2.0, "--radius: 0.125rem at a 16px root");

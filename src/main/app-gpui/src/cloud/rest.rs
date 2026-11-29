@@ -1,10 +1,7 @@
-//! Self-hosted REST upload — port of `src/main/cloud/rest-client.ts`.
-
 use crate::config::schema::RestProviderConfig;
 
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Port of `getByPath`: dot notation with `[n]` array indexes.
 pub fn value_at_path<'a>(
     source: &'a serde_json::Value,
     path: &str,
@@ -21,7 +18,6 @@ pub fn value_at_path<'a>(
     Some(current)
 }
 
-/// Port of `extractUrlFromResponse`.
 pub fn extract_url(body: &str, config: &RestProviderConfig) -> anyhow::Result<String> {
     let trimmed = body.trim();
 
@@ -50,7 +46,6 @@ pub fn extract_url(body: &str, config: &RestProviderConfig) -> anyhow::Result<St
     Ok(value.to_string())
 }
 
-/// Port of `buildMultipartStream`, returning the body and its content type.
 pub fn multipart_body(
     boundary: &str,
     field_name: &str,

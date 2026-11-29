@@ -1,7 +1,3 @@
-//! Background sources for the editor's wallpaper — the desktop wallpaper and
-//! a file the user picks. Port of the `wallpaper:getDesktopWallpaper` and
-//! `wallpaper:selectImage` handlers in `main/settings/wallpaper-ipc.ts`.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -88,7 +84,6 @@ fn state_for(image: Option<Arc<gpui::RenderImage>>) -> PreviewState {
     }
 }
 
-/// The extensions the renderer's image picker offers.
 pub const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "jfif", "svg", "webp", "gif", "bmp"];
 
 /// Reads the desktop wallpaper through the daemon's `desktop-wallpaper`

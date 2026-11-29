@@ -58,9 +58,6 @@ fn thickness_bar(width: f32, height: f32, color: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-/// `NumberBadgePreview` in `number-options.tsx`: a `<circle r="10">` inside a
-/// 24-unit viewBox scaled to `size`, so the disc is 5/6 of the box, with an
-/// 11-unit bold glyph.
 pub(super) fn number_badge(glyph: &'static str, size: f32, theme: &ThemeVars) -> AnyElement {
     div()
         .size(px(size))
@@ -169,8 +166,6 @@ fn shape_entries(state: &ToolOptionsState, handlers: &EditorHandlers) -> Vec<Men
     builder.build()
 }
 
-/// Mirrors `ToolOptions.tsx`: thickness first, then the per-tool popover, each
-/// followed by a hairline separator.
 pub fn render(
     state: &ToolOptionsState,
     handlers: &EditorHandlers,

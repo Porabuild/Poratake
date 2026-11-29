@@ -307,7 +307,6 @@ pub fn primary_modifier_label() -> &'static str {
     modifier_symbols()[0].1
 }
 
-/// Port of `formatAccelerator` in `renderer/utils/shortcuts.ts`.
 pub fn display(value: &str) -> String {
     display_with(value, "")
 }

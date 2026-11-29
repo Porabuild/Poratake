@@ -1,11 +1,3 @@
-//! Fitting the capture to the window.
-//!
-//! `calculateOptimalZoom` in `screenshot-window.tsx` runs on the first frame,
-//! on every window resize, and whenever the wallpaper sheet opens or closes.
-//! This shell had no equivalent: the editor opened at 100% and a capture larger
-//! than the window was simply clipped, with no indication that more of it
-//! existed.
-
 use gpui::{Pixels, Size};
 use herogpui::gpui;
 
@@ -19,8 +11,6 @@ const TOOLBAR_HEIGHT: f32 = 40.0;
 /// `window.innerWidth - 320` while the wallpaper sheet is open.
 const SHEET_WIDTH: f32 = 320.0;
 
-/// The zoom that fits `canvas` inside `viewport`, rounded to whole percent and
-/// clamped exactly as Electron clamps it.
 pub fn optimal_zoom(
     viewport: Size<Pixels>,
     canvas_width: f32,

@@ -560,8 +560,6 @@ fn zoom_speed_label(value: f64) -> &'static str {
 
 const ZOOM_TARGET_MODES: [(&str, &str); 2] = [("cursor", "Cursor"), ("manual", "Manual")];
 
-/// Port of `manual-zoom-preview.tsx`: the frame under the playhead with a
-/// draggable crosshair marking where a manual zoom frames.
 fn focus_picker(
     view: &VideoEditorWindow,
     focus: FocusPoint,
@@ -666,29 +664,6 @@ fn focus_picker(
                     pick(this, event.position, cx);
                 }
             }),
-        )
-        .into_any_element()
-}
-
-#[allow(dead_code)]
-fn segment_row(title: &str, trailing: &str, theme: &ThemeVars) -> AnyElement {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.muted_background)
-        .px(px(8.0))
-        .py(px(6.0))
-        .text_size(px(11.0))
-        .child(div().text_color(theme.foreground).child(title.to_string()))
-        .child(
-            div()
-                .text_color(theme.muted_foreground)
-                .child(trailing.to_string()),
         )
         .into_any_element()
 }
@@ -1462,8 +1437,6 @@ fn audio_panel(
     kit::panel(SidebarTab::Audio, &view.panel_scroll, children, window, cx)
 }
 
-/// One music track: its name, an enable toggle, a volume slider and a remove
-/// button, mirroring the rows in `audio-settings-panel.tsx`.
 fn music_row(
     track: &MusicTrack,
     enabled: bool,
@@ -2311,7 +2284,6 @@ fn subtitle_panel(
     )
 }
 
-/// `WHISPER_MODELS` in `types/subtitle.ts`.
 const WHISPER_MODELS: [(&str, &str); 3] =
     [("base", "Base"), ("small", "Small"), ("medium", "Medium")];
 
@@ -2419,7 +2391,6 @@ fn first_frame_panel(
     )
 }
 
-/// Port of `formatExportTime`: `m:ss`.
 pub(crate) fn format_export_time(seconds: u64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }

@@ -1,7 +1,3 @@
-//! Screenshot capture pipeline — path generation (port of
-//! `capture/screenshot/utils.ts`) and the daemon `screenshot capture-area`
-//! call (same contract as `native-capture.ts`).
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

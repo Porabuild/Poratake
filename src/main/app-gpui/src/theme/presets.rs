@@ -1,5 +1,3 @@
-//! 1:1 port of `src/types/theme.ts`.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {
     System,
@@ -26,9 +24,6 @@ pub fn system_theme_mode() -> ThemeMode {
     }
 }
 
-/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`
-/// is a `REG_DWORD`: `1` for the light OS theme, `0` for dark. Chromium reads
-/// the same value for `nativeTheme`, so this follows Electron exactly.
 #[cfg(windows)]
 fn read_apps_use_light_theme() -> Option<bool> {
     use windows::core::w;
@@ -507,7 +502,6 @@ pub fn theme_options() -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
-/// The destructive token from base.css: oklch(0.65 0.24 26.65).
 pub const DESTRUCTIVE: &str = "oklch(0.65 0.24 26.65)";
 
 #[cfg(test)]

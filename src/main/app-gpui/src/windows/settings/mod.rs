@@ -66,9 +66,6 @@ pub struct SettingsWindow {
     backdrop_state: Option<(bool, bool)>,
     /// The update check's state, shared with the thread that performs it.
     update: crate::update::Shared,
-    /// Which "beyond Electron" disclosures the user has opened this session.
-    /// Collapsed by default so each page reads exactly like its Electron
-    /// counterpart until the extras are asked for.
     extras_open: std::collections::HashSet<&'static str>,
     content_scroll: gpui::ScrollHandle,
     nav_scroll: gpui::ScrollHandle,
@@ -244,8 +241,6 @@ impl SettingsWindow {
         }
     }
 
-    /// `handleToggleTest` in `microphone-device-setting.tsx`: start the test for
-    /// the selected device, or stop the running one.
     pub fn toggle_mic_test(&mut self, cx: &mut Context<Self>) {
         let daemon = crate::state::state(cx).daemon.clone();
         if crate::system::device_test::mic_active() {
@@ -941,12 +936,6 @@ const SHORTCUT_SEARCH_WIDTH: f32 = 256.0;
 /// Gap between sections: `space-y-6`, or `space-y-4` for shortcuts.
 const SECTION_GAP: f32 = 24.0;
 const SECTION_GAP_COMPACT: f32 = 16.0;
-/// `groupBySection` in `settings-registry.ts` collects items into a `Map` keyed
-/// by section name, so an item belongs to its section's *first* appearance no
-/// matter where it sits in the registry -- `general.rememberAllInOne` is
-/// declared between two `Preview` rows and still renders after all of them.
-/// Grouping only consecutive runs instead would reorder the page and put a
-/// section gap in the middle of a section.
 fn group_by_section(
     items: &[registry::Item],
     visible: Vec<usize>,
@@ -1058,9 +1047,6 @@ fn category_page(
     page.into_any_element()
 }
 
-/// Port of `settings-search-results.tsx`: a title, a result count, then one
-/// `space-y-4` section per category under an uppercase heading, with
-/// `space-y-7` between the sections.
 fn search_results(
     query: &str,
     window: &mut SettingsWindow,

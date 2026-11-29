@@ -1,7 +1,3 @@
-//! Port of `renderGradientToCanvas` and `renderBackgroundImageToCanvas` in
-//! `renderer/utils/wallpaper-render.ts` — the wallpaper backgrounds behind a
-//! screenshot or a recording.
-
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -144,7 +140,6 @@ pub fn premultiply_dynamic_image(source: &image::DynamicImage) -> Option<(Pixmap
     }
 }
 
-/// A `GradientOption` from `types/editor.ts` as it is persisted.
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct GradientOption {
     #[serde(default)]
@@ -163,8 +158,6 @@ impl GradientOption {
     }
 }
 
-/// The gradient's endpoints for a `width` x `height` surface, following the
-/// renderer's `angle - 90` convention (0 degrees points up).
 pub fn endpoints(angle: f64, width: f32, height: f32) -> ((f32, f32), (f32, f32)) {
     let angle = if angle.is_finite() { angle } else { 0.0 };
     let radians = ((angle - 90.0) * std::f64::consts::PI / 180.0) as f32;
@@ -294,9 +287,6 @@ fn fill_image_with_quality_excluding(
     );
 }
 
-/// Port of `renderNoise` in `renderer/utils/noise.ts` — a grain overlay over
-/// the background. `seed` keeps the grain stable between renders, so a preview
-/// and its export get the same pixels.
 pub fn overlay_noise(canvas: &mut Canvas, width: f32, height: f32, noise: f64, seed: u64) {
     if noise <= 0.0 || width <= 0.0 || height <= 0.0 {
         return;

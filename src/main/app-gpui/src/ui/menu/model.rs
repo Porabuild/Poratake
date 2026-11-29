@@ -5,8 +5,6 @@ use herogpui::gpui;
 
 pub type MenuAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// Renders custom leading content for an item (thickness bars, arrow and
-/// number previews) the way the renderer's `ListBox.Item` children do.
 pub type MenuDecoration = Rc<dyn Fn(&mut App) -> AnyElement>;
 
 #[derive(Clone)]
@@ -16,11 +14,9 @@ pub struct MenuItem {
     pub shortcut: Option<SharedString>,
     pub disabled: bool,
     pub danger: bool,
-    pub toggle: Option<bool>,
     pub radio: Option<bool>,
     pub trailing_check: bool,
     pub leading: Option<MenuDecoration>,
-    pub inset: bool,
     pub submenu: Vec<MenuEntry>,
     pub action: Option<MenuAction>,
 }
@@ -33,11 +29,9 @@ impl MenuItem {
             shortcut: None,
             disabled: false,
             danger: false,
-            toggle: None,
             radio: None,
             trailing_check: false,
             leading: None,
-            inset: false,
             submenu: Vec::new(),
             action: None,
         }
@@ -48,7 +42,6 @@ impl MenuItem {
         self
     }
 
-    #[allow(dead_code)]
     pub fn shortcut(mut self, shortcut: impl Into<SharedString>) -> Self {
         let shortcut = shortcut.into();
         if !shortcut.is_empty() {
@@ -67,19 +60,11 @@ impl MenuItem {
         self
     }
 
-    #[allow(dead_code)]
-    pub fn toggle(mut self, checked: bool) -> Self {
-        self.toggle = Some(checked);
-        self
-    }
-
     pub fn radio(mut self, selected: bool) -> Self {
         self.radio = Some(selected);
         self
     }
 
-    /// A trailing check indicator, matching HeroUI's `ListBox.ItemIndicator`
-    /// used by the renderer's select popover.
     pub fn trailing_check(mut self, checked: bool) -> Self {
         self.trailing_check = checked;
         self
@@ -87,12 +72,6 @@ impl MenuItem {
 
     pub fn leading(mut self, render: impl Fn(&mut App) -> AnyElement + 'static) -> Self {
         self.leading = Some(Rc::new(render));
-        self
-    }
-
-    #[allow(dead_code)]
-    pub fn inset(mut self) -> Self {
-        self.inset = true;
         self
     }
 
@@ -115,8 +94,6 @@ impl MenuItem {
 pub enum MenuEntry {
     Item(MenuItem),
     Separator,
-    #[allow(dead_code)]
-    Label(SharedString),
 }
 
 #[derive(Default)]
@@ -134,7 +111,6 @@ impl MenuBuilder {
         self
     }
 
-    #[allow(dead_code)]
     pub fn item_when(self, condition: bool, item: MenuItem) -> Self {
         if condition {
             self.item(item)
@@ -143,20 +119,8 @@ impl MenuBuilder {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
-        self.entries.push(MenuEntry::Label(label.into()));
-        self
-    }
-
     pub fn separator(mut self) -> Self {
         self.entries.push(MenuEntry::Separator);
-        self
-    }
-
-    #[allow(dead_code)]
-    pub fn extend(mut self, entries: impl IntoIterator<Item = MenuEntry>) -> Self {
-        self.entries.extend(entries);
         self
     }
 

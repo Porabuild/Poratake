@@ -1,9 +1,3 @@
-//! Editor title bar — port of `renderer/components/title-bar.tsx`,
-//! `editor/toolbar.tsx`, `editor/tool-options.tsx` and `editor/undo-redo.tsx`.
-//!
-//! Layout (Windows): tools | sep | crop·wallpaper·capture | sep |
-//! undo·redo | copy·save·cloud·pin | sep | contextual options · color picker.
-
 use gpui::{div, prelude::*, px, AnyElement, ElementId, RenderOnce, SharedString, Styled};
 use herogpui::gpui;
 

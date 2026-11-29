@@ -1,8 +1,3 @@
-//! Audio for the video export: decode the recording's tracks, apply the
-//! timeline's trims and speeds, and mix them down to one interleaved stream the
-//! encoder can take. This replaces the FFmpeg filter graph the Electron shell
-//! uses for timeline composition.
-
 use std::ops::Range;
 use std::path::Path;
 
@@ -238,8 +233,6 @@ fn aligned_start(
     best
 }
 
-/// Pitch-preserving speed change by overlap-add (SOLA), which is what the
-/// Electron export gets from FFmpeg's `atempo`. `speed` above 1 shortens.
 pub fn time_stretch(samples: &[i16], speed: f64) -> Pcm {
     let speed = speed.clamp(0.05, 20.0);
     let total = frames(samples);

@@ -547,8 +547,6 @@ mod tests {
         assert_eq!(windows_display_preference_id(gpui::DisplayId::new(0)), None);
     }
 
-    /// The case this module exists for: a 48px taskbar along the bottom of a
-    /// 3440x1440 display. Electron's `workArea` is 3440x1392 there.
     #[test]
     fn a_bottom_taskbar_is_taken_off_the_height() {
         let display = bounds(0.0, 0.0, 3440.0, 1440.0);

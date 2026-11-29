@@ -1,7 +1,3 @@
-//! Port of `types/auto-zoom.ts` — turns a recording's pointer activity into
-//! zoom segments, capping each shot's zoom by how fast the camera would have
-//! to pan to follow it.
-
 use std::collections::HashMap;
 
 use crate::video::sidecars::{CursorData, CursorEvent};
@@ -409,7 +405,6 @@ fn window_of(cluster: &Cluster, total_duration: f64) -> TimeWindow {
     }
 }
 
-/// Port of `resolveConflicts`.
 fn resolve_conflicts(clusters: &[Cluster], total_duration: f64) -> Vec<Shot> {
     let mut resolved: Vec<Shot> = Vec::new();
 
@@ -491,8 +486,6 @@ fn to_zoom_segment(shot: &Shot, index: usize, stamp: i64) -> ZoomSegment {
     segment
 }
 
-/// `generateAutoZoomSegments`. `stamp` disambiguates ids across runs; the
-/// renderer uses `Date.now()`.
 pub fn generate(cursor_data: &CursorData, stamp: i64) -> Vec<ZoomSegment> {
     if cursor_data.events.is_empty() || cursor_data.meta.duration < MIN_SEGMENT_DURATION {
         return Vec::new();

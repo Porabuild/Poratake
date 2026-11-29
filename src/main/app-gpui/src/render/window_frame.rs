@@ -1,7 +1,3 @@
-//! Port of `renderWindowFrame` in `renderer/utils/wallpaper-render.ts` and the
-//! themes in `renderer/utils/window-frame.ts` — the macOS and Windows window
-//! chrome the editor can wrap a screenshot in.
-
 use tiny_skia::{Color, FillRule, LineCap, Paint, Pixmap, PixmapRef, Rect, Stroke, Transform};
 
 use crate::render::canvas::{circle_path, paint_rounded_shadow, rounded_rect_path, Canvas, Shadow};
@@ -80,8 +76,6 @@ pub fn title_bar_height(style: &str, scale: f64) -> f64 {
     }
 }
 
-/// Draws the frame and the image inside it, at `x, y`. `scale` matches the
-/// renderer's `nativeScale`, so the chrome grows with the exported size.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     canvas: &mut Canvas,

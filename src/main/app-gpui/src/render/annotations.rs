@@ -1,7 +1,3 @@
-//! Port of `components/video-editor/composition/drawing-canvas-renderer.ts`.
-//! Both the image editor's export and the video editor's drawing overlay draw
-//! through this, which is what keeps a saved file identical to the preview.
-
 use tiny_skia::{
     BlendMode, Color, FillRule, LineCap, LineJoin, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke,
     Transform,
@@ -1358,8 +1354,6 @@ fn draw_number(canvas: &mut Canvas, x: f64, y: f64, display_value: &str, fill: &
     canvas.restore();
 }
 
-/// The device-space and user-space views of a region, clamped to the surface —
-/// port of `clampRegion`.
 struct Region {
     device_x: i32,
     device_y: i32,
@@ -1781,8 +1775,6 @@ fn downsample(source: &Pixmap, width: u32, height: u32) -> Option<Pixmap> {
     Some(target)
 }
 
-/// Port of `scaleAnnotationToComposition` — drawing segments are authored
-/// against the canvas the user drew on and replayed at composition size.
 pub fn scale_to_composition(annotation: &Annotation, scale_x: f64, scale_y: f64) -> Annotation {
     let scale = (scale_x + scale_y) / 2.0;
     let scale_points = |points: &[f64]| -> Vec<f64> {

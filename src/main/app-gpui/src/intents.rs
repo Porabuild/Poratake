@@ -259,8 +259,6 @@ fn start_recording(target: Recording, cx: &mut App) {
     }
 }
 
-/// Electron's recording-tray click: stopping from the menu finalizes through
-/// the same `finish` as the control bar's stop button.
 fn stop_recording_from_tray(cx: &mut App) {
     if !crate::video::recorder::is_recording() {
         return;
@@ -330,8 +328,6 @@ fn quit(cx: &mut App) {
     .detach();
 }
 
-/// Rebuilds the tray menu and re-registers the global shortcuts from the
-/// current config, the way Electron's `rebuildTrayMenu` does after a change.
 pub fn refresh_shell(cx: &mut App) {
     let config = crate::state::state(cx).config.get();
     let Some(bridge) = crate::state::try_native(cx) else {

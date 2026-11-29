@@ -145,10 +145,8 @@ pub fn configure() -> DisplayEnvironment {
             "[display] using WSLg X11 compatibility because its native Wayland shell is unsupported"
         );
     }
-    debug_assert!(
-        SESSION.set(session).is_ok(),
-        "Linux session configured twice"
-    );
+    let initialized = SESSION.set(session).is_ok();
+    debug_assert!(initialized, "Linux session configured twice");
     match session {
         LinuxSession::Wayland => {
             SCREEN_CAST.seed();
@@ -269,5 +267,31 @@ mod tests {
         assert!(!capabilities.screen_cast);
         assert!(!capabilities.ffmpeg_encoder);
         assert!(!capabilities.ocr_engine);
+    }
+
+    #[test]
+    fn configure_records_session_in_the_process() {
+        const CHILD: &str = "PORATAKE_TEST_CONFIGURE_LINUX_SESSION";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "system::linux_session::tests::configure_records_session_in_the_process",
+                ])
+                .env(CHILD, "1")
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let _display = configure();
+        assert_eq!(SESSION.get(), Some(&LinuxSession::Headless));
     }
 }

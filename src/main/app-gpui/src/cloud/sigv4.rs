@@ -1,7 +1,3 @@
-//! AWS Signature Version 4 for S3 — port of the signing in
-//! `src/main/cloud/s3-client.ts`. The algorithm is verified against AWS's
-//! published `aws4_testsuite` derivation vectors in the tests below.
-
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 

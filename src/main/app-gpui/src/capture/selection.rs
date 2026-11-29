@@ -1,8 +1,3 @@
-//! 1:1 port of `renderer/utils/area-selection.ts` — the geometry behind the
-//! area overlay's editable selection: hit-testing the eight handles, the cursor
-//! each one shows, resizing and moving under an optional aspect ratio, and
-//! clamping everything to the display.
-
 use gpui::CursorStyle;
 use herogpui::gpui;
 
@@ -64,7 +59,6 @@ impl Handle {
         matches!(self, Self::BottomLeft | Self::Bottom | Self::BottomRight)
     }
 
-    /// The `CURSORS` map in `area-selection.ts`.
     pub fn cursor(self) -> CursorStyle {
         match self {
             Self::TopLeft | Self::BottomRight => CursorStyle::ResizeUpLeftDownRight,
@@ -75,9 +69,6 @@ impl Handle {
     }
 }
 
-/// What a press starts, mirroring the branch order of `startDrag` in
-/// `use-area-selection.ts`: a handle resizes, the inside of the box moves, and
-/// anywhere else begins a new box.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Gesture {
     Create,
@@ -166,8 +157,6 @@ pub fn is_usable_selection(rect: Rect) -> bool {
     rect.width > MIN_SELECTION_SIZE && rect.height > MIN_SELECTION_SIZE
 }
 
-/// The handle under `point`, if any. Corners win over edges because they are
-/// tested first, matching the order of the `tests` array in the renderer.
 pub fn hit_test_handle(rect: Rect, point: Point) -> Option<Handle> {
     let edges = rect.edges();
     let center_x = (edges.left + edges.right) / 2.0;

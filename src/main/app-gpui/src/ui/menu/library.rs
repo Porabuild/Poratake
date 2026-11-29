@@ -36,17 +36,16 @@ impl MenuItems {
             .map(|(index, entry)| {
                 let item = match entry {
                     MenuEntry::Separator => return LibraryItem::Separator,
-                    MenuEntry::Label(label) => return LibraryItem::SectionLabel(label.clone()),
                     MenuEntry::Item(item) => item,
                 };
                 let key = SharedString::from(format!("{prefix}-{index}"));
                 if !item.is_interactive() {
                     self.disabled.push(key.clone());
                 }
-                if item.toggle == Some(true) || item.radio == Some(true) {
+                if item.radio == Some(true) {
                     self.selected.push(key.clone());
                 }
-                self.has_indicators |= item.toggle.is_some() || item.radio.is_some() || item.inset;
+                self.has_indicators |= item.radio.is_some();
                 let mut converted = LibraryItem::new(key.clone(), item.label.clone());
                 if item.danger {
                     converted = converted.danger();
@@ -145,7 +144,6 @@ mod tests {
     #[test]
     fn disabled_rows_and_radio_state_survive_nested_conversion() {
         let entries = vec![
-            MenuEntry::Label("Section".into()),
             MenuEntry::Separator,
             MenuEntry::Item(MenuItem::new("Parent").submenu(vec![
                 MenuEntry::Item(MenuItem::new("Read only")),
@@ -154,13 +152,12 @@ mod tests {
             ])),
         ];
         let converted = MenuItems::new(&entries);
-        assert!(matches!(converted.items[0], LibraryItem::SectionLabel(_)));
-        assert!(matches!(converted.items[1], LibraryItem::Separator));
+        assert!(matches!(converted.items[0], LibraryItem::Separator));
         assert_eq!(
             converted.disabled,
-            vec![SharedString::from("item-2-0"), "item-2-1".into()]
+            vec![SharedString::from("item-1-0"), "item-1-1".into()]
         );
-        assert_eq!(converted.selected, vec![SharedString::from("item-2-2")]);
+        assert_eq!(converted.selected, vec![SharedString::from("item-1-2")]);
         assert!(converted.has_indicators);
     }
 }

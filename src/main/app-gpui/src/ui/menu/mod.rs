@@ -115,7 +115,6 @@ impl MenuPlacement {
         }
     }
 
-    #[allow(dead_code)]
     pub fn aligned_right(mut self) -> Self {
         self.anchor = match self.anchor {
             Anchor::TopLeft => Anchor::TopRight,

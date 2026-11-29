@@ -93,8 +93,6 @@ pub fn request_immediate_animation_frame(window: &gpui::Window) {
     let _ = window;
 }
 
-/// Which edge a closing surface slides towards, following the
-/// placement-specific rules in `popover.css`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EnterFrom {
     /// `data-placement="bottom"` → `slide-in-from-top-1`.
@@ -165,9 +163,6 @@ where
     )
 }
 
-/// Evaluates a CSS `cubic-bezier(x1, y1, x2, y2)` at `t`, so the ported
-/// transitions use the same curves the renderer does. The x-for-t inversion is
-/// a fixed number of Newton steps, which is what browsers do.
 pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32) -> impl Fn(f32) -> f32 {
     let curve = |a: f32, b: f32, t: f32| {
         let u = 1.0 - t;
@@ -242,13 +237,6 @@ pub fn track_hover(state: &gpui::Entity<HoverFade>, over: bool, cx: &mut gpui::A
     });
 }
 
-/// CSS `letter-spacing`, which gpui's text system has no equivalent for.
-///
-/// Spacing is laid out rather than shaped: each character becomes its own item
-/// in a row with `tracking` between them, which is what `letter-spacing`
-/// produces for a single-line run. Only suitable for short, non-ligature labels
-/// — the settings sidebar title is the one place the renderer asks for it
-/// (`tracking-[0.12em]`).
 pub fn tracked_text(text: &str, tracking: gpui::Pixels) -> gpui::Div {
     let mut row = div().flex().flex_row().items_center().gap(tracking);
     for character in text.chars() {
@@ -257,8 +245,6 @@ pub fn tracked_text(text: &str, tracking: gpui::Pixels) -> gpui::Div {
     row
 }
 
-/// Tailwind's `--ease-out: cubic-bezier(0, 0, 0.2, 1)`, which `button.css`
-/// uses for its background transition.
 pub fn ease_out() -> impl Fn(f32) -> f32 {
     cubic_bezier(0.0, 0.0, 0.2, 1.0)
 }

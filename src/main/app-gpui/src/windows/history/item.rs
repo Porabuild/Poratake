@@ -33,8 +33,6 @@ pub struct ItemView<'a> {
     pub index: usize,
     pub selected: bool,
     pub hovered: bool,
-    /// `None` while the thumbnail is still being generated in the background,
-    /// which is when the renderer shows its spinner.
     pub loading: bool,
     pub thumbnail: Option<PathBuf>,
     pub features: RecordingFeatures,

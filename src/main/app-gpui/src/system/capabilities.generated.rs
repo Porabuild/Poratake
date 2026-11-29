@@ -61,6 +61,7 @@ pub const WINDOWS_FEATURES: &[Feature] = &[
     Feature::Print,
     Feature::DesktopWallpaper,
     Feature::Transcription,
+    Feature::CaptureSound,
     Feature::ColorPicker,
 ];
 
@@ -81,6 +82,7 @@ pub const LINUX_X11_FEATURES: &[Feature] = &[
     Feature::Print,
     Feature::DesktopWallpaper,
     Feature::Transcription,
+    Feature::CaptureSound,
     Feature::ColorPicker,
 ];
 
@@ -94,6 +96,7 @@ pub const LINUX_WAYLAND_FEATURES: &[Feature] = &[
     Feature::VideoEditor,
     Feature::Print,
     Feature::Transcription,
+    Feature::CaptureSound,
 ];
 
 #[cfg(target_os = "linux")]

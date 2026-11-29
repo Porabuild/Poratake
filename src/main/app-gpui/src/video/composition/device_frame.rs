@@ -1,6 +1,3 @@
-//! Port of `composition/device-frame-canvas-renderer.ts` — the iPhone/iPad
-//! bezel an iOS recording is composited inside.
-
 use tiny_skia::{Color, FillRule, LineJoin, Stroke};
 
 use crate::render::canvas::{rounded_rect_path, Canvas, Shadow};
@@ -87,7 +84,6 @@ fn config_for(video_width: f64, video_height: f64) -> (DeviceConfig, DeviceType)
     }
 }
 
-/// Port of `calculateDeviceFrameLayout`.
 pub fn calculate_layout(video_width: f64, video_height: f64) -> Layout {
     let (config, device_type) = config_for(video_width, video_height);
     let bezel = (video_width.max(video_height) * config.bezel_ratio).round();
@@ -107,8 +103,6 @@ pub fn calculate_layout(video_width: f64, video_height: f64) -> Layout {
     }
 }
 
-/// Port of `renderDeviceFrame`. The body is drawn into an offscreen so the
-/// screen can be punched out of it before it is composited with its shadow.
 pub fn render(
     canvas: &mut Canvas,
     layout: Layout,
@@ -235,8 +229,6 @@ fn draw_side_buttons(
     canvas.restore();
 }
 
-/// `drawScreenCutout` — `destination-out` in the renderer, a hole in the body
-/// that the already-drawn video shows through.
 fn punch_screen(canvas: &mut Canvas, x: f64, y: f64, width: f64, height: f64, corner_radius: f64) {
     let Some(path) = rounded_rect_path(
         x as f32,

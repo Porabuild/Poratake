@@ -22,8 +22,6 @@ pub struct AppState {
 
 impl gpui::Global for AppState {}
 
-/// The shared updater cell — Electron's module-level `updateState`. About
-/// renders it, the tray maps it, and the auto-check publishes into it.
 pub struct UpdateState(pub crate::update::Shared);
 
 impl Default for UpdateState {

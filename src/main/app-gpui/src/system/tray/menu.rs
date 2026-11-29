@@ -5,7 +5,6 @@ use crate::system::tray::intent::Intent;
 use crate::ui::menu::{MenuEntry, MenuItem};
 
 #[derive(Clone, Debug, Default, PartialEq)]
-#[allow(dead_code)]
 pub enum UpdateStatus {
     #[default]
     Idle,
@@ -15,9 +14,6 @@ pub enum UpdateStatus {
 }
 
 impl UpdateStatus {
-    /// Maps the shared updater state onto the tray's row — Electron's menu
-    /// shows the same three rows (`ready`, `downloading` with its percent,
-    /// `available`) and nothing for every other state.
     pub fn from_status(status: &crate::update::Status) -> Self {
         match status {
             crate::update::Status::Available { version, .. } => Self::Available(version.clone()),

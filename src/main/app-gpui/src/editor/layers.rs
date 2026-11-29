@@ -1,8 +1,3 @@
-//! Image layers — port of `types/editor.ts` `ImageLayer`,
-//! `renderer/utils/layer-layout.ts` and `scaleLayerToEdge`. A capture can have
-//! further images attached to its edges, laid out around it with the
-//! wallpaper's spacing between them.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -38,7 +33,6 @@ impl Edge {
 #[serde(rename_all = "camelCase")]
 pub struct ImageLayer {
     pub id: String,
-    /// A file path or a `data:` URL, as the renderer stores it.
     pub image_url: String,
     pub natural_width: f64,
     pub natural_height: f64,

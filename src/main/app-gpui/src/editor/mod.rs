@@ -1,6 +1,3 @@
-//! Screenshot editor window — port of `renderer/windows/screenshot-window.tsx`
-//! and its `editor/` component tree.
-
 pub mod actions;
 pub mod annotations;
 pub mod background;

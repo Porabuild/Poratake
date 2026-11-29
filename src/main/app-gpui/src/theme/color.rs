@@ -1,10 +1,3 @@
-//! Color utilities replicating the web design system 1:1.
-//!
-//! The Electron renderer resolves its palette through CSS
-//! `color-mix(in oklab, A p%, B)`. Every value the UI reads therefore goes
-//! through the same OKLab interpolation here so the GPUI shell renders
-//! identical colors.
-
 use gpui::{rgba, Hsla};
 use herogpui::gpui;
 
@@ -82,9 +75,6 @@ impl Srgba {
         }
     }
 
-    /// Parses a CSS color literal used by the design system: hex, the
-    /// `oklch(L C H / alpha)` forms found in base.css, and the `rgb()`/`rgba()`
-    /// notation annotations are persisted with.
     pub fn parse(value: &str) -> Self {
         let value = value.trim();
         if value.starts_with('#') {

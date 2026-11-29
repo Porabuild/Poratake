@@ -1,6 +1,3 @@
-//! Port of `composition/camera-canvas-renderer.ts` — the camera bubble, its
-//! zoom-aware shrink and the cursor-dodge fade.
-
 use tiny_skia::{BlendMode, Color, FillRule, PixmapRef, Rect};
 
 use crate::render::canvas::{rounded_rect_path, Canvas, PathShadowCache};
@@ -339,7 +336,6 @@ pub struct RenderConfig<'a> {
     pub zoom: Option<ZoomInfo>,
 }
 
-/// Port of `renderCamera`.
 pub(super) fn render(
     canvas: &mut Canvas,
     timeline_time: f64,

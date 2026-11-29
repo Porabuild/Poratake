@@ -1,8 +1,3 @@
-//! Scroll capture — port of `capture/scroll-capture/index.ts`. On Windows the
-//! daemon owns the on-screen control panel (`daemon-win/src/panel.rs`) and
-//! reports `scroll-capture:done` / `:cancelled`, so the app only picks the
-//! area, starts the session and finalizes the stitched image.
-
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
