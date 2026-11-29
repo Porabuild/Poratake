@@ -102,6 +102,7 @@ fn headless_daemon_serves_the_shared_system_protocol() {
         serde_json::json!([
             "desktop-wallpaper",
             "freeze-screen",
+            "ocr",
             "print",
             "qrcode",
             "screen-recorder",

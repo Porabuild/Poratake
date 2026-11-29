@@ -125,16 +125,7 @@ pub fn resolve() -> Option<PathBuf> {
 /// The override-aware core of [`resolve`], separate so tests can pin the
 /// override branch without touching process environment.
 pub fn resolve_with_override(override_path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    if let Some(path) = override_path {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var)
-        .map(|directory| directory.join(BINARY_NAME))
-        .find(|candidate| candidate.is_file())
+    crate::executable::resolve(override_path, BINARY_NAME)
 }
 
 /// Whether the binary carries the `libx264` encoder recording needs.

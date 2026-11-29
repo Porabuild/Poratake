@@ -305,8 +305,11 @@ impl ScreenRecorderModule {
                 Backend::Wayland => {
                     #[cfg(feature = "wayland")]
                     {
-                        let mut capturer = match crate::capture::wayland_capturer(frame_rate) {
-                            Ok(capturer) => capturer,
+                        let source = match crate::screencast::RecordingSource::open(
+                            capture_rect,
+                            frame_rate,
+                        ) {
+                            Ok(source) => source,
                             Err(error) => {
                                 clear_setup_pending(&setup_pending, generation);
                                 respond_error(
@@ -317,12 +320,8 @@ impl ScreenRecorderModule {
                                 return;
                             }
                         };
-                        let [width, height] = capturer.get_output_frame_size();
-                        grab_frame = Box::new(move || {
-                            crate::capture::frame_to_rgba(capturer.get_next_frame().map_err(
-                                |error| anyhow::anyhow!("the Wayland frame stream failed: {error}"),
-                            )?)
-                        });
+                        let (width, height) = source.size();
+                        grab_frame = Box::new(move || source.next_frame());
                         CaptureRect {
                             x: 0,
                             y: 0,

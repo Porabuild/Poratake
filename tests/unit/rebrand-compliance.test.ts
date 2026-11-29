@@ -183,6 +183,72 @@ describe('Poratake release compliance', () => {
     expect(whisperWinBuild).toContain("@('-T', 'ClangCL')");
     expect(whisperWinBuild).toContain('.whisper-win-build');
     expect(whisperWinBuild).toContain('"${scriptHash}:$arch"');
+    const whisperLinuxBuild = whisperMacBuild.slice(
+      whisperMacBuild.indexOf('build_linux() {'),
+      whisperMacBuild.indexOf('verify_macos() {')
+    );
+    expect(whisperLinuxBuild).toContain('cmake -B build-linux');
+    expect(whisperLinuxBuild).toContain('-DGGML_NATIVE=OFF');
+    expect(whisperLinuxBuild).toContain('-DGGML_OPENMP=OFF');
+    expect(whisperLinuxBuild).toContain('-DBUILD_SHARED_LIBS=OFF');
+    expect(whisperLinuxBuild).toContain(
+      '-DCMAKE_EXE_LINKER_FLAGS="-static-libgcc -static-libstdc++"'
+    );
+    expect(whisperLinuxBuild).not.toMatch(
+      /GGML_(?:METAL|CUDA|VULKAN|BLAS|HIP|SYCL)=ON/
+    );
+    expect(whisperMacBuild).toContain('BUILD_TARGET="linux-$(uname -m)"');
+    expect(whisperMacBuild).toContain("grep -qE 'libgomp|libstdc\\+\\+'");
+    expect(whisperMacBuild.match(/WHISPER_COMMIT=/g)).toHaveLength(1);
+    expect(notices).toContain(
+      'On Linux, `scripts/build-whisper.sh` builds a CPU-only binary'
+    );
+    expect(notices).toContain('GCC Runtime Library Exception 3.1');
+    expect(packageJson).toContain(
+      '"build-native-linux": "./scripts/build-whisper.sh && ./scripts/build-tesseract.sh"'
+    );
+    expect(packageJson).toContain(
+      '"build:gpui:linux": "bun run build-native-linux && '
+    );
+    expect(read('scripts/package-gpui-linux.sh')).toContain(
+      'Missing whisper binary: $WHISPER'
+    );
+    expect(workflow).toContain(
+      "key: ${{ runner.os }}-${{ matrix.arch }}-whisper-${{ hashFiles('scripts/build-whisper.sh') }}"
+    );
+    expect(workflow).toContain('\\./opt/Poratake/binaries/whisper/whisper$');
+    expect(workflow).toContain('\\./binaries/whisper/whisper$');
+
+    const tesseractBuild = read('scripts/build-tesseract.sh');
+    expect(tesseractBuild).toContain('TESSERACT_VERSION="5.5.5"');
+    expect(tesseractBuild).toContain(
+      'TESSERACT_SHA256="b02cf6f37cfc95be5bf7e4b2d39e51997b1ac41f7beb4e2bd16777bb67561c79"'
+    );
+    expect(tesseractBuild).toContain('LEPTONICA_VERSION="1.87.0"');
+    expect(tesseractBuild).toContain('TESSDATA_FAST_VERSION="4.1.0"');
+    expect(tesseractBuild).toContain('-DENABLE_PNG=OFF');
+    expect(tesseractBuild).toContain('-DDISABLED_LEGACY_ENGINE=ON');
+    expect(tesseractBuild).toContain(
+      '-DCMAKE_EXE_LINKER_FLAGS="-static-libgcc -static-libstdc++"'
+    );
+    expect(notices).toContain('## Tesseract OCR');
+    expect(notices).toContain(
+      'Tesseract](https://github.com/tesseract-ocr/tesseract) 5.5.5'
+    );
+    expect(notices).toContain(
+      'Leptonica](https://github.com/DanBloomberg/leptonica) 1.87.0'
+    );
+    expect(notices).toContain(
+      'tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) 4.1.0'
+    );
+    expect(notices).toContain('licenses/Tesseract-Apache-2.0.txt');
+    expect(notices).toContain('licenses/Leptonica-BSD-2-Clause.txt');
+    expect(read('scripts/package-gpui-linux.sh')).toContain(
+      'licenses/Tesseract-Apache-2.0.txt'
+    );
+    expect(read('scripts/package-gpui-linux.sh')).toContain(
+      'licenses/Leptonica-BSD-2-Clause.txt'
+    );
   });
 
   it('does not publish release refs before validating built assets', () => {
