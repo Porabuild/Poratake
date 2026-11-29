@@ -1,6 +1,6 @@
 #[cfg(target_os = "linux")]
 mod engine;
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 mod languages;
 
 #[cfg(target_os = "linux")]
