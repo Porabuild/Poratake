@@ -67,10 +67,10 @@ pub fn sample_rect(
 
 /// Crops the capture to `key`, blurs it, and uploads it. Returns the existing
 /// backdrop untouched when the key has not moved.
-pub fn build(
+pub(crate) fn build(
     cached: Option<ZoomBackdrop>,
     key: BackdropKey,
-    base: &image::DynamicImage,
+    base: &crate::editor::base_image::BaseImage,
 ) -> Option<ZoomBackdrop> {
     if let Some(existing) = cached {
         if existing.key == key {
@@ -78,8 +78,7 @@ pub fn build(
         }
     }
 
-    let crop = image::imageops::crop_imm(base, key.x as u32, key.y as u32, key.width, key.height)
-        .to_image();
+    let crop = base.rgba_crop(key.x as u32, key.y as u32, key.width, key.height);
     let mut pixmap = crate::editor::export::from_rgba(&crop)?;
     crate::render::blur::blur(&mut pixmap, BLUR_SIGMA);
     let blurred = crate::editor::export::to_rgba(&pixmap);
@@ -146,7 +145,7 @@ mod tests {
 
     #[test]
     fn the_blur_is_rebuilt_only_when_the_sampled_region_moves() {
-        let base = image::DynamicImage::ImageRgba8(image::RgbaImage::new(200, 200));
+        let base = crate::editor::base_image::BaseImage::new(image::RgbaImage::new(200, 200));
         let key = BackdropKey {
             x: 10,
             y: 10,

@@ -1078,6 +1078,7 @@ impl VideoEditorWindow {
                         .compose_measured(
                             time,
                             max_dimensions,
+                            viewport_physical,
                             &mut decode_wait,
                             Some(&cancelled),
                             camera_wait_superseded

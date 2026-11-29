@@ -139,7 +139,7 @@ pub(crate) fn needs_stream_seek(previous: f64, requested: f64) -> bool {
 
 enum FramePosition {
     First,
-    Time(f64),
+    Time(f64, Option<(u32, u32)>),
 }
 
 enum Command {
@@ -287,9 +287,18 @@ impl VideoDecoder {
         time: f64,
         cancelled: Option<&FrameCancellation>,
     ) -> Option<DecodedFrame> {
+        self.frame_at_size(time, None, cancelled)
+    }
+
+    pub(crate) fn frame_at_size(
+        &self,
+        time: f64,
+        size: Option<(u32, u32)>,
+        cancelled: Option<&FrameCancellation>,
+    ) -> Option<DecodedFrame> {
         request_frame(
             &self.commands,
-            FramePosition::Time(time.max(0.0)),
+            FramePosition::Time(time.max(0.0), size),
             cancelled.cloned(),
         )?
         .wait()
@@ -306,7 +315,7 @@ impl VideoDecoder {
         let (reply, received) = smol::channel::bounded(1);
         let _waiting = queue_frame(
             &self.commands,
-            FramePosition::Time(time.max(0.0)),
+            FramePosition::Time(time.max(0.0), None),
             FrameReply::Supersedable(reply),
             cancelled.cloned(),
             Some(superseded.clone()),
@@ -384,7 +393,7 @@ fn request_warmup(
 ) -> Option<Receiver<()>> {
     let pending = request_frame(
         commands,
-        FramePosition::Time(time.max(0.0)),
+        FramePosition::Time(time.max(0.0), None),
         Some(cancelled),
     )?;
     let (reply, completion) = mpsc::channel();
@@ -467,7 +476,11 @@ mod backend {
                 }
                 let time = match position {
                     FramePosition::First => 0.0,
-                    FramePosition::Time(time) => time,
+                    FramePosition::Time(time, None) => time,
+                    FramePosition::Time(_, Some(_)) => {
+                        reply.send(None);
+                        continue;
+                    }
                 };
                 let frame = read_frame(&reader, time, info, &mut cursor, &pool);
                 reply.send(frame);
@@ -858,7 +871,15 @@ mod backend {
     struct MediaInfo {
         video: VideoInfo,
         start_time: f64,
-        normalize_pixel_aspect: bool,
+        scaling: Scaling,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    enum Scaling {
+        #[default]
+        Native,
+        SquarePixels,
+        Preview,
     }
 
     struct DecoderProcess {
@@ -897,6 +918,7 @@ mod backend {
         };
         let _ = info_tx.try_send(Some(media.video));
         let mut decoder = None;
+        let mut decoder_size = None;
         while let Ok(command) = commands.recv() {
             let Command::Frame(FrameCommand {
                 position,
@@ -914,9 +936,27 @@ mod backend {
                 superseded: superseded.as_ref(),
                 abandoned: Some(&abandoned),
             };
+            if wait.is_interrupted() {
+                reply.send(None);
+                continue;
+            }
+            let size = match position {
+                FramePosition::First => None,
+                FramePosition::Time(_, size) => size,
+            };
+            if size != decoder_size {
+                drop(decoder.take());
+                decoder_size = size;
+            }
+            let mut media = media;
+            if let Some((width, height)) = size {
+                media.video.width = width;
+                media.video.height = height;
+                media.scaling = Scaling::Preview;
+            }
             let frame = match position {
                 FramePosition::First => read_first_frame(&ffmpeg, &path, media, &mut decoder, wait),
-                FramePosition::Time(time) => {
+                FramePosition::Time(time, _) => {
                     read_frame(&ffmpeg, &path, time, media, &mut decoder, wait)
                 }
             };
@@ -940,7 +980,11 @@ mod backend {
             .split(|character: char| character.is_whitespace() || character == ',')
             .find_map(parse_dimensions)?;
         let aspect = sample_aspect(video).unwrap_or((1, 1));
-        let normalize_pixel_aspect = aspect.0 != aspect.1;
+        let scaling = if aspect.0 == aspect.1 {
+            Scaling::Native
+        } else {
+            Scaling::SquarePixels
+        };
         (width, height) = square_pixel_size(width, height, aspect)?;
         let rotation = stream
             .take_while(|line| !line.trim_start().starts_with("Stream #"))
@@ -980,7 +1024,7 @@ mod backend {
                 })),
             },
             start_time,
-            normalize_pixel_aspect,
+            scaling,
         })
     }
 
@@ -1281,16 +1325,22 @@ mod backend {
         let MediaInfo {
             video: info,
             start_time,
-            normalize_pixel_aspect,
+            scaling,
         } = media;
         let frame_size = info.width as usize * info.height as usize * 4;
-        let filter = if normalize_pixel_aspect {
-            format!(
-                "scale={}:{},setsar=1,showinfo=checksum=0",
-                info.width, info.height
-            )
-        } else {
-            "showinfo=checksum=0".to_owned()
+        let filter = match scaling {
+            Scaling::Native => "showinfo=checksum=0".to_owned(),
+            mode => {
+                let flags = if matches!(mode, Scaling::Preview) {
+                    ":flags=bilinear"
+                } else {
+                    ""
+                };
+                format!(
+                    "scale={}:{}{flags},setsar=1,showinfo=checksum=0",
+                    info.width, info.height
+                )
+            }
         };
         let filter = if let Some(trim_start) = trim_start {
             format!("trim=start={trim_start:.9},{filter}")
@@ -1304,6 +1354,7 @@ mod backend {
             command.args(["-ss", &format!("{seek_start:.6}"), "-noaccurate_seek"]);
         }
         command
+            .args(["-threads", "2"])
             .arg("-i")
             .arg(path)
             .args([
@@ -1316,6 +1367,8 @@ mod backend {
                 "passthrough",
                 "-threads:v",
                 "4",
+                "-thread_queue_size",
+                "1",
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
@@ -1872,6 +1925,11 @@ esac
                 }
                 assert_eq!(first.bgra, reopened.bgra);
                 assert_ne!(first.bgra, later.bgra);
+                let target = (dimensions.0 / 2, dimensions.1 / 2);
+                let preview = decoder.frame_at_size(0., Some(target), None).unwrap();
+                assert_eq!((preview.width, preview.height), target);
+                assert_eq!(preview.bgra.len(), (target.0 * target.1 * 4) as usize);
+                assert_eq!(decoder.frame_at(0.).unwrap().bgra, first.bgra);
             }
         }
 
@@ -1987,19 +2045,19 @@ printf '\042\000\000\377'
             std::fs::write(
                 &ffmpeg,
                 r#"#!/bin/sh
-case "$5 $6" in
-  *'-ss 8.000000')
+case "$*" in
+  *'-ss 8.000000'*)
     case "$*" in
       *'trim=start=7.000000000,showinfo=checksum=0'*) printf d >> "$0.calls" ;;
       *) exit 1 ;;
     esac
     ;;
-  *'-ss 6.000000')
+  *'-ss 6.000000'*)
     printf p >> "$0.calls"
     printf '[Parsed_showinfo] n:0 pts:7 pts_time:7\n' >&2
     printf '\021\000\000\377'
     ;;
-  '-i '*)
+  *'-i '*)
     printf i >> "$0.calls"
     printf '[Parsed_showinfo] n:0 pts:0 pts_time:0\n' >&2
     printf '\010\000\000\377'
@@ -2273,7 +2331,7 @@ mod tests {
         let (cancel, cancelled) = smol::channel::bounded(1);
         let warmup = opening.request_warmup(0.5, cancelled.clone()).unwrap();
         let command = expect_frame(receiver.try_recv().unwrap());
-        assert!(matches!(command.position, FramePosition::Time(0.5)));
+        assert!(matches!(command.position, FramePosition::Time(0.5, None)));
         drop(command);
         warmup.recv_timeout(Duration::from_secs(1)).unwrap();
 

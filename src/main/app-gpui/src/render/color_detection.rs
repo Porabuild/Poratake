@@ -21,15 +21,18 @@ struct Samples<'a> {
     width: u32,
     height: u32,
     straight_alpha: bool,
+    bgra: bool,
 }
 
 impl<'a> Samples<'a> {
+    #[cfg(any(test, feature = "parity"))]
     fn rgba(image: &'a image::RgbaImage) -> Self {
         Self {
             bytes: image.as_raw(),
             width: image.width(),
             height: image.height(),
             straight_alpha: true,
+            bgra: false,
         }
     }
 
@@ -39,6 +42,17 @@ impl<'a> Samples<'a> {
             width: image.width(),
             height: image.height(),
             straight_alpha: false,
+            bgra: false,
+        }
+    }
+
+    fn bgra(width: u32, height: u32, bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            width,
+            height,
+            straight_alpha: true,
+            bgra: true,
         }
     }
 
@@ -47,7 +61,12 @@ impl<'a> Samples<'a> {
             return None;
         }
         let index = (y as usize * self.width as usize + x as usize) * 4;
-        let [r, g, b, a] = self.bytes[index..index + 4].try_into().ok()?;
+        let [first, g, third, a] = self.bytes[index..index + 4].try_into().ok()?;
+        let (r, b) = if self.bgra {
+            (third, first)
+        } else {
+            (first, third)
+        };
         match a {
             0 => Some([0, 0, 0, 0]),
             255 => Some([r, g, b, 255]),
@@ -174,12 +193,17 @@ fn content_bounds(image: Samples<'_>, background: &str) -> Option<ContentBounds>
     })
 }
 
+#[cfg(any(test, feature = "parity"))]
 pub fn balance_rgba(image: &image::RgbaImage) -> Option<ContentBounds> {
     balance_bounds(Samples::rgba(image))
 }
 
 pub fn balance_pixmap(image: PixmapRef<'_>) -> Option<ContentBounds> {
     balance_bounds(Samples::pixmap(image))
+}
+
+pub(crate) fn balance_bgra(width: u32, height: u32, bytes: &[u8]) -> Option<ContentBounds> {
+    balance_bounds(Samples::bgra(width, height, bytes))
 }
 
 fn balance_bounds(image: Samples<'_>) -> Option<ContentBounds> {
@@ -194,8 +218,18 @@ pub fn dominant_inset_color(image: PixmapRef<'_>, crop: BalanceCrop) -> Option<S
     inset_color(Samples::pixmap(image), crop)
 }
 
+#[cfg(test)]
 pub fn dominant_inset_color_rgba(image: &image::RgbaImage, crop: BalanceCrop) -> Option<String> {
     inset_color(Samples::rgba(image), crop)
+}
+
+pub(crate) fn dominant_inset_color_bgra(
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+    crop: BalanceCrop,
+) -> Option<String> {
+    inset_color(Samples::bgra(width, height, bytes), crop)
 }
 
 fn inset_color(image: Samples<'_>, crop: BalanceCrop) -> Option<String> {

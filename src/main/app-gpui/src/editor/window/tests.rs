@@ -8,7 +8,7 @@ fn opaque_png_save_can_use_the_source_and_matches_the_composition() {
             image::Rgba([x as u8 * 7, y as u8 * 9, 140, alpha])
         });
         let snapshot = || ScreenshotComposition {
-            base_image: Some(Arc::new(image::DynamicImage::ImageRgba8(source.clone()))),
+            base_image: Some(Arc::new(BaseImage::new(source.clone()))),
             width: 33,
             height: 25,
             annotations: Vec::new(),
@@ -18,7 +18,8 @@ fn opaque_png_save_can_use_the_source_and_matches_the_composition() {
         };
         assert_eq!(snapshot().opaque_png_source().is_some(), alpha == 255);
         let composed = crate::render::images::encode_srgb_png(&snapshot().render()).unwrap();
-        assert_eq!(snapshot().encode(false).unwrap(), composed);
+        let actual = image::load_from_memory(&snapshot().encode(false).unwrap()).unwrap();
+        assert_eq!(actual, image::load_from_memory(&composed).unwrap());
 
         let mut framed = snapshot();
         framed.wallpaper.padding = 5.0;
@@ -28,11 +29,9 @@ fn opaque_png_save_can_use_the_source_and_matches_the_composition() {
 
 #[test]
 fn jpeg_save_matches_the_png_based_encoding() {
-    let base = Arc::new(image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(
-        32,
-        24,
-        |x, y| image::Rgba([x as u8 * 8, y as u8 * 10, 140, (x + y) as u8 * 4]),
-    )));
+    let base = Arc::new(BaseImage::new(image::RgbaImage::from_fn(32, 24, |x, y| {
+        image::Rgba([x as u8 * 8, y as u8 * 10, 140, (x + y) as u8 * 4])
+    })));
     let snapshot = || ScreenshotComposition {
         base_image: Some(base.clone()),
         width: 32,
@@ -53,7 +52,7 @@ fn jpeg_save_matches_the_png_based_encoding() {
 
 #[test]
 fn blackout_patch_covers_fractional_extents_and_clips_to_image() {
-    let source = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+    let source = BaseImage::new(image::RgbaImage::from_pixel(
         32,
         24,
         image::Rgba([255, 255, 255, 255]),
@@ -201,12 +200,12 @@ fn simple_backdrop_refreshes_when_source_changes_at_same_size(cx: &mut gpui::Tes
     });
     cx.update(|_, cx| {
         editor.update(cx, |editor, cx| {
-            let base = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            let base = BaseImage::new(image::RgbaImage::from_pixel(
                 8,
                 8,
                 image::Rgba([64, 80, 240, 255]),
             ));
-            editor.image = Some(render_image_from_base(&base));
+            editor.image = Some(base.render_image());
             editor.base_image = Some(Arc::new(base));
             editor.refresh_backdrop(cx);
         });
@@ -508,12 +507,12 @@ fn oversized_rounded_backdrop_refreshes_when_source_changes(cx: &mut gpui::TestA
     });
     cx.update(|_, cx| {
         editor.update(cx, |editor, cx| {
-            let base = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            let base = BaseImage::new(image::RgbaImage::from_pixel(
                 17_000,
                 8,
                 image::Rgba([64, 80, 240, 255]),
             ));
-            editor.replace_image(render_image_from_base(&base));
+            editor.replace_image(base.render_image());
             editor.base_image = Some(Arc::new(base));
             editor.refresh_backdrop(cx);
         });
