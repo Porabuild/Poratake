@@ -161,4 +161,18 @@ describe('release asset validation', () => {
     expect(macPackageScript).toContain('stapler staple');
     expect(macPackageScript).toContain('stapler validate');
   });
+
+  it('bundles public sounds in the Linux package archive and deb root', () => {
+    const linuxPackageScript = readFileSync(
+      path.join(process.cwd(), 'scripts', 'package-gpui-linux.sh'),
+      'utf8'
+    );
+    expect(linuxPackageScript).toContain('"$STAGING/sounds"');
+    expect(linuxPackageScript).toContain(
+      'cp -R "$ROOT_DIR/public/sounds/." "$STAGING/sounds/"'
+    );
+    expect(linuxPackageScript).toContain(
+      'cp -R "$STAGING/sounds" "$DEB_ROOT/opt/Poratake/sounds"'
+    );
+  });
 });

@@ -46,10 +46,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$STAGING/daemon" "$STAGING/licenses" "$STAGING/share/applications" "$STAGING/share/icons/hicolor/256x256/apps"
+mkdir -p "$STAGING/daemon" "$STAGING/licenses" "$STAGING/sounds" "$STAGING/share/applications" "$STAGING/share/icons/hicolor/256x256/apps"
 cp "$GPUI" "$STAGING/poratake-gpui"
 cp "$DAEMON" "$STAGING/daemon/poratake-daemon-linux"
 chmod 755 "$STAGING/poratake-gpui" "$STAGING/daemon/poratake-daemon-linux"
+cp -R "$ROOT_DIR/public/sounds/." "$STAGING/sounds/"
 
 if [[ -f "$ROOT_DIR/build/icon.png" ]]; then
   cp "$ROOT_DIR/build/icon.png" "$STAGING/share/icons/hicolor/256x256/apps/poratake.png"
@@ -100,6 +101,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   cp "$STAGING/poratake-gpui" "$DEB_ROOT/opt/Poratake/poratake-gpui"
   cp -R "$STAGING/daemon" "$DEB_ROOT/opt/Poratake/daemon"
   cp -R "$STAGING/licenses" "$DEB_ROOT/opt/Poratake/licenses"
+  cp -R "$STAGING/sounds" "$DEB_ROOT/opt/Poratake/sounds"
   if [[ -d "$STAGING/binaries" ]]; then
     cp -R "$STAGING/binaries" "$DEB_ROOT/opt/Poratake/binaries"
   fi

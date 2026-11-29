@@ -382,18 +382,17 @@ async fn finalize_capture(path: std::path::PathBuf, silent: bool, cx: &mut gpui:
         )
     });
 
-    #[cfg(target_os = "macos")]
     if play_sound && !silent {
         cx.background_executor()
             .spawn(async {
-                let _ = std::process::Command::new("afplay")
-                    .arg("/System/Library/Sounds/Glass.aiff")
-                    .status();
+                if let Err(error) =
+                    crate::system::sound::play_asset(crate::system::sound::CAPTURE_SOUND)
+                {
+                    eprintln!("[sound] failed to play capture sound: {error}");
+                }
             })
             .detach();
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (play_sound, silent);
 
     let copy = screenshot.capture_to_clipboard || screenshot.auto_copy_to_clipboard;
     let show_preview = preview_will_open(&screenshot);

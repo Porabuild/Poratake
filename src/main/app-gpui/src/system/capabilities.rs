@@ -27,9 +27,12 @@ fn wayland_supported(feature: Feature, screen_cast: bool) -> bool {
     if !LINUX_WAYLAND_FEATURES.contains(&feature) {
         return false;
     }
-    // Print and the video editor never touch the screen — they work from
-    // files — so they are the only features exempt from the portal probe.
-    if matches!(feature, Feature::Print | Feature::VideoEditor) {
+    // Print, the video editor and the capture sound never touch the screen,
+    // so they are the only features exempt from the portal probe.
+    if matches!(
+        feature,
+        Feature::Print | Feature::VideoEditor | Feature::CaptureSound
+    ) {
         return true;
     }
     screen_cast
@@ -89,9 +92,12 @@ mod tests {
         assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::Print));
         assert!(LINUX_X11_FEATURES.contains(&Feature::DesktopWallpaper));
         assert!(!LINUX_WAYLAND_FEATURES.contains(&Feature::DesktopWallpaper));
+        assert!(LINUX_X11_FEATURES.contains(&Feature::CaptureSound));
+        assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::CaptureSound));
         assert!(wayland_supported(Feature::ScreenshotArea, true));
         assert!(!wayland_supported(Feature::ScreenshotArea, false));
         assert!(wayland_supported(Feature::Print, false));
+        assert!(wayland_supported(Feature::CaptureSound, false));
         assert!(!wayland_supported(Feature::Recording, true));
         assert!(!wayland_supported(Feature::Recording, false));
         assert!(wayland_supported(Feature::VideoEditor, false));
@@ -101,5 +107,26 @@ mod tests {
         assert!(x11_supported(Feature::Recording, || true));
         assert!(!x11_supported(Feature::Recording, || false));
         assert!(x11_supported(Feature::Print, || false));
+        assert!(x11_supported(Feature::CaptureSound, || false));
+    }
+}
+
+#[cfg(test)]
+mod capture_sound_tests {
+    use super::*;
+
+    #[test]
+    fn capture_sound_is_supported_on_every_platform() {
+        #[cfg(target_os = "macos")]
+        assert!(is_supported(Feature::CaptureSound));
+        #[cfg(target_os = "windows")]
+        assert!(is_supported(Feature::CaptureSound));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(LINUX_X11_FEATURES.contains(&Feature::CaptureSound));
+            assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::CaptureSound));
+            assert!(x11_supported(Feature::CaptureSound, || false));
+            assert!(wayland_supported(Feature::CaptureSound, false));
+        }
     }
 }

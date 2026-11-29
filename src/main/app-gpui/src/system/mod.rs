@@ -20,6 +20,7 @@ pub mod notification;
 pub mod permissions;
 pub mod reduced_transparency;
 pub mod single_instance;
+pub mod sound;
 pub mod startup;
 #[cfg(all(target_os = "macos", not(test)))]
 pub mod tooltip_macos;
