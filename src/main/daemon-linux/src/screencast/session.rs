@@ -129,10 +129,14 @@ async fn start(
             .set_persist_mode(PersistMode::ExplicitlyRevoked)
             .set_restore_token(restore_token);
     }
-    bounded("selecting sources", proxy.select_sources(session, options))
-        .await?
-        .response()
-        .map_err(portal_error)?;
+    bounded_with(
+        "selecting sources",
+        PORTAL_USER_TIMEOUT,
+        proxy.select_sources(session, options),
+    )
+    .await?
+    .response()
+    .map_err(portal_error)?;
     let streams = bounded_with(
         "waiting for the sharing selection",
         PORTAL_USER_TIMEOUT,
