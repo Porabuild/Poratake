@@ -68,8 +68,8 @@ toast instead of failing silently.
 ## Expected to work on Omarchy 4.5
 
 Screen and area screenshots were exercised on Omarchy 4.6.0-rc1 in a virtual
-machine at scale 1. The rest of these paths share the ScreenCast and overlay
-code with other Wayland desktops and still need a pass on real hardware:
+machine with one 1920×1200 output at scales 1, 1.25, and 2. Other Wayland
+desktops still need runtime verification:
 
 - Screen and area screenshots through the ScreenCast portal
 - The screenshot editor, all-in-one panel, history, pin, print, and video editor
@@ -88,8 +88,7 @@ a real Linux session.
 
 ## Limitations on Wayland
 
-- **Scaled outputs:** with the monitor scale above 1, a screenshot can save only
-  part of the screen or selection. Keep outputs at scale 1 until this is fixed.
+- **Display count.** Wayland screenshots require a single active display.
 - **Sharing prompt:** the first capture shows the desktop's sharing prompt.
   Answer it within a minute; otherwise the capture fails and the prompt stays
   open, so close it and capture again. Later captures reuse the saved choice.
