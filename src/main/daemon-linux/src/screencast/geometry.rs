@@ -22,8 +22,8 @@ impl SourceExtent {
 
     fn logical(self, request_scale: f64) -> (f64, f64) {
         match self.logical_size {
-            Some((width, height)) => (f64::from(width), f64::from(height)),
-            None => (
+            Some(size) if size != self.pixel_size => (f64::from(size.0), f64::from(size.1)),
+            _ => (
                 f64::from(self.pixel_size.0) / request_scale,
                 f64::from(self.pixel_size.1) / request_scale,
             ),
@@ -239,6 +239,37 @@ mod tests {
         assert_eq!(
             source_crop(region(10, 10, 5, 5, (0, 0)), extent((640, 480), None)),
             Ok(crop(10, 10, 5, 5))
+        );
+    }
+
+    #[test]
+    fn divides_a_portal_size_equal_to_the_frame_by_the_request_scale() {
+        let source = extent((1920, 1200), Some((1920, 1200)));
+        let mut screen = region(0, 0, 1920, 1200, (0, 0));
+        screen.scale = 2.0;
+        assert_eq!(source_crop(screen, source), Ok(crop(0, 0, 1920, 1200)));
+        let mut area = region(240, 160, 600, 440, (0, 0));
+        area.scale = 2.0;
+        assert_eq!(source_crop(area, source), Ok(crop(240, 160, 600, 440)));
+    }
+
+    #[test]
+    fn keeps_the_monitor_origin_when_the_portal_reports_pixels() {
+        let mut area = region(2160, 160, 600, 440, (960, 0));
+        area.scale = 2.0;
+        assert_eq!(
+            source_crop(area, extent((1920, 1200), Some((1920, 1200)))),
+            Ok(crop(240, 160, 600, 440))
+        );
+    }
+
+    #[test]
+    fn rejects_a_region_outside_a_monitor_the_portal_reports_in_pixels() {
+        let mut beyond = region(0, 0, 3840, 2400, (0, 0));
+        beyond.scale = 2.0;
+        assert_eq!(
+            source_crop(beyond, extent((1920, 1200), Some((1920, 1200)))),
+            Err(CropError::OutsideSource)
         );
     }
 
