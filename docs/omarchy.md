@@ -67,8 +67,9 @@ toast instead of failing silently.
 
 ## Expected to work on Omarchy 4.5
 
-These paths are verified on GNOME Wayland and use the same ScreenCast and
-overlay code, but they still need a pass on a real Hyprland session:
+Screen and area screenshots were exercised on Omarchy 4.6.0-rc1 in a virtual
+machine at scale 1. The rest of these paths share the ScreenCast and overlay
+code with other Wayland desktops and still need a pass on real hardware:
 
 - Screen and area screenshots through the ScreenCast portal
 - The screenshot editor, all-in-one panel, history, pin, print, and video editor
@@ -84,6 +85,14 @@ for x86_64 and aarch64; the speech models are downloaded on first use. OCR uses
 the bundled Tesseract engine with the English model and automatically adds the
 locale language when its tessdata file is installed. Both still need a pass on
 a real Linux session.
+
+## Limitations on Wayland
+
+- **Scaled outputs:** with the monitor scale above 1, a screenshot can save only
+  part of the screen or selection. Keep outputs at scale 1 until this is fixed.
+- **Sharing prompt:** the first capture shows the desktop's sharing prompt.
+  Answer it within a minute; otherwise the capture fails and the prompt stays
+  open, so close it and capture again. Later captures reuse the saved choice.
 
 ## Not available on Wayland yet
 
