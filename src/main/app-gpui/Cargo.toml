@@ -113,6 +113,8 @@ dbus = "0.9.12"
 glib = "0.18.5"
 gtk = "0.18.2"
 tray-icon = { version = "0.24.2", default-features = false, features = ["gtk"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }
 
 [dev-dependencies]
 herogpui = { workspace = true, features = ["test-support"] }

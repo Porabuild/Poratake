@@ -1051,7 +1051,7 @@ fn overlay_options(
     if crate::system::linux_session::current()
         == crate::system::linux_session::LinuxSession::Wayland
     {
-        options.window_bounds = Some(gpui::WindowBounds::Maximized(window_bounds));
+        options.window_bounds = Some(gpui::WindowBounds::Fullscreen(window_bounds));
     }
     options
 }
@@ -1316,20 +1316,45 @@ fn prepare_overlay_window(window: &mut Window, display_bounds: Bounds<Pixels>) {
     let _ = (window, display_bounds);
 }
 
-#[cfg(target_os = "linux")]
-fn align_fallback_overlay_with_work_area(
-    handle: gpui::WindowHandle<AreaOverlay>,
-    display_id: DisplayId,
-    cx: &mut App,
+#[cfg(any(target_os = "linux", test))]
+fn sync_overlay_viewport(
+    display_bounds: &mut Bounds<Pixels>,
+    scale: &mut f32,
+    viewport: gpui::Size<Pixels>,
+    window_scale: f32,
+) -> bool {
+    if f32::from(viewport.width) <= 0.0 || f32::from(viewport.height) <= 0.0 {
+        return false;
+    }
+    let size = gpui::size(viewport.width, viewport.height);
+    if display_bounds.size == size && *scale == window_scale {
+        return false;
+    }
+    let origin = display_bounds.origin;
+    *display_bounds = Bounds::new(origin, size);
+    *scale = window_scale;
+    true
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn sync_wayland_overlay_viewport(
+    overlay: &mut AreaOverlay,
+    window: &Window,
+    cx: &mut Context<AreaOverlay>,
 ) {
-    let Some(display) = cx.find_display(display_id) else {
+    if crate::system::linux_session::current()
+        != crate::system::linux_session::LinuxSession::Wayland
+    {
         return;
-    };
-    let work = crate::system::work_area::work_area(display.as_ref());
-    let _ = handle.update(cx, |overlay, _, cx| {
-        overlay.display_bounds = work;
+    }
+    if sync_overlay_viewport(
+        &mut overlay.display_bounds,
+        &mut overlay.scale,
+        window.viewport_size(),
+        window.scale_factor(),
+    ) {
         cx.notify();
-    });
+    }
 }
 
 fn reveal_overlay_window(window: &Window, launch: OverlayLaunch, active: bool) -> bool {
@@ -1429,8 +1454,23 @@ fn open_overlay_window(
         }
     }
 
+    #[cfg(target_os = "linux")]
+    let wayland_bounds = if active
+        && crate::system::linux_session::current()
+            == crate::system::linux_session::LinuxSession::Wayland
+    {
+        crate::system::wayland_output::single_output_bounds()
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let wayland_layer = wayland_bounds.is_some();
+    #[cfg(target_os = "linux")]
+    let seeded_bounds = wayland_bounds.unwrap_or(display_bounds);
+    #[cfg(not(target_os = "linux"))]
+    let seeded_bounds = display_bounds;
     let initial_bounds = if active {
-        display_bounds
+        seeded_bounds
     } else {
         Bounds::new(display_bounds.origin, gpui::size(px(1.0), px(1.0)))
     };
@@ -1447,6 +1487,10 @@ fn open_overlay_window(
         let view = cx.new(|_| {
             let mut view = build(scale, focus_handle);
             view.display_id = Some(u64::from(display_id) as u32);
+            #[cfg(target_os = "linux")]
+            if wayland_layer {
+                view.display_bounds = seeded_bounds;
+            }
             #[cfg(any(windows, target_os = "macos"))]
             {
                 view.parked = !active;
@@ -1454,6 +1498,14 @@ fn open_overlay_window(
             view
         });
         view.update(cx, |overlay, cx| {
+            #[cfg(all(target_os = "linux", not(test)))]
+            {
+                sync_wayland_overlay_viewport(overlay, window, cx);
+                cx.observe_window_bounds(window, |overlay, window, cx| {
+                    sync_wayland_overlay_viewport(overlay, window, cx);
+                })
+                .detach();
+            }
             cx.observe_window_activation(window, |overlay, window, _| {
                 let active = window.is_window_active();
                 if !active {
@@ -1486,40 +1538,37 @@ fn open_overlay_window(
         view
     };
     #[cfg(target_os = "linux")]
-    let opened = crate::windows::open_wayland_layer_or_fallback(
-        cx,
-        gpui::layer_shell::LayerShellOptions {
-            namespace: "poratake-overlay".to_string(),
-            layer: gpui::layer_shell::Layer::Overlay,
-            anchor: gpui::layer_shell::Anchor::TOP
-                | gpui::layer_shell::Anchor::BOTTOM
-                | gpui::layer_shell::Anchor::LEFT
-                | gpui::layer_shell::Anchor::RIGHT,
-            exclusive_zone: Some(px(-1.0)),
-            keyboard_interactivity: if launch.focus {
-                gpui::layer_shell::KeyboardInteractivity::Exclusive
-            } else {
-                gpui::layer_shell::KeyboardInteractivity::OnDemand
+    let opened = if wayland_layer {
+        crate::windows::open_wayland_layer_or_fallback(
+            cx,
+            gpui::layer_shell::LayerShellOptions {
+                namespace: "poratake-overlay".to_string(),
+                layer: gpui::layer_shell::Layer::Overlay,
+                anchor: gpui::layer_shell::Anchor::TOP
+                    | gpui::layer_shell::Anchor::BOTTOM
+                    | gpui::layer_shell::Anchor::LEFT
+                    | gpui::layer_shell::Anchor::RIGHT,
+                exclusive_zone: Some(px(-1.0)),
+                keyboard_interactivity: if launch.focus {
+                    gpui::layer_shell::KeyboardInteractivity::Exclusive
+                } else {
+                    gpui::layer_shell::KeyboardInteractivity::OnDemand
+                },
+                ..Default::default()
             },
-            ..Default::default()
-        },
-        make_options,
-        build_overlay,
-    );
+            make_options,
+            build_overlay,
+        )
+    } else {
+        cx.open_window(make_options(), build_overlay)
+            .map(|handle| (handle, false))
+    };
     #[cfg(not(target_os = "linux"))]
     let opened = cx
         .open_window_sync(make_options(), build_overlay)
         .map(|handle| (handle, false));
     match opened {
         Ok((handle, layer_shell)) => {
-            #[cfg(target_os = "linux")]
-            if !layer_shell
-                && crate::system::linux_session::current()
-                    == crate::system::linux_session::LinuxSession::Wayland
-            {
-                align_fallback_overlay_with_work_area(handle, display_id, cx);
-            }
-            #[cfg(not(target_os = "linux"))]
             let _ = layer_shell;
             #[cfg(all(target_os = "macos", not(test)))]
             let positioned = handle
@@ -3489,6 +3538,7 @@ impl AreaOverlay {
             cx.notify();
             return;
         }
+        let capture = capture.with_full_display();
         let hide = take_capture_hide(cx);
         let Some(excluded_window_ids) = capture_overlay_window_ids(window, cx) else {
             dismiss(window, cx);

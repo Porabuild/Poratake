@@ -1381,7 +1381,8 @@ fn screen_targets(cx: &mut gpui::App) -> Result<Vec<ScreenTarget>> {
 }
 
 fn capture_screen_target(target: ScreenTarget, owner: u64, cx: &mut gpui::App) {
-    let capture = overlay::display_capture(target.bounds, target.scale, target.capture_display_id);
+    let capture = overlay::display_capture(target.bounds, target.scale, target.capture_display_id)
+        .with_full_display();
     let coordinator = crate::state::coordinator(cx);
     coordinator.update(cx, |coordinator, cx| {
         coordinator.capture_area_reserved(
@@ -1400,7 +1401,8 @@ fn capture_screen_target(target: ScreenTarget, owner: u64, cx: &mut gpui::App) {
 fn fallback_screen_target(target: ScreenTarget, close_overlays: bool, cx: &mut gpui::App) {
     let service = crate::state::state(cx);
     let reservation = freeze_available(cx, true).then(|| service.reserve_cached_capture());
-    let capture = overlay::display_capture(target.bounds, target.scale, target.capture_display_id);
+    let capture = overlay::display_capture(target.bounds, target.scale, target.capture_display_id)
+        .with_full_display();
     let coordinator = crate::state::coordinator(cx);
     if close_overlays {
         if let Some(generation) = overlay::replace_all(cx).filter(|generation| *generation != 0) {
