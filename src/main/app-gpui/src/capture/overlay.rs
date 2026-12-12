@@ -752,14 +752,18 @@ fn conceal_for_scroll(window: &mut Window, owner: u64, cx: &mut App) -> Option<u
             focus: false,
         });
     }
-    crate::system::window_visibility::hide(window);
+    let park = |window: &mut Window, cx: &mut App| {
+        park_macos_overlay(
+            window,
+            crate::windows::desktop_window_bounds(window).origin,
+            cx,
+        );
+    };
+    park(window, cx);
     for tracked in &handles {
-        if tracked.handle == current {
-            continue;
+        if tracked.handle != current {
+            let _ = tracked.handle.update(cx, |_, window, cx| park(window, cx));
         }
-        let _ = tracked.handle.update(cx, |_, window, _| {
-            crate::system::window_visibility::hide(window);
-        });
     }
     session(cx).scroll_selectors.insert(owner, handles);
     generation
@@ -835,7 +839,9 @@ pub(crate) fn native_scroll_selector_probe(cx: &mut App) {
                 ..Default::default()
             },
         );
-        let handle = cx.open_window(options, |_, cx| cx.new(|_| Probe)).unwrap();
+        let handle = cx
+            .open_window_sync(options, |_, cx| cx.new(|_| Probe))
+            .unwrap();
         track_overlay(handle.into(), display_id, 0, false, cx);
         handle
     };
@@ -864,6 +870,10 @@ pub(crate) fn native_scroll_selector_probe(cx: &mut App) {
             assert_eq!(visible_before, YES);
             assert_ne!(key, YES);
             conceal_for_scroll(window, owner, cx);
+            assert_eq!(
+                crate::windows::desktop_window_bounds(window).size,
+                gpui::size(px(1.), px(1.))
+            );
             assert_eq!(crate::windows::macos_window_id(window), Some(first_id));
             let visible: BOOL = unsafe { msg_send![native, isVisible] };
             assert_ne!(visible, YES);
@@ -1498,7 +1508,7 @@ fn open_overlay_window(
     );
     #[cfg(not(target_os = "linux"))]
     let opened = cx
-        .open_window(make_options(), build_overlay)
+        .open_window_sync(make_options(), build_overlay)
         .map(|handle| (handle, false));
     match opened {
         Ok((handle, layer_shell)) => {
@@ -1987,14 +1997,21 @@ impl AreaOverlay {
         {
             return false;
         }
-        self.windows = windows;
-        self.hovered_window = None;
-        #[cfg(target_os = "macos")]
-        if self.pointer_inside {
-            self.hovered_window = self.pointer.and_then(|pointer| self.window_at(pointer));
-        }
-        cx.notify();
+        self.replace_window_list(windows, cx);
         true
+    }
+
+    fn replace_window_list(
+        &mut self,
+        windows: Vec<crate::capture::windows_list::WindowListItem>,
+        cx: &mut Context<Self>,
+    ) {
+        self.windows = windows;
+        if !self.picking_windows {
+            return;
+        }
+        self.hovered_window = self.pointer.and_then(|pointer| self.window_at(pointer));
+        cx.notify();
     }
 
     pub(crate) fn window_list_generation(&self) -> u64 {
@@ -2091,13 +2108,7 @@ impl AreaOverlay {
         let scale = capture_coordinate_scale(self.scale);
         let x = f32::from(self.display_bounds.left() + position.x) * scale;
         let y = f32::from(self.display_bounds.top() + position.y) * scale;
-        crate::capture::windows_list::hit_test(&self.windows, x as f64, y as f64).and_then(
-            |picked| {
-                self.windows
-                    .iter()
-                    .position(|window| window.window_id == picked.window_id)
-            },
-        )
+        crate::capture::windows_list::hit_test(&self.windows, x as f64, y as f64)
     }
 
     fn confirm_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2443,6 +2454,7 @@ impl AreaOverlay {
         self.hovered_window = None;
         self.picking_windows = choices.target == Target::Window;
         if self.picking_windows {
+            self.hovered_window = self.pointer.and_then(|pointer| self.window_at(pointer));
             self.request_window_list(cx);
         }
         cx.notify();
@@ -2465,8 +2477,7 @@ impl AreaOverlay {
                 ) {
                     return;
                 }
-                this.windows = windows;
-                cx.notify();
+                this.replace_window_list(windows, cx);
             });
         })
         .detach();
@@ -2671,9 +2682,12 @@ impl AreaOverlay {
             }
         };
 
-        self.rect = Some(next);
-        self.cursor = selection::cursor_for(self.rect, point);
-        cx.notify();
+        let cursor = selection::cursor_for(Some(next), point);
+        if self.rect != Some(next) || self.cursor != cursor {
+            self.rect = Some(next);
+            self.cursor = cursor;
+            cx.notify();
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -3087,8 +3101,9 @@ impl AreaOverlay {
         let selection = self.selection();
         let dim = crate::ui::colors::black(crate::ui::chrome::OVERLAY_DIM);
 
+        const ROOT_ID: &str = "area-overlay";
         let root = crate::ui::font::root()
-            .id("area-overlay")
+            .id(ROOT_ID)
             .size_full()
             .key_context("AreaOverlay")
             .track_focus(&self.focus_handle);
@@ -3176,13 +3191,11 @@ impl AreaOverlay {
         let root = root.on_mouse_exit(cx.listener(|this, _, _, cx| {
             if this.pointer_inside {
                 this.pointer_inside = false;
+                this.pointer = None;
+                this.hovered_window = None;
                 cx.notify();
             }
         }));
-
-        let toolbar = self.all_in_one.map(|choices| {
-            crate::capture::all_in_one_toolbar::render(choices, &self.menu, &theme, cx)
-        });
 
         if self.picking_color {
             return root.children(self.pointer.and_then(|pointer| {
@@ -3191,6 +3204,16 @@ impl AreaOverlay {
                 })
             }));
         }
+
+        let tooltip = self.all_in_one.is_some()
+            && selection.is_none()
+            && window.with_id(ROOT_ID, |window| {
+                crate::capture::all_in_one_toolbar::tooltip_visible(window, cx)
+            });
+        let prompt_top = crate::ui::chrome::overlay_prompt_top(tooltip);
+        let toolbar = self.all_in_one.map(|choices| {
+            crate::capture::all_in_one_toolbar::render(choices, &self.menu, &theme, cx)
+        });
 
         if self.is_picking_windows() {
             // `SelectionScrim` takes the hovered target as its rect while
@@ -3212,19 +3235,16 @@ impl AreaOverlay {
                         .bg(dim),
                 ),
             };
-            if let Some(toolbar) = toolbar {
-                picking = picking.child(toolbar);
-            }
             // While picking a window the reference shows the pick-targets
             // prompt, not the drag one.
-            return picking.child(prompt(
+            return picking.children(toolbar).child(prompt(
                 crate::capture::intent::WINDOW_PICK_PROMPT,
-                self.all_in_one.is_some(),
+                prompt_top,
             ));
         }
 
         if let Some(dimmed) = self.screen_picker_dimmed(window_hovered) {
-            let mut picking = if dimmed {
+            let picking = if dimmed {
                 root.child(
                     div()
                         .debug_selector(|| "display-picker-dim".to_string())
@@ -3235,16 +3255,13 @@ impl AreaOverlay {
             } else {
                 root
             };
-            if let Some(toolbar) = toolbar {
-                picking = picking.child(toolbar);
-            }
-            return picking.child(prompt(
+            return picking.children(toolbar).child(prompt(
                 crate::capture::intent::DISPLAY_PICK_PROMPT,
-                self.all_in_one.is_some(),
+                prompt_top,
             ));
         }
 
-        let mut element = match selection {
+        let element = match selection {
             None => root
                 .child(div().absolute().inset_0().bg(dim))
                 .children(
@@ -3254,7 +3271,7 @@ impl AreaOverlay {
                 .children(
                     self.intent
                         .shows_prompt()
-                        .then(|| prompt(self.intent.prompt(), self.all_in_one.is_some())),
+                        .then(|| prompt(self.intent.prompt(), prompt_top)),
                 ),
             Some((origin, bounds_size)) => {
                 let left_w = window.pixel_snap(origin.x);
@@ -3377,11 +3394,7 @@ impl AreaOverlay {
             }
         };
 
-        if let Some(toolbar) = toolbar {
-            element = element.child(toolbar);
-        }
-
-        element
+        element.children(toolbar)
     }
 }
 
@@ -3530,7 +3543,11 @@ impl AreaOverlay {
         }
         if self.pointer != Some(event.position) {
             self.pointer = Some(event.position);
-            if !self.is_picking_windows() && !self.is_picking_screen() && self.selection().is_none()
+            if self.picking_color
+                || (!self.is_picking_windows()
+                    && !self.is_picking_screen()
+                    && self.rect.is_none()
+                    && self.interaction.is_none())
             {
                 cx.notify();
             }

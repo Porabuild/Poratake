@@ -24,7 +24,7 @@ impl MacTooltip {
 
     pub fn show(&mut self, window: &Window, request: &TooltipPresentationRequest) {
         if crate::system::macos_tooltip::is_initialized() {
-            crate::system::macos_tooltip::set(window, Some(&request.content));
+            crate::system::macos_tooltip::set(window, Some(&request.content), Some(request));
             return;
         }
         unsafe { set_tooltip(self.view, Some(&request.content)) };
@@ -47,7 +47,7 @@ impl Drop for MacTooltip {
 
 pub fn set_native_tooltip(window: &Window, tooltip: Option<&str>) {
     if crate::system::macos_tooltip::is_initialized() {
-        crate::system::macos_tooltip::set(window, tooltip);
+        crate::system::macos_tooltip::set(window, tooltip, None);
         return;
     }
     if let Some(view) = native_view(window) {

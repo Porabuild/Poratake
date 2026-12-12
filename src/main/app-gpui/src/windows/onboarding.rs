@@ -107,7 +107,7 @@ impl OnboardingWindow {
                 ),
                 cx,
             );
-            cx.open_window(
+            cx.open_window_sync(
                 crate::windows::app_window_options_with_lights(
                     bounds,
                     Some(size(

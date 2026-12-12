@@ -441,7 +441,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: '1.99.1'
+          toolchain: '1.100.1'
           components: clippy
           targets: aarch64-pc-windows-msvc
 
@@ -490,13 +490,13 @@ jobs:
 
       - name: Test Windows clipboard image formats
         id: clipboard_formats
-        run: cargo test --locked --manifest-path src/main/Cargo.toml --package gpui-pre-windows --lib clipboard::tests
+        run: cargo test --locked --manifest-path src/main/Cargo.toml --package gpui_platform_windows --lib clipboard::tests
 
       - name: Test native Windows clipboard roundtrip
         if: ${{ !cancelled() && steps.clipboard_formats.outcome == 'success' }}
         env:
           PORATAKE_ISOLATED_CLIPBOARD_TEST: '1'
-        run: cargo test --locked --manifest-path src/main/Cargo.toml --package gpui-pre-windows --lib clipboard::tests::native_clipboard_round_trips_text_png_and_dib -- --ignored
+        run: cargo test --locked --manifest-path src/main/Cargo.toml --package gpui_platform_windows --lib clipboard::tests::native_clipboard_round_trips_text_png_and_dib -- --ignored
 
   windows-desktop-e2e:
     name: Windows desktop E2E

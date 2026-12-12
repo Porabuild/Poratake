@@ -33,6 +33,19 @@ struct TooltipOwner {
     }
 }
 
+struct TooltipTrigger {
+    let bounds: NSRect
+    let above: Bool
+    let gap: CGFloat
+
+    func frame(in owner: NSRect) -> NSRect {
+        NSRect(
+            x: owner.minX + bounds.minX, y: owner.maxY - bounds.maxY,
+            width: bounds.width, height: bounds.height
+        ).intersection(owner)
+    }
+}
+
 @MainActor
 final class ProtectedTooltip {
     struct Screen: Equatable {
@@ -81,17 +94,23 @@ final class ProtectedTooltip {
         text: String,
         dark: Bool,
         at pointerLocation: @autoclosure () -> NSPoint,
-        ownerFrame: @autoclosure () -> NSRect? = nil
+        ownerFrame: @autoclosure () -> NSRect? = nil,
+        trigger: TooltipTrigger? = nil
     ) async throws -> Bool {
         guard isCurrent(sequence, owner: owner), !text.isEmpty else { return false }
         await registry.waitForCaptureStartIfNeeded()
         guard isCurrent(sequence, owner: owner) else { return false }
         let point = pointerLocation()
-        let initialFrame = ownerFrame()
+        func currentAnchor() -> NSRect? {
+            guard let trigger else { return ownerFrame() }
+            guard let owner = ownerFrame(), !owner.isNull else { return .null }
+            return trigger.frame(in: owner)
+        }
+        let initialFrame = currentAnchor()
         guard initialFrame?.contains(point) != false else { return false }
         guard let screen = screenAt(point) else { return false }
         let (panel, label) = makePanel(text: text, dark: dark)
-        placePanel(panel, label: label, point: point, ownerFrame: initialFrame, screen: screen)
+        placePanel(panel, label: label, point: point, anchor: initialFrame, trigger: trigger, screen: screen)
         self.panel = panel
         panel.orderFrontRegardless()
         guard registry.register(panel) != nil else {
@@ -108,7 +127,7 @@ final class ProtectedTooltip {
             throw error
         }
         let revealPoint = pointerLocation()
-        let revealFrame = ownerFrame()
+        let revealFrame = currentAnchor()
         guard isCurrent(sequence, owner: owner), self.panel === panel,
               revealFrame?.contains(revealPoint) != false,
               let revealScreen = screenAt(revealPoint) else {
@@ -119,10 +138,10 @@ final class ProtectedTooltip {
             return false
         }
         if revealScreen != screen {
-            placePanel(panel, label: label, point: revealPoint, ownerFrame: revealFrame, screen: revealScreen)
+            placePanel(panel, label: label, point: revealPoint, anchor: revealFrame, trigger: trigger, screen: revealScreen)
         } else if revealPoint != point || revealFrame != initialFrame {
             panel.setFrameOrigin(panelOrigin(
-                size: panel.frame.size, point: revealPoint, ownerFrame: revealFrame, screen: revealScreen
+                size: panel.frame.size, point: revealPoint, anchor: revealFrame, trigger: trigger, screen: revealScreen
             ))
         }
         panel.alphaValue = 1
@@ -184,7 +203,8 @@ final class ProtectedTooltip {
         _ panel: NSPanel,
         label: NSTextField,
         point: NSPoint,
-        ownerFrame: NSRect?,
+        anchor: NSRect?,
+        trigger: TooltipTrigger?,
         screen: Screen
     ) {
         let maxTextWidth = max(1, min(360, screen.visibleFrame.width - 24))
@@ -192,29 +212,33 @@ final class ProtectedTooltip {
         let labelSize = NSSize(width: min(maxTextWidth, ceil(fitted.width)), height: ceil(fitted.height))
         let padding = NSSize(width: 8, height: 4)
         let size = NSSize(width: labelSize.width + padding.width * 2, height: labelSize.height + padding.height * 2)
-        let origin = panelOrigin(size: size, point: point, ownerFrame: ownerFrame, screen: screen)
+        let origin = panelOrigin(size: size, point: point, anchor: anchor, trigger: trigger, screen: screen)
         label.frame = NSRect(origin: NSPoint(x: padding.width, y: padding.height), size: labelSize)
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
     }
 
-    private func panelOrigin(size: NSSize, point: NSPoint, ownerFrame: NSRect?, screen: Screen) -> NSPoint {
+    private func panelOrigin(
+        size: NSSize, point: NSPoint, anchor: NSRect?, trigger: TooltipTrigger?, screen: Screen
+    ) -> NSPoint {
         let visible = screen.visibleFrame
-        var x = min(max(point.x + 12, visible.minX), max(visible.minX, visible.maxX - size.width))
-        let anchorFrame = ownerFrame.flatMap { screen.frame.intersects($0) ? $0 : nil }
+        let anchorFrame = anchor.flatMap { screen.frame.intersects($0) ? $0 : nil }
+        let preferredX = trigger == nil ? point.x + 12 : (anchorFrame?.midX ?? point.x) - size.width / 2
+        var x = min(max(preferredX, visible.minX), max(visible.minX, visible.maxX - size.width))
+        let gap = trigger?.gap ?? 4
         let pointerBelow = point.y - 18 - size.height
         let pointerAbove = point.y + 18
-        let below = anchorFrame.map { $0.minY - size.height - 4 } ?? pointerBelow
-        let above = anchorFrame.map { $0.maxY + 4 } ?? pointerAbove
+        let below = anchorFrame.map { $0.minY - size.height - gap } ?? pointerBelow
+        let above = anchorFrame.map { $0.maxY + gap } ?? pointerAbove
         let belowFits = below >= visible.minY
         let aboveFits = above + size.height <= visible.maxY
         var preferredY = pointerBelow >= visible.minY || point.y >= visible.midY ? pointerBelow : pointerAbove
-        if belowFits {
+        if belowFits && (!aboveFits || trigger?.above != true) {
             preferredY = below
         } else if aboveFits {
             preferredY = above
         } else if let anchorFrame {
-            let right = max(visible.minX, anchorFrame.maxX + 4)
-            let left = min(visible.maxX - size.width, anchorFrame.minX - size.width - 4)
+            let right = max(visible.minX, anchorFrame.maxX + gap)
+            let left = min(visible.maxX - size.width, anchorFrame.minX - size.width - gap)
             if right + size.width <= visible.maxX {
                 x = right
                 preferredY = point.y - size.height / 2

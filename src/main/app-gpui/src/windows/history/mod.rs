@@ -252,7 +252,7 @@ impl HistoryWindow {
             );
             #[cfg(not(target_os = "linux"))]
             let opened = cx
-                .open_window(make_options(), build_history)
+                .open_window_sync(make_options(), build_history)
                 .map(|handle| (handle, false));
             opened.ok().map(|(handle, _)| handle).map(Into::into)
         });

@@ -11,6 +11,8 @@ use crate::ui::icon::icon_element;
 use crate::ui::menu::{MenuBuilder, MenuHandle, MenuItem, MenuPlacement};
 use crate::ui::toolbar;
 
+const COLOR_LABEL: &str = "Pick color";
+const CLOSE_LABEL: &str = "Close";
 const MODE_TABS_ID: &str = "all-in-one-mode";
 const TARGET_MENU_ID: &str = "all-in-one-target";
 const TARGET_MENU_MIN_WIDTH: f32 = 160.0;
@@ -61,69 +63,79 @@ pub fn render(
             this.set_all_in_one_mode(Mode::parse(key), cx);
         }));
 
-    let surface = toolbar::surface(theme);
+    let surface = toolbar::capture_bar(theme);
     #[cfg(feature = "parity")]
     let surface = surface.on_children_prepainted(|bounds, _, _| {
         crate::ui::parity::record("all-in-one-controls", bounds);
     });
-    let bar = div()
-        .absolute()
-        .top(px(chrome::overlay_toolbar_top()))
-        .left_0()
-        .right_0()
-        .flex()
-        .justify_center()
-        .child(
-            surface
-                .on_mouse_down(gpui::MouseButton::Left, |_event, _window, cx| {
-                    cx.stop_propagation();
-                })
-                .child(modes)
-                .when(choices.mode != Mode::Ocr, |el| {
-                    el.child(target_menu(choices, menu, cx))
-                })
-                .child(toolbar::hairline(theme))
-                .when(ocr_enabled, |el| {
-                    el.child(toolbar_button(
-                        "all-in-one-ocr",
-                        Mode::Ocr.icon(),
-                        Mode::Ocr.label(),
-                        choices.mode == Mode::Ocr,
-                        theme,
-                        |this, window, cx| {
-                            this.close_all_in_one_menu(window, cx);
-                            this.set_all_in_one_mode(Mode::Ocr, cx);
-                        },
-                        cx,
-                    ))
-                })
-                .when(color_picker_enabled, |el| {
-                    el.child(toolbar_button(
-                        "all-in-one-pick-color",
-                        "pipette",
-                        "Pick color",
-                        false,
-                        theme,
-                        |this, window, cx| {
-                            this.start_color_picker(window, cx);
-                        },
-                        cx,
-                    ))
-                })
-                .child(toolbar::hairline(theme))
-                .child(toolbar_button(
-                    "all-in-one-close",
-                    "x",
-                    "Close",
-                    false,
+    let bar = toolbar::overlay_row(chrome::OVERLAY_TOOLBAR_TOP).child(
+        surface
+            .on_mouse_down(gpui::MouseButton::Left, |_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .child(modes)
+            .when(choices.mode != Mode::Ocr, |el| {
+                el.child(target_menu(choices, menu, cx))
+            })
+            .child(toolbar::hairline(theme))
+            .when(ocr_enabled, |el| {
+                el.child(toolbar_button(
+                    "all-in-one-ocr",
+                    Mode::Ocr.icon(),
+                    Mode::Ocr.label(),
+                    choices.mode == Mode::Ocr,
                     theme,
-                    |_this, window, cx| {
-                        crate::capture::overlay::dismiss(window, cx);
+                    |this, window, cx| {
+                        this.close_all_in_one_menu(window, cx);
+                        this.set_all_in_one_mode(Mode::Ocr, cx);
                     },
                     cx,
-                )),
-        );
+                ))
+            })
+            .when(color_picker_enabled, |el| {
+                el.child(toolbar_button(
+                    "all-in-one-pick-color",
+                    "pipette",
+                    COLOR_LABEL,
+                    false,
+                    theme,
+                    |this, window, cx| {
+                        this.start_color_picker(window, cx);
+                    },
+                    cx,
+                ))
+            })
+            .child(toolbar::hairline(theme))
+            .child(toolbar_button(
+                "all-in-one-close",
+                "x",
+                CLOSE_LABEL,
+                false,
+                theme,
+                |_this, window, cx| {
+                    crate::capture::overlay::dismiss(window, cx);
+                },
+                cx,
+            )),
+    );
     bar.into_any_element()
+}
+
+pub(super) fn tooltip_visible(window: &mut Window, cx: &mut gpui::App) -> bool {
+    window.with_id(
+        std::any::type_name::<herogpui::components::Tooltip>(),
+        |window| {
+            [Mode::Ocr.label(), COLOR_LABEL, CLOSE_LABEL]
+                .into_iter()
+                .any(|key| {
+                    let state = window.use_keyed_state(key, cx, |_, _| {
+                        herogpui::components::TooltipHover::closed()
+                    });
+                    let state = state.read(cx);
+                    state.is_open() || state.is_focus_open()
+                })
+        },
+    )
 }
 
 fn mode_group_width(count: usize) -> f32 {
@@ -255,7 +267,7 @@ mod tests {
         assert_eq!(mode_group_width(1), chrome::OVERLAY_BUTTON_SIZE);
         assert_eq!(mode_group_width(2), 64.0);
         assert_eq!(
-            chrome::overlay_bar_height(),
+            chrome::OVERLAY_BAR_HEIGHT,
             chrome::OVERLAY_BUTTON_SIZE
                 + chrome::OVERLAY_SURFACE_PADDING * 2.0
                 + chrome::OVERLAY_BORDER_WIDTH * 2.0

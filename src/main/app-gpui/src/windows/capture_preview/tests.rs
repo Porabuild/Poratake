@@ -822,6 +822,7 @@ fn display_menu_fits_a_single_fitted_preview(cx: &mut gpui::TestAppContext) {
     let preview = stack.update(cx, |_, _, cx| cx.entity()).unwrap();
     let check = preview.clone();
     let (_, visual) = herogpui::test::open_window(cx, |_, _| HoveredPreview { preview });
+    visual.update(|_, cx| herogpui::theme::set_reduce_motion(true, cx));
     visual.simulate_resize(size(px(208.), px(148.)));
     visual.executor().advance_clock(Duration::from_millis(500));
     visual.settle();
@@ -880,6 +881,7 @@ fn multi_display_menu_fits_and_selects_the_last_display(cx: &mut gpui::TestAppCo
     let preview = stack.update(cx, |_, _, cx| cx.entity()).unwrap();
     let mut check = preview.clone();
     let (wrapper, visual) = herogpui::test::open_window(cx, |_, _| HoveredPreview { preview });
+    visual.update(|_, cx| herogpui::theme::set_reduce_motion(true, cx));
     visual.simulate_resize(size(px(208.), px(604.)));
     visual.executor().advance_clock(Duration::from_millis(500));
     visual.settle();
@@ -1023,25 +1025,27 @@ fn multi_display_menu_fits_and_selects_the_last_display(cx: &mut gpui::TestAppCo
     visual.executor().advance_clock(Duration::from_millis(500));
     visual.click_at(gpui::point(px(184.), px(552.)));
     visual.press("home");
-    let row_positions = |visual: &mut gpui::VisualTestContext| {
-        visual.update(|window, _| {
-            let scale = window.scale_factor();
-            let mut rows: Vec<_> = window
-                .painted_quads()
-                .into_iter()
-                .filter(|quad| {
-                    (quad.bounds.size.width.0 / scale - 180.).abs() < 0.5
-                        && (quad.bounds.size.height.0 / scale - 40.).abs() < 0.5
-                })
-                .map(|quad| quad.bounds.top().0 / scale)
-                .collect();
-            rows.sort_by(f32::total_cmp);
-            rows
-        })
+    visual.activate_test_a11y();
+    let scale = visual.update(|window, _| window.scale_factor());
+    let row_positions = |visual: &gpui::VisualTestContext| {
+        let tree = visual
+            .test_a11y_tree()
+            .expect("display menu accessibility tree");
+        let mut rows: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.label()
+                    .is_some_and(|label| label.starts_with("Display "))
+            })
+            .map(|(_, node)| node.bounds().expect("display menu item bounds").y0 as f32 / scale)
+            .collect();
+        rows.sort_by(f32::total_cmp);
+        rows
     };
     let before = row_positions(visual);
-    assert_eq!(before.len(), 4);
-    let pointer = gpui::point(px(100.), px(before[0] + 20.));
+    assert_eq!(before.len(), 2);
+    let pointer = gpui::point(px(100.), px(before[0] + MENU_ROW_HEIGHT / 2.));
     visual.simulate_mouse_move(pointer, None, gpui::Modifiers::none());
     visual.simulate_event(gpui::ScrollEvent {
         position: pointer,
@@ -2326,9 +2330,15 @@ fn video_preview_decodes_its_first_frame_before_the_playback_tick(cx: &mut gpui:
         .update(cx, |view, window, cx| {
             super::remove_preview_now(view, id, window, cx);
             assert_eq!(view.previews.len(), 1);
+        })
+        .unwrap();
+    cx.update(|cx| {
+        cx.update_window(stack.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
             assert!(!window.has_image_atlas_entry(&blurred));
         })
         .unwrap();
+    });
 }
 
 #[test]

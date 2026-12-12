@@ -28,17 +28,16 @@ The previous major version used different names, and they do not exist here:
 
 ```toml
 [dependencies]
-herogpui = "0.15.5"
+herogpui = "0.16.0"
 ```
 
-One dependency, and only one, published on crates.io (`cargo add herogpui`). `herogpui` is a facade over the GPUI crate
-family: it depends on `gpui-pre` `0.3.11` and `gpui-pre-platform` `0.3.11` and
+One dependency, and only one, published on crates.io (`cargo add herogpui`). `herogpui` is a facade over the official GPUI crate
+family: it depends on `gpui` `=0.3.0` and `gpui_platform` `=0.3.0` and
 re-exports them, so `use herogpui::*;` is GPUI and `herogpui::application()`
-opens the platform. Do not emit `gpui` or `gpui_platform` as dependencies of a
-consuming crate, and never emit the unrelated crates.io `gpui` 0.2.2 crate.
-(Zed does not publish `gpui` under that name; `gpui-pre` is a prerelease
-publish of the Zed GPUI sources by crates.io user huacnlee, the gpui-kit
-maintainer. HeroGPUI pins it exactly at `=0.3.11`.)
+opens the platform. Do not emit `gpui` or `gpui_platform` as dependencies of an
+ordinary consuming crate (only crates directly invoking GPUI proc-macros such as
+`#[gpui::test]` or `#[derive(IntoElement)]` add `gpui = "=0.3.0"`), and never
+emit the unrelated crates.io `gpui` 0.2.2 crate.
 
 Paths and the Cargo features that carry them:
 
@@ -84,7 +83,7 @@ fn main() {
         // or ThemeProvider::init_with(Theme::dark(), cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
-            |_, cx| cx.new(|_| MyRoot)).unwrap();
+            |_, cx| cx.new(|_| MyRoot)).detach_and_log_err(cx);
     });
 }
 ```
@@ -97,12 +96,11 @@ chain. It is a blanket impl over `IntoElement`, so it applies to every component
 builder here as well as to `div()`.
 
 Emit `herogpui::actions!`, not `gpui::actions!`: GPUI's own macro expands its
-derive as the absolute path `gpui::Action`, which does not resolve when GPUI is
-reached only through the facade. The facade re-implements it with
-`$crate::Action`. Every GPUI *derive* macro (`Action`, `IntoElement`, `Render`,
-`AppContext`, `VisualContext`) likewise expands to hard-coded `gpui::…` paths;
-`use herogpui::*;` puts the name `gpui` in scope and they resolve. With a
-selective import instead, add `use herogpui::gpui;` before deriving.
+derive as `::gpui::Action`, which requires a direct `gpui` dependency. The
+facade re-implements `actions!` with `$crate::Action`. Every GPUI *derive*
+macro (`Action`, `IntoElement`, `Render`, `AppContext`, `VisualContext`) in
+`gpui-macros 0.3.0` likewise expands to `::gpui::…` paths, so a crate invoking
+those derives directly must also list `gpui = "=0.3.0"`.
 
 Eight names exist in both GPUI and HeroUI v3: `ColorSpace`, `FontWeight`,
 `Menu`, `MenuItem`, `Orientation`, `Size`, `Surface`, `TextAlign`. At
@@ -440,7 +438,7 @@ path receive no routed messages, so a name can never block invisibly.
 
 gpui reports an element to a screen reader only when it has both an `.id(..)`
 and a role, so the port states each control's role explicitly. The contract is
-React Aria 3.51.0's, read from its hooks: a checkbox is `CheckBox` with
+React Aria 3.53.1's, read from its hooks: a checkbox is `CheckBox` with
 tri-state checked, a switch is `Switch`, a toggle button is `Button` with a
 pressed state — or `RadioButton` inside a single-selection group, as
 `useToggleButtonGroupItem` swaps it — a text field takes the role of its input
@@ -489,7 +487,7 @@ one does not, because a constant id would fold two instances into one.
 `Separator` is the remaining pending row — AccessKit 0.24 has no
 `Role::Separator`.
 
-Vanilla `gpui-pre` publishes no `aria-current` builder, so Breadcrumbs and
+Vanilla `gpui` 0.3.0 publishes no `aria-current` builder, so Breadcrumbs and
 Pagination state the current page through styling and naming only; the
 announcement waits on an upstream addition (tracked with the retired patches
 under `docs/upstream/retired-patches/`).
@@ -726,7 +724,7 @@ week_start, month_headings, linear_cells, range_heading, year_page}`.
 - **SearchField** — Input with a magnifier and clear action; labels use 14px/20px and helper/error text uses 12px/16px via the shared Input wrapper. `recipe("name")`, `text_size(px)`, `radius(px)`, `on_clear`, `is_required`, `is_read_only`, `is_invalid`
 - **NumberField** — `format_options(NumberFormat)`, `NumberState {value,min,max,step,input}`, `hide_steppers`, `on_change(&f64)` `group_hover_bg(color)` is the fill the hovered group fades to over its 150ms chrome ramp, in place of `--field-hover` (`--default-hover` on the secondary variant); a focused, invalid, disabled or bare group does not hover, so the override never reaches those states (a HeroGPUI extension; v3 tints the group with a class).
   - Group text and text slots use 14px text with a 20px line height, independent of parent leading.
-- **InputOTP** — `OtpState::with_length(cx, n)`, `separator`, `slot_hover_bg(color)`, `radius(px)`, `aria_label(text)`, `on_complete(&str)`. Slots carry the theme field border, variant hover fill/border, active/filled focus background, invalid danger outline, and an absolutely positioned fake caret; filled digits use the portable 250ms opacity portion of HeroUI's entrance motion. Custom slot content inherits 14px/20px text; the built-in digits use 18px/24px text. `radius` is the same per-component repository extension as `Button::radius`, not the removed v2 prop, and every slot in the row takes it in place of the field radius; the caret and the group separator keep their own smaller radius. GPUI 0.3.11 has no public scale/translate builder for the remaining character entrance transform.`aria_label(text)` sets the accessible name explicitly, ahead of any label- or content-derived name.
+- **InputOTP** — `OtpState::with_length(cx, n)`, `separator`, `slot_hover_bg(color)`, `radius(px)`, `aria_label(text)`, `on_complete(&str)`. Slots carry the theme field border, variant hover fill/border, active/filled focus background, invalid danger outline, and an absolutely positioned fake caret; filled digits use the portable 250ms opacity portion of HeroUI's entrance motion. Custom slot content inherits 14px/20px text; the built-in digits use 18px/24px text. `radius` is the same per-component repository extension as `Button::radius`, not the removed v2 prop, and every slot in the row takes it in place of the field radius; the caret and the group separator keep their own smaller radius. GPUI 0.3.0 has no public scale/translate builder for the remaining character entrance transform.`aria_label(text)` sets the accessible name explicitly, ahead of any label- or content-derived name.
 - **InputGroup** — `id()`, `variant`, `label`, `description`, `error_message` + children; `InputAddon::new("$")`. A named group reports `role="group"`. Prefix and suffix text uses 14px text with 20px lines alongside the input. `height(px)` replaces the 36px single-line group box and follows through to the held field (a textarea group stays content-sized), `padding_x(px)` replaces the held field's `px-3` on sides without an addon, `font_family(name)` threads a family through to the held field's shaping and caret measurement, `radius(px)` supplies the group shell's corner radius while the transparent held input stays `rounded-none`, and `is_bare(true)` drops the group's background, border, shadow, focus ring and hover fill while keeping the field editable. Focus-within and invalid states use the pinned field-focus fill; hover uses the 150ms ease-smooth fill transition, and prefix/suffix slots own their field-border seams. `radius` is the same per-component repository extension as `Button::radius`, not the removed v2 prop. `group_hover_bg(color)` is the fill the hovered group box fades to, in place of `--field-hover` (`--default-hover` on the secondary variant); a focused-within, invalid, disabled or bare group does not hover (a HeroGPUI extension; v3 tints the group with a class).
 - **Checkbox** — `is_selected`, `is_indeterminate`, `hover_bg(color)`, `size(CheckboxSize::{Sm,Md})`, `radius(px)`, `is_disabled`, `is_read_only`, `is_required`, `is_invalid`, `variant(FieldVariant)`, `label(el)`, `aria_label(text)`, `on_change(&bool)`. `size` is additive, not a v3 prop: `Md` is the pinned 16px control / 12px indicator / 14px label; `Sm` is a 14px control with a 10px indicator and 12px label text. Label content uses medium text with 14px/20px metrics at Md and 12px/16px at Sm, independent of surrounding line height. Descriptions and errors stay aligned under the label: 28px inset at Md, 26px at Sm. Toggling animates: the accent fill scales and fades in while the check stroke draws (fill 100/200ms, draw 150ms after 15ms, undraw 200ms), a mid-flight reversal resumes from the rendered frame, and reduced motion snaps. A caller-drawn `indicator` replaces the stroke but keeps the fill motion. `radius` is the same per-component repository extension as `Button::radius`, not the removed v2 prop: it replaces the control's default `rounded-md` only, so `is_round` keeps its documented circle either way, and the control's animated fill layers follow the resolved value. `text_size(px)` replaces the label's size-step text (a 12/14/16px size takes v3's 16/20/24 leading and any other keeps 20px); the control box, mark and description keep the step (a HeroGPUI extension).A plain-string `label("…")` names a Checkbox or Switch on its own; a composed label element needs `aria_label`.
 - **CheckboxGroup** — `CheckboxGroup::new(id, options).label().value(keys).orientation().variant().is_read_only().error_message().on_change(HashSet)`, `CheckboxOption::new(key,label).description()`. Option labels use 14px/20px medium text; descriptions use 12px/16px regular text.

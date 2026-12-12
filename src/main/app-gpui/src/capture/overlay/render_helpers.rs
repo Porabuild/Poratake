@@ -1,16 +1,9 @@
 use gpui::{div, prelude::*, px, Pixels, Point, Styled, Window};
 use herogpui::gpui;
 
-pub(super) fn prompt(text: &'static str, toolbar: bool) -> gpui::AnyElement {
+pub(super) fn prompt(text: &'static str, top: f32) -> gpui::AnyElement {
     use crate::ui::chrome;
-    let top = chrome::overlay_prompt_top(toolbar);
-    div()
-        .absolute()
-        .top(px(top))
-        .left_0()
-        .right_0()
-        .flex()
-        .justify_center()
+    crate::ui::toolbar::overlay_row(top)
         .child(
             div()
                 .rounded_full()

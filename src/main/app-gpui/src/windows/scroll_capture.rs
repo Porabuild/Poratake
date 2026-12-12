@@ -264,7 +264,11 @@ impl ScrollCaptureSession {
         show: bool,
     ) -> Entity<ScrollCaptureUi> {
         let work_area = platform_display_id
-            .and_then(|id| cx.displays().into_iter().find(|display| display.id() == id))
+            .and_then(|id| {
+                crate::system::work_area::placement_displays(cx)
+                    .into_iter()
+                    .find(|display| display.id() == id)
+            })
             .map(|display| crate::system::work_area::work_area(display.as_ref()))
             .unwrap_or(display_bounds);
         let (control_bounds, preview_bounds, prompt_bounds) =
@@ -291,7 +295,7 @@ impl ScrollCaptureSession {
         #[cfg(all(target_os = "macos", not(test)))]
         let mut native_ids = Vec::with_capacity(3);
         let preview_entity = ui.clone();
-        let _ = cx.open_window(
+        let _ = cx.open_window_sync(
             super::popup_window_options(
                 preview_bounds,
                 super::PopupWindowConfig {
@@ -319,7 +323,7 @@ impl ScrollCaptureSession {
             },
         );
         let prompt_entity = ui.clone();
-        let _ = cx.open_window(
+        let _ = cx.open_window_sync(
             super::popup_window_options(
                 prompt_bounds,
                 super::PopupWindowConfig {
@@ -345,7 +349,7 @@ impl ScrollCaptureSession {
             },
         );
         let control_entity = ui.clone();
-        let _ = cx.open_window(
+        let _ = cx.open_window_sync(
             super::popup_window_options(
                 control_bounds,
                 super::PopupWindowConfig {

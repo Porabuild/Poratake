@@ -599,7 +599,7 @@ impl TrayMenuWindow {
         );
         #[cfg(not(target_os = "linux"))]
         let opened = cx
-            .open_window(make_options(), build_tray)
+            .open_window_sync(make_options(), build_tray)
             .map(|handle| (handle, false));
         opened.ok().map(|(handle, _)| handle)
     }
@@ -1199,6 +1199,7 @@ mod tests {
         );
         store.update(|config| config.appearance.mode = "dark".into());
         cx.update(|cx| crate::state::set_test_state(cx, store));
+        cx.update(|cx| herogpui::theme::set_reduce_motion(true, cx));
         let handle = cx.update(|cx| TrayMenuWindow::open(None, false, cx).unwrap());
         let handle: gpui::AnyWindowHandle = handle.into();
         for scale in [1., 1.25, 1.5, 2.] {

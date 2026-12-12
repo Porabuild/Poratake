@@ -1084,6 +1084,18 @@ pub fn capture_editor_interaction_states() {
         return;
     }
     #[cfg(target_os = "macos")]
+    if std::env::var_os("PORATAKE_PARITY_PREVIEW_ONLY").is_some() {
+        preview_workflows::run(&mut cx, &output, &scratch, scale);
+        cx.update(|cx| crate::state::state(cx).daemon.stop());
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("PORATAKE_PARITY_OVERLAYS_ONLY").is_some() {
+        overlays::run(&mut cx, &output, width, scale);
+        cx.update(|cx| crate::state::state(cx).daemon.stop());
+        return;
+    }
+    #[cfg(target_os = "macos")]
     if std::env::var_os("PORATAKE_PARITY_PIN_ONLY").is_some() {
         assert!(source.is_none() && width == 1280. && scale == 1.);
         pin_workflows::run(&mut cx, &output, &scratch, scale);

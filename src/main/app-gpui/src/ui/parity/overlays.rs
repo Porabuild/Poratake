@@ -80,6 +80,28 @@ fn capture_all_in_one_tooltips(
             (window.viewport_size(), window.scale_factor())
         })
         .unwrap();
+    cx.update_window(window, |_, window, _| {
+        let controls =
+            super::GEOMETRY.with_borrow(|geometry| geometry["all-in-one-controls"].clone());
+        let quads = window.painted_quads();
+        let bar = quads
+            .iter()
+            .map(|q| q.bounds)
+            .find(|bounds| {
+                (bounds.size.height.0 / scale - crate::ui::chrome::OVERLAY_BAR_HEIGHT).abs() < 0.5
+                    && bounds.left().0 < f32::from(controls[0].left()) * scale
+                    && bounds.right().0 > f32::from(controls.last().unwrap().right()) * scale
+            })
+            .expect("visible all-in-one toolbar");
+        assert_eq!(bar.top().0 / scale, 48.);
+        assert!((bar.center().x.0 / scale - f32::from(viewport.width) / 2.).abs() <= 0.5);
+        assert!(
+            quads.iter().any(|q| q.bounds.size.width.0 > 200. * scale
+                && ((q.bounds.top().0 - bar.bottom().0) / scale - 12.).abs() < 0.5),
+            "{name}: expected a 12-point gap below the toolbar"
+        );
+    })
+    .unwrap();
     let ocr = crate::system::capabilities::is_supported(crate::system::capabilities::Feature::Ocr);
     let color = crate::system::capabilities::is_supported(
         crate::system::capabilities::Feature::ColorPicker,
@@ -141,22 +163,19 @@ fn capture_all_in_one_tooltips(
                     && mask.bottom().0 >= bounds.bottom().0,
                 "{name}/{label}: tooltip must fit below its control: {bounds:?}, mask {mask:?}"
             );
-            if cfg!(target_os = "macos") {
-                let prompt_top = crate::ui::chrome::overlay_prompt_top(true) * scale;
-                let prompt = window
-                    .painted_quads()
-                    .into_iter()
-                    .map(|quad| quad.bounds)
-                    .find(|bounds| {
-                        (bounds.top().0 - prompt_top).abs() < 1.
-                            && bounds.size.width.0 > 200. * scale
-                    })
-                    .expect("capture prompt must remain visible during tooltip hover");
-                assert!(
-                    bounds.bottom().0 + 4. * scale <= prompt.top().0,
-                    "{name}/{label}: tooltip {bounds:?} overlaps capture prompt {prompt:?}"
-                );
-            }
+            let prompt_top = crate::ui::chrome::overlay_prompt_top(true) * scale;
+            let prompt = window
+                .painted_quads()
+                .into_iter()
+                .map(|quad| quad.bounds)
+                .find(|bounds| {
+                    (bounds.top().0 - prompt_top).abs() < 1. && bounds.size.width.0 > 200. * scale
+                })
+                .expect("capture prompt must remain visible during tooltip hover");
+            assert!(
+                bounds.bottom().0 + 4. * scale <= prompt.top().0,
+                "{name}/{label}: tooltip {bounds:?} overlaps capture prompt {prompt:?}"
+            );
         })
         .unwrap();
         hover(cx, window, 140., 180.);
@@ -484,6 +503,25 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, width: f32, scale:
         settle(cx, window);
         hover(cx, window, 140., 180.);
         capture(cx, window, output, &format!("overlay-{name}-default"));
+        if intent.shows_prompt() {
+            cx.update_window(window, |_, window, _| {
+                let centered_prompt =
+                    window
+                        .painted_quads()
+                        .into_iter()
+                        .map(|q| q.bounds)
+                        .any(|bounds| {
+                            bounds.size.width.0 > 200. * scale
+                                && (bounds.top().0 / scale - 104.).abs() <= 0.5
+                                && (bounds.center().x.0 / scale - width / 2.).abs() <= 0.5
+                        });
+                assert!(
+                    centered_prompt,
+                    "{name}: prompt must stay in the shared slot"
+                );
+            })
+            .unwrap();
+        }
         if name == "all-in-one-screenshot-area" {
             capture_all_in_one_tooltips(
                 cx,

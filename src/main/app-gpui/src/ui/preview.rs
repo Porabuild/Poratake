@@ -201,6 +201,11 @@ fn chip(
     let button = content(button);
     match tooltip {
         Some(tooltip) => {
+            let hover_placement = if icon_only {
+                placement
+            } else {
+                TooltipPlacement::Top
+            };
             let mut tip = Tooltip::new(tooltip.clone())
                 .id((id.clone(), "preview-tooltip"))
                 .placement(placement)
@@ -219,7 +224,7 @@ fn chip(
             let trigger = div().id((id.clone(), "preview-native-tooltip"));
             #[cfg(test)]
             let trigger = trigger.debug_selector(move || debug_selector.clone());
-            presenter.wrap(id, tooltip, tip, trigger.child(button))
+            presenter.wrap(id, tooltip, hover_placement, tip, trigger.child(button))
         }
         None => button.into_any_element(),
     }

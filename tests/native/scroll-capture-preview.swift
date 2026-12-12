@@ -319,6 +319,48 @@ struct ScrollCapturePreviewTest {
     }
 
     @MainActor
+    static func verifyTooltipTriggerPlacement() async throws {
+        let screen = NSRect(x: -1440, y: -100, width: 1440, height: 900)
+        let registry = RecordingCaptureWindowRegistry()
+        let tooltip = ProtectedTooltip(registry: registry) { _ in
+            ProtectedTooltip.Screen(frame: screen, visibleFrame: screen)
+        }
+        let text = "Copy with \"Default\""
+        let trigger = TooltipTrigger(bounds: NSRect(x: 74.5, y: 48, width: 59, height: 24), above: true, gap: 3)
+        let owner = NSRect(x: -240, y: -80, width: 208, height: 148)
+        let button = NSRect(x: -165.5, y: -4, width: 59, height: 24)
+        precondition(trigger.frame(in: owner) == button)
+        for (index, x) in [button.minX + 1, button.maxX - 1].enumerated() {
+            let sequence = UInt64(index + 1)
+            precondition(tooltip.accept(sequence: sequence, owner: 1, text: text))
+            let visible = try await tooltip.show(
+                sequence: sequence, owner: 1, text: text, dark: true,
+                at: NSPoint(x: x, y: button.midY), ownerFrame: owner, trigger: trigger
+            )
+            guard visible, let panel = tooltip.testPanel else { preconditionFailure("Missing anchored tooltip") }
+            precondition(abs(panel.frame.midX - button.midX) <= 0.5)
+            precondition(panel.frame.minY == button.maxY + trigger.gap)
+            precondition(registry.currentWindowIDs().contains(CGWindowID(panel.windowNumber)))
+        }
+        let edgeOwner = NSRect(x: -124, y: screen.maxY - 80, width: 208, height: 148)
+        let edge = trigger.frame(in: edgeOwner)
+        precondition(tooltip.accept(sequence: 3, owner: 1, text: text))
+        let flipped = try await tooltip.show(
+            sequence: 3, owner: 1, text: text, dark: true,
+            at: NSPoint(x: edge.midX, y: edge.midY), ownerFrame: edgeOwner, trigger: trigger
+        )
+        guard flipped, let panel = tooltip.testPanel else { preconditionFailure("Missing flipped tooltip") }
+        precondition(panel.frame.maxY == edge.minY - trigger.gap && screen.contains(panel.frame))
+        precondition(tooltip.accept(sequence: 4, owner: 1, text: text))
+        let stale = try await tooltip.show(
+            sequence: 4, owner: 1, text: text, dark: true,
+            at: NSPoint(x: button.midX, y: button.minY - 10), ownerFrame: owner, trigger: trigger
+        )
+        precondition(!stale && tooltip.testPanel == nil)
+        await waitUntil("Anchored tooltip was not retired") { registry.currentWindowIDs().isEmpty }
+    }
+
+    @MainActor
     static func verifyTallTooltipPlacement() async throws {
         guard let screen = NSScreen.screens.first, screen.visibleFrame.width >= 640 else {
             print("SKIP tall tooltip placement: no suitable AppKit display")
@@ -1110,6 +1152,7 @@ struct ScrollCapturePreviewTest {
                     try await verifyTooltipWaitsForRestart()
                     try await verifyTooltipWaitsForOverlappingCaptures()
                 } else if tooltipPlacement {
+                    try await verifyTooltipTriggerPlacement()
                     try await verifyTallTooltipPlacement()
                     try await verifyTooltipFallbackClearsPointer()
                     try await verifyNarrowTooltipEllipsis()
@@ -1574,6 +1617,7 @@ struct ScrollCapturePreviewTest {
         try await verifyTooltipOwnerMove()
         try await verifyTooltipDisplayTransition()
         try await verifyTooltipControlReplacement()
+        try await verifyTooltipTriggerPlacement()
         try await verifyTooltipReplacesUnresolvedFilter()
         try await verifyTooltipWaitsForRestart()
         try await verifyTooltipWaitsForOverlappingCaptures()

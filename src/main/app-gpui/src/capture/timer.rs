@@ -80,8 +80,7 @@ pub fn timer_position(capture: DisplayCapture, placement_bounds: Option<ScreenRe
 
 pub fn placement_bounds(capture: DisplayCapture, cx: &mut gpui::App) -> Option<ScreenRect> {
     let display_id = capture.display_id?;
-    let display = cx
-        .displays()
+    let display = crate::system::work_area::placement_displays(cx)
         .into_iter()
         .find(|display| u64::from(display.id()) as u32 == display_id)?;
     let scale = capture.scale_factor as f32;

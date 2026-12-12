@@ -956,7 +956,7 @@ impl CapturePreviewWindow {
         );
         #[cfg(not(target_os = "linux"))]
         let opened = cx
-            .open_window(make_options(), build_preview)
+            .open_window_sync(make_options(), build_preview)
             .map(|handle| (handle, false));
         if let Ok((handle, _)) = opened {
             let handle: AnyWindowHandle = handle.into();
@@ -3209,6 +3209,13 @@ impl preview::PreviewFocusRevealHost for CapturePreviewWindow {
 impl CapturePreviewWindow {
     fn clear_native_tooltip(&self, window: &mut Window) {
         self.tooltip_presenter.dismiss_active(Some(window));
+    }
+
+    #[cfg(all(target_os = "macos", feature = "parity"))]
+    pub(crate) fn native_tooltip_anchor(
+        &self,
+    ) -> Option<(gpui::Bounds<gpui::Pixels>, TooltipPlacement, gpui::Pixels)> {
+        self.tooltip_presenter.active_anchor()
     }
 
     #[cfg(feature = "parity")]

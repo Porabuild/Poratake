@@ -125,7 +125,7 @@ impl PinWindow {
             px(chrome::PIN_MIN_SIZE.min(work_width)),
             px(chrome::PIN_MIN_SIZE.min(work_height)),
         ));
-        cx.open_window(options, |window, cx| {
+        cx.open_window_sync(options, |window, cx| {
             window.set_window_title("Poratake pinned screenshot");
             crate::system::native::register_dock_window(window.window_handle().window_id(), cx);
             #[cfg(all(target_os = "macos", not(test)))]

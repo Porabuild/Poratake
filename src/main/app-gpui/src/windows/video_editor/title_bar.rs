@@ -64,10 +64,8 @@ fn paint_arc(
     let steps = ((to - from) * SEGMENTS as f32).ceil().max(1.0) as usize;
     let mut builder = gpui::PathBuilder::stroke(px(RING_STROKE));
     if let gpui::PathStyle::Stroke(options) = &mut builder.style {
-        *options = gpui::StrokeOptions::default()
-            .with_line_width(options.line_width)
-            .with_line_cap(lyon::path::LineCap::Round)
-            .with_line_join(lyon::path::LineJoin::Round);
+        options.line_cap = gpui::LineCap::Round;
+        options.line_join = gpui::LineJoin::Round;
     }
     for step in 0..=steps {
         let fraction = from + (to - from) * (step as f32 / steps as f32);

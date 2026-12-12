@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 #[cfg(not(test))]
 use crate::config::store::ConfigStore;
 #[cfg(not(test))]
-use crate::daemon::{DaemonHandle, TooltipOwnerFrame};
+use crate::daemon::{DaemonHandle, TooltipFrame, TooltipGeometry, TooltipTrigger};
 #[cfg(not(test))]
 use crate::theme::presets::{resolve_theme_mode, ThemeMode};
 
@@ -51,7 +51,7 @@ static DISPATCH: OnceLock<TooltipDispatch> = OnceLock::new();
 
 #[cfg(not(test))]
 impl TooltipDispatch {
-    fn send(&self, owner: u32, text: Option<String>, owner_frame: Option<TooltipOwnerFrame>) {
+    fn send(&self, owner: u32, text: Option<String>, geometry: TooltipGeometry) {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let daemon = self.daemon.clone();
         let latest = self.sequence.clone();
@@ -64,7 +64,7 @@ impl TooltipDispatch {
                 sequence,
                 text.as_deref(),
                 dark,
-                owner_frame,
+                geometry,
                 || latest.load(Ordering::Relaxed) == sequence,
             ) {
                 eprintln!("[tooltip] {error}");
@@ -74,7 +74,7 @@ impl TooltipDispatch {
 
     fn hide(&self, window: WindowId) {
         if let Some(owner) = self.state.lock().hide(window) {
-            self.send(owner, None, None);
+            self.send(owner, None, TooltipGeometry::default());
         }
     }
 }
@@ -107,7 +107,11 @@ pub fn hide_window(window_id: WindowId) {
 }
 
 #[cfg(not(test))]
-pub fn set(window: &Window, text: Option<&str>) {
+pub fn set(
+    window: &Window,
+    text: Option<&str>,
+    request: Option<&herogpui::components::TooltipPresentationRequest>,
+) {
     let Some(dispatch) = DISPATCH.get() else {
         return;
     };
@@ -123,11 +127,31 @@ pub fn set(window: &Window, text: Option<&str>) {
         return;
     };
     dispatch.state.lock().show(window_id, owner, text);
-    dispatch.send(owner, Some(text.to_owned()), owner_frame(window));
+    let trigger = request.map(|request| {
+        let bounds = request.trigger_bounds;
+        TooltipTrigger {
+            frame: TooltipFrame {
+                x: f64::from(bounds.left()),
+                y: f64::from(bounds.top()),
+                width: f64::from(bounds.size.width),
+                height: f64::from(bounds.size.height),
+            },
+            above: request.placement.is_above(),
+            gap: f64::from(request.offset),
+        }
+    });
+    dispatch.send(
+        owner,
+        Some(text.to_owned()),
+        TooltipGeometry {
+            owner: owner_frame(window),
+            trigger,
+        },
+    );
 }
 
 #[cfg(not(test))]
-fn owner_frame(window: &Window) -> Option<TooltipOwnerFrame> {
+fn owner_frame(window: &Window) -> Option<TooltipFrame> {
     use cocoa::base::{id, nil};
     use cocoa::foundation::NSRect;
     use objc::{msg_send, sel, sel_impl};
@@ -144,7 +168,7 @@ fn owner_frame(window: &Window) -> Option<TooltipOwnerFrame> {
             return None;
         }
         let frame: NSRect = msg_send![native_window, frame];
-        let owner_frame = TooltipOwnerFrame {
+        let owner_frame = TooltipFrame {
             x: frame.origin.x,
             y: frame.origin.y,
             width: frame.size.width,

@@ -10,6 +10,20 @@ use crate::theme::vars::ThemeVars;
 use crate::ui::chrome;
 use crate::ui::icon::icon_element;
 
+pub fn overlay_row(top: f32) -> Div {
+    div()
+        .absolute()
+        .top(px(top))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+}
+
+pub fn capture_bar(theme: &ThemeVars) -> Div {
+    surface(theme).h(px(chrome::OVERLAY_BAR_HEIGHT))
+}
+
 pub fn surface(theme: &ThemeVars) -> Div {
     div()
         .relative()

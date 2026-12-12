@@ -943,24 +943,14 @@ fn bar_width_follows_mode_and_target_label() {
     assert_eq!(chrome::RECORDING_WINDOW_HEIGHT, 52.0);
     assert_eq!(chrome::RECORDING_BAR_PAD_TOP, 4.0);
     assert_eq!(
-        chrome::recording_inner_bar_height(),
-        chrome::overlay_bar_height()
-    );
-    assert_eq!(
-        chrome::recording_inner_bar_height(),
+        chrome::OVERLAY_BAR_HEIGHT,
         chrome::OVERLAY_BORDER_WIDTH * 2.0
             + chrome::OVERLAY_SURFACE_PADDING * 2.0
             + chrome::OVERLAY_BUTTON_SIZE
     );
-    assert_ne!(
-        chrome::recording_inner_bar_height(),
-        chrome::RECORDING_WINDOW_HEIGHT
-    );
+    assert_ne!(chrome::OVERLAY_BAR_HEIGHT, chrome::RECORDING_WINDOW_HEIGHT);
     let (x, y) = chrome::recording_bar_origin(0.0, 10.0, 1920.0, 236.0);
-    assert_eq!(
-        y + chrome::RECORDING_BAR_PAD_TOP,
-        10.0 + chrome::RECORDING_TOP_MARGIN
-    );
+    assert_eq!(y, 10.0 + chrome::OVERLAY_TOOLBAR_TOP);
     assert_eq!(x, ((1920.0_f32 - 236.0) / 2.0).round());
 }
 
@@ -992,13 +982,21 @@ fn recording_target_selection_uses_each_displays_capture_scale() {
     assert_eq!(first, (0.0, 0.0, 1920.0, 1080.0));
     assert_eq!(second, (1920.0 * scale, 0.0, 1280.0 * scale, 720.0 * scale));
     assert_eq!(
-        chrome::display_containing(&displays, 1_920.0 * scale + 1_280.0 * scale / 2.0, 500.0),
-        Some(second)
+        display_matching_rect(
+            &displays,
+            ScreenRect {
+                x: (1920. * scale) as i32,
+                y: 100,
+                width: 1000,
+                height: 500
+            }
+        ),
+        Some(1)
     );
 }
 
 #[test]
-fn macos_recording_controls_use_the_largest_display_intersection() {
+fn recording_controls_use_the_largest_display_intersection() {
     let displays = [(0.0, 0.0, 1000.0, 1000.0), (1000.0, 300.0, 1000.0, 300.0)];
     let spanning = ScreenRect {
         x: 700,
@@ -1006,10 +1004,6 @@ fn macos_recording_controls_use_the_largest_display_intersection() {
         width: 800,
         height: 800,
     };
-    assert_eq!(
-        chrome::display_containing(&displays, 1100.0, 500.0),
-        Some(displays[1])
-    );
     assert_eq!(display_matching_rect(&displays, spanning), Some(0));
 
     let separated = [(0.0, 0.0, 800.0, 800.0), (1000.0, 0.0, 800.0, 800.0)];

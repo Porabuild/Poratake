@@ -3,17 +3,18 @@ resolver = "2"
 members = ["daemon-common", "daemon-linux", "daemon-win", "app-gpui"]
 
 [workspace.package]
-rust-version = "1.99"
+rust-version = "1.100"
 
 [workspace.dependencies]
-herogpui = "=0.15.5"
+herogpui = "=0.16.0"
 
 [patch.crates-io]
-gpui-pre = { path = "../../vendor/gpui-pre" }
-gpui-pre-apple = { path = "../../vendor/gpui-pre-apple" }
-gpui-pre-macos = { path = "../../vendor/gpui-pre-macos" }
+gpui_renderer_d3d11 = { path = "../../vendor/gpui_renderer_d3d11" }
+gpui = { path = "../../vendor/gpui" }
+gpui_platform_apple = { path = "../../vendor/gpui_platform_apple" }
+gpui_platform_macos = { path = "../../vendor/gpui_platform_macos" }
 rfd = { path = "../../vendor/rfd" }
-gpui-pre-windows = { path = "../../vendor/gpui-pre-windows" }
+gpui_platform_windows = { path = "../../vendor/gpui_platform_windows" }
 
 [profile.dev]
 opt-level = 1

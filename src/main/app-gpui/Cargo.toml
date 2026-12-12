@@ -16,7 +16,7 @@ parity = ["herogpui/test-support"]
 [dependencies]
 poratake-daemon-common = { path = "../daemon-common" }
 herogpui.workspace = true
-gpui = { package = "gpui-pre", version = "=0.3.11" }
+gpui = "=0.3.0"
 raw-window-handle = "0.6"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
@@ -30,7 +30,6 @@ moxcms = "=0.8.1"
 parking_lot = "0.12"
 png = "=0.18.1"
 dirs = "6"
-lyon = "1"
 smallvec = "1"
 rfd = "0.15"
 chrono = "0.4.45"

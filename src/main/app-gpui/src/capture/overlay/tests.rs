@@ -1327,7 +1327,15 @@ fn switching_to_the_window_target_reuses_a_prefetched_list(cx: &mut TestAppConte
     cx.run_until_parked();
     let generation = overlay.read_with(cx, |overlay, _| overlay.window_list_generation());
     overlay.update(cx, |overlay, cx| {
+        overlay.pointer = Some(gpui::point(px(80.), px(60.)));
         overlay.set_all_in_one_target(Target::Window, cx);
+        assert_eq!(overlay.hovered_window, Some(0));
+        let mut other = overlay.windows[0].clone();
+        other.bounds.x = 400.;
+        other.window_id = 8;
+        overlay.replace_window_list(vec![other, overlay.windows[0].clone()], cx);
+        assert_eq!(overlay.hovered_window, Some(1));
+        overlay.replace_window_list(vec![overlay.windows[1].clone()], cx);
     });
     overlay.read_with(cx, |overlay, _| {
         assert!(overlay.is_picking_windows());
@@ -1453,7 +1461,7 @@ fn all_in_one_toolbar_click_does_not_start_a_selection(cx: &mut TestAppContext) 
     cx.run_until_parked();
 
     cx.simulate_mouse_down(
-        point(px(400.0), px(chrome::overlay_toolbar_top() + 22.0)),
+        point(px(400.0), px(chrome::OVERLAY_TOOLBAR_TOP + 22.0)),
         MouseButton::Left,
         Modifiers::none(),
     );

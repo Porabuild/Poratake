@@ -86,8 +86,9 @@ pub const OVERLAY_TARGET_TRIGGER_WIDTH: f32 = 48.0;
 #[cfg(test)]
 pub const OVERLAY_TARGET_TRIGGER_PAD_X: f32 = 6.0;
 pub const OVERLAY_TARGET_CHEVRON: f32 = 12.0;
-pub const OVERLAY_TOOLBAR_TOP: f32 = 24.0;
-pub const OVERLAY_TOOLBAR_TOP_MAC: f32 = 48.0;
+pub const OVERLAY_TOOLBAR_TOP: f32 = 48.0;
+pub const OVERLAY_BAR_HEIGHT: f32 =
+    OVERLAY_BORDER_WIDTH * 2.0 + OVERLAY_SURFACE_PADDING * 2.0 + OVERLAY_BUTTON_SIZE;
 pub const VIDEO_SIDEBAR_MIN: f32 = 240.0;
 pub const VIDEO_SIDEBAR_MAX: f32 = 560.0;
 pub const VIDEO_SIDEBAR_RESIZE: f32 = 6.0;
@@ -98,14 +99,6 @@ pub const DRAWING_TOOL_GRID_GAP: f32 = 4.0;
 pub const DRAWING_TOOL_BUTTON: f32 = 32.0;
 pub const DRAWING_STROKE_MIN: f64 = 1.0;
 pub const DRAWING_STROKE_MAX: f64 = 16.0;
-
-pub fn overlay_toolbar_top() -> f32 {
-    if is_macos() {
-        OVERLAY_TOOLBAR_TOP_MAC
-    } else {
-        OVERLAY_TOOLBAR_TOP
-    }
-}
 
 pub const WALLPAPER_SHEET_WIDTH: f32 = 320.0;
 pub const WALLPAPER_SHEET_PAD: f32 = 20.0;
@@ -199,10 +192,8 @@ pub const RECORDING_TARGET_LABEL_WIDTH: f32 = 140.0;
 pub const RECORDING_TARGET_CHIP_MAX_W: f32 = 128.0;
 pub const RECORDING_WINDOW_GUTTER: f32 = 16.0;
 pub const RECORDING_DEVICE_MENU_WIDTH: f32 = 300.0;
-pub const RECORDING_WINDOW_HEIGHT: f32 = 52.0;
+pub const RECORDING_WINDOW_HEIGHT: f32 = OVERLAY_BAR_HEIGHT + 2.0 * RECORDING_BAR_PAD_TOP;
 pub const RECORDING_BAR_PAD_TOP: f32 = 4.0;
-
-pub const RECORDING_TOP_MARGIN: f32 = 24.0;
 
 pub const PIN_PAD: f32 = 0.0;
 pub const PIN_OFFSET: f32 = 30.0;
@@ -223,23 +214,18 @@ pub const ONBOARDING_CARD_GAP: f32 = 12.0;
 pub const ONBOARDING_DOT: f32 = 8.0;
 
 pub const OVERLAY_DIM: f32 = 0.5;
-pub const OVERLAY_PROMPT_TOP: f32 = 32.0;
-pub const OVERLAY_PROMPT_TOP_MAC: f32 = 48.0;
-pub const OVERLAY_PROMPT_TOOLBAR_TOP: f32 = 96.0;
-pub const OVERLAY_PROMPT_TOOLBAR_TOP_MAC: f32 = 128.0;
+const OVERLAY_PROMPT_GAP: f32 = 12.0;
+const OVERLAY_TOOLTIP_CLEARANCE: f32 = 36.0;
 
-pub fn overlay_prompt_top(toolbar: bool) -> f32 {
-    if toolbar {
-        if is_macos() {
-            return OVERLAY_PROMPT_TOOLBAR_TOP_MAC;
-        }
-        return OVERLAY_PROMPT_TOOLBAR_TOP;
-    }
-    if is_macos() {
-        return OVERLAY_PROMPT_TOP_MAC;
-    }
-    OVERLAY_PROMPT_TOP
+pub fn overlay_prompt_top(tooltip: bool) -> f32 {
+    let gap = if tooltip {
+        OVERLAY_TOOLTIP_CLEARANCE
+    } else {
+        OVERLAY_PROMPT_GAP
+    };
+    OVERLAY_TOOLBAR_TOP + OVERLAY_BAR_HEIGHT + gap
 }
+
 pub const OVERLAY_PROMPT_PX: f32 = 16.0;
 pub const OVERLAY_PROMPT_PY: f32 = 8.0;
 pub const OVERLAY_PROMPT_SIZE: f32 = 14.0;
@@ -255,14 +241,6 @@ pub const OVERLAY_LABEL_ABOVE_INSET: f32 = 4.0;
 pub const OVERLAY_FRAME_BORDER: f32 = 1.0;
 pub const OVERLAY_HANDLE_THICKNESS: f32 = 4.0;
 pub const OVERLAY_HANDLE_LENGTH: f32 = 20.0;
-
-pub fn overlay_bar_height() -> f32 {
-    OVERLAY_BORDER_WIDTH * 2.0 + OVERLAY_SURFACE_PADDING * 2.0 + OVERLAY_BUTTON_SIZE
-}
-
-pub fn recording_inner_bar_height() -> f32 {
-    overlay_bar_height()
-}
 
 pub fn recording_control_width(recording: bool, has_target_name: bool) -> f32 {
     let base = if recording {
@@ -282,29 +260,14 @@ pub fn recording_window_width(bar_width: f32) -> f32 {
 }
 
 pub fn recording_bar_origin(
-    work_x: f32,
-    work_y: f32,
-    work_width: f32,
+    display_x: f32,
+    display_y: f32,
+    display_width: f32,
     bar_width: f32,
 ) -> (f32, f32) {
-    let x = (work_x + (work_width - bar_width) / 2.0).round();
-    let y = work_y + RECORDING_TOP_MARGIN - RECORDING_BAR_PAD_TOP;
+    let x = (display_x + (display_width - bar_width) / 2.0).round();
+    let y = display_y + OVERLAY_TOOLBAR_TOP;
     (x, y)
-}
-
-#[cfg(any(not(target_os = "macos"), test))]
-pub fn display_containing(
-    displays: &[(f32, f32, f32, f32)],
-    point_x: f32,
-    point_y: f32,
-) -> Option<(f32, f32, f32, f32)> {
-    displays
-        .iter()
-        .copied()
-        .find(|(x, y, width, height)| {
-            point_x >= *x && point_x < *x + *width && point_y >= *y && point_y < *y + *height
-        })
-        .or_else(|| displays.first().copied())
 }
 
 pub fn overlay_label_below(selection_y: f32, selection_height: f32, viewport_height: f32) -> bool {
@@ -596,7 +559,7 @@ mod tests {
         assert_eq!(OVERLAY_BUTTON_SIZE, 32.0);
         assert_eq!(OVERLAY_BUTTON_RADIUS, RADIUS_3XL);
         assert_eq!(OVERLAY_BORDER_WIDTH, 2.0);
-        assert_eq!(overlay_bar_height(), 44.0);
+        assert_eq!(OVERLAY_BAR_HEIGHT, 44.0);
         assert_eq!(Size::Sm.icon_control_size(), px(OVERLAY_BUTTON_SIZE));
         assert_eq!(OVERLAY_DIM, 0.5);
         assert_eq!(OVERLAY_PROMPT_SIZE, 14.0);
@@ -605,22 +568,9 @@ mod tests {
         assert_eq!(OVERLAY_LABEL_BELOW_OFFSET, 32.0);
         assert_eq!(OVERLAY_LABEL_ABOVE_INSET, 4.0);
         assert_eq!(OVERLAY_FRAME_BORDER, 1.0);
-        assert_eq!(OVERLAY_TOOLBAR_TOP, 24.0);
-        assert_eq!(OVERLAY_TOOLBAR_TOP_MAC, 48.0);
-        if is_macos() {
-            assert_eq!(overlay_toolbar_top(), OVERLAY_TOOLBAR_TOP_MAC);
-        } else {
-            assert_eq!(overlay_toolbar_top(), OVERLAY_TOOLBAR_TOP);
-        }
-        assert_eq!(OVERLAY_PROMPT_TOOLBAR_TOP, 96.0);
-        assert_eq!(OVERLAY_PROMPT_TOOLBAR_TOP_MAC, 128.0);
-        if is_macos() {
-            assert_eq!(overlay_prompt_top(true), OVERLAY_PROMPT_TOOLBAR_TOP_MAC);
-            assert_eq!(overlay_prompt_top(false), 48.0);
-        } else {
-            assert_eq!(overlay_prompt_top(true), OVERLAY_PROMPT_TOOLBAR_TOP);
-            assert_eq!(overlay_prompt_top(false), 32.0);
-        }
+        assert_eq!(OVERLAY_TOOLBAR_TOP, 48.0);
+        assert_eq!(overlay_prompt_top(false), 104.0);
+        assert_eq!(overlay_prompt_top(true), 128.0);
         assert_eq!(RECORDING_TARGET_CHIP_MAX_W, 128.0);
         assert_eq!(RECORDING_WINDOW_GUTTER, 16.0);
         assert_eq!(RECORDING_DEVICE_MENU_WIDTH, 300.0);
@@ -687,10 +637,9 @@ mod tests {
         assert_eq!(RECORDING_TARGET_LABEL_WIDTH, 140.0);
         assert_eq!(RECORDING_WINDOW_HEIGHT, 52.0);
         assert_eq!(RECORDING_BAR_PAD_TOP, 4.0);
-        assert_eq!(overlay_bar_height(), 44.0);
-        assert_eq!(recording_inner_bar_height(), overlay_bar_height());
-        assert_ne!(RECORDING_WINDOW_HEIGHT, recording_inner_bar_height());
-        assert_eq!(RECORDING_BAR_PAD_TOP + recording_inner_bar_height(), 48.0);
+        assert_eq!(OVERLAY_BAR_HEIGHT, 44.0);
+        assert_ne!(RECORDING_WINDOW_HEIGHT, OVERLAY_BAR_HEIGHT);
+        assert_eq!(RECORDING_BAR_PAD_TOP + OVERLAY_BAR_HEIGHT, 48.0);
         assert_eq!(recording_control_width(false, false), 236.0);
         assert_eq!(recording_control_width(true, false), 400.0);
         assert_eq!(recording_control_width(false, true), 376.0);
@@ -699,16 +648,8 @@ mod tests {
             recording_bar_origin(0.0, 10.0, 1920.0, 236.0),
             (
                 ((1920.0_f32 - 236.0) / 2.0).round(),
-                10.0 + RECORDING_TOP_MARGIN - RECORDING_BAR_PAD_TOP
+                10.0 + OVERLAY_TOOLBAR_TOP
             )
-        );
-        assert_eq!(
-            display_containing(
-                &[(0.0, 0.0, 1920.0, 1080.0), (1920.0, 0.0, 1920.0, 1080.0)],
-                2000.0,
-                100.0
-            ),
-            Some((1920.0, 0.0, 1920.0, 1080.0))
         );
         assert_eq!(PIN_PAD, 0.0);
         assert_eq!(PIN_MIN_SIZE, 48.0);
@@ -802,7 +743,7 @@ mod tests {
             RECORDING_WIDTH + RECORDING_TARGET_LABEL_WIDTH
         );
         let (x, y) = recording_bar_origin(100.0, 40.0, 800.0, 236.0);
-        assert_eq!(y + RECORDING_BAR_PAD_TOP, 40.0 + RECORDING_TOP_MARGIN);
+        assert_eq!(y, 40.0 + OVERLAY_TOOLBAR_TOP);
         assert_eq!(x, (100.0_f32 + (800.0 - 236.0) / 2.0).round());
     }
 
