@@ -170,7 +170,7 @@ pub fn popup_frame_probe() {
                 ..Default::default()
             },
         );
-        let result = cx.open_window(options, |window, cx| {
+        let result = cx.open_window_sync(options, |window, cx| {
             let handle = HasWindowHandle::window_handle(window).unwrap();
             let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
                 panic!("expected an AppKit window");
@@ -1237,7 +1237,7 @@ pub fn native_ui_probe() {
                                 bounds,
                                 crate::windows::PopupWindowConfig { focus: false, ..Default::default() },
                             );
-                            cx.open_window(options, |window, cx| {
+                            cx.open_window_sync(options, |window, cx| {
                                 window.set_window_title("Poratake display picker probe");
                                 crate::windows::remove_popup_frame(window);
                                 cx.new(|cx| AreaOverlay::with_focus(

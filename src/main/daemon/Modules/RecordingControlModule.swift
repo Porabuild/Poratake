@@ -43,7 +43,19 @@ class RecordingControlModule: Module {
             respondError(id: requestId, code: "INVALID_PARAMS", message: "Tooltip appearance is required")
             return
         }
-        let ownerFrame = tooltipOwnerFrame(params?["ownerFrame"])
+        let ownerFrame = tooltipFrame(params?["ownerFrame"])
+        let trigger: TooltipTrigger?
+        if let value = params?["trigger"], !(value.value is NSNull) {
+            guard let frame = tooltipFrame(value), let fields = value.dict(),
+                  let above = fields["above"] as? Bool,
+                  let gap = tooltipCoordinate(fields["gap"]), (0...64).contains(gap) else {
+                respondError(id: requestId, code: "INVALID_PARAMS", message: "Invalid tooltip trigger")
+                return
+            }
+            trigger = TooltipTrigger(bounds: frame, above: above, gap: gap)
+        } else {
+            trigger = nil
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             Task { @MainActor in
@@ -59,7 +71,8 @@ class RecordingControlModule: Module {
                         text: text,
                         dark: dark,
                         at: NSEvent.mouseLocation,
-                        ownerFrame: anchor.frame
+                        ownerFrame: anchor.frame,
+                        trigger: trigger
                     )
                     self.respond(id: requestId, result: ["visible": visible])
                 } catch {
@@ -69,7 +82,7 @@ class RecordingControlModule: Module {
         }
     }
 
-    private func tooltipOwnerFrame(_ value: AnyCodable?) -> NSRect? {
+    private func tooltipFrame(_ value: AnyCodable?) -> NSRect? {
         guard let frame = value?.dict(),
               let x = tooltipCoordinate(frame["x"]),
               let y = tooltipCoordinate(frame["y"]),

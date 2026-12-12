@@ -48,6 +48,33 @@ pub struct Surface<'a> {
 }
 
 impl Surface<'_> {
+    fn composition_origin(&self) -> (f64, f64) {
+        self.matte_image
+            .filter(|_| self.composite_backdrop)
+            .map(|(_, x, y)| (x, y))
+            .unwrap_or((self.offset_x, self.offset_y))
+    }
+
+    fn device_phase(&self, scale: f64) -> (f64, f64) {
+        if !self.align_to_composition_grid || self.rounded_clip.is_some() {
+            return (0., 0.);
+        }
+        let (x, y) = self.composition_origin();
+        ((x * scale).rem_euclid(1.), (y * scale).rem_euclid(1.))
+    }
+
+    fn device_rect(&self, bounds: (f64, f64, f64, f64), scale: f64) -> (f64, f64, u32, u32) {
+        let (px, py) = self.device_phase(scale);
+        let axis = |start: f64, end: f64, phase: f64| {
+            let first = (start * scale + phase).floor();
+            let last = (end * scale + phase).ceil();
+            (first - phase, (last - first).max(1.) as u32)
+        };
+        let (x, width) = axis(bounds.0, bounds.2, px);
+        let (y, height) = axis(bounds.1, bounds.3, py);
+        (x, y, width, height)
+    }
+
     fn content_bounds(&self) -> (f64, f64, f64, f64) {
         self.rounded_clip
             .map(|clip| (0.0, 0.0, f64::from(clip.width), f64::from(clip.height)))
@@ -370,11 +397,7 @@ fn patch_bounds(
     let minimum_scale = fit_scale(surface_width, surface_height, scale)
         .min((MAX_PATCH_DIMENSION - 1.0) / surface_width)
         .min((MAX_PATCH_DIMENSION - 1.0) / surface_height);
-    let composition_origin = surface
-        .matte_image
-        .filter(|_| surface.composite_backdrop)
-        .map(|(_, x, y)| (x, y))
-        .unwrap_or((surface.offset_x, surface.offset_y));
+    let composition_origin = surface.composition_origin();
     let annotation = paint.annotation();
     let bounds = raster_bounds(annotation, surface, minimum_scale)?;
     let target = paint_target_bounds(annotation, bounds, composition_origin);
@@ -461,29 +484,13 @@ fn render_patch(
 ) -> Option<Patch> {
     let bounds = clipped_patch_bounds(surface, PatchBounds { sample, target })?;
     let scale = patch_scale(&bounds, scale);
-    let (left, top, right, bottom) = bounds.sample;
     let target = bounds.target;
     let (surface_left, surface_top, surface_right, surface_bottom) = surface.content_bounds();
-    let composition_origin = surface
-        .matte_image
-        .filter(|_| surface.composite_backdrop)
-        .map(|(_, x, y)| (x, y))
-        .unwrap_or((surface.offset_x, surface.offset_y));
-    let (phase_x, phase_y) = if surface.align_to_composition_grid && surface.rounded_clip.is_none()
-    {
-        (
-            (composition_origin.0 * scale).rem_euclid(1.0),
-            (composition_origin.1 * scale).rem_euclid(1.0),
-        )
-    } else {
-        (0.0, 0.0)
-    };
-    let sample_x = (left * scale + phase_x).floor();
-    let sample_y = (top * scale + phase_y).floor();
-    let device_x = sample_x - phase_x;
-    let device_y = sample_y - phase_y;
-    let width = ((right * scale + phase_x).ceil() - sample_x).max(1.0) as u32;
-    let height = ((bottom * scale + phase_y).ceil() - sample_y).max(1.0) as u32;
+    let composition_origin = surface.composition_origin();
+    let (phase_x, phase_y) = surface.device_phase(scale);
+    let (device_x, device_y, width, height) = surface.device_rect(bounds.sample, scale);
+    let sample_x = device_x + phase_x;
+    let sample_y = device_y + phase_y;
     let (render_x, render_y, render_width, render_height) = if let Some(clip) = surface.rounded_clip
     {
         let x = device_x.max(0.);
@@ -542,7 +549,7 @@ fn render_patch(
             canvas,
             &background,
             pixels,
-            (left, top, right, bottom),
+            bounds.sample,
             tiny_skia::BlendMode::DestinationOver,
         );
     };
@@ -551,7 +558,7 @@ fn render_patch(
             &mut canvas,
             surface,
             pixels,
-            (left, top, right, bottom),
+            bounds.sample,
             tiny_skia::BlendMode::SourceOver,
         );
     }
@@ -929,6 +936,12 @@ fn composite_surface_key(surface: &Surface, reads_surface: bool, transparent_onl
     hasher.write_u8(u8::from(reads_surface));
     hasher.write_u64(surface.native_scale.to_bits());
     hash_rounded_clip(surface.rounded_clip, &mut hasher);
+    surface.align_to_composition_grid.hash(&mut hasher);
+    if surface.align_to_composition_grid {
+        let (x, y) = surface.composition_origin();
+        hasher.write_u64(x.to_bits());
+        hasher.write_u64(y.to_bits());
+    }
     if reads_surface {
         surface.image_id.hash(&mut hasher);
         hasher.write_u32(surface.width);
@@ -950,32 +963,35 @@ fn composite_surface_key(surface: &Surface, reads_surface: bool, transparent_onl
 
 fn blit_pixmap_region(
     src: &Pixmap,
-    src_origin: (i64, i64),
+    src_origin: (f64, f64),
     dst: &mut Pixmap,
-    dst_origin: (i64, i64),
+    dst_origin: (f64, f64),
 ) {
+    let dx = (src_origin.0 - dst_origin.0).round() as i64;
+    let dy = (src_origin.1 - dst_origin.1).round() as i64;
     let src_w = i64::from(src.width());
     let src_h = i64::from(src.height());
     let dst_w = i64::from(dst.width());
     let dst_h = i64::from(dst.height());
-    let x0 = src_origin.0.max(dst_origin.0);
-    let y0 = src_origin.1.max(dst_origin.1);
-    let x1 = (src_origin.0 + src_w).min(dst_origin.0 + dst_w);
-    let y1 = (src_origin.1 + src_h).min(dst_origin.1 + dst_h);
+    let x0 = dx.max(0);
+    let y0 = dy.max(0);
+    let x1 = (dx + src_w).min(dst_w);
+    let y1 = (dy + src_h).min(dst_h);
     if x1 <= x0 || y1 <= y0 {
         return;
     }
     let copy_bytes = (x1 - x0) as usize * 4;
     let src_stride = src_w as usize * 4;
     let dst_stride = dst_w as usize * 4;
-    let src_x = (x0 - src_origin.0) as usize * 4;
-    let dst_x = (x0 - dst_origin.0) as usize * 4;
+    let src_x = (x0 - dx) as usize * 4;
+    let dst_x = x0 as usize * 4;
     let src_data = src.data();
     let dst_data = dst.data_mut();
     for y in y0..y1 {
-        let sy = (y - src_origin.1) as usize * src_stride + src_x;
-        let dy = (y - dst_origin.1) as usize * dst_stride + dst_x;
-        dst_data[dy..dy + copy_bytes].copy_from_slice(&src_data[sy..sy + copy_bytes]);
+        let sy = (y - dy) as usize * src_stride + src_x;
+        let dst_offset = y as usize * dst_stride + dst_x;
+        dst_data[dst_offset..dst_offset + copy_bytes]
+            .copy_from_slice(&src_data[sy..sy + copy_bytes]);
     }
 }
 
@@ -987,11 +1003,7 @@ fn configure_composite_canvas(
     scale: f64,
 ) {
     let (surface_left, surface_top, surface_right, surface_bottom) = surface.content_bounds();
-    let composition_origin = surface
-        .matte_image
-        .filter(|_| surface.composite_backdrop)
-        .map(|(_, x, y)| (x, y))
-        .unwrap_or((surface.offset_x, surface.offset_y));
+    let composition_origin = surface.composition_origin();
     canvas.translate(-device_x as f32, -device_y as f32);
     canvas.scale(scale as f32, scale as f32);
     canvas.set_screenshot_surface((
@@ -1113,34 +1125,25 @@ fn draw_paint_onto_composite(
             if target.2 <= target.0 || target.3 <= target.1 {
                 return;
             }
-            let sx0 = (sample.0 * scale).floor();
-            let sy0 = (sample.1 * scale).floor();
-            let sw = ((sample.2 * scale).ceil() - sx0).max(1.0) as u32;
-            let sh = ((sample.3 * scale).ceil() - sy0).max(1.0) as u32;
+            let (sx0, sy0, sw, sh) = surface.device_rect(sample, scale);
             let Some(mut scratch) = Canvas::new(sw, sh) else {
                 return;
             };
             blit_pixmap_region(
                 canvas.pixmap(),
-                (canvas_device_x as i64, canvas_device_y as i64),
+                (canvas_device_x, canvas_device_y),
                 scratch.pixmap_mut(),
-                (sx0 as i64, sy0 as i64),
+                (sx0, sy0),
             );
             configure_composite_canvas(&mut scratch, surface, sx0, sy0, scale);
             seed_surface_pixels(&mut scratch, surface, sample);
             renderer::draw_screenshot_paint(&mut scratch, paint, surface.native_scale);
-            let tx0 = (target.0 * scale).floor().max(sx0);
-            let ty0 = (target.1 * scale).floor().max(sy0);
-            let tx1 = (target.2 * scale).ceil().min(sx0 + f64::from(sw));
-            let ty1 = (target.3 * scale).ceil().min(sy0 + f64::from(sh));
-            if tx1 <= tx0 || ty1 <= ty0 {
-                return;
-            }
+            let (tx0, ty0, tw, th) = surface.device_rect(target, scale);
             let Some(rect) = tiny_skia::IntRect::from_xywh(
-                (tx0 - sx0) as i32,
-                (ty0 - sy0) as i32,
-                (tx1 - tx0) as u32,
-                (ty1 - ty0) as u32,
+                (tx0 - sx0).round() as i32,
+                (ty0 - sy0).round() as i32,
+                tw,
+                th,
             ) else {
                 return;
             };
@@ -1165,9 +1168,9 @@ fn draw_paint_onto_composite(
                 }
                 blit_pixmap_region(
                     &cropped,
-                    (tx0 as i64, ty0 as i64),
+                    (tx0, ty0),
                     canvas.pixmap_mut(),
-                    (canvas_device_x as i64, canvas_device_y as i64),
+                    (canvas_device_x, canvas_device_y),
                 );
             }
         }
@@ -1292,10 +1295,7 @@ pub fn composite_layer(
     if composite_scale <= 0.0 {
         return None;
     }
-    let device_x = (union.0 * composite_scale).floor();
-    let device_y = (union.1 * composite_scale).floor();
-    let width = ((union.2 * composite_scale).ceil() - device_x).max(1.0) as u32;
-    let height = ((union.3 * composite_scale).ceil() - device_y).max(1.0) as u32;
+    let (device_x, device_y, width, height) = surface.device_rect(union, composite_scale);
     let reads_surface = !transparent_only && paints.iter().any(|paint| reads_background(*paint));
     let surface_key = composite_surface_key(surface, reads_surface, transparent_only);
     let cache_key = (editor_id, slot);
@@ -1360,9 +1360,9 @@ pub fn composite_layer(
                 let mut grown = Pixmap::new(width, height)?;
                 blit_pixmap_region(
                     &old_pixmap,
-                    (old_dx as i64, old_dy as i64),
+                    (old_dx, old_dy),
                     &mut grown,
-                    (device_x as i64, device_y as i64),
+                    (device_x, device_y),
                 );
                 Canvas::from_pixmap(grown)
             };
@@ -1554,10 +1554,7 @@ pub fn effect_over_layer(
     if actual_scale <= 0.0 {
         return None;
     }
-    let sx0 = (sample.0 * actual_scale).floor();
-    let sy0 = (sample.1 * actual_scale).floor();
-    let sw = ((sample.2 * actual_scale).ceil() - sx0).max(1.0) as u32;
-    let sh = ((sample.3 * actual_scale).ceil() - sy0).max(1.0) as u32;
+    let (sx0, sy0, sw, sh) = fast_surface.device_rect(sample, actual_scale);
     let mut scratch = Canvas::new(sw, sh)?;
     configure_composite_canvas(&mut scratch, &fast_surface, sx0, sy0, actual_scale);
 
@@ -1568,9 +1565,9 @@ pub fn effect_over_layer(
                 if (base.scale - actual_scale).abs() < 1e-6 {
                     blit_pixmap_region(
                         &base.pixmap,
-                        (base.device_x as i64, base.device_y as i64),
+                        (base.device_x, base.device_y),
                         scratch.pixmap_mut(),
-                        (sx0 as i64, sy0 as i64),
+                        (sx0, sy0),
                     );
                 } else {
                     scratch.draw_pixmap(
@@ -1587,18 +1584,12 @@ pub fn effect_over_layer(
     seed_surface_pixels(&mut scratch, &fast_surface, sample);
     renderer::draw_screenshot_paint(&mut scratch, paint, fast_surface.native_scale);
 
-    let tx0 = (target.0 * actual_scale).floor().max(sx0);
-    let ty0 = (target.1 * actual_scale).floor().max(sy0);
-    let tx1 = (target.2 * actual_scale).ceil().min(sx0 + f64::from(sw));
-    let ty1 = (target.3 * actual_scale).ceil().min(sy0 + f64::from(sh));
-    if tx1 <= tx0 || ty1 <= ty0 {
-        return None;
-    }
+    let (tx0, ty0, tw, th) = fast_surface.device_rect(target, actual_scale);
     let rect = tiny_skia::IntRect::from_xywh(
-        (tx0 - sx0) as i32,
-        (ty0 - sy0) as i32,
-        (tx1 - tx0) as u32,
-        (ty1 - ty0) as u32,
+        (tx0 - sx0).round() as i32,
+        (ty0 - sy0).round() as i32,
+        tw,
+        th,
     )?;
     let mut pixmap = scratch.into_pixmap().clone_rect(rect)?;
     if let Some([red, green, blue]) = fast_surface.matte {
@@ -2204,11 +2195,7 @@ fn aligned_bounds(
     }
     let annotation = paint.annotation();
     let bounds = raster_bounds(annotation, surface, 1.)?;
-    let composition_origin = surface
-        .matte_image
-        .filter(|_| surface.composite_backdrop)
-        .map(|(_, x, y)| (x, y))
-        .unwrap_or((surface.offset_x, surface.offset_y));
+    let composition_origin = surface.composition_origin();
     let target = padded(
         paint_target_bounds(annotation, bounds, composition_origin),
         1.,
@@ -5519,6 +5506,26 @@ mod tests {
         )
         .unwrap();
         assert!(Arc::ptr_eq(&a.image, &b.image));
+        let aligned = |offset_y| {
+            composite_layer(
+                Some(first_bg.id),
+                LayerSlot::Committed,
+                &paints,
+                &Surface {
+                    align_to_composition_grid: true,
+                    offset_y,
+                    ..surface_b
+                },
+                clip,
+                false,
+            )
+            .unwrap()
+        };
+        let framed = aligned(0.);
+        assert!(!Arc::ptr_eq(&b.image, &framed.image));
+        assert!(!Arc::ptr_eq(&framed.image, &aligned(159.).image));
+        let shifted = aligned(159.5);
+        assert_eq!((shifted.y + 159.5).fract(), 0.);
     }
 
     #[test]

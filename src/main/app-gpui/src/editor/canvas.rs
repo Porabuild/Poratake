@@ -1264,6 +1264,37 @@ fn paint_annotations(
         &stable_surface
     };
 
+    let paint_effect = |window: &mut gpui::Window, patch: preview_raster::PatchImage| {
+        paint_patch(
+            window,
+            origin,
+            zoom,
+            patch.image,
+            patch.x,
+            patch.y,
+            patch.width,
+            patch.height,
+            None,
+        );
+    };
+    let paint_layer = |window: &mut gpui::Window, patch: preview_raster::PatchImage| {
+        #[cfg(target_os = "macos")]
+        if let Some((visible, image)) =
+            stage_patch_bounds(window, _stage_bounds.unwrap_or(bounds), stage_clip, &patch)
+        {
+            let _ = window.paint_image(
+                visible,
+                image,
+                gpui::Corners::default(),
+                patch.image,
+                0,
+                false,
+            );
+            return;
+        }
+        paint_effect(window, patch);
+    };
+
     let selected_single = match snapshot.selected.as_slice() {
         [single] => Some(single.as_str()),
         _ => None,
@@ -1311,17 +1342,7 @@ fn paint_annotations(
                 stage_clip,
                 false,
             ) {
-                paint_patch(
-                    window,
-                    origin,
-                    zoom,
-                    patch.image,
-                    patch.x,
-                    patch.y,
-                    patch.width,
-                    patch.height,
-                    None,
-                );
+                paint_layer(window, patch);
             }
             if let Some(annotation) = selected_ann {
                 paint_overlay_selection_halo(window, origin, annotation, zoom, scale, halo, false);
@@ -1336,17 +1357,7 @@ fn paint_annotations(
                 stage_clip,
                 false,
             ) {
-                paint_patch(
-                    window,
-                    origin,
-                    zoom,
-                    patch.image,
-                    patch.x,
-                    patch.y,
-                    patch.width,
-                    patch.height,
-                    None,
-                );
+                paint_layer(window, patch);
             }
             if let Some(annotation) = selected_ann {
                 if !selected_overlay {
@@ -1380,17 +1391,7 @@ fn paint_annotations(
                 stage_clip,
                 true,
             ) {
-                paint_patch(
-                    window,
-                    origin,
-                    zoom,
-                    patch.image,
-                    patch.x,
-                    patch.y,
-                    patch.width,
-                    patch.height,
-                    None,
-                );
+                paint_layer(window, patch);
             }
             if above_has_effect_redact {
                 for paint in &above_paints {
@@ -1408,17 +1409,7 @@ fn paint_annotations(
                             scale,
                             interactive_transform,
                         ) {
-                            paint_patch(
-                                window,
-                                origin,
-                                zoom,
-                                patch.image,
-                                patch.x,
-                                patch.y,
-                                patch.width,
-                                patch.height,
-                                None,
-                            );
+                            paint_effect(window, patch);
                         }
                     }
                 }
@@ -1465,17 +1456,7 @@ fn paint_annotations(
             stage_clip,
             false,
         ) {
-            paint_patch(
-                window,
-                origin,
-                zoom,
-                patch.image,
-                patch.x,
-                patch.y,
-                patch.width,
-                patch.height,
-                None,
-            );
+            paint_layer(window, patch);
         }
         for annotation in active_annotations {
             paint_active_annotation(
@@ -1498,17 +1479,7 @@ fn paint_annotations(
         stage_clip,
         false,
     ) {
-        paint_patch(
-            window,
-            origin,
-            zoom,
-            patch.image,
-            patch.x,
-            patch.y,
-            patch.width,
-            patch.height,
-            None,
-        );
+        paint_layer(window, patch);
     }
 
     if let Some(draft) = draft {
@@ -1796,6 +1767,49 @@ fn paint_overlay_selection_halo(
     } else {
         paint_selection_halo(window, origin, annotation, zoom, scale, halo, fast_freehand);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn stage_patch_bounds(
+    window: &gpui::Window,
+    stage: gpui::Bounds<Pixels>,
+    clip: (f64, f64, f64, f64),
+    patch: &preview_raster::PatchImage,
+) -> Option<(gpui::Bounds<Pixels>, gpui::Bounds<Pixels>)> {
+    if clip.2 <= clip.0 || clip.3 <= clip.1 {
+        return None;
+    }
+    let scale = window.scale_factor();
+    let axis = |start, end, length: f64, offset: f64, extent: f64| {
+        let start = window.pixel_snap(start);
+        let step = (window.pixel_snap(end) - start) / length as f32;
+        let first = start + step * offset as f32;
+        let last = first + step * extent as f32;
+        let inner_start = px((f32::from(first) * scale).ceil() / scale);
+        let inner_end = px((f32::from(last) * scale).floor() / scale);
+        (first, last, inner_start, inner_end)
+    };
+    let (left, right, x1, x2) = axis(
+        stage.left(),
+        stage.right(),
+        clip.2 - clip.0,
+        patch.x - clip.0,
+        patch.width,
+    );
+    let (top, bottom, y1, y2) = axis(
+        stage.top(),
+        stage.bottom(),
+        clip.3 - clip.1,
+        patch.y - clip.1,
+        patch.height,
+    );
+    if x1 >= x2 || y1 >= y2 {
+        return None;
+    }
+    Some((
+        gpui::Bounds::from_corners(gpui::point(x1, y1), gpui::point(x2, y2)),
+        gpui::Bounds::from_corners(gpui::point(left, top), gpui::point(right, bottom)),
+    ))
 }
 
 fn paint_patch(
@@ -2597,7 +2611,7 @@ fn rect_points(a: Point, b: Point) -> [Point; 5] {
     [a, Point { x: b.x, y: a.y }, b, Point { x: a.x, y: b.y }, a]
 }
 
-fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32, scale: f32) -> Option<gpui::Path<Pixels>> {
+fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32, scale: f32) -> Option<gpui::Path> {
     if rx <= 0.0 || ry <= 0.0 {
         return None;
     }
@@ -2631,7 +2645,7 @@ fn ellipse_stroke_path(
     ry: f32,
     scale: f32,
     stroke_width: f32,
-) -> Option<gpui::Path<Pixels>> {
+) -> Option<gpui::Path> {
     if rx <= 0.0 || ry <= 0.0 {
         return None;
     }
@@ -2688,11 +2702,8 @@ fn stroked(width: f32) -> PathBuilder {
 
 fn set_round(builder: &mut PathBuilder) {
     if let gpui::PathStyle::Stroke(options) = &mut builder.style {
-        let width = options.line_width;
-        *options = gpui::StrokeOptions::default()
-            .with_line_width(width)
-            .with_line_cap(lyon::path::LineCap::Round)
-            .with_line_join(lyon::path::LineJoin::Round);
+        options.line_cap = gpui::LineCap::Round;
+        options.line_join = gpui::LineJoin::Round;
     }
 }
 

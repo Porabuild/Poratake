@@ -141,6 +141,24 @@ impl PlatformAtlas for TrackingAtlas {
         self.keys.lock().remove(key);
     }
 
+    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+        self.inner.remove_where(&mut |key| {
+            if !predicate(key) {
+                return false;
+            }
+            self.keys.lock().remove(key);
+            true
+        });
+    }
+
+    fn texture_bytes(&self, id: gpui::AtlasTextureId) -> usize {
+        self.inner.texture_bytes(id)
+    }
+
+    fn take_glyphs_invalidated(&self) -> bool {
+        self.inner.take_glyphs_invalidated()
+    }
+
     fn contains(&self, key: &AtlasKey) -> bool {
         self.keys.lock().contains(key)
     }

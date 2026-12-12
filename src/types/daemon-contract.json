@@ -179,7 +179,33 @@
     "recording-control": {
       "platforms": ["macos", "windows"],
       "shared": ["listIOSDevices", "setTooltip"],
-      "linux": []
+      "linux": [],
+      "methodRequests": { "setTooltip": "tooltip" },
+      "requestSchemas": {
+        "tooltip": {
+          "fields": [
+            "ownerId",
+            "sequence",
+            "text",
+            "dark",
+            "ownerFrame",
+            "trigger"
+          ],
+          "required": ["ownerId", "sequence", "dark"],
+          "types": {
+            "ownerId": "positive-integer",
+            "sequence": "positive-integer",
+            "text": "optional-string",
+            "dark": "boolean",
+            "ownerFrame": "optional-appkit-screen-rect",
+            "trigger": "optional-owner-local-tooltip-trigger"
+          },
+          "trigger": {
+            "coordinates": "logical points from top left of owner",
+            "fields": ["x", "y", "width", "height", "above", "gap"]
+          }
+        }
+      }
     },
     "recording-overlay": {
       "platforms": ["macos", "windows"],

@@ -149,7 +149,7 @@ pub(crate) fn open_editor_with_image(
     let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
     let width = f32::from(bounds.size.width);
     let height = f32::from(bounds.size.height);
-    let opened = cx.open_window(
+    let opened = cx.open_window_sync(
         windows::app_window_options(
             bounds,
             Some(size(

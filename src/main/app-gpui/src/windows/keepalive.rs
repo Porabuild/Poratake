@@ -14,7 +14,7 @@ impl KeepAlive {
             origin: gpui::point(px(-32000.0), px(-32000.0)),
             size: size(px(1.0), px(1.0)),
         };
-        let opened = cx.open_window(
+        let opened = cx.open_window_sync(
             super::popup_window_options(
                 bounds,
                 super::PopupWindowConfig {

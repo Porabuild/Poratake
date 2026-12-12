@@ -112,7 +112,7 @@ pub fn open_wayland_layer_or_fallback<V: 'static + gpui::Render>(
         != crate::system::linux_session::LinuxSession::Wayland
     {
         return cx
-            .open_window(fallback(), build)
+            .open_window_sync(fallback(), build)
             .map(|handle| (handle, false));
     }
     let mut build = Some(build);
@@ -121,13 +121,13 @@ pub fn open_wayland_layer_or_fallback<V: 'static + gpui::Render>(
     if let Some(bounds) = primary.window_bounds {
         primary.window_bounds = Some(WindowBounds::Windowed(bounds.get_bounds()));
     }
-    match cx.open_window(primary, |window, cx| {
+    match cx.open_window_sync(primary, |window, cx| {
         (build.take().expect("window builder"))(window, cx)
     }) {
         Ok(handle) => Ok((handle, true)),
         Err(error) => {
             if let Some(build) = build.take() {
-                cx.open_window(fallback(), build)
+                cx.open_window_sync(fallback(), build)
                     .map(|handle| (handle, false))
             } else {
                 Err(error)

@@ -498,11 +498,8 @@ fn at(content: Rect, scale: f32, x: f64, y: f64) -> gpui::Point<Pixels> {
 fn stroked(width: f32) -> PathBuilder {
     let mut builder = PathBuilder::stroke(px(width.max(1.0)));
     if let gpui::PathStyle::Stroke(options) = &mut builder.style {
-        let line_width = options.line_width;
-        *options = gpui::StrokeOptions::default()
-            .with_line_width(line_width)
-            .with_line_cap(lyon::path::LineCap::Round)
-            .with_line_join(lyon::path::LineJoin::Round);
+        options.line_cap = gpui::LineCap::Round;
+        options.line_join = gpui::LineJoin::Round;
     }
     builder
 }

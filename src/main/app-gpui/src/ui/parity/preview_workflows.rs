@@ -417,24 +417,15 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path, sc
                 }
                 let (row, focus, background) = cx
                     .update_window(hovered, |_, window, cx| {
-                        let rows: Vec<_> = window
-                            .painted_quads()
-                            .into_iter()
-                            .filter(|quad| {
-                                (quad.bounds.size.width.0 / scale - 176.).abs() < 0.5
-                                    && (30. ..=42.).contains(&(quad.bounds.size.height.0 / scale))
+                        let edge = if name == "first" {panel.top()} else {panel.bottom()};
+                        let row = window.painted_quads().into_iter()
+                            .map(|quad| quad.bounds)
+                            .find(|bounds| {
+                                (bounds.size.width.0 / scale - 176.).abs() < 0.5
+                                    && (30. ..=42.).contains(&(bounds.size.height.0 / scale))
+                                    && ((bounds.center().y.0 - edge.0).abs() / scale - 24.).abs() < 2.
                             })
-                            .collect();
-                        assert_eq!(rows.len(), 4, "{corner}/{name}: all menu rows must paint");
-                        let row = if name == "first" {
-                            rows.iter()
-                                .min_by(|a, b| a.bounds.top().0.total_cmp(&b.bounds.top().0))
-                        } else {
-                            rows.iter()
-                                .max_by(|a, b| a.bounds.top().0.total_cmp(&b.bounds.top().0))
-                        }
-                        .unwrap()
-                        .bounds;
+                            .unwrap_or_else(|| panic!("{corner}/{name}: focused display row must paint at the visible edge"));
                         let theme = crate::theme::vars::active_theme(cx);
                         (
                             row,
@@ -451,6 +442,16 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path, sc
                         .map(|(actual, expected)| (f32::from(*actual) - expected * 255.).abs())
                         .sum::<f32>()
                 };
+                for index in 0..3 {
+                    let top = panel.top().0 + (8. + 36. * index as f32) * scale;
+                    let left = (panel.left().0 + 14. * scale) as u32;
+                    let right = left + (115. * scale) as u32;
+                    assert!(
+                        (top as u32..(top + 30. * scale) as u32).any(|y| (left..right)
+                            .any(|x| distance(image.get_pixel(x, y), background) > 180.)),
+                        "{corner}/{name}: display label {index} missing"
+                    );
+                }
                 if name == "last" {
                     let mut fragments = 0;
                     for y in
@@ -667,6 +668,7 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path, sc
         assert!(paths.iter().all(|path| path.exists()));
     }
     for (case, name) in [
+        ("default", "Default"),
         ("words", "Presentation background glow"),
         ("token", "PresentationBackgroundGlow"),
         (
@@ -718,6 +720,20 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path, sc
         capture(cx, hovered, output, &format!("preview-polish-hover-{case}"));
         if native_tooltips {
             assert!(view.update(cx, |view, _| view.native_tooltip_active()));
+            #[cfg(target_os = "macos")]
+            {
+                let (trigger, placement, gap) = view
+                    .update(cx, |view, _| view.native_tooltip_anchor())
+                    .unwrap();
+                assert!(placement.is_above());
+                assert!((trigger.center().x - single.center().x).abs() <= px(0.5));
+                assert!((trigger.center().y - single.top() - px(56.)).abs() <= px(0.5));
+                assert_eq!(
+                    trigger.size.height,
+                    px(crate::ui::chrome::PREVIEW_PILL_HEIGHT)
+                );
+                assert!(gap > px(0.) && gap <= px(8.));
+            }
         } else {
             let tip = cx
                 .update_window(hovered, |_, window, _| {

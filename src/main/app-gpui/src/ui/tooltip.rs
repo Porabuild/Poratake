@@ -3,17 +3,24 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(windows)]
+use crate::system::native_tooltip::WindowsTooltip as TooltipSurface;
+#[cfg(all(target_os = "macos", not(test)))]
+use crate::system::tooltip_macos::MacTooltip as TooltipSurface;
 use gpui::{AnyElement, App, ElementId, IntoElement, ParentElement, SharedString, Window};
-use herogpui::components::{Tooltip, TooltipPresentationRequest, TooltipPresenter};
+use herogpui::components::{
+    Tooltip, TooltipPlacement, TooltipPresentationRequest, TooltipPresenter,
+};
 use herogpui::gpui;
 
 struct Presentation {
     key: ElementId,
     content: SharedString,
     bounds: gpui::Bounds<gpui::Pixels>,
+    local_bounds: gpui::Bounds<gpui::Pixels>,
     scale: f32,
     size: Option<gpui::Size<gpui::Pixels>>,
-    placement: herogpui::components::TooltipPlacement,
+    placement: TooltipPlacement,
     offset: gpui::Pixels,
 }
 
@@ -21,10 +28,8 @@ struct Presentation {
 pub struct NativeTooltipPresenter {
     active: RefCell<Option<Presentation>>,
     suppressed: Cell<bool>,
-    #[cfg(windows)]
-    surface: RefCell<Option<crate::system::native_tooltip::WindowsTooltip>>,
-    #[cfg(all(target_os = "macos", not(test)))]
-    surface: RefCell<Option<crate::system::tooltip_macos::MacTooltip>>,
+    #[cfg(any(windows, all(target_os = "macos", not(test))))]
+    surface: RefCell<Option<TooltipSurface>>,
     #[cfg(all(test, windows))]
     owner: &'static str,
 }
@@ -54,6 +59,7 @@ impl NativeTooltipPresenter {
         self: &Arc<Self>,
         _key: ElementId,
         _content: SharedString,
+        _hover_placement: TooltipPlacement,
         tooltip: Tooltip,
         child: impl IntoElement,
     ) -> AnyElement {
@@ -61,6 +67,7 @@ impl NativeTooltipPresenter {
         return Tooltip::new(_content)
             .id((_key, "appkit-hover-tooltip"))
             .recipe("appkit-hover")
+            .placement(_hover_placement)
             .trigger(herogpui::components::TooltipTrigger::Hover)
             .presenter(self.clone())
             .child(
@@ -69,6 +76,8 @@ impl NativeTooltipPresenter {
                     .child(child),
             )
             .into_any_element();
+        #[cfg(windows)]
+        let tooltip = tooltip.placement(_hover_placement);
         #[cfg(not(target_os = "macos"))]
         self.attach(tooltip).child(child).into_any_element()
     }
@@ -81,6 +90,16 @@ impl NativeTooltipPresenter {
             .map(|active| active.content.clone())
     }
 
+    #[cfg(all(target_os = "macos", any(test, feature = "parity")))]
+    pub fn active_anchor(
+        &self,
+    ) -> Option<(gpui::Bounds<gpui::Pixels>, TooltipPlacement, gpui::Pixels)> {
+        self.active
+            .borrow()
+            .as_ref()
+            .map(|tip| (tip.local_bounds, tip.placement, tip.offset))
+    }
+
     #[cfg(all(target_os = "macos", test))]
     pub fn show_for_test(&self, key: ElementId, content: SharedString, window: &mut Window) {
         crate::windows::scroll_capture::set_native_tooltip(window, Some(&content));
@@ -88,9 +107,10 @@ impl NativeTooltipPresenter {
             key,
             content,
             bounds: gpui::Bounds::default(),
+            local_bounds: gpui::Bounds::default(),
             scale: 1.0,
             size: None,
-            placement: herogpui::components::TooltipPlacement::Top,
+            placement: TooltipPlacement::Top,
             offset: gpui::px(6.0),
         });
     }
@@ -100,19 +120,9 @@ impl NativeTooltipPresenter {
     }
 
     pub fn dismiss_active(&self, window: Option<&mut Window>) {
-        let key = self
-            .active
-            .borrow()
-            .as_ref()
-            .map(|active| active.key.clone());
-        let Some(key) = key else {
-            return;
-        };
-        let mut active = self.active.borrow_mut();
-        if !active.as_ref().is_some_and(|item| item.key == key) {
+        if self.active.borrow_mut().take().is_none() {
             return;
         }
-        active.take();
         #[cfg(all(target_os = "macos", test))]
         if let Some(window) = window {
             crate::windows::scroll_capture::set_native_tooltip(window, None);
@@ -138,6 +148,7 @@ impl TooltipPresenter for NativeTooltipPresenter {
             active.key == request.key
                 && active.content == request.content
                 && active.bounds == request.trigger_screen_bounds
+                && active.local_bounds == request.trigger_bounds
                 && active.scale == request.scale_factor
                 && active.size == request.tip_size
                 && active.placement == request.placement
@@ -147,21 +158,11 @@ impl TooltipPresenter for NativeTooltipPresenter {
         }
         #[cfg(all(test, windows))]
         crate::system::native_tooltip::record_test_show(self.owner, &request.content);
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "macos", not(test))))]
         {
             let mut surface = self.surface.borrow_mut();
             if surface.is_none() {
-                *surface = crate::system::native_tooltip::WindowsTooltip::new(_window);
-            }
-            if let Some(surface) = surface.as_mut() {
-                surface.show(_window, request);
-            }
-        }
-        #[cfg(all(target_os = "macos", not(test)))]
-        {
-            let mut surface = self.surface.borrow_mut();
-            if surface.is_none() {
-                *surface = crate::system::tooltip_macos::MacTooltip::new(_window);
+                *surface = TooltipSurface::new(_window);
             }
             if let Some(surface) = surface.as_mut() {
                 surface.show(_window, request);
@@ -173,6 +174,7 @@ impl TooltipPresenter for NativeTooltipPresenter {
             key: request.key.clone(),
             content: request.content.clone(),
             bounds: request.trigger_screen_bounds,
+            local_bounds: request.trigger_bounds,
             scale: request.scale_factor,
             size: request.tip_size,
             placement: request.placement,
@@ -181,20 +183,13 @@ impl TooltipPresenter for NativeTooltipPresenter {
     }
 
     fn dismiss(&self, key: &ElementId, _window: Option<&mut Window>, _cx: &mut App) {
-        let mut active = self.active.borrow_mut();
-        if !active.as_ref().is_some_and(|active| &active.key == key) {
-            return;
-        }
-        active.take();
-        #[cfg(all(target_os = "macos", test))]
-        if let Some(window) = _window {
-            crate::windows::scroll_capture::set_native_tooltip(window, None);
-        }
-        #[cfg(all(test, windows))]
-        crate::system::native_tooltip::record_test_hide(self.owner);
-        #[cfg(any(windows, all(target_os = "macos", not(test))))]
-        if let Some(surface) = self.surface.borrow_mut().as_mut() {
-            surface.hide();
+        if self
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|item| &item.key == key)
+        {
+            self.dismiss_active(_window);
         }
     }
 }
@@ -235,8 +230,13 @@ mod tests {
                             };
                             let trigger = div().debug_selector(move || id.into()).child(child);
                             if self.platform_tooltip {
-                                self.presenter
-                                    .wrap(id.into(), label.into(), tooltip, trigger)
+                                self.presenter.wrap(
+                                    id.into(),
+                                    label.into(),
+                                    TooltipPlacement::Top,
+                                    tooltip,
+                                    trigger,
+                                )
                             } else {
                                 self.presenter
                                     .attach(tooltip)
@@ -342,6 +342,9 @@ mod tests {
         visual.simulate_mouse_move(first, None, Modifiers::none());
         settle(visual);
         assert_eq!(presenter.active_content().as_deref(), Some("Copy"));
+        let (trigger, placement, _) = presenter.active_anchor().unwrap();
+        assert_eq!(placement, TooltipPlacement::Top);
+        assert_eq!(trigger, visual.expect("first"));
         visual.simulate_mouse_move(second, None, Modifiers::none());
         settle(visual);
         assert_eq!(presenter.active_content().as_deref(), Some("Delete"));

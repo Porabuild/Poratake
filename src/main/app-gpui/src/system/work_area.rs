@@ -4,6 +4,15 @@
 use gpui::{px, Bounds, Pixels};
 use herogpui::gpui;
 
+pub fn placement_displays(cx: &gpui::App) -> Vec<std::rc::Rc<dyn gpui::PlatformDisplay>> {
+    let displays = cx.displays();
+    #[cfg(target_os = "macos")]
+    if displays.is_empty() {
+        return cx.primary_display().into_iter().collect();
+    }
+    displays
+}
+
 pub fn display_bounds(display: &dyn gpui::PlatformDisplay) -> Bounds<Pixels> {
     #[cfg(target_os = "macos")]
     unsafe {

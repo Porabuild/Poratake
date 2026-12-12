@@ -147,6 +147,7 @@ mod tests {
     fn header_tooltips_paint_inside_the_window(cx: &mut gpui::TestAppContext) {
         let (_view, cx) = herogpui::test::open_window(cx, |_, _| Header);
         cx.update(|_, cx| {
+            herogpui::theme::set_reduce_motion(true, cx);
             herogpui::theme::set_theme(
                 crate::theme::bridge::to_herogpui(&crate::theme::vars::ThemeVars::default(), true),
                 cx,
@@ -192,6 +193,7 @@ mod tests {
     fn corner_tooltips_flip_and_clamp_inside_viewport(cx: &mut gpui::TestAppContext) {
         let (_view, cx) = herogpui::test::open_window(cx, |_, _| CornerHeader);
         cx.update(|_, cx| {
+            herogpui::theme::set_reduce_motion(true, cx);
             herogpui::theme::set_theme(
                 crate::theme::bridge::to_herogpui(&crate::theme::vars::ThemeVars::default(), true),
                 cx,

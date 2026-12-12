@@ -151,7 +151,7 @@ pub fn present(
             background: WindowBackgroundAppearance::Opaque,
         },
     );
-    let opened = cx.open_window(options, |_, cx| {
+    let opened = cx.open_window_sync(options, |_, cx| {
         cx.new(|_| ConfirmationWindow { id, confirmation })
     });
     let handle = match opened {

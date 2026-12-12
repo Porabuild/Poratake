@@ -8,7 +8,7 @@ tokens, motion, component anatomy, demos, reference metadata, or an audit.
 This repository ports HeroUI v3.2.7. Use tagged HeroUI source for component
 anatomy and styles, and the exact dependency versions HeroUI pins for inherited
 behavior: React Aria 3.53.1, React Stately 3.51.0, and React Aria Components
-1.22.1. GPUI framework claims must be valid for the `gpui-pre` version in
+1.22.1. GPUI framework claims must be valid for the `gpui` version in
 `Cargo.lock`, read from its unpacked registry sources.
 
 Do not reintroduce v2 concepts:

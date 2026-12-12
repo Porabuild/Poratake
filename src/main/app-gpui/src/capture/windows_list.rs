@@ -14,8 +14,10 @@ pub fn list(daemon: &DaemonHandle) -> Vec<WindowListItem> {
     }
 }
 
-pub fn hit_test(windows: &[WindowListItem], x: f64, y: f64) -> Option<&WindowListItem> {
-    windows.iter().find(|window| window.bounds.contains(x, y))
+pub fn hit_test(windows: &[WindowListItem], x: f64, y: f64) -> Option<usize> {
+    windows
+        .iter()
+        .position(|window| window.bounds.contains(x, y))
 }
 
 #[cfg(test)]
@@ -44,11 +46,11 @@ mod tests {
             window(2, 100.0, 100.0, 200.0, 200.0),
         ];
         assert_eq!(
-            hit_test(&windows, 150.0, 150.0).map(|w| w.window_id),
+            hit_test(&windows, 150.0, 150.0).map(|index| windows[index].window_id),
             Some(1)
         );
         assert_eq!(
-            hit_test(&windows, 700.0, 500.0).map(|w| w.window_id),
+            hit_test(&windows, 700.0, 500.0).map(|index| windows[index].window_id),
             Some(1)
         );
         assert!(hit_test(&windows, 900.0, 900.0).is_none());

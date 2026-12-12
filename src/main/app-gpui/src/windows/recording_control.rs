@@ -238,8 +238,8 @@ impl RecordingControl {
         };
         let config = config.recording;
         let width = recording_control_width(false, target_name.is_some());
-        let bounds = bar_bounds(cx, rect, width, false, false, false);
         let display = display_for_rect(cx, rect);
+        let bounds = bar_bounds(display.as_deref(), width, false, false, false);
         let platform_display_id = display.as_ref().map(|display| display.id());
         let window_bounds = display
             .as_ref()
@@ -373,8 +373,9 @@ impl RecordingControl {
                     namespace: "poratake-recording-control".to_string(),
                     layer: gpui::layer_shell::Layer::Overlay,
                     anchor: gpui::layer_shell::Anchor::TOP,
+                    exclusive_zone: Some(px(-1.0)),
                     margin: Some((
-                        px(chrome::RECORDING_TOP_MARGIN - chrome::RECORDING_BAR_PAD_TOP),
+                        px(chrome::OVERLAY_TOOLBAR_TOP - chrome::RECORDING_BAR_PAD_TOP),
                         px(0.0),
                         px(0.0),
                         px(0.0),
@@ -387,7 +388,7 @@ impl RecordingControl {
             );
             #[cfg(not(target_os = "linux"))]
             let opened = cx
-                .open_window(make_options(), build_toolbar)
+                .open_window_sync(make_options(), build_toolbar)
                 .map(|handle| (handle, false));
             opened.ok().map(|(handle, _)| handle).map(Into::into)
         });
@@ -533,9 +534,6 @@ impl RecordingControl {
             None => herogpui::components::Tooltip::new(tooltip.clone()),
         }
         .id((gpui::ElementId::from("recording-focus-tooltip"), id));
-        #[cfg(windows)]
-        let placement = herogpui::components::TooltipPlacement::Bottom;
-        #[cfg(not(windows))]
         let placement = match id {
             "recording-target-tip"
             | "recording-start"
@@ -547,6 +545,7 @@ impl RecordingControl {
         presenter.wrap(
             id.into(),
             tooltip,
+            herogpui::components::TooltipPlacement::Bottom,
             component.placement(placement),
             div()
                 .id((gpui::ElementId::from("recording-native-tooltip"), id))
@@ -568,8 +567,7 @@ impl RecordingControl {
     ) -> bool {
         #[cfg(not(any(windows, target_os = "macos")))]
         let bounds = bar_bounds(
-            cx,
-            rect,
+            display_for_rect(cx, rect).as_deref(),
             recording_control_width(false, target_name.is_some()),
             false,
             false,
@@ -2758,8 +2756,7 @@ impl RecordingControl {
         });
         let keyboard_tooltip = self.keyboard_tooltip_visible(window, cx);
         let bounds = bar_bounds(
-            cx,
-            self.rect,
+            display_for_rect(cx, self.rect).as_deref(),
             width,
             device_menu_open,
             self.countdown_active,
@@ -3028,18 +3025,9 @@ impl Render for RecordingControl {
         let stopping = recorder::state() == recorder::RecorderState::Stopping;
         let toggles = self.input_toggles(cx);
         let countdown = self.countdown_remaining;
-        let compact = cfg!(target_os = "macos")
-            && !self.countdown_active
-            && self.pending_device_menu.is_none()
-            && !self.menu.is_present(cx)
-            && !self.keyboard_tooltip_visible(window, cx);
-        let top_padding = if compact {
-            0.0
-        } else {
-            chrome::RECORDING_BAR_PAD_TOP
-        };
+        let top_padding = geometry::bar_top_padding(f32::from(window.viewport_size().height));
 
-        let mut bar = toolbar::surface(&theme).h(px(chrome::recording_inner_bar_height()));
+        let mut bar = toolbar::capture_bar(&theme);
 
         if let Some(name) = &self.target_name {
             use herogpui::a11y::{A11y as _, Name, Role};

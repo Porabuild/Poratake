@@ -35,14 +35,6 @@ struct PickerCard {
     child: AnyElement,
 }
 
-impl gpui::IntoElement for PickerCard {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for PickerCard {
     type RequestLayoutState = gpui::LayoutId;
     type PrepaintState = ();
@@ -157,29 +149,36 @@ pub fn render(
     let (sample_x, sample_y) = frame_point(frame, pointer, logical);
     let pixel = frame.get_pixel(sample_x, sample_y);
     let hex = format!("#{:02X}{:02X}{:02X}", pixel[0], pixel[1], pixel[2]);
+    let pixels: [_; (GRID * GRID) as usize] = std::array::from_fn(|index| {
+        let column = index as i32 % GRID - HALF;
+        let row = index as i32 / GRID - HALF;
+        let x = sample_x
+            .saturating_add_signed(column)
+            .min(frame.width() - 1);
+        let y = sample_y.saturating_add_signed(row).min(frame.height() - 1);
+        *frame.get_pixel(x, y)
+    });
+    let grid = gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            for (index, pixel) in pixels.into_iter().enumerate() {
+                let offset = gpui::point(
+                    px((index as i32 % GRID) as f32 * CELL),
+                    px((index as i32 / GRID) as f32 * CELL),
+                );
+                let cell =
+                    gpui::Bounds::new(bounds.origin + offset, gpui::size(px(CELL), px(CELL)));
+                window.paint_quad(gpui::fill(cell, pixel_color(pixel)));
+            }
+        },
+    )
+    .size_full();
     let mut loupe = div()
         .relative()
-        .flex()
-        .flex_col()
         .size(px(SIZE))
         .overflow_hidden()
-        .rounded(px(chrome::RADIUS_LG));
-    for row in -HALF..=HALF {
-        let mut cells = div().flex().flex_row().h(px(CELL));
-        for column in -HALF..=HALF {
-            let x = (sample_x as i64 + column as i64)
-                .clamp(0, frame.width().saturating_sub(1) as i64) as u32;
-            let y = (sample_y as i64 + row as i64).clamp(0, frame.height().saturating_sub(1) as i64)
-                as u32;
-            cells = cells.child(
-                div()
-                    .flex_none()
-                    .size(px(CELL))
-                    .bg(pixel_color(*frame.get_pixel(x, y))),
-            );
-        }
-        loupe = loupe.child(cells);
-    }
+        .rounded(px(chrome::RADIUS_LG))
+        .child(grid);
     let marker_origin = window.pixel_snap(px(HALF as f32 * CELL));
     let marker_size = window.pixel_snap(px(CELL));
     let outline_width = window.pixel_snap(px(1.0));

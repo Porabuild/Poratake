@@ -915,12 +915,28 @@ pub struct RecordingControlClient<'a> {
 }
 
 #[cfg(target_os = "macos")]
-#[derive(Clone, Copy)]
-pub struct TooltipOwnerFrame {
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct TooltipFrame {
     pub x: f64,
     pub y: f64,
     pub width: f64,
     pub height: f64,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct TooltipTrigger {
+    #[serde(flatten)]
+    pub frame: TooltipFrame,
+    pub above: bool,
+    pub gap: f64,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+pub struct TooltipGeometry {
+    pub owner: Option<TooltipFrame>,
+    pub trigger: Option<TooltipTrigger>,
 }
 
 pub struct RecordingOverlayClient<'a> {
@@ -1305,7 +1321,7 @@ impl RecordingControlClient<'_> {
         sequence: u64,
         text: Option<&str>,
         dark: bool,
-        owner_frame: Option<TooltipOwnerFrame>,
+        geometry: TooltipGeometry,
         is_current: impl Fn() -> bool,
     ) -> Result<()> {
         let superseded = || text.is_some() && !is_current();
@@ -1325,12 +1341,8 @@ impl RecordingControlClient<'_> {
                     "sequence": sequence,
                     "text": text,
                     "dark": dark,
-                    "ownerFrame": owner_frame.map(|frame| json!({
-                        "x": frame.x,
-                        "y": frame.y,
-                        "width": frame.width,
-                        "height": frame.height,
-                    })),
+                    "ownerFrame": geometry.owner,
+                    "trigger": geometry.trigger,
                 })),
             )
             .map(|_| ())
@@ -1953,7 +1965,7 @@ done
                 1,
                 Some("Close preview"),
                 false,
-                None,
+                Default::default(),
                 || {
                     let is_current = show_latest.load(Ordering::Relaxed) == 1;
                     if first.replace(false) {
@@ -1969,7 +1981,7 @@ done
         latest.store(2, Ordering::Relaxed);
         daemon
             .recording_control()
-            .set_tooltip(19, 2, None, false, None, || true)
+            .set_tooltip(19, 2, None, false, Default::default(), || true)
             .unwrap();
         start.send(()).unwrap();
         let result = show.join().unwrap();

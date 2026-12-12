@@ -292,7 +292,7 @@ impl VideoEditorWindow {
             let mut options = crate::windows::app_window_options(bounds, Some(min_size));
             options.focus = focus;
             options.display_id = display.map(|display| display.id());
-            cx.open_window(options, |window, cx| {
+            cx.open_window_sync(options, |window, cx| {
                 let view = cx.new(|cx| {
                     let mut editor = Self::new(path.map(PathBuf::from), music_session, cx);
                     editor.load_preview(cx);
