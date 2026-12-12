@@ -13,7 +13,8 @@
         "scaleFactor",
         "displayOriginX",
         "displayOriginY",
-        "displayId"
+        "displayId",
+        "fullDisplay"
       ],
       "required": ["x", "y", "width", "height"],
       "types": {
@@ -24,12 +25,14 @@
         "scaleFactor": "number-0.25-through-8",
         "displayOriginX": "integer",
         "displayOriginY": "integer",
-        "displayId": "optional-unsigned-integer"
+        "displayId": "optional-unsigned-integer",
+        "fullDisplay": "boolean"
       },
       "defaults": {
         "scaleFactor": 1.0,
         "displayOriginX": 0,
-        "displayOriginY": 0
+        "displayOriginY": 0,
+        "fullDisplay": false
       }
     }
   },

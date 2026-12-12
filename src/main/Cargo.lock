@@ -5578,6 +5578,8 @@ dependencies = [
  "ureq",
  "usvg 0.45.1",
  "velopack",
+ "wayland-client",
+ "wayland-protocols",
  "windows 0.61.3",
 ]
 

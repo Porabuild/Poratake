@@ -113,6 +113,60 @@ fn display_capture_keeps_target_display_geometry_scale_and_id_together() {
     assert_eq!(capture.display_id, Some(73));
 }
 
+#[test]
+fn wayland_viewport_sync_tracks_the_compositor_surface() {
+    let mut bounds = gpui::Bounds {
+        origin: gpui::point(px(0.0), px(0.0)),
+        size: size(px(1920.0), px(1200.0)),
+    };
+    let mut scale = 1.0f32;
+
+    assert!(!super::sync_overlay_viewport(
+        &mut bounds,
+        &mut scale,
+        size(px(0.0), px(0.0)),
+        1.25
+    ));
+    assert_eq!(bounds.size, size(px(1920.0), px(1200.0)));
+    assert_eq!(scale, 1.0);
+
+    assert!(super::sync_overlay_viewport(
+        &mut bounds,
+        &mut scale,
+        size(px(2400.0), px(1500.0)),
+        1.25
+    ));
+    assert_eq!(bounds.size, size(px(2400.0), px(1500.0)));
+    assert_eq!(bounds.origin, gpui::point(px(0.0), px(0.0)));
+    assert_eq!(scale, 1.25);
+
+    assert!(!super::sync_overlay_viewport(
+        &mut bounds,
+        &mut scale,
+        size(px(2400.0), px(1500.0)),
+        1.25
+    ));
+}
+
+#[test]
+fn wayland_viewport_sync_keeps_the_display_origin() {
+    let mut bounds = gpui::Bounds {
+        origin: gpui::point(px(1920.0), px(120.0)),
+        size: size(px(1000.0), px(800.0)),
+    };
+    let mut scale = 1.0f32;
+
+    assert!(super::sync_overlay_viewport(
+        &mut bounds,
+        &mut scale,
+        size(px(2560.0), px(1440.0)),
+        2.0
+    ));
+    assert_eq!(bounds.origin, gpui::point(px(1920.0), px(120.0)));
+    assert_eq!(bounds.size, size(px(2560.0), px(1440.0)));
+    assert_eq!(scale, 2.0);
+}
+
 #[herogpui::test]
 fn opened_overlay_keeps_the_selected_display_id(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().expect("temp dir");

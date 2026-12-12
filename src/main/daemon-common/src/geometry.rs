@@ -92,6 +92,8 @@ pub struct DisplayCaptureContext {
     pub display_origin_y: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_display: bool,
 }
 
 impl DisplayCaptureContext {
@@ -107,7 +109,13 @@ impl DisplayCaptureContext {
             display_origin_x: display_origin.x,
             display_origin_y: display_origin.y,
             display_id,
+            full_display: false,
         }
+    }
+
+    pub fn with_full_display(mut self) -> Self {
+        self.full_display = true;
+        self
     }
 
     pub fn display_origin(self) -> DisplayOrigin {
@@ -230,6 +238,7 @@ mod tests {
         assert_eq!(value["displayOriginX"], 10);
         assert_eq!(value["scaleFactor"], 2.0);
         assert_eq!(value["displayId"], 7);
+        assert!(value.get("fullDisplay").is_none());
         assert_eq!(value["windowId"], 42);
         assert_eq!(value["excludedWindowIds"], serde_json::json!([91, 92]));
         let round_trip: CaptureAreaRequest =
@@ -281,6 +290,39 @@ mod tests {
         assert_eq!(capture.scale_factor, 1.0);
         assert_eq!(capture.display_origin(), DisplayOrigin::default());
         assert_eq!(capture.display_id, None);
+        assert!(!capture.full_display);
+    }
+
+    #[test]
+    fn display_capture_round_trips_the_full_display_flag() {
+        let capture = DisplayCaptureContext::new(
+            CaptureRect {
+                x: 0,
+                y: 0,
+                width: 960,
+                height: 600,
+            },
+            1.0,
+            DisplayOrigin::default(),
+            Some(3),
+        );
+        assert!(!capture.full_display);
+        assert!(
+            serde_json::to_value(capture)
+                .expect("serialize display capture")
+                .get("fullDisplay")
+                .is_none()
+        );
+
+        let full = capture.with_full_display();
+        assert!(full.full_display);
+        let value = serde_json::to_value(full).expect("serialize full display capture");
+        assert_eq!(value["fullDisplay"], true);
+        assert_eq!(
+            serde_json::from_value::<DisplayCaptureContext>(value)
+                .expect("deserialize full display capture"),
+            full
+        );
     }
 
     #[test]

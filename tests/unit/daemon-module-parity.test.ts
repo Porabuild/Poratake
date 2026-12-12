@@ -101,6 +101,7 @@ describe('native daemon contract', () => {
         'displayOriginX',
         'displayOriginY',
         'displayId',
+        'fullDisplay',
       ],
       required: ['x', 'y', 'width', 'height'],
       types: {
@@ -112,11 +113,13 @@ describe('native daemon contract', () => {
         displayOriginX: 'integer',
         displayOriginY: 'integer',
         displayId: 'optional-unsigned-integer',
+        fullDisplay: 'boolean',
       },
       defaults: {
         scaleFactor: 1,
         displayOriginX: 0,
         displayOriginY: 0,
+        fullDisplay: false,
       },
     });
 

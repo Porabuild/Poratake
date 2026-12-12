@@ -60,6 +60,14 @@ impl fmt::Display for CropError {
 impl std::error::Error for CropError {}
 
 pub fn source_crop(region: SourceRegion, source: SourceExtent) -> Result<PixelFitRect, CropError> {
+    source_crop_with_tolerance(region, source, 0.0)
+}
+
+pub fn source_crop_with_tolerance(
+    region: SourceRegion,
+    source: SourceExtent,
+    far_edge_tolerance: f64,
+) -> Result<PixelFitRect, CropError> {
     if !region.rect.has_positive_size() || !region.scale.is_finite() || region.scale <= 0.0 {
         return Err(CropError::EmptyRegion);
     }
@@ -76,6 +84,7 @@ pub fn source_crop(region: SourceRegion, source: SourceExtent) -> Result<PixelFi
         region.scale,
         logical_width,
         source.pixel_size.0,
+        far_edge_tolerance,
     )?;
     let (y, height) = pixel_span(
         Span {
@@ -86,6 +95,7 @@ pub fn source_crop(region: SourceRegion, source: SourceExtent) -> Result<PixelFi
         region.scale,
         logical_height,
         source.pixel_size.1,
+        far_edge_tolerance,
     )?;
     Ok(PixelFitRect {
         x,
@@ -106,10 +116,14 @@ fn pixel_span(
     request_scale: f64,
     logical_extent: f64,
     pixels: u32,
+    far_edge_tolerance: f64,
 ) -> Result<(u32, u32), CropError> {
     let first = f64::from(span.start) / request_scale - f64::from(span.origin);
     let last = f64::from(span.start + span.length) / request_scale - f64::from(span.origin);
-    if first < -CONTAINMENT_TOLERANCE || last > logical_extent + CONTAINMENT_TOLERANCE {
+    if first < -CONTAINMENT_TOLERANCE
+        || first >= logical_extent
+        || last > logical_extent + far_edge_tolerance + CONTAINMENT_TOLERANCE
+    {
         return Err(CropError::OutsideSource);
     }
     let pixel_count = f64::from(pixels);
