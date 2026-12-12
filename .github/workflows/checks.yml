@@ -488,9 +488,9 @@ jobs:
       - name: Test Windows workspace
         run: cargo nextest run --locked --manifest-path src/main/Cargo.toml --workspace --no-fail-fast
 
-      - name: Test Windows clipboard image formats
+      - name: Test Windows clipboard image formats and staging frames
         id: clipboard_formats
-        run: cargo test --locked --manifest-path src/main/Cargo.toml --package gpui_platform_windows --lib clipboard::tests
+        run: cargo test --locked --manifest-path src/main/Cargo.toml --package gpui_platform_windows --lib -- clipboard::tests window::tests::only_app_cloaked_windows_keep_receiving_staging_frames
 
       - name: Test native Windows clipboard roundtrip
         if: ${{ !cancelled() && steps.clipboard_formats.outcome == 'success' }}

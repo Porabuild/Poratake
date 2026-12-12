@@ -269,7 +269,7 @@ impl WindowsWindowInner {
     /// has no notification for a window fully covered by other windows, so
     /// that case reports `Visible`.
     pub(crate) fn visibility(&self) -> WindowVisibility {
-        if is_window_presentable(self.hwnd) {
+        if WindowFrameState::for_window(self.hwnd) == WindowFrameState::Visible {
             WindowVisibility::Visible
         } else {
             WindowVisibility::Hidden
@@ -1784,31 +1784,62 @@ fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
     }
 }
 
-/// Whether the window's contents can reach the screen: it's shown, not
-/// minimized, and not cloaked by DWM, which hides windows on other virtual
-/// desktops without changing their visible state.
-pub(crate) fn is_window_presentable(hwnd: HWND) -> bool {
-    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && !is_cloaked(hwnd) }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WindowFrameState {
+    Hidden,
+    Staging,
+    Visible,
 }
 
-fn is_cloaked(hwnd: HWND) -> bool {
-    let mut cloaked = 0u32;
-    unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast(),
-            std::mem::size_of::<u32>() as u32,
-        )
+impl WindowFrameState {
+    pub(crate) fn for_window(hwnd: HWND) -> Self {
+        if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
+            return Self::Hidden;
+        }
+        let mut cloaked = 0u32;
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .map_or(Self::Visible, |()| Self::from_cloak_flags(cloaked))
     }
-    .is_ok_and(|()| cloaked != 0)
+
+    fn from_cloak_flags(flags: u32) -> Self {
+        match flags {
+            0 => Self::Visible,
+            DWM_CLOAKED_APP => Self::Staging,
+            _ => Self::Hidden,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ClickState;
+    use super::{ClickState, WindowFrameState};
     use gpui::{DevicePixels, MouseButton, point};
     use std::time::Duration;
+
+    #[test]
+    fn only_app_cloaked_windows_keep_receiving_staging_frames() {
+        use windows::Win32::Graphics::Dwm::{
+            DWM_CLOAKED_APP, DWM_CLOAKED_INHERITED, DWM_CLOAKED_SHELL,
+        };
+
+        let state = WindowFrameState::from_cloak_flags;
+        assert_eq!(state(0), WindowFrameState::Visible);
+        assert_eq!(state(DWM_CLOAKED_APP), WindowFrameState::Staging);
+        for flags in [
+            DWM_CLOAKED_SHELL,
+            DWM_CLOAKED_INHERITED,
+            DWM_CLOAKED_APP | DWM_CLOAKED_SHELL,
+        ] {
+            assert_eq!(state(flags), WindowFrameState::Hidden);
+        }
+    }
 
     #[test]
     fn test_double_click_interval() {

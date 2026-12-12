@@ -543,7 +543,8 @@ impl WindowsPlatform {
                         break;
                     };
                     for hwnd in all_windows.read().iter() {
-                        let presentable = is_window_presentable(hwnd.as_raw());
+                        let state = WindowFrameState::for_window(hwnd.as_raw());
+                        let presentable = state == WindowFrameState::Visible;
                         if hwnd.presentable.swap(presentable, Ordering::Relaxed) != presentable {
                             unsafe {
                                 PostMessageW(
@@ -564,7 +565,7 @@ impl WindowsPlatform {
                                 hwnd.frame_signal.take();
                             }
                         }
-                        if !presentable {
+                        if state == WindowFrameState::Hidden {
                             continue;
                         }
                         unsafe {
