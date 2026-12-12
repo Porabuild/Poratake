@@ -1560,7 +1560,7 @@ fn open_overlay_window(
             build_overlay,
         )
     } else {
-        cx.open_window(make_options(), build_overlay)
+        cx.open_window_sync(make_options(), build_overlay)
             .map(|handle| (handle, false))
     };
     #[cfg(not(target_os = "linux"))]
