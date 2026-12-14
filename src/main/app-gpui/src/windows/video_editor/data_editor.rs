@@ -229,6 +229,7 @@ pub fn render(
         .id("data-editor-dialog")
         .is_open(open)
         .title(kind.title())
+        .placement(herogpui::components::ModalPlacement::Center)
         .panel_width(px(672.0))
         .padding(px(16.0))
         .radius(px(10.0))

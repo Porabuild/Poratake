@@ -8,7 +8,7 @@ upgrade.
 
 | Dependency | Source of truth                  | How Poratake consumes it                                        |
 | ---------- | -------------------------------- | --------------------------------------------------------------- |
-| HeroGPUI   | `github.com/Porabuild/HeroGPUI`  | Exact crates.io pin `herogpui = "=0.16.0"`                      |
+| HeroGPUI   | `github.com/Porabuild/HeroGPUI`  | Exact crates.io pin `herogpui = "=0.16.3"`                      |
 | GPUI       | `github.com/zed-industries/gpui` | Official crates.io release `0.3.0` with selected path overrides |
 
 HeroGPUI is not vendored. Its component, theme, builder, test-support, and
@@ -70,7 +70,7 @@ intentional difference must be treated as a patch that has to survive the next
 
 ## Current base snapshot
 
-HeroGPUI `0.16.0` uses GPUI `0.3.0` from
+HeroGPUI `0.16.3` uses GPUI `0.3.0` from
 `zed-industries/gpui@531fd5df2f7fb9c6f8406f885c5254dfa5755ba9`.
 The previous base was the unofficial `gpui-pre 0.3.11` snapshot of
 `zed@f816e1f9263e3a8ef63c4baaa02e1441ce1c6038`.

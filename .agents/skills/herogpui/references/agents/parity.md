@@ -69,10 +69,14 @@ page the script launches the native gallery unfocused, dumps the tree and
 checks:
 
 - **R1:** every operable control has a name;
-- **R2:** checkbox and range values are well formed;
+- **R2:** checkbox and range values are well formed. Pages with designated
+  disabled specimens must expose both enabled and disabled controls of
+  the expected role;
 - **R3:** every interactive page exposes at least one control;
-- **R4, R5 (report-only):** setting focus through AX, and pressing through
-  `AXPress`.
+- **R4, R5 (report-only):** check identity of the focused element after an AX
+  focus request and record the result code for `AXPress`. Verify changed
+  checkbox and switch values separately. An unfocused window can accept
+  a focus request without reporting a focused element.
 
 ```sh
 python3 .shots/ax_tree.py --record target/ax-run.json --dump-dir target/ax-dumps

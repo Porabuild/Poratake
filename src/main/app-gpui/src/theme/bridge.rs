@@ -53,7 +53,9 @@ fn component_themes(vars: &ThemeVars) -> ComponentThemes {
             ComponentTheme::new(
                 SelectStyle::default()
                     .variant(FieldVariant::Secondary)
-                    .padding_y(gpui::px(SELECT_TRIGGER_PADDING_Y)),
+                    .padding_y(gpui::px(SELECT_TRIGGER_PADDING_Y))
+                    .trigger_text_size(gpui::px(14.0))
+                    .panel_gap(gpui::px(0.0)),
             )
             .recipe(
                 "compact",
@@ -238,20 +240,24 @@ fn component_themes(vars: &ThemeVars) -> ComponentThemes {
                 ),
         )
         .text_field(
-            ComponentTheme::new(TextFieldStyle::default())
-                .recipe(
-                    "search",
-                    TextFieldStyle::default()
-                        .height(gpui::px(32.0))
-                        .padding_x(gpui::px(10.0))
-                        .text_size(gpui::px(14.0)),
-                )
-                .recipe(
-                    "compact",
-                    TextFieldStyle::default()
-                        .height(gpui::px(28.0))
-                        .text_size(gpui::px(12.0)),
-                ),
+            ComponentTheme::new(
+                TextFieldStyle::default()
+                    .height(gpui::px(36.0))
+                    .text_size(gpui::px(14.0)),
+            )
+            .recipe(
+                "search",
+                TextFieldStyle::default()
+                    .height(gpui::px(32.0))
+                    .padding_x(gpui::px(10.0))
+                    .text_size(gpui::px(14.0)),
+            )
+            .recipe(
+                "compact",
+                TextFieldStyle::default()
+                    .height(gpui::px(28.0))
+                    .text_size(gpui::px(12.0)),
+            ),
         )
 }
 
@@ -561,6 +567,19 @@ mod tests {
             compact.height.map(f32::from),
             Some(TRIGGER_LINE_HEIGHT + 2.0 * COMPACT_SELECT_PADDING_Y)
         );
+        assert_eq!(select.trigger_text_size, Some(px(14.0)));
+        assert_eq!(select.panel_gap, Some(px(0.0)));
+        assert_eq!(
+            theme
+                .components
+                .select
+                .resolve(&["toolbar".into()])
+                .panel_gap,
+            Some(px(4.0))
+        );
+        let text_field = theme.components.text_field.resolve(&[]);
+        assert_eq!(text_field.height, Some(px(36.0)));
+        assert_eq!(text_field.text_size, Some(px(14.0)));
     }
 
     /// A theme published by the bridge must be buildable without a `TestApp` —

@@ -2,7 +2,7 @@ use gpui::{
     div, prelude::*, px, size, AnyElement, App, Bounds, Context, IntoElement, Render, SharedString,
     Window, WindowBackgroundAppearance,
 };
-use herogpui::components::{Button, Modal, ModalSize, Size, Variant};
+use herogpui::components::{Button, Modal, ModalPlacement, ModalSize, Size, Variant};
 use herogpui::gpui;
 
 use crate::theme::vars::active_theme;
@@ -93,6 +93,7 @@ pub fn render(
         .is_open(open)
         .title(view.title.clone())
         .size(ModalSize::Sm)
+        .placement(ModalPlacement::Center)
         .is_dismissible(false)
         .on_close(move |_, _, _| {
             let _ = escape.try_send(false);
@@ -106,6 +107,7 @@ pub fn render(
                     .variant(Variant::Ghost)
                     .recipe("muted-action")
                     .size(Size::Sm)
+                    .height(px(32.0))
                     .on_press(move |_, _, _| {
                         let _ = cancel.try_send(false);
                         cancel.close();
@@ -120,6 +122,7 @@ pub fn render(
                         .label(view.action.clone())
                         .variant(view.tone.variant())
                         .size(Size::Sm)
+                        .height(px(32.0))
                         .on_press(move |_, _, _| {
                             let _ = confirm.try_send(true);
                             confirm.close();
@@ -276,5 +279,35 @@ mod tests {
         );
         drop(confirmation);
         assert_eq!(smol::block_on(receiver.recv()), Ok(false));
+    }
+
+    #[herogpui::test]
+    fn narrow_window_keeps_modal_centered_and_desktop_button_height(cx: &mut TestAppContext) {
+        let (confirmation, _) = Confirmation::new(
+            "Delete Video",
+            "Delete Sample Recording?",
+            "Delete",
+            ConfirmationTone::Danger,
+        );
+        let (_, cx) = herogpui::test::open_window(cx, move |_, _| Host {
+            confirmation: Some(confirmation),
+        });
+        cx.simulate_resize(size(px(480.0), px(360.0)));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        let cancel = cx
+            .debug_bounds("confirmation-cancel")
+            .expect("cancel button bounds");
+        let confirm = cx
+            .debug_bounds("confirmation-confirm")
+            .expect("confirm button bounds");
+        assert!((f32::from(cancel.size.height) - 32.0).abs() < 0.5);
+        assert!((f32::from(confirm.size.height) - 32.0).abs() < 0.5);
+        let bottom_gap = 360.0 - f32::from(cancel.bottom());
+        assert!(
+            bottom_gap > 60.0,
+            "confirmation modal should stay centered in 480x360, bottom gap was {bottom_gap}"
+        );
     }
 }

@@ -76,8 +76,9 @@ raises the gallery, and can interrupt the user.
 
 On macOS, where the `PrintWindow` and posted-input drivers above do not run,
 [`native_capture.py`](../../.shots/native_capture.py) is the host-specific
-driver with the same control-file semantics: it captures the window with
-`screencapture -l<window-id>` and injects no input. Its prerequisites,
+driver. It reads the hidden window through GPUI Metal by default, supports
+`--input` through GPUI and retains `--method window` for captures with
+`screencapture -l<window-id>`. Its prerequisites,
 permission notes, and the mapping to the PowerShell drivers are in
 [`native_capture.md`](../../.shots/native_capture.md).
 
@@ -274,7 +275,8 @@ node scripts/gallery-smoke.mjs --record ../target/wasm-smoke.json --shots ../tar
 node scripts/gallery-smoke.mjs --only table,input --skip-dark
 ```
 
-CI runs it on every pull request (`wasm-smoke`) against the artifact the
+CI runs it (`wasm-smoke`) whenever `wasm` builds (on pull requests touching
+wasm inputs, and on pushes, dispatches, and tags) against the artifact the
 `wasm` job just built, and uploads the run record and one PNG per example.
 It needs Chrome or Chromium (`--chrome <path>` or `$CHROME` otherwise); it
 launches with extensions disabled, because a developer profile's external

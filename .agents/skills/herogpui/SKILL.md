@@ -3,9 +3,9 @@ name: herogpui
 description: 'HeroGPUI — native Rust/GPUI port of HeroUI v3.2.7. Use when building GPUI UIs with HeroGPUI: ThemeProvider, ThemeBuilder::components, named recipes, Buttons, forms, overlays, or reading crate docs. Keywords: HeroGPUI, herogpui, GPUI, HeroUI, ThemeBuilder, recipe.'
 metadata:
   author: herogpui
-  source: https://github.com/Porabuild/HeroGPUI/blob/190e40aa2122cc341b4e72848d3dc6a244f8c95a/skills/herogpui/SKILL.md
-  version: '0.16.0'
-  source_commit: 190e40aa2122cc341b4e72848d3dc6a244f8c95a
+  source: https://github.com/Porabuild/HeroGPUI/blob/f6b2333774db23c1e8189a99245fb537d39641ce/skills/herogpui/SKILL.md
+  version: '0.16.3'
+  source_commit: f6b2333774db23c1e8189a99245fb537d39641ce
 ---
 
 # HeroGPUI Development Guide
@@ -18,13 +18,13 @@ This skill is for HeroGPUI only. Do not apply HeroUI v2 APIs, do not invent a CS
 
 ## Poratake's pinned references
 
-Use the exact published HeroGPUI 0.16.0 release with GPUI 0.3.0 and Rust 1.100.1. [upstream.json](upstream.json) records the tag, revision, and reference checksums.
+Use the exact published HeroGPUI 0.16.3 release with GPUI 0.3.0 and Rust 1.100.1. [upstream.json](upstream.json) records the tag, revision, and reference checksums.
 
 - Start with [the local LLM component reference](references/llms.txt). Search for the relevant component or API instead of reading the whole reference.
 - When modifying HeroGPUI itself, use its [workflow](references/agents/workflow.md), [component implementation](references/agents/components.md), [parity audits](references/agents/parity.md), and [gallery verification](references/agents/gallery.md) guides. Their paths and commands refer to the HeroGPUI checkout; Poratake's own repository instructions govern work here.
 - Resolve implementation paths from the pinned dependency's `manifest_path` in `cargo metadata --locked --manifest-path src/main/Cargo.toml --format-version 1` when source inspection is needed.
 - Poratake patches GPUI core, Apple, macOS, Windows and Direct3D 11 under `vendor/`. Consult [the patch inventory](../../../docs/gpui-vendoring.md) before changing any pin.
-- All four HeroGPUI crates resolve to the published 0.16.0 registry release with locked checksums.
+- All four HeroGPUI crates resolve to the published 0.16.3 registry release with locked checksums.
 - Use `Select::fit_panel_width(true)` for intrinsic panel sizing. Compact owner windows use Poratake’s `Tooltip::presenter` integration so HeroGPUI owns the lifecycle. Windows uses a capture-excluded native surface. macOS preserves AppKit hover help and in-window keyboard tooltips; its native capture behavior still needs verification. The built-in separate-window presenter does not enforce capture exclusion.
 
 ## CRITICAL: Theme-first appearance
@@ -53,7 +53,7 @@ Do not invent Poratake-specific or app-specific field names in the library. App 
 ## Installation
 
 ```toml
-herogpui = "=0.16.0"
+herogpui = "=0.16.3"
 ```
 
 ```rust
@@ -193,6 +193,11 @@ These APIs are included in HeroGPUI 0.15.1. Existing 0.15.0 code remains compati
 ### APIs added in 0.15.2
 
 HeroGPUI 0.15.2 adds `Select::fit_panel_width` / `intrinsic_panel_width`, external tooltip presenters (`TooltipPresenter`, `TooltipPresentationRequest`, `TooltipPresenterMode`), and typed `TooltipStyle`, `PopoverStyle`, `TextAreaStyle`, and `TabsStyle` recipes. Read the bundled LLM reference for their contracts. These additions are included in the published 0.15.2 release.
+
+### Changes in 0.16.1–0.16.3
+
+- `Button::is_pressed(bool)`, `SearchField::aria_label`, `Modal::header_child`, and `Disclosure::trigger_child` join the additive component APIs.
+- Fixed reduced-motion button widths and overlay dismissal, non-animated tooltip delays, vertical tab list widths, full-width horizontal toggle group click targets, scroll shadow overflow detection, accordion trigger hover wash after close, and disabled color-area gradient compositing.
 
 ### Changes in 0.16.0
 

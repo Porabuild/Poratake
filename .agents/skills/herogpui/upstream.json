@@ -1,8 +1,8 @@
 {
   "repository": "https://github.com/Porabuild/HeroGPUI",
-  "revision": "190e40aa2122cc341b4e72848d3dc6a244f8c95a",
-  "tag": "v0.16.0",
-  "heroGpuiVersion": "0.16.0",
+  "revision": "f6b2333774db23c1e8189a99245fb537d39641ce",
+  "tag": "v0.16.3",
+  "heroGpuiVersion": "0.16.3",
   "adaptations": [
     "The active skill resolves bundled references and Poratake Cargo commands.",
     "Markdown formatting follows Poratake; upstream and vendored checksums are recorded separately."
@@ -11,8 +11,8 @@
     {
       "source": "skills/herogpui/SKILL.md",
       "local": "SKILL.md",
-      "sourceSha256": "eb728e4a38bd5fd711f195243c04745effc2b821c278868a9108d1e0b39604e1",
-      "vendoredSha256": "3969cc7bffd2c221489fee3bf8be0ac80f3381557c5259a398f4ce0ace348a79"
+      "sourceSha256": "b3f8c3102a22342f36c6fbd968721590b1a8648eebfdc2913c2878b308cbe997",
+      "vendoredSha256": "def045b756e96b3fe58c3c4050e99de210aa345e93bdd747e7bde2a3a405b13f"
     },
     {
       "source": "skills/herogpui/LICENSE.txt",
@@ -23,14 +23,14 @@
     {
       "source": "NOTICE",
       "local": "NOTICE",
-      "sourceSha256": "5b10c88ba6091511ae69fa7685675905d2ed3095bf61d22750c9f41374baf6a6",
-      "vendoredSha256": "5b10c88ba6091511ae69fa7685675905d2ed3095bf61d22750c9f41374baf6a6"
+      "sourceSha256": "1f086d70da18167822b6fffd82f63b1f06a52f7f28e9e74863f8c0986aa921cb",
+      "vendoredSha256": "1f086d70da18167822b6fffd82f63b1f06a52f7f28e9e74863f8c0986aa921cb"
     },
     {
       "source": "llms.txt",
       "local": "references/llms.txt",
-      "sourceSha256": "24a3a23137ecbbc25e36e15d71c7802077f8f27a27b3572f88d639fdfb2cbd55",
-      "vendoredSha256": "24a3a23137ecbbc25e36e15d71c7802077f8f27a27b3572f88d639fdfb2cbd55"
+      "sourceSha256": "db0b6d7c8a46aeca1b47c2cfa8eb8d42ce5f5d38e9132162a1efeeae4193e094",
+      "vendoredSha256": "db0b6d7c8a46aeca1b47c2cfa8eb8d42ce5f5d38e9132162a1efeeae4193e094"
     },
     {
       "source": "docs/agents/workflow.md",
@@ -47,14 +47,14 @@
     {
       "source": "docs/agents/parity.md",
       "local": "references/agents/parity.md",
-      "sourceSha256": "dbf8a8c2f4c7ba5d4739d0317181d8d12ce7b137c2d5b85ce9e8dec31b43ab9a",
-      "vendoredSha256": "5e235355656e28518aa55c79af54865eb2290a2083836e813a173a7da690578b"
+      "sourceSha256": "75d57b435d84a8f966ca82c27222d27e6afe3a0049138038dded31501ea1505b",
+      "vendoredSha256": "0fd732c21648b3d3c72292af5492132ca8cac1f1f38899e09aef67c9bf1a3726"
     },
     {
       "source": "docs/agents/gallery.md",
       "local": "references/agents/gallery.md",
-      "sourceSha256": "038997daf96f34e7487867ca14dd07f42706a8a5a388b95027d7ce445d201f53",
-      "vendoredSha256": "c8c9a3daeda3d37f8ba0b48fa3b50de885876a3e94d33caa76cfca39818c21f9"
+      "sourceSha256": "2eaa0047ace230f7edca4a0259e6905fc256f3f55ab1bfbf38dbc4f699289a19",
+      "vendoredSha256": "2eaa0047ace230f7edca4a0259e6905fc256f3f55ab1bfbf38dbc4f699289a19"
     }
   ],
   "gpuiVersion": "0.3.0"
