@@ -58,6 +58,8 @@ pub fn tertiary_md_icon(
     Button::new(id)
         .variant(Variant::Tertiary)
         .size(Size::Md)
+        .width(px(36.0))
+        .height(px(36.0))
         .is_icon_only(true)
         .aria_label(label)
         .child(icon_element(icon, px(chrome::TOOL_BUTTON_ICON)))

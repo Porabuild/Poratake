@@ -3126,9 +3126,9 @@ checksum = "fc0fef456e4baa96da950455cd02c081ca953b141298e41db3fc7e36b1da849c"
 
 [[package]]
 name = "herogpui"
-version = "0.16.0"
+version = "0.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bc624cb0b06742b99bc5e529216f7e62eb46b077af88309bd678969ecb3eeac"
+checksum = "a811b7e8c2052f673f104531b08d8bc241f69fe0d9f803a1e176525c0fe396e2"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -3139,9 +3139,9 @@ dependencies = [
 
 [[package]]
 name = "herogpui-components"
-version = "0.16.0"
+version = "0.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4a8a54b3b6802094bed6de3bc7779e9a0a56e0a920afa5e979c90bfc6928fd7"
+checksum = "9b6556a71ac485b6d4a041d49ad2c81c00d92e6526072096131a0355ad2ea263"
 dependencies = [
  "gpui",
  "herogpui-core",
@@ -3150,6 +3150,7 @@ dependencies = [
  "icu_datetime",
  "icu_locale",
  "icu_locale_core",
+ "image",
  "jiff",
  "objc2-foundation 0.3.2",
  "sys-locale",
@@ -3160,18 +3161,18 @@ dependencies = [
 
 [[package]]
 name = "herogpui-core"
-version = "0.16.0"
+version = "0.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc5acf52056edc43d6b35b541ba0c87a72663c25c906859420e855464f68cf69"
+checksum = "d57e54c9fa07f2c7188f88c9bc3feea731ca44341e635ac904f861fa542f6178"
 dependencies = [
  "gpui",
 ]
 
 [[package]]
 name = "herogpui-theme"
-version = "0.16.0"
+version = "0.16.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0301c60e8ce498be11f36626360090bf72a11cdce37bf39e9f985b1ca6b3eea"
+checksum = "7690f20912f9a35ddc2770d27f9ad06bdb13589e9e0777c5d3dc4561b8563420"
 dependencies = [
  "gpui",
  "herogpui-core",
@@ -6881,7 +6882,10 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
 dependencies = [
+ "js-sys",
  "libc",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]

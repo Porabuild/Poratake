@@ -722,6 +722,7 @@ fn permission_card(
                         div().mt(px(12.0)).child(
                             Button::new(id)
                                 .variant(Variant::Secondary)
+                                .height(px(36.0))
                                 .label("Open System Preferences")
                                 .on_press(move |_event, _window, _cx| open()),
                         ),
@@ -799,6 +800,7 @@ impl Render for OnboardingWindow {
                     4.0,
                 )
                 .variant(Variant::Ghost)
+                .height(px(36.0))
                 .grow(true)
                 .on_press(cx.listener(|this, _event, _window, cx| this.back(cx))),
             );
@@ -806,6 +808,7 @@ impl Render for OnboardingWindow {
         actions = actions.child(if self.is_last_step() {
             Button::new("onboarding-continue")
                 .variant(Variant::Primary)
+                .height(px(36.0))
                 .label("Get Started")
                 .is_disabled(step == Step::Permissions && !all_permissions_granted)
                 .grow(true)
@@ -813,6 +816,7 @@ impl Render for OnboardingWindow {
         } else {
             Button::new("onboarding-next")
                 .variant(Variant::Tertiary)
+                .height(px(36.0))
                 .label("Next")
                 .content(|_| {
                     crate::ui::primitives::icon_label(
@@ -871,6 +875,7 @@ impl Render for OnboardingWindow {
                                     .child(
                                         Button::new("onboarding-skip")
                                             .variant(Variant::Ghost)
+                                            .height(px(36.0))
                                             .label("Skip for now")
                                             .full_width(true)
                                             .recipe("muted")
