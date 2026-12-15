@@ -24,6 +24,7 @@ allow = [
 
 [advisories]
 version = 2
+unmaintained = "all"
 yanked = "warn"
 unused-ignored-advisory = "deny"
 ignore = [
