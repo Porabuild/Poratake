@@ -25,18 +25,22 @@ pub enum SecretPolicy {
     InMemory([u8; 32]),
 }
 
+const DEVELOPMENT_BUILD: bool = cfg!(any(debug_assertions, feature = "parity"));
+
 impl SecretPolicy {
     pub fn for_runtime() -> Self {
-        if cfg!(test)
-            || std::env::var_os(crate::config::store::CONFIG_DIR_ENV)
-                .is_some_and(|value| !value.is_empty())
+        let isolated = crate::config::store::config_dir_override().is_some()
             || std::env::var_os("PORATAKE_DISABLE_OS_KEYCHAIN")
-                .is_some_and(|value| !value.is_empty())
-        {
+                .is_some_and(|value| !value.is_empty());
+        if cfg!(test) || uses_isolation_key(DEVELOPMENT_BUILD, isolated) {
             return Self::InMemory(*b"poratake-isolated-profile-secret");
         }
         Self::System
     }
+}
+
+fn uses_isolation_key(development_build: bool, isolated_profile: bool) -> bool {
+    development_build && isolated_profile
 }
 
 pub fn has_unprotected_cloud_secrets(cloud: &CloudConfig) -> bool {
@@ -1147,6 +1151,14 @@ fn decrypt_system_safe_storage(payload: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::config::schema::RestHeader;
+
+    #[test]
+    fn a_release_build_never_seals_secrets_with_the_published_key() {
+        assert!(!uses_isolation_key(false, true));
+        assert!(!uses_isolation_key(false, false));
+        assert!(uses_isolation_key(true, true));
+        assert!(!uses_isolation_key(true, false));
+    }
 
     #[test]
     fn a_failed_or_ambiguous_keyring_read_does_not_replace_the_master_key() {

@@ -20,7 +20,7 @@ const CONFIG_WRITE_DEBOUNCE_MS: u64 = 150;
 /// thumbnails.
 pub const CONFIG_DIR_ENV: &str = poratake_daemon_common::platform::CONFIG_DIR_ENV;
 
-fn config_dir_override() -> Option<PathBuf> {
+pub(crate) fn config_dir_override() -> Option<PathBuf> {
     std::env::var_os(CONFIG_DIR_ENV)
         .map(PathBuf::from)
         .filter(|dir| !dir.as_os_str().is_empty())
