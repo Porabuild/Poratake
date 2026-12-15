@@ -56,25 +56,35 @@ function show(revision, file) {
   }
 }
 
+export const VENDORED_GPUI_MANIFEST = /^vendor\/gpui[^/]*\/Cargo\.toml$/;
+
+export function isGpuiUpgrade(changed, readBefore, readAfter) {
+  return changed
+    .filter(file => VENDORED_GPUI_MANIFEST.test(file))
+    .some(
+      file =>
+        packageVersion(readBefore(file)) !== packageVersion(readAfter(file))
+    );
+}
+
 function main() {
   const base = process.argv[2];
   const range = base ? [base, 'HEAD'] : ['--cached'];
-  const changed = git(['diff', '--name-only', ...range])
+  const changed = git(['diff', '--name-only', '--diff-filter=ACMR', ...range])
     .split('\n')
     .filter(Boolean);
-  const inventory = inventoryFiles(
-    fs.readFileSync(path.join(root, DOC), 'utf8')
-  );
+  const [before, after] = base ? [base, 'HEAD'] : ['HEAD', ''];
+  const docContent =
+    show(after, DOC) ?? fs.readFileSync(path.join(root, DOC), 'utf8');
+  const inventory = inventoryFiles(docContent);
   const problems = [...inventory]
     .filter(file => !fs.existsSync(path.join(root, file)))
     .map(file => `${DOC} names ${file}, which does not exist`);
-  const [before, after] = base ? [base, 'HEAD'] : ['HEAD', ''];
-  const upgrade = changed
-    .filter(file => /^vendor\/[^/]+\/Cargo\.toml$/.test(file))
-    .some(
-      file =>
-        packageVersion(show(before, file)) !== packageVersion(show(after, file))
-    );
+  const upgrade = isGpuiUpgrade(
+    changed,
+    file => show(before, file),
+    file => show(after, file)
+  );
   if (!upgrade) {
     problems.push(
       ...uncoveredFiles(changed, inventory).map(
@@ -87,6 +97,6 @@ function main() {
   process.exit(1);
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   main();
 }

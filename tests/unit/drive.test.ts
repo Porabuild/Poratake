@@ -8,6 +8,7 @@ import {
   parseArgs,
   readPng,
   scratchConfig,
+  waitForHistory,
   waitForPng,
 } from '../../scripts/drive.mjs';
 import { intentIds } from '../../scripts/generate-entry-points.mjs';
@@ -82,6 +83,7 @@ describe('drive', () => {
     writeFileSync(partial, png(1920, 1080, false));
     expect(readPng(done)).toEqual({ bytes: 45, width: 1920, height: 1080 });
     expect(readPng(partial)).toBeNull();
+    expect(readPng(path.join(dir, 'missing.png'))).toBeNull();
   });
 
   it('resolves when a saved PNG lands in the media folder, skipping atomic-write temp files, and times out otherwise', async () => {
@@ -104,5 +106,16 @@ describe('drive', () => {
     ];
     expect(historyEntry(history, file)?.id).toBe('saved');
     expect(historyEntry(history.slice(0, 2), file)).toBeNull();
+  });
+
+  it('waits until history.json records the captured screenshot', async () => {
+    const profile = scratch();
+    const file = path.join(profile, 'media', 'Screenshot.png');
+    const waiting = waitForHistory(profile, file, 5000);
+    writeFileSync(
+      path.join(profile, 'history.json'),
+      JSON.stringify([{ id: 'saved', type: 'screenshot', originalPath: file }])
+    );
+    await expect(waiting).resolves.toMatchObject({ id: 'saved' });
   });
 });

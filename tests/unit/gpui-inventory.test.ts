@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { existsSync, readFileSync } from 'node:fs';
 import {
   inventoryFiles,
+  isGpuiUpgrade,
   packageVersion,
   uncoveredFiles,
 } from '../../scripts/check-gpui-inventory.mjs';
@@ -65,5 +66,24 @@ version = "1.0.86"
     ];
     expect(files.length).toBeGreaterThan(0);
     expect(files.filter(file => !existsSync(file))).toEqual([]);
+  });
+
+  it('treats only vendored GPUI manifest version bumps as GPUI upgrades', () => {
+    const before = '[package]\nname = "rfd"\nversion = "0.15.4"\n';
+    const after = '[package]\nname = "rfd"\nversion = "0.15.5"\n';
+    expect(
+      isGpuiUpgrade(
+        ['vendor/rfd/Cargo.toml', 'vendor/gpui/src/app.rs'],
+        () => before,
+        () => after
+      )
+    ).toBe(false);
+    expect(
+      isGpuiUpgrade(
+        ['vendor/gpui/Cargo.toml'],
+        () => '[package]\nname = "gpui"\nversion = "0.3.0"\n',
+        () => '[package]\nname = "gpui"\nversion = "0.3.1"\n'
+      )
+    ).toBe(true);
   });
 });

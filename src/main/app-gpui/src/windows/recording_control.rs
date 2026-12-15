@@ -2499,6 +2499,7 @@ impl RecordingControl {
                         {
                             return;
                         }
+                        let initiated_state = previous;
                         let previous = this.stop_previous_state.take().unwrap_or(previous);
                         match result {
                             Ok(value) => {
@@ -2511,6 +2512,7 @@ impl RecordingControl {
                                 let target_closed = std::mem::take(&mut this.stop_target_closed);
                                 if !this.stop_failed(
                                     anyhow::Error::new(error),
+                                    initiated_state,
                                     target_closed,
                                     window,
                                     cx,
@@ -2526,7 +2528,7 @@ impl RecordingControl {
                 cx.notify();
                 return false;
             }
-            Err(error) => return self.stop_failed(error, false, window, cx),
+            Err(error) => return self.stop_failed(error, recorder::state(), false, window, cx),
         };
         self.finish_stopped(discard, result, fallback_duration, window, cx)
     }
@@ -2534,6 +2536,7 @@ impl RecordingControl {
     fn stop_failed(
         &mut self,
         error: anyhow::Error,
+        initiated_state: recorder::RecorderState,
         retry_queued: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2547,7 +2550,7 @@ impl RecordingControl {
             self.fail_recording(message, window, cx);
             return true;
         }
-        if is_terminal_stop_error(&error, recorder::state()) {
+        if is_terminal_stop_error(&error, initiated_state) {
             self.fail_recording(error.to_string(), window, cx);
             return true;
         }

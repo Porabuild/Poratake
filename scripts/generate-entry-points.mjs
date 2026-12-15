@@ -175,6 +175,6 @@ function main() {
   fs.writeFileSync(target, expected);
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   main();
 }

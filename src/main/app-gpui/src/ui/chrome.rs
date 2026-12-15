@@ -538,7 +538,6 @@ mod tests {
         assert_eq!(Size::Sm.control_height(), px(32.0));
         assert_eq!(Size::Md.control_height(), px(36.0));
         assert_eq!(Size::Lg.control_height(), px(40.0));
-        assert_eq!(Size::Sm.control_height(), px(32.0));
         assert_eq!(Size::Sm.icon_control_size(), px(OVERLAY_BUTTON_SIZE));
     }
 

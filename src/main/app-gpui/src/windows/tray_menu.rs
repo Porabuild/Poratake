@@ -381,29 +381,19 @@ impl TrayMenuWindow {
         }
     }
 
-    #[cfg_attr(
-        not(all(windows, test)),
-        expect(dead_code, reason = "only the Windows idle-eviction test calls it")
-    )]
+    #[cfg(all(windows, test))]
     pub(crate) fn evict_cached(cx: &mut App) {
-        #[cfg(windows)]
-        {
-            let Some(handle) = cx
-                .try_global::<TrayMenuCache>()
-                .filter(|cache| !cache.visible)
-                .and_then(|cache| cache.handle)
-            else {
-                return;
-            };
-            let cache = tray_menu_cache(cx);
-            cache.handle = None;
-            cache.visible = false;
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = cx;
-        }
+        let Some(handle) = cx
+            .try_global::<TrayMenuCache>()
+            .filter(|cache| !cache.visible)
+            .and_then(|cache| cache.handle)
+        else {
+            return;
+        };
+        let cache = tray_menu_cache(cx);
+        cache.handle = None;
+        cache.visible = false;
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
     }
 
     #[cfg(all(windows, feature = "parity"))]

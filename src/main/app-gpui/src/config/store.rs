@@ -57,7 +57,7 @@ fn media_dir_for(profile_override: Option<PathBuf>, user_dir: Option<PathBuf>) -
 }
 
 pub fn owns_os_integration() -> bool {
-    !cfg!(debug_assertions) && config_dir_override().is_none()
+    !crate::product::DEVELOPMENT_BUILD && config_dir_override().is_none()
 }
 
 fn ensure_dir(dir: &Path) -> Result<()> {

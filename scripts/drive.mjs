@@ -54,7 +54,12 @@ export function parseArgs(argv) {
 }
 
 export function readPng(file) {
-  const bytes = fs.readFileSync(file);
+  let bytes;
+  try {
+    bytes = fs.readFileSync(file);
+  } catch {
+    return null;
+  }
   if (bytes.length < 33 || !bytes.subarray(0, 8).equals(PNG_SIGNATURE))
     return null;
   if (!bytes.subarray(bytes.length - 8).equals(PNG_END)) return null;
@@ -66,7 +71,13 @@ export function readPng(file) {
 }
 
 function findPng(dir) {
-  for (const name of fs.readdirSync(dir)) {
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return null;
+  }
+  for (const name of names) {
     if (name.startsWith('.') || !name.toLowerCase().endsWith('.png')) continue;
     const file = path.join(dir, name);
     const png = readPng(file);
@@ -75,29 +86,62 @@ function findPng(dir) {
   return null;
 }
 
-export function waitForPng(dir, timeoutMs) {
+function watchUntil(dir, check, timeoutMs, timeoutMessage, child = null) {
   fs.mkdirSync(dir, { recursive: true });
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const onExit = code =>
+      finish(new Error(`the app exited early with code ${code}`));
     const watcher = fs.watch(dir, () => {
-      const found = findPng(dir);
+      const found = check();
       if (found) finish(null, found);
     });
     const timer = setTimeout(
-      () =>
-        finish(
-          new Error(`no complete PNG appeared in ${dir} within ${timeoutMs} ms`)
-        ),
+      () => finish(new Error(timeoutMessage)),
       timeoutMs
     );
+    if (child) {
+      if (child.exitCode !== null) {
+        onExit(child.exitCode);
+        return;
+      }
+      child.once('exit', onExit);
+    }
     function finish(error, result) {
+      if (settled) return;
+      settled = true;
       watcher.close();
       clearTimeout(timer);
+      child?.off('exit', onExit);
       if (error) reject(error);
       else resolve(result);
     }
-    const found = findPng(dir);
+    const found = check();
     if (found) finish(null, found);
   });
+}
+
+export function waitForPng(dir, timeoutMs, child = null) {
+  return watchUntil(
+    dir,
+    () => findPng(dir),
+    timeoutMs,
+    `no complete PNG appeared in ${dir} within ${timeoutMs} ms`,
+    child
+  );
+}
+
+export function waitForHistory(profile, file, timeoutMs, child = null) {
+  return watchUntil(
+    profile,
+    () => {
+      const history = readHistory(profile);
+      return Array.isArray(history) ? historyEntry(history, file) : null;
+    },
+    timeoutMs,
+    `history.json did not record ${file} within ${timeoutMs} ms`,
+    child
+  );
 }
 
 function canonical(file) {
@@ -202,16 +246,27 @@ export async function drive(options) {
   let result = null;
   let failure = null;
   try {
-    result = await waitForPng(path.join(profile, 'media'), scenario.timeoutMs);
+    result = await waitForPng(
+      path.join(profile, 'media'),
+      scenario.timeoutMs,
+      child
+    );
     result.launchToFileMs = Math.round(performance.now() - started);
+    const remaining = Math.max(
+      1000,
+      Math.round(scenario.timeoutMs - (performance.now() - started))
+    );
+    await waitForHistory(profile, result.file, remaining, child);
   } catch (error) {
     failure = error.message;
   }
-  spawnSync(binary, ['--intent', 'quit'], {
-    env,
-    stdio: 'ignore',
-    timeout: QUIT_TIMEOUT_MS,
-  });
+  if (child.exitCode === null) {
+    spawnSync(binary, ['--intent', 'quit'], {
+      env,
+      stdio: 'ignore',
+      timeout: QUIT_TIMEOUT_MS,
+    });
+  }
   let exitCode = await waitForExit(child, QUIT_TIMEOUT_MS);
   if (exitCode === null) {
     stopProcessTree(child.pid, 'SIGTERM');
@@ -282,6 +337,6 @@ async function main() {
   process.exit(manifest.failure ? 1 : 0);
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   await main();
 }

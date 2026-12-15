@@ -1,6 +1,6 @@
 use std::any::Any;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::panic::Location;
 use std::path::{Path, PathBuf};
 
@@ -50,11 +50,30 @@ fn render(thread: &str, message: &str, location: Option<&Location>, backtrace: &
 
 fn write(dir: &Path, report: &str, at: chrono::DateTime<chrono::Local>) -> io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
-    let path = dir.join(format!(
-        "{PREFIX}{}{EXTENSION}",
-        at.format("%Y%m%d-%H%M%S%.3f")
-    ));
-    fs::write(&path, report)?;
+    let stem = format!("{PREFIX}{}", at.format("%Y%m%d-%H%M%S%.3f"));
+    let mut attempt = 0_u32;
+    let path = loop {
+        let name = if attempt == 0 {
+            format!("{stem}{EXTENSION}")
+        } else {
+            format!("{stem}-{attempt}{EXTENSION}")
+        };
+        let candidate = dir.join(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                file.write_all(report.as_bytes())?;
+                break candidate;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     prune(dir)?;
     Ok(path)
 }
@@ -90,13 +109,15 @@ mod tests {
     #[test]
     fn a_panic_leaves_a_report_with_its_message_location_and_thread() {
         let dir = crate::util::test_paths::unique_temp("poratake-crash-report");
+        let saved = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
         install_at(dir.clone());
         let result = std::thread::Builder::new()
             .name("capture".into())
             .spawn(|| panic!("frame {} was empty", 7))
             .unwrap()
             .join();
-        let _ = std::panic::take_hook();
+        std::panic::set_hook(saved);
         assert!(result.is_err());
 
         let written: Vec<String> = reports(&dir)
@@ -111,6 +132,20 @@ mod tests {
             }),
             "{written:?}"
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_panics_within_the_same_millisecond_preserve_both_reports() {
+        let dir = crate::util::test_paths::unique_temp("poratake-crash-collision");
+        let at = chrono::Local
+            .with_ymd_and_hms(2026, 12, 15, 10, 0, 0)
+            .unwrap();
+        let first = write(&dir, "first panic", at).unwrap();
+        let second = write(&dir, "second panic", at).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "first panic");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "second panic");
         fs::remove_dir_all(dir).unwrap();
     }
 

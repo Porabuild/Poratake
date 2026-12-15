@@ -83,10 +83,6 @@ mod tests {
         );
     }
 
-    /// `assert_eq!(SOME_CONSTANT, 32.0)` restates the constant's definition: it
-    /// fails only when someone changes the value on purpose, so it tests
-    /// nothing, keeps dead constants alive and doubles every design change.
-    /// Assert the behavior the constant drives instead.
     #[test]
     fn constants_are_not_pinned_to_literals() {
         fn top_level_args(arguments: &str) -> Vec<&str> {

@@ -75,9 +75,10 @@ pub struct ScreenRecorderModule {
 
 impl Drop for ScreenRecorderModule {
     fn drop(&mut self) {
-        if let Ok(mut slot) = self.recording.lock() {
-            slot.take();
-        }
+        self.recording
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 }
 
@@ -760,17 +761,14 @@ fn finalize_stop(
         None => Some((None, None)),
     };
     if !finalized || !pump_finished || input_files.is_none() {
-        if pump_finished {
-            clear_setup_pending(&setup_pending, active.generation);
-        } else if let Some(pump_done) = active.pump_done.take() {
-            release_setup_when_pump_stops(
+        match (pump_finished, active.pump_done.take()) {
+            (false, Some(pump_done)) => release_setup_when_pump_stops(
                 pump_done,
                 setup_pending,
                 active.generation,
                 Duration::ZERO,
-            );
-        } else {
-            clear_setup_pending(&setup_pending, active.generation);
+            ),
+            _ => clear_setup_pending(&setup_pending, active.generation),
         }
         respond_error(
             &request_id,

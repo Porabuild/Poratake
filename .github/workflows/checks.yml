@@ -603,6 +603,8 @@ jobs:
             ${{ runner.temp }}/poratake-scroll-capture-*/**
             ${{ runner.temp }}/poratake-drive-*/*.json
             ${{ runner.temp }}/poratake-drive-*/*.log
+            ${{ runner.temp }}/poratake-drive-*/profile/logs/*
+            ${{ runner.temp }}/poratake-drive-*/profile/history.json
           if-no-files-found: ignore
 
   windows-visual-regressions:

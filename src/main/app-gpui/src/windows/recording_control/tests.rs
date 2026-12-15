@@ -1618,7 +1618,13 @@ fn terminal_stop_failure_closes_recording_toolbar(cx: &mut gpui::TestAppContext)
                         code: code.into(),
                         message: "stop failed".into(),
                     };
-                    toolbar.stop_failed(anyhow::Error::new(error), false, window, cx)
+                    toolbar.stop_failed(
+                        anyhow::Error::new(error),
+                        recorder::RecorderState::Recording,
+                        false,
+                        window,
+                        cx,
+                    )
                 })
                 .unwrap();
             assert_eq!(handled, closes, "code={code}");
