@@ -110,8 +110,10 @@ pub struct RecordingControl {
     pending_device_menu: Option<(DeviceMenuKind, SharedString)>,
     menu: MenuHandle,
     bounds_subscription: Option<Subscription>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     activation_subscription: Option<Subscription>,
+    #[cfg(all(windows, not(test)))]
+    native_hwnd: isize,
     started_at: Option<Instant>,
     paused_at: Option<Instant>,
     paused_total: Duration,
@@ -298,8 +300,11 @@ impl RecordingControl {
                     pending_device_menu: None,
                     menu: MenuHandle::new(),
                     bounds_subscription: None,
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", windows))]
                     activation_subscription: None,
+                    #[cfg(all(windows, not(test)))]
+                    native_hwnd: crate::windows::window_hwnd(window)
+                        .map_or(0, |hwnd| hwnd.0 as isize),
                     started_at: None,
                     paused_at: None,
                     paused_total: Duration::ZERO,
@@ -338,6 +343,15 @@ impl RecordingControl {
                         this.activation_subscription =
                             Some(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
                     }
+                    #[cfg(windows)]
+                    {
+                        this.activation_subscription =
+                            Some(cx.observe_window_activation(window, |_, window, _| {
+                                if !window.is_window_active() {
+                                    raise_toolbar_topmost(window);
+                                }
+                            }));
+                    }
                     #[cfg(target_os = "macos")]
                     if this.camera && !this.request_pre_recording_camera(None, cx) {
                         this.camera = false;
@@ -361,6 +375,8 @@ impl RecordingControl {
                             );
                         }
                     }
+                    #[cfg(windows)]
+                    raise_toolbar_topmost(window);
                 });
                 let focus = view.read(cx).focus_handle.clone();
                 window.focus(&focus, cx);
@@ -624,6 +640,8 @@ impl RecordingControl {
                     let device_menu_open = cfg!(target_os = "macos")
                         && (this.pending_device_menu.is_some() || this.menu.is_open(cx));
                     this.sync_window_bounds(window, cx, device_menu_open);
+                    #[cfg(windows)]
+                    raise_toolbar_topmost(window);
                     cx.notify();
                     true
                 })
@@ -683,6 +701,20 @@ impl RecordingControl {
         if delay == 0 {
             self.begin_recording(window, cx);
             return;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if !crate::capture::overlay::release_frozen_screen_in_place(cx) {
+                crate::windows::toast::Toast::show(
+                    cx,
+                    "Recording failed",
+                    "Could not release the frozen screen",
+                );
+                return;
+            }
+            crate::capture::overlay::begin_recording_handoff(self.rect, cx);
+            #[cfg(windows)]
+            raise_toolbar_topmost(window);
         }
         self.countdown_generation += 1;
         let generation = self.countdown_generation;
@@ -767,6 +799,10 @@ impl RecordingControl {
                 return;
             }
             self.rollback_start_handoff(cx);
+        }
+        #[cfg(not(target_os = "macos"))]
+        if self.target == RecordingTarget::Area {
+            crate::capture::overlay::rollback_recording_handoff(cx);
         }
         set_pre_recording_escape(true, cx);
         self.sync_window_bounds(
@@ -1034,6 +1070,10 @@ impl RecordingControl {
             recorder::release_camera_protection(&crate::state::state(cx).daemon);
             crate::capture::overlay::rollback_recording_handoff(cx);
         }
+        #[cfg(not(target_os = "macos"))]
+        if self.target == RecordingTarget::Area {
+            crate::capture::overlay::rollback_recording_handoff(cx);
+        }
         set_pre_recording_escape(true, cx);
         crate::windows::toast::Toast::show(cx, "Recording failed", error.to_string());
     }
@@ -1093,6 +1133,8 @@ impl RecordingControl {
         set_pre_recording_escape(false, cx);
         #[cfg(not(target_os = "macos"))]
         crate::capture::overlay::begin_recording_handoff(self.rect, cx);
+        #[cfg(windows)]
+        raise_toolbar_topmost(window);
 
         self.project = Some(project);
         self.mode = Mode::Recording;
@@ -1215,6 +1257,8 @@ impl RecordingControl {
                     this.elapsed = this.recording_duration(cx).as_secs();
                     cx.notify();
                 }
+                #[cfg(all(windows, not(test)))]
+                ensure_toolbar_on_top_if_occluded();
                 true
             });
             if !matches!(running, Ok(true)) {
@@ -1625,6 +1669,8 @@ impl RecordingControl {
             return Err(error);
         }
         self.camera_preview_visible = true;
+        #[cfg(all(windows, not(test)))]
+        ensure_toolbar_on_top();
         Ok(())
     }
 
@@ -1680,6 +1726,8 @@ impl RecordingControl {
                     return;
                 };
                 *position.lock() = Some((x, y));
+                #[cfg(all(windows, not(test)))]
+                ensure_toolbar_on_top_async();
             })));
         request
     }
@@ -1753,7 +1801,11 @@ impl RecordingControl {
         }
         #[cfg(not(target_os = "macos"))]
         match daemon.camera_preview().update(&request) {
-            Ok(()) => *self.camera_preview_position.lock() = Some((x, y)),
+            Ok(()) => {
+                *self.camera_preview_position.lock() = Some((x, y));
+                #[cfg(all(windows, not(test)))]
+                ensure_toolbar_on_top();
+            }
             Err(error) => eprintln!("[recorder] camera-preview update failed: {error}"),
         }
     }
@@ -2803,6 +2855,7 @@ impl RecordingControl {
                             bounds.origin,
                             scale,
                         );
+                        raise_toolbar_hwnd_topmost(hwnd);
                     })
                     .detach();
                 }
@@ -2930,6 +2983,189 @@ fn recording_control_exclusion_ids(
         .ok_or("Could not protect the recording controls from capture")
 }
 
+#[cfg(all(windows, not(test)))]
+static TOOLBAR_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(all(windows, not(test)))]
+impl Drop for RecordingControl {
+    fn drop(&mut self) {
+        unregister_toolbar_raw_hwnd(self.native_hwnd);
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+fn register_toolbar_hwnd(hwnd: windows::Win32::Foundation::HWND) {
+    TOOLBAR_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(all(windows, not(test)))]
+fn unregister_toolbar_raw_hwnd(raw: isize) {
+    if raw == 0 {
+        return;
+    }
+    let _ = TOOLBAR_HWND.compare_exchange(
+        raw,
+        0,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    );
+}
+
+#[cfg(all(windows, not(test)))]
+pub(crate) fn toolbar_hwnd() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
+
+    let raw = TOOLBAR_HWND.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() } {
+        return None;
+    }
+    Some(hwnd)
+}
+
+#[cfg(windows)]
+pub(crate) fn raise_toolbar_hwnd_topmost(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+fn raise_toolbar_topmost(window: &Window) {
+    let Some(hwnd) = crate::windows::window_hwnd(window) else {
+        return;
+    };
+    register_toolbar_hwnd(hwnd);
+    raise_toolbar_hwnd_topmost(hwnd);
+}
+
+#[cfg(all(windows, test))]
+fn raise_toolbar_topmost(_window: &Window) {}
+
+#[cfg(all(windows, not(test)))]
+pub(crate) fn ensure_toolbar_on_top() {
+    if let Some(hwnd) = toolbar_hwnd() {
+        raise_toolbar_hwnd_topmost(hwnd);
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+fn ensure_toolbar_on_top_async() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOPMOST, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+
+    let Some(hwnd) = toolbar_hwnd() else {
+        return;
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn is_window_cloaked(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+
+    let mut cloaked = 0u32;
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast::<core::ffi::c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+    };
+    ok && cloaked != 0
+}
+
+#[cfg(windows)]
+fn is_occluded_by_other_topmost(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindow, GetWindowRect, IsWindowVisible, GW_HWNDPREV, GW_OWNER,
+    };
+
+    let mut toolbar_rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut toolbar_rect) }.is_err()
+        || toolbar_rect.right <= toolbar_rect.left
+        || toolbar_rect.bottom <= toolbar_rect.top
+    {
+        return false;
+    }
+
+    let mut current = hwnd;
+    for _ in 0..512 {
+        let Ok(prev) = (unsafe { GetWindow(current, GW_HWNDPREV) }) else {
+            return false;
+        };
+        if prev.0.is_null() {
+            return false;
+        }
+        current = prev;
+        if !unsafe { IsWindowVisible(prev).as_bool() } {
+            continue;
+        }
+        if is_window_cloaked(prev) {
+            continue;
+        }
+        if unsafe { GetWindow(prev, GW_OWNER) }.ok() == Some(hwnd) {
+            continue;
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(prev, &mut rect) }.is_err()
+            || rect.right <= rect.left
+            || rect.bottom <= rect.top
+        {
+            continue;
+        }
+        if rect.right <= toolbar_rect.left
+            || rect.left >= toolbar_rect.right
+            || rect.bottom <= toolbar_rect.top
+            || rect.top >= toolbar_rect.bottom
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(all(windows, not(test)))]
+fn ensure_toolbar_on_top_if_occluded() {
+    let Some(hwnd) = toolbar_hwnd() else {
+        return;
+    };
+    if is_occluded_by_other_topmost(hwnd) {
+        raise_toolbar_hwnd_topmost(hwnd);
+    }
+}
+
 fn configure_toolbar_window(window: &Window) {
     super::remove_popup_frame(window);
     #[cfg(all(target_os = "macos", not(test)))]
@@ -2943,20 +3179,8 @@ fn configure_toolbar_window(window: &Window) {
             return;
         };
         crate::system::window_composition::configure_transparent_surface(hwnd);
-        unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::{
-                SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            };
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
-        }
+        register_toolbar_hwnd(hwnd);
+        raise_toolbar_hwnd_topmost(hwnd);
         if !exclude_toolbar_from_capture(hwnd) {
             eprintln!("[recording-control] failed to exclude toolbar from capture");
         }
@@ -2964,6 +3188,10 @@ fn configure_toolbar_window(window: &Window) {
 }
 
 fn close_toolbar(window: &mut Window) {
+    #[cfg(all(windows, not(test)))]
+    if let Some(hwnd) = crate::windows::window_hwnd(window) {
+        unregister_toolbar_raw_hwnd(hwnd.0 as isize);
+    }
     #[cfg(target_os = "macos")]
     crate::system::window_visibility::hide(window);
     window.remove_window();
