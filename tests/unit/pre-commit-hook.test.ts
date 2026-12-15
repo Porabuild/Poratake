@@ -28,13 +28,31 @@ function installBun(dir: string, marker: string): void {
   fs.chmodSync(bun, 0o755);
 }
 
-function runHook(home: string, searchPath: string) {
+function installRustfmt(dir: string, body: string): void {
+  fs.mkdirSync(dir, { recursive: true });
+  const rustfmt = path.join(dir, 'rustfmt');
+  fs.writeFileSync(rustfmt, `#!/bin/sh\n${body}\n`);
+  fs.chmodSync(rustfmt, 0o755);
+}
+
+function runHook(
+  home: string,
+  searchPath: string,
+  stage: Record<string, string> = {}
+) {
   const repo = path.join(home, 'repo');
   fs.mkdirSync(repo, { recursive: true });
-  spawnSync('git', ['init', '--quiet'], {
-    cwd: repo,
-    env: { PATH: systemPath, HOME: home },
-  });
+  const git = (args: string[]) =>
+    spawnSync('git', args, {
+      cwd: repo,
+      env: { PATH: systemPath, HOME: home },
+    });
+  git(['init', '--quiet']);
+  for (const [file, contents] of Object.entries(stage)) {
+    fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+    fs.writeFileSync(path.join(repo, file), contents);
+    git(['add', file]);
+  }
   return spawnSync('sh', [hookPath], {
     cwd: repo,
     env: { PATH: searchPath, HOME: home },
@@ -87,4 +105,60 @@ describe.skipIf(process.platform === 'win32')('pre-commit hook', () => {
       expect(result.stdout).not.toContain('daemon contract');
     }
   );
+
+  it('rejects staged Rust files that rustfmt would change', () => {
+    const home = createRoot();
+    const bin = path.join(home, 'path-bin');
+    installBun(bin, path.join(home, 'bun-calls'));
+    installRustfmt(bin, 'cat > /dev/null; echo reformatted');
+
+    const result = runHook(home, `${bin}:${systemPath}`, {
+      'src/lib.rs': 'fn main(){}\n',
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain(
+      'rustfmt: staged Rust files are not formatted'
+    );
+    expect(result.stdout).toContain('src/lib.rs');
+  });
+
+  it('formats staged Rust with the edition of the owning crate', () => {
+    const home = createRoot();
+    const bin = path.join(home, 'path-bin');
+    const marker = path.join(home, 'rustfmt-args');
+    installBun(bin, path.join(home, 'bun-calls'));
+    installRustfmt(bin, `echo "$@" >> "${marker}"; cat`);
+
+    const result = runHook(home, `${bin}:${systemPath}`, {
+      'crates/new/Cargo.toml': '[package]\nname = "new"\nedition = "2024"\n',
+      'crates/new/src/lib.rs': 'fn main() {}\n',
+      'crates/old/Cargo.toml': '[package]\nname = "old"\nedition = "2021"\n',
+      'crates/old/src/lib.rs': 'fn main() {}\n',
+    });
+
+    expect(result.status).toBe(0);
+    expect(fs.readFileSync(marker, 'utf8').trim().split('\n')).toEqual([
+      '--edition 2024 --emit stdout',
+      '--edition 2021 --emit stdout',
+    ]);
+  });
+
+  it('finds rustfmt in CARGO_HOME when PATH lacks it', () => {
+    const home = createRoot();
+    const bin = path.join(home, 'path-bin');
+    const marker = path.join(home, 'rustfmt-args');
+    installBun(bin, path.join(home, 'bun-calls'));
+    installRustfmt(
+      path.join(home, '.cargo', 'bin'),
+      `echo "$@" >> "${marker}"; cat`
+    );
+
+    const result = runHook(home, `${bin}:${systemPath}`, {
+      'src/lib.rs': 'fn main() {}\n',
+    });
+
+    expect(result.status).toBe(0);
+    expect(fs.existsSync(marker)).toBe(true);
+  });
 });

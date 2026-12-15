@@ -17,7 +17,7 @@ Poratake ships a Rust GPUI desktop app on macOS 15 or later (Intel and Apple Sil
 
 - Launch the native app with `bun run dev` or `bun run dev:gpui`. Use the platform daemon build and setup steps in [CONTRIBUTING.md](CONTRIBUTING.md). Leave packaged builds to the Release workflow.
 - Write tests for new features and bug fixes. Run `bun run checks` for generated contract validation, Oxfmt, Oxlint, tooling tests and the Windows native checks when available.
-- Run `cargo fmt --manifest-path src/main/Cargo.toml --all -- --check` before submitting Rust changes. Run Cargo tests and Clippy for the affected workspace crates. On macOS, use `cargo xwin clippy --locked --manifest-path src/main/Cargo.toml --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings` to cross-check Windows if cargo-xwin is available.
+- The pre-commit hook (`bun install` enables it) checks staged Rust with rustfmt, and CI runs `cargo fmt --check` with every Rust job. Run Cargo tests and Clippy for the affected workspace crates. On macOS, use `cargo xwin clippy --locked --manifest-path src/main/Cargo.toml --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings` to cross-check Windows if cargo-xwin is available.
 - Native Swift regressions live in `tests/native/` and run in the macOS Checks job. The Windows native visual and desktop checks are documented in [scripts/parity/README.md](scripts/parity/README.md).
 
 ## Licensing (AGPL-3.0 — mandatory, never trade off against other rules)
@@ -37,16 +37,6 @@ Poratake is a rebranded fork of Capty (https://github.com/capty-app/capty) and i
 - The Windows daemon's statically linked crates are enumerated in `THIRD_PARTY_NOTICES.md`; any change to `src/main/daemon-win/Cargo.toml` or `Cargo.lock` that adds or removes crates must update that list in the same change. The macOS Swift daemon must stay free of third-party dependencies, or its dependencies must be added to the notices file the same way.
 - If Poratake ever gains a network-accessible service mode, AGPL §13 applies: users interacting with it over a network must be offered the corresponding source.
 
-## Top Level Rules
-
-- Security first
-- Maintainability
-- Scalability
-- Clean Code
-- Clean Architecture
-- Best Practices
-- No Hacky Solutions
-
 ## General Guidelines
 
 - Don't implement hacky solutions to just make it work. We need proper solutions.
@@ -61,26 +51,25 @@ Poratake is a rebranded fork of Capty (https://github.com/capty-app/capty) and i
 - NEVER NEVER NEVER code comment!
 - When adding assets to the project like images, icons, sounds, etc, make sure you also consider them for production build and packing and notarizing to work on packaged app too.
 - Don't patch symptoms! Fix the root cause of the issues.
-- Before adding an app-side workaround or wrapper for a bug or missing behavior in an upstream dependency we maintain (especially `HeroGPUI` or patched `gpui-pre` crates), inspect the upstream source first and evaluate whether the fix belongs upstream. If the root cause lives in upstream component or framework behavior (such as overlay/tooltip positioning, focus handling, accessibility, or component sizing), stop and ask the user whether to fix it upstream rather than working around it in Poratake.
+- Before adding an app-side workaround or wrapper for a bug or missing behavior in an upstream dependency we maintain (especially `HeroGPUI` or the vendored `vendor/gpui*` crates), inspect the upstream source first and evaluate whether the fix belongs upstream. If the root cause lives in upstream component or framework behavior (such as overlay/tooltip positioning, focus handling, accessibility, or component sizing), stop and ask the user whether to fix it upstream rather than working around it in Poratake.
 - Use early returns to reduce nesting
 - Important to avoid nested if-else statements
-- Prefer switch-case for multiple conditions
+- Prefer `match` over chains of `if`/`else if` for multiple conditions
 - Use agnostic implementations everywhere possible so we can re-use those codes
-- Don't use just delays instead of promises! Handle them properly. (using delay is basically hacking and we should avoid)
+- Don't wait for state with sleeps or fixed timers. Wait on the event, channel, task or daemon response that signals it.
 - Code duplications should be avoided at any cost.
 - Don't install third-party packages without approval.
 - We might have unused codes that seemed to be in-use! if you face any of them, make sure if they are used or not then decide to keep or remove them.
-- No guessing and No assumption! Work with certainity.
 
 ## HeroGPUI and vendored GPUI
 
-Canonical workflow: `docs/gpui-vendoring.md`. Read it before changing HeroGPUI, `vendor/gpui-pre*`, or the GPUI pins.
+Canonical workflow: `docs/gpui-vendoring.md`. Read it before changing HeroGPUI, `vendor/gpui*`, or the GPUI pins.
 
 - HeroGPUI is not vendored here. HeroGPUI bugs are fixed in `Porabuild/HeroGPUI`, released, and then consumed here by bumping the exact pin.
-- GPUI framework/platform bugs are fixed directly in Poratake's vendored `vendor/gpui-pre*` patchset, not hidden behind app-side wrappers. When the behavior is clearly wrong upstream, also prepare the equivalent minimal patch against `zed-industries/zed`.
-- HeroGPUI, the direct `gpui-pre` dependency, and the vendored `gpui-pre*` crates must stay on one exact coherent GPUI version.
+- GPUI framework/platform bugs are fixed directly in Poratake's vendored `vendor/gpui*` patchset, not hidden behind app-side wrappers. When the behavior is clearly wrong upstream, also prepare the equivalent minimal patch against `zed-industries/zed`.
+- HeroGPUI, the direct `gpui` dependency, and the vendored `vendor/gpui*` crates must stay on one exact coherent GPUI version.
 - Every intentional vendored GPUI difference must be recorded in the patch inventory in `docs/gpui-vendoring.md` in the same commit.
-- When upgrading `gpui-pre`, diff the vendored crates against pristine copies of the previous crates.io version, reconcile every downstream hunk, forward-port only the patches still needed, and update the inventory.
+- When upgrading `gpui`, diff the vendored crates against pristine copies of the previous crates.io version, reconcile every downstream hunk, forward-port only the patches still needed, and update the inventory.
 
 ## Questions
 

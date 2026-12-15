@@ -152,6 +152,16 @@ jobs:
       - name: Tests
         run: bun run test
 
+  rust-format:
+    name: Rust format
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Format check
+        run: cargo fmt --manifest-path src/main/Cargo.toml --all -- --check
+
   test:
     name: macOS
     needs: changes
@@ -463,8 +473,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Install rustfmt and clippy
-        run: rustup component add rustfmt clippy
+      - name: Install clippy
+        run: rustup component add clippy
 
       - name: Install cargo-nextest and cargo-deny
         uses: taiki-e/install-action@v2
@@ -475,9 +485,6 @@ jobs:
         uses: ./.github/actions/rust-cache
         with:
           shared-key: windows-x64-gpui
-
-      - name: Format check
-        run: cargo fmt --manifest-path src/main/Cargo.toml --all -- --check
 
       - name: Clippy Windows workspace
         run: cargo clippy --locked --manifest-path src/main/Cargo.toml --workspace --all-targets -- -D warnings
