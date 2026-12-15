@@ -61,6 +61,7 @@ pub struct SettingsWindow {
     path_pick_pending: bool,
     cloud_test: CloudTest,
     cloud_test_error: Option<String>,
+    cloud_test_task: Option<gpui::Task<()>>,
     devices: device_cache::DeviceCache,
     focus_handle: FocusHandle,
     backdrop_state: Option<(bool, bool)>,
@@ -92,6 +93,7 @@ impl SettingsWindow {
             path_pick_pending: false,
             cloud_test: CloudTest::Idle,
             cloud_test_error: None,
+            cloud_test_task: None,
             devices: device_cache::DeviceCache::default(),
             update: crate::state::update_cell(cx),
             extras_open: std::collections::HashSet::new(),
@@ -321,7 +323,7 @@ impl SettingsWindow {
         self.cloud_test = CloudTest::Running;
         cx.notify();
 
-        cx.spawn(async move |entity, cx| {
+        self.cloud_test_task = Some(cx.spawn(async move |entity, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { crate::cloud::test_connection(&cloud) })
@@ -350,8 +352,7 @@ impl SettingsWindow {
                 this.cloud_test_error = None;
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     /// Whether `id` is the field currently capturing keys. Rows ask through
@@ -1258,6 +1259,40 @@ mod render_tests {
         let config = store.get();
         assert_eq!(config.history.layout, "list");
         assert!(config.general.start_on_login);
+    }
+
+    #[herogpui::test]
+    fn a_rerun_cloud_test_keeps_its_outcome_for_the_full_display_time(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ConfigStore::load_at(dir.path().join("config.json")).unwrap());
+        cx.update(|cx| crate::state::set_test_state(cx, store.clone()));
+        let settings =
+            cx.add_window(|_, cx| SettingsWindow::new(store.clone(), Category::Cloud, cx));
+        let outcome = |cx: &mut gpui::TestAppContext| {
+            settings
+                .update(cx, |settings, _, _| settings.cloud_test)
+                .unwrap()
+        };
+        let run = |cx: &mut gpui::TestAppContext| {
+            settings
+                .update(cx, |settings, _, cx| settings.test_cloud_connection(cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+
+        run(cx);
+        assert_eq!(outcome(cx), CloudTest::Failed);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        run(cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1500));
+        assert_eq!(outcome(cx), CloudTest::Failed);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1600));
+        assert_eq!(outcome(cx), CloudTest::Idle);
     }
 
     #[herogpui::test]
