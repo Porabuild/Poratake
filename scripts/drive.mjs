@@ -17,7 +17,7 @@ const QUIT_TIMEOUT_MS = 10000;
 export const SCENARIOS = {
   'capture-screen': {
     description:
-      'Full-screen screenshot through the tray intent, saved to the scratch profile',
+      'Full-screen screenshot through the tray intent, saved to the scratch profile and recorded in its history',
     args: ['--intent', 'capture-screen'],
     timeoutMs: 30000,
   },
@@ -67,7 +67,7 @@ export function readPng(file) {
 
 function findPng(dir) {
   for (const name of fs.readdirSync(dir)) {
-    if (!name.toLowerCase().endsWith('.png')) continue;
+    if (name.startsWith('.') || !name.toLowerCase().endsWith('.png')) continue;
     const file = path.join(dir, name);
     const png = readPng(file);
     if (png) return { file, ...png };
@@ -98,6 +98,22 @@ export function waitForPng(dir, timeoutMs) {
     const found = findPng(dir);
     if (found) finish(null, found);
   });
+}
+
+export function historyEntry(history, file) {
+  const target = path.resolve(file);
+  return (
+    history.find(
+      item =>
+        item.type === 'screenshot' &&
+        path.resolve(item.originalPath ?? '') === target
+    ) ?? null
+  );
+}
+
+function readHistory(profile) {
+  const file = path.join(profile, 'history.json');
+  return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
 }
 
 function waitForExit(child, timeoutMs) {
@@ -197,6 +213,12 @@ export async function drive(options) {
         .filter(name => name.startsWith('panic-'))
         .map(name => path.join(logs, name))
     : [];
+  if (result) {
+    const entry = historyEntry(readHistory(profile), result.file);
+    result.historyId = entry?.id ?? null;
+    if (!entry)
+      failure ??= `history.json has no screenshot entry for ${result.file}`;
+  }
   const appLog = fs.readFileSync(path.join(evidence, 'app.log'), 'utf8');
   if (/panicked at/.test(appLog)) failure ??= 'the app log records a panic';
   if (panicReports.length)

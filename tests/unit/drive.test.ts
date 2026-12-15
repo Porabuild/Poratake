@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   SCENARIOS,
+  historyEntry,
   parseArgs,
   readPng,
   scratchConfig,
@@ -83,13 +84,25 @@ describe('drive', () => {
     expect(readPng(partial)).toBeNull();
   });
 
-  it('resolves when a PNG lands in the media folder and times out otherwise', async () => {
+  it('resolves when a saved PNG lands in the media folder, skipping atomic-write temp files, and times out otherwise', async () => {
     const dir = path.join(scratch(), 'media');
     const waiting = waitForPng(dir, 5000);
+    writeFileSync(path.join(dir, '.poratake-1-0-2.tmp.png'), png(8, 8));
     writeFileSync(path.join(dir, 'Screenshot.png'), png(4, 3));
     await expect(waiting).resolves.toMatchObject({ width: 4, height: 3 });
     await expect(waitForPng(path.join(scratch(), 'empty'), 20)).rejects.toThrow(
       /no complete PNG/
     );
+  });
+
+  it('finds the history entry recorded for the saved screenshot', () => {
+    const file = path.join(tmpdir(), 'media', 'Screenshot.png');
+    const history = [
+      { id: 'video', type: 'video', originalPath: file },
+      { id: 'other', type: 'screenshot', originalPath: `${file}.old` },
+      { id: 'saved', type: 'screenshot', originalPath: file },
+    ];
+    expect(historyEntry(history, file)?.id).toBe('saved');
+    expect(historyEntry(history.slice(0, 2), file)).toBeNull();
   });
 });
