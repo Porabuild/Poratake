@@ -16,7 +16,9 @@ export function noticesSection(markdown) {
 }
 
 export function unlistedCrates(crates, section) {
-  const listed = new Set(section.match(/[a-z0-9][a-z0-9_-]*/g));
+  const listed = new Set(
+    [...section.matchAll(/`([a-z0-9][a-z0-9_-]*)`/g)].map(([, name]) => name)
+  );
   return crates.filter(
     crate => !crate.startsWith('poratake-') && !listed.has(crate)
   );

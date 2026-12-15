@@ -8,7 +8,9 @@ import {
 
 const notices = `## Native daemons
 
-MIT: base64, serde_json, windows-core, and the Microsoft \`windows\` crates.
+MIT: \`base64\`, \`windows-core\`, and the Microsoft \`windows\` crates.
+
+Permission is granted to use this serde_json software.
 
 ## Poratake GPUI shell
 
@@ -24,7 +26,7 @@ describe('Windows daemon notices', () => {
     ).toEqual(['proc-macro2', 'serde', 'windows']);
   });
 
-  it('reports linked crates the native daemons section does not name', () => {
+  it('reports linked crates the native daemons section does not name in backticks', () => {
     const section = noticesSection(notices);
     expect(
       unlistedCrates(
@@ -33,12 +35,14 @@ describe('Windows daemon notices', () => {
           'indexmap',
           'poratake-daemon',
           'serde',
+          'serde_json',
+          'use',
           'windows',
           'windows-core',
         ],
         section
       )
-    ).toEqual(['indexmap', 'serde']);
+    ).toEqual(['indexmap', 'serde', 'serde_json', 'use']);
   });
 
   it('finds the native daemons section in the shipped notices', () => {

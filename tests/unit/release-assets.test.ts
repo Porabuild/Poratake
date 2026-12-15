@@ -174,8 +174,8 @@ describe('release asset validation', () => {
     expect(script('package-gpui-mac.sh')).toContain(
       'cp -R "$ROOT_DIR/public/sounds/." "$RESOURCES/sounds/"'
     );
-    expect(script('package-gpui-win.mjs')).toContain(
-      "cpSync(path.join(ROOT_DIR, 'public', 'sounds'), path.join(stageDir, 'sounds'), {\n  recursive: true,"
+    expect(script('package-gpui-win.mjs')).toMatch(
+      /cpSync\(\s*path\.join\(ROOT_DIR, 'public', 'sounds'\),\s*path\.join\(stageDir, 'sounds'\),\s*\{\s*recursive: true/
     );
   });
 });

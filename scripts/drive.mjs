@@ -100,20 +100,33 @@ export function waitForPng(dir, timeoutMs) {
   });
 }
 
+function canonical(file) {
+  const resolved = path.resolve(file);
+  const real = fs.existsSync(resolved)
+    ? fs.realpathSync.native(resolved)
+    : resolved;
+  return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+
 export function historyEntry(history, file) {
-  const target = path.resolve(file);
+  const target = canonical(file);
   return (
     history.find(
       item =>
         item.type === 'screenshot' &&
-        path.resolve(item.originalPath ?? '') === target
+        canonical(item.originalPath ?? '') === target
     ) ?? null
   );
 }
 
 function readHistory(profile) {
   const file = path.join(profile, 'history.json');
-  return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
+  if (!fs.existsSync(file)) return [];
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    return error;
+  }
 }
 
 function waitForExit(child, timeoutMs) {
@@ -214,8 +227,13 @@ export async function drive(options) {
         .map(name => path.join(logs, name))
     : [];
   if (result) {
-    const entry = historyEntry(readHistory(profile), result.file);
+    const history = readHistory(profile);
+    const entry = Array.isArray(history)
+      ? historyEntry(history, result.file)
+      : null;
     result.historyId = entry?.id ?? null;
+    if (history instanceof Error)
+      failure ??= `history.json is not valid JSON: ${history.message}`;
     if (!entry)
       failure ??= `history.json has no screenshot entry for ${result.file}`;
   }
