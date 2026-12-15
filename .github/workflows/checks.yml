@@ -151,6 +151,9 @@ jobs:
       - name: Check vendored GPUI patch inventory
         run: bun run check:gpui-inventory HEAD^1
 
+      - name: Check Windows daemon notices
+        run: bun run check:daemon-notices
+
       - name: Lint
         run: bun run lint
 

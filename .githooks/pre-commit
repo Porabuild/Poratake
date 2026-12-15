@@ -125,4 +125,10 @@ if ! (cd "$ROOT" && bun scripts/check-gpui-inventory.mjs); then
   FAILED=1
 fi
 
+if git diff --cached --name-only | grep -qE '^(src/main/(Cargo\.lock|[^/]+/Cargo\.toml|Cargo\.toml)|THIRD_PARTY_NOTICES\.md)$'; then
+  if ! (cd "$ROOT" && bun scripts/check-daemon-notices.mjs); then
+    FAILED=1
+  fi
+fi
+
 exit $FAILED
