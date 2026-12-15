@@ -25,14 +25,12 @@ pub enum SecretPolicy {
     InMemory([u8; 32]),
 }
 
-const DEVELOPMENT_BUILD: bool = cfg!(any(debug_assertions, feature = "parity"));
-
 impl SecretPolicy {
     pub fn for_runtime() -> Self {
         let isolated = crate::config::store::config_dir_override().is_some()
             || std::env::var_os("PORATAKE_DISABLE_OS_KEYCHAIN")
                 .is_some_and(|value| !value.is_empty());
-        if cfg!(test) || uses_isolation_key(DEVELOPMENT_BUILD, isolated) {
+        if cfg!(test) || uses_isolation_key(crate::product::DEVELOPMENT_BUILD, isolated) {
             return Self::InMemory(*b"poratake-isolated-profile-secret");
         }
         Self::System

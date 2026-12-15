@@ -133,12 +133,26 @@ impl Drop for EventSubscription {
     }
 }
 
+fn daemon_path_override() -> Option<PathBuf> {
+    development_daemon_path(
+        crate::product::DEVELOPMENT_BUILD,
+        std::env::var_os("PORATAKE_DAEMON_PATH"),
+    )
+}
+
+fn development_daemon_path(
+    development_build: bool,
+    value: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    value
+        .filter(|_| development_build)
+        .map(PathBuf::from)
+        .filter(|path| path.exists())
+}
+
 fn find_daemon_binary() -> PathBuf {
-    if let Ok(path) = std::env::var("PORATAKE_DAEMON_PATH") {
-        let path = PathBuf::from(path);
-        if path.exists() {
-            return path;
-        }
+    if let Some(path) = daemon_path_override() {
+        return path;
     }
 
     const BINARY: &str = if cfg!(windows) {
@@ -193,7 +207,7 @@ fn resolve_windows_daemon_launch(
     current_exe: Option<PathBuf>,
     fallback: impl FnOnce() -> PathBuf,
 ) -> DaemonLaunch {
-    if let Some(path) = env_override.filter(|path| path.exists()) {
+    if let Some(path) = env_override {
         return DaemonLaunch {
             binary_path: path,
             args: Vec::new(),
@@ -215,7 +229,7 @@ fn resolve_daemon_launch() -> DaemonLaunch {
     #[cfg(all(windows, not(test)))]
     {
         resolve_windows_daemon_launch(
-            std::env::var_os("PORATAKE_DAEMON_PATH").map(PathBuf::from),
+            daemon_path_override(),
             std::env::current_exe().ok(),
             find_daemon_binary,
         )
@@ -2248,24 +2262,31 @@ done
     }
 
     #[test]
-    fn windows_daemon_launch_ignores_missing_env_override_and_falls_back_when_exe_unavailable() {
-        let missing = PathBuf::from("/nonexistent/poratake-daemon-override");
-        let exe = PathBuf::from(r"C:\Poratake\poratake-gpui.exe");
-        let self_launch =
-            resolve_windows_daemon_launch(Some(missing.clone()), Some(exe.clone()), || {
-                PathBuf::from("fallback")
-            });
-        assert_eq!(self_launch.binary_path, exe);
-        assert_eq!(self_launch.args, vec![DAEMON_SUBPROCESS_ARG.to_string()]);
-
-        let fallback_launch =
-            resolve_windows_daemon_launch(Some(missing), None, || PathBuf::from("fallback"));
+    fn windows_daemon_launch_falls_back_when_exe_unavailable() {
+        let launch = resolve_windows_daemon_launch(None, None, || PathBuf::from("fallback"));
         assert_eq!(
-            fallback_launch,
+            launch,
             DaemonLaunch {
                 binary_path: PathBuf::from("fallback"),
                 args: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn the_daemon_path_override_applies_only_to_existing_paths_in_development_builds() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let existing = Some(temp.path().as_os_str().to_owned());
+        let missing = Some(std::ffi::OsString::from(
+            "/nonexistent/poratake-daemon-override",
+        ));
+
+        assert_eq!(
+            development_daemon_path(true, existing.clone()),
+            Some(temp.path().to_path_buf())
+        );
+        assert_eq!(development_daemon_path(false, existing), None);
+        assert_eq!(development_daemon_path(true, missing), None);
+        assert_eq!(development_daemon_path(true, None), None);
     }
 }
