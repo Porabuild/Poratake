@@ -41,8 +41,12 @@ impl Segment {
         (self.original_end - self.original_start).max(0.0)
     }
 
+    pub fn playback_speed(&self) -> f64 {
+        self.speed.unwrap_or(1.0).max(0.01)
+    }
+
     pub fn timeline_duration(&self) -> f64 {
-        self.source_duration() / self.speed.unwrap_or(1.0).max(0.01)
+        self.source_duration() / self.playback_speed()
     }
 }
 

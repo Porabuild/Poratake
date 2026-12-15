@@ -214,23 +214,18 @@ fn push_clips(
         .into_iter()
         .enumerate()
     {
-        let speed = if segment.speed <= 0.0 {
-            1.0
-        } else {
-            segment.speed
-        };
-        let length = (segment.end_time - segment.start_time) / speed;
-        if length <= 0.0 {
+        let end_time = segment.timeline_end();
+        if end_time <= segment.timeline_start {
             continue;
         }
         result.push((
             MusicTrack {
                 id: format!("{}-{index}", built.id),
                 start_time: segment.timeline_start,
-                end_time: segment.timeline_start + length,
+                end_time,
                 trim_start: segment.start_time,
                 trim_end: duration - segment.end_time,
-                speed,
+                speed: segment.speed,
                 ..template.clone()
             },
             built.volume_source.clone(),
