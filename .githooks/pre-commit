@@ -121,4 +121,8 @@ if ! (cd "$ROOT" && bun run check:entry-points > /dev/null 2>&1); then
   FAILED=1
 fi
 
+if ! (cd "$ROOT" && bun scripts/check-gpui-inventory.mjs); then
+  FAILED=1
+fi
+
 exit $FAILED

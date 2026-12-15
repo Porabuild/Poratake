@@ -69,7 +69,7 @@ Canonical workflow: `docs/gpui-vendoring.md`. Read it before changing HeroGPUI, 
 - HeroGPUI is not vendored here. HeroGPUI bugs are fixed in `Porabuild/HeroGPUI`, released, and then consumed here by bumping the exact pin.
 - GPUI framework/platform bugs are fixed directly in Poratake's vendored `vendor/gpui*` patchset, not hidden behind app-side wrappers. When the behavior is clearly wrong upstream, also prepare the equivalent minimal patch against `zed-industries/zed`.
 - HeroGPUI, the direct `gpui` dependency, and the vendored `vendor/gpui*` crates must stay on one exact coherent GPUI version.
-- Every intentional vendored GPUI difference must be recorded in the patch inventory in `docs/gpui-vendoring.md` in the same commit.
+- Every intentional vendored GPUI difference must be recorded in the patch inventory in `docs/gpui-vendoring.md` in the same commit. `bun run check:gpui-inventory` enforces it in the pre-commit hook and CI.
 - When upgrading `gpui`, diff the vendored crates against pristine copies of the previous crates.io version, reconcile every downstream hunk, forward-port only the patches still needed, and update the inventory.
 
 ## Questions

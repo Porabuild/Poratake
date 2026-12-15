@@ -123,6 +123,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -145,6 +147,9 @@ jobs:
 
       - name: Check entry-point map
         run: bun run check:entry-points
+
+      - name: Check vendored GPUI patch inventory
+        run: bun run check:gpui-inventory $(git rev-parse --verify --quiet HEAD^1)
 
       - name: Lint
         run: bun run lint
