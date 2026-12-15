@@ -811,4 +811,48 @@ mod tests {
         let decoded: SettingsConfig = serde_json::from_str(&encoded).expect("decode");
         assert_eq!(decoded, original);
     }
+
+    fn object_paths(value: &serde_json::Value, prefix: &str, paths: &mut Vec<String>) {
+        let Some(object) = value.as_object() else {
+            return;
+        };
+        for (key, child) in object {
+            let path = format!("{prefix}/{}", key.replace('~', "~0").replace('/', "~1"));
+            object_paths(child, &path, paths);
+            paths.push(path);
+        }
+    }
+
+    #[test]
+    fn a_config_missing_any_key_loads_the_fresh_install_value() {
+        let fresh = serde_json::to_value(SettingsConfig::default()).expect("settings");
+        let mut paths = Vec::new();
+        object_paths(&fresh, "", &mut paths);
+        let mismatches: Vec<String> = paths
+            .iter()
+            .filter_map(|path| {
+                let (parent, key) = path.rsplit_once('/').expect("path");
+                let mut config = fresh.clone();
+                let key = key.replace("~1", "/").replace("~0", "~");
+                config
+                    .pointer_mut(parent)
+                    .and_then(serde_json::Value::as_object_mut)
+                    .expect("parent object")
+                    .remove(&key);
+                match serde_json::from_value::<SettingsConfig>(config) {
+                    Ok(loaded) if loaded == SettingsConfig::default() => None,
+                    Ok(loaded) => Some(format!(
+                        "{path}: {} instead of {}",
+                        serde_json::to_value(loaded)
+                            .expect("loaded")
+                            .pointer(path)
+                            .map_or("nothing".to_owned(), ToString::to_string),
+                        fresh.pointer(path).expect("fresh"),
+                    )),
+                    Err(error) => Some(format!("{path}: {error}")),
+                }
+            })
+            .collect();
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
 }

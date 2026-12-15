@@ -243,45 +243,28 @@ pub struct RecordingShortcuts {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ShortcutsConfig {
-    #[serde(default)]
     pub screenshot: ScreenshotShortcuts,
-    #[serde(default)]
     pub capture_text: String,
-    #[serde(default, rename = "scanQRCode")]
+    #[serde(rename = "scanQRCode")]
     pub scan_qrcode: String,
-    #[serde(default)]
     pub timer_capture: String,
-    #[serde(default)]
     pub scroll_capture: String,
-    #[serde(default)]
     pub recording: RecordingShortcuts,
-    #[serde(default)]
     pub history: String,
-    #[serde(default)]
     pub all_in_one: String,
-    #[serde(default)]
     pub open_in_editor: String,
-    #[serde(default)]
     pub clipboard_in_editor: String,
-    #[serde(default)]
     pub editor: EditorShortcuts,
-    #[serde(default)]
     pub editor_actions: EditorActionShortcuts,
-    #[serde(default)]
     pub video_editor_sidebar: VideoEditorSidebarShortcuts,
 }
 
 impl Default for ShortcutsConfig {
     fn default() -> Self {
-        let modifiers = default_global_shortcut_modifiers();
         Self {
-            screenshot: ScreenshotShortcuts {
-                area: format!("{modifiers}+4"),
-                window: default_screenshot_window_shortcut(),
-                screen: format!("{modifiers}+3"),
-            },
+            screenshot: ScreenshotShortcuts::default(),
             capture_text: String::new(),
             scan_qrcode: String::new(),
             timer_capture: String::new(),
@@ -299,15 +282,22 @@ impl Default for ShortcutsConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-#[derive(Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ScreenshotShortcuts {
-    #[serde(default)]
     pub area: String,
-    #[serde(default)]
     pub window: String,
-    #[serde(default)]
     pub screen: String,
+}
+
+impl Default for ScreenshotShortcuts {
+    fn default() -> Self {
+        let modifiers = default_global_shortcut_modifiers();
+        Self {
+            area: format!("{modifiers}+4"),
+            window: default_screenshot_window_shortcut(),
+            screen: format!("{modifiers}+3"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
