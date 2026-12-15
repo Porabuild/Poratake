@@ -101,7 +101,7 @@ jobs:
             windows=true
           fi
 
-          if [ "$windows" = "true" ] || has_match '^scripts/parity/'; then
+          if [ "$windows" = "true" ] || has_match '^(scripts/parity/|scripts/(drive|dev-session|dev-lock)\.mjs$)'; then
             windows_e2e=true
           fi
 
@@ -572,6 +572,17 @@ jobs:
       - name: Test native GPUI recording tooltips
         run: pwsh -NoProfile -File scripts/parity/windows-recording-tooltip-test.ps1
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+
+      - name: Drive a full-screen capture on a scratch profile
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: bun run drive capture-screen
+
       - name: Preserve visual evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -584,6 +595,8 @@ jobs:
             ${{ runner.temp }}/poratake-visual-*/*.log
             ${{ runner.temp }}/poratake-visual-tooltip-*/recording/*.mp4
             ${{ runner.temp }}/poratake-scroll-capture-*/**
+            ${{ runner.temp }}/poratake-drive-*/*.json
+            ${{ runner.temp }}/poratake-drive-*/*.log
           if-no-files-found: ignore
 
   windows-visual-regressions:
