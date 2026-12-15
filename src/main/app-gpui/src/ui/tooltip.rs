@@ -85,7 +85,7 @@ impl NativeTooltipPresenter {
         self.attach(tooltip).child(child).into_any_element()
     }
 
-    #[cfg(all(any(windows, target_os = "macos"), any(test, feature = "parity")))]
+    #[cfg(any(feature = "parity", all(test, any(windows, target_os = "macos"))))]
     pub fn active_content(&self) -> Option<SharedString> {
         self.active
             .borrow()

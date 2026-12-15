@@ -1792,7 +1792,7 @@ impl VideoEditorWindow {
         cx.notify();
     }
 
-    #[cfg(feature = "parity")]
+    #[cfg(all(feature = "parity", any(windows, target_os = "macos")))]
     pub(crate) fn parity_cut_tool_active(&self) -> bool {
         self.is_cut_tool_active
     }

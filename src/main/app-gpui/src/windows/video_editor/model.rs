@@ -287,7 +287,7 @@ impl Default for VideoEditorState {
     }
 }
 
-#[cfg(any(test, feature = "parity"))]
+#[cfg(any(test, all(feature = "parity", any(windows, target_os = "macos"))))]
 pub fn load_state(project_or_video: &Path) -> VideoEditorState {
     load_state_with_camera_segments_presence(project_or_video).0
 }
@@ -367,7 +367,7 @@ pub fn normalize_loaded_state(
     Some(changes)
 }
 
-#[cfg(any(test, feature = "parity"))]
+#[cfg(any(test, all(feature = "parity", any(windows, target_os = "macos"))))]
 pub fn save_state(project_or_video: &Path, state: &VideoEditorState) {
     save_state_with_camera_segments_presence(project_or_video, state, true);
 }

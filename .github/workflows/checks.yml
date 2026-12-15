@@ -435,6 +435,9 @@ jobs:
       - name: Clippy GPUI shell and Linux daemon
         run: cargo clippy --locked --manifest-path src/main/Cargo.toml --package poratake-daemon-common --package poratake-daemon-linux --package poratake-gpui --all-targets -- -D warnings
 
+      - name: Clippy parity harness on Linux
+        run: cargo clippy --locked --manifest-path src/main/Cargo.toml --package poratake-gpui --all-targets --features parity -- -D warnings
+
       - name: Test GPUI shell and Linux daemon
         run: cargo nextest run --locked --manifest-path src/main/Cargo.toml --package poratake-daemon-common --package poratake-daemon-linux --package poratake-gpui --no-fail-fast
 

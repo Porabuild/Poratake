@@ -152,7 +152,7 @@ impl Source {
     }
 
     /// Composes the frame at `timeline_time`.
-    #[cfg(any(test, feature = "parity"))]
+    #[cfg(any(test, all(feature = "parity", any(windows, target_os = "macos"))))]
     pub fn compose(
         &mut self,
         timeline_time: f64,
