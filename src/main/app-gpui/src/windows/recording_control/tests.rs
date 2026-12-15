@@ -939,9 +939,6 @@ fn bar_width_follows_mode_and_target_label() {
     assert_eq!(chrome::recording_control_width(true, false), 400.0);
     assert_eq!(chrome::recording_control_width(false, true), 376.0);
     assert_eq!(chrome::recording_control_width(true, true), 540.0);
-    assert_eq!(chrome::RECORDING_TARGET_LABEL_WIDTH, 140.0);
-    assert_eq!(chrome::RECORDING_WINDOW_HEIGHT, 52.0);
-    assert_eq!(chrome::RECORDING_BAR_PAD_TOP, 4.0);
     assert_eq!(
         chrome::OVERLAY_BAR_HEIGHT,
         chrome::OVERLAY_BORDER_WIDTH * 2.0
@@ -1492,6 +1489,156 @@ fn bounds_notification_opens_the_pending_device_menu(cx: &mut gpui::TestAppConte
     assert!(control.read_with(cx, |control, cx| {
         control.pending_device_menu.is_none() && control.menu.is_open_for("recording-camera", cx)
     }));
+}
+
+#[test]
+fn terminal_stop_errors_distinguish_unrecoverable_and_retryable_failures() {
+    use recorder::RecorderState;
+
+    let rpc = |code: &str| {
+        anyhow::Error::new(crate::daemon::DaemonRpcError {
+            code: code.into(),
+            message: "stop failed".into(),
+        })
+    };
+
+    for state in [
+        RecorderState::Idle,
+        RecorderState::Starting,
+        RecorderState::Recording,
+        RecorderState::Paused,
+    ] {
+        assert!(is_terminal_stop_error(&rpc("CAPTURE_ERROR"), state));
+        assert!(is_terminal_stop_error(&rpc("DAEMON_UNAVAILABLE"), state));
+        assert!(!is_terminal_stop_error(&rpc("STOP_FAILED"), state));
+        assert!(!is_terminal_stop_error(
+            &anyhow::anyhow!("Request timeout: screen-recorder.stop"),
+            state
+        ));
+    }
+
+    assert!(!is_terminal_stop_error(
+        &rpc("INVALID_STATE"),
+        RecorderState::Starting
+    ));
+    assert!(is_terminal_stop_error(
+        &rpc("INVALID_STATE"),
+        RecorderState::Recording
+    ));
+    assert!(is_terminal_stop_error(
+        &rpc("INVALID_STATE"),
+        RecorderState::Paused
+    ));
+}
+
+#[herogpui::test]
+fn daemon_exit_during_recording_closes_toolbar_and_resets_state(cx: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = Arc::new(
+        crate::config::store::ConfigStore::load_at(directory.path().join("config.json")).unwrap(),
+    );
+    cx.update(|cx| {
+        herogpui::init(cx);
+        crate::state::set_test_state(cx, config);
+        RecordingControl::open(
+            cx,
+            RecordingTarget::Area,
+            ScreenRect {
+                x: 100,
+                y: 100,
+                width: 400,
+                height: 250,
+            },
+            None,
+            None,
+            None,
+            PreferenceScope::Global,
+        );
+        let control = registry::handle(RegistryKind::RecordingControl, cx)
+            .unwrap()
+            .downcast::<RecordingControl>()
+            .unwrap();
+        control
+            .update(cx, |toolbar, window, cx| {
+                toolbar.mode = Mode::Recording;
+                toolbar.recording_error_generation = 1;
+                toolbar.watch_recorder_errors(window, cx, 1);
+            })
+            .unwrap();
+        crate::state::state(cx)
+            .daemon
+            .emit_for_test(SYSTEM_EXIT_EVENT);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(registry::handle(RegistryKind::RecordingControl, cx).is_none());
+    });
+    assert_eq!(recorder::state(), recorder::RecorderState::Idle);
+}
+
+#[herogpui::test]
+fn terminal_stop_failure_closes_recording_toolbar(cx: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = Arc::new(
+        crate::config::store::ConfigStore::load_at(directory.path().join("config.json")).unwrap(),
+    );
+    cx.update(|cx| {
+        herogpui::init(cx);
+        crate::state::set_test_state(cx, config);
+    });
+    for (code, closes) in [
+        ("STOP_FAILED", false),
+        ("INVALID_STATE", true),
+        ("CAPTURE_ERROR", true),
+        ("DAEMON_UNAVAILABLE", true),
+    ] {
+        cx.update(|cx| {
+            RecordingControl::open(
+                cx,
+                RecordingTarget::Area,
+                ScreenRect {
+                    x: 100,
+                    y: 100,
+                    width: 400,
+                    height: 250,
+                },
+                None,
+                None,
+                None,
+                PreferenceScope::Global,
+            );
+            let control = registry::handle(RegistryKind::RecordingControl, cx)
+                .unwrap()
+                .downcast::<RecordingControl>()
+                .unwrap();
+            let handled = control
+                .update(cx, |toolbar, window, cx| {
+                    toolbar.mode = Mode::Recording;
+                    let error = crate::daemon::DaemonRpcError {
+                        code: code.into(),
+                        message: "stop failed".into(),
+                    };
+                    toolbar.stop_failed(
+                        anyhow::Error::new(error),
+                        recorder::RecorderState::Recording,
+                        false,
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap();
+            assert_eq!(handled, closes, "code={code}");
+            assert_eq!(
+                registry::handle(RegistryKind::RecordingControl, cx).is_none(),
+                closes,
+                "code={code}"
+            );
+            if !closes {
+                registry::close(RegistryKind::RecordingControl, cx);
+            }
+        });
+    }
+    assert_eq!(recorder::state(), recorder::RecorderState::Idle);
 }
 
 #[cfg(not(target_os = "macos"))]

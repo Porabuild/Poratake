@@ -41,8 +41,12 @@ impl Segment {
         (self.original_end - self.original_start).max(0.0)
     }
 
+    pub fn playback_speed(&self) -> f64 {
+        self.speed.unwrap_or(1.0).max(0.01)
+    }
+
     pub fn timeline_duration(&self) -> f64 {
-        self.source_duration() / self.speed.unwrap_or(1.0).max(0.01)
+        self.source_duration() / self.playback_speed()
     }
 }
 
@@ -169,15 +173,12 @@ impl Default for MusicTrack {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct EditorUiState {
-    #[serde(default = "default_true")]
     pub sidebar_open: bool,
-    #[serde(default = "default_sidebar_tab")]
     pub sidebar_tab: String,
-    #[serde(default)]
     pub scrub_audio_enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline_height: Option<f64>,
 }
 
@@ -185,15 +186,11 @@ fn default_true() -> bool {
     true
 }
 
-fn default_sidebar_tab() -> String {
-    "cursor".to_string()
-}
-
 impl Default for EditorUiState {
     fn default() -> Self {
         Self {
             sidebar_open: true,
-            sidebar_tab: default_sidebar_tab(),
+            sidebar_tab: "cursor".to_string(),
             scrub_audio_enabled: false,
             timeline_height: None,
         }
@@ -201,47 +198,30 @@ impl Default for EditorUiState {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct VideoEditorState {
-    #[serde(default = "default_version")]
     pub version: u32,
-    #[serde(default)]
     pub saved_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub recording_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source_duration: Option<f64>,
-    #[serde(default)]
     pub segments: Vec<Segment>,
-    #[serde(default)]
     pub cursor_style: CursorStyle,
-    #[serde(default)]
     pub camera_style: CameraStyle,
-    #[serde(default)]
     pub keyboard_style: KeyboardStyle,
-    #[serde(default)]
     pub subtitle_style: SubtitleStyle,
-    #[serde(default)]
     pub audio_style: AudioStyle,
-    #[serde(default)]
     pub zoom_settings: ZoomSettings,
-    #[serde(default)]
     pub wallpaper: VideoWallpaperSettings,
-    #[serde(default)]
     pub first_frame: FirstFrameSettings,
-    #[serde(default)]
     pub export_settings: ExportSettings,
-    #[serde(default)]
     pub zoom_segments: Vec<ZoomSegment>,
-    #[serde(default)]
     pub camera_segments: Vec<CameraSegment>,
-    #[serde(default)]
     pub drawing_segments: Vec<DrawingSegment>,
-    #[serde(default)]
     pub music_tracks: Vec<MusicTrack>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline_zoom: Option<f64>,
-    #[serde(default)]
     pub ui: EditorUiState,
 }
 
@@ -250,10 +230,6 @@ pub struct StateNormalization {
     pub source_duration_changed: bool,
     pub segments_changed: bool,
     pub camera_segments_changed: bool,
-}
-
-fn default_version() -> u32 {
-    EDITOR_STATE_VERSION
 }
 
 impl Default for VideoEditorState {
@@ -283,7 +259,7 @@ impl Default for VideoEditorState {
     }
 }
 
-#[cfg(any(test, feature = "parity"))]
+#[cfg(any(test, all(feature = "parity", any(windows, target_os = "macos"))))]
 pub fn load_state(project_or_video: &Path) -> VideoEditorState {
     load_state_with_camera_segments_presence(project_or_video).0
 }
@@ -292,27 +268,20 @@ pub fn load_state_with_camera_segments_presence(
     project_or_video: &Path,
 ) -> (VideoEditorState, bool) {
     let path = project::editor_state_path(project_or_video);
-    let Ok(contents) = std::fs::read_to_string(&path) else {
+    let Ok(contents) = std::fs::read(&path) else {
         return (VideoEditorState::default(), false);
     };
-    match serde_json::from_str::<serde_json::Value>(&contents) {
-        Ok(value) => {
-            let has_camera_segments = value
-                .as_object()
-                .is_some_and(|object| object.contains_key("cameraSegments"));
-            match serde_json::from_value(value) {
-                Ok(state) => (state, has_camera_segments),
-                Err(error) => {
-                    eprintln!("[video-editor] failed to parse {}: {error}", path.display());
-                    (VideoEditorState::default(), false)
-                }
-            }
-        }
-        Err(error) => {
-            eprintln!("[video-editor] failed to parse {}: {error}", path.display());
-            (VideoEditorState::default(), false)
-        }
-    }
+    let parsed = serde_json::from_slice::<serde_json::Value>(&contents).and_then(|value| {
+        let has_camera_segments = value
+            .as_object()
+            .is_some_and(|object| object.contains_key("cameraSegments"));
+        serde_json::from_value(value).map(|state| (state, has_camera_segments))
+    });
+    parsed.unwrap_or_else(|error| {
+        eprintln!("[video-editor] failed to parse {}: {error}", path.display());
+        crate::util::atomic_file::set_aside_unreadable(&path);
+        (VideoEditorState::default(), false)
+    })
 }
 
 pub fn normalize_loaded_state(
@@ -370,7 +339,7 @@ pub fn normalize_loaded_state(
     Some(changes)
 }
 
-#[cfg(any(test, feature = "parity"))]
+#[cfg(any(test, all(feature = "parity", any(windows, target_os = "macos"))))]
 pub fn save_state(project_or_video: &Path, state: &VideoEditorState) {
     save_state_with_camera_segments_presence(project_or_video, state, true);
 }
@@ -485,6 +454,39 @@ pub fn total_duration(segments: &[Segment], fallback: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unparseable_project_state_is_kept_once_before_defaults_replace_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("Recording.poratake");
+        let state_path = project::editor_state_path(&project);
+        std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        let written_by_a_newer_version = b"{\"version\": 2, \"segments\": \"\xff\"}";
+        std::fs::write(&state_path, written_by_a_newer_version).unwrap();
+
+        let (state, _) = load_state_with_camera_segments_presence(&project);
+        let (reloaded, _) = load_state_with_camera_segments_presence(&project);
+
+        assert_eq!(state, VideoEditorState::default());
+        assert_eq!(reloaded, VideoEditorState::default());
+        let copies: Vec<_> = std::fs::read_dir(state_path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(
+            std::fs::read(&copies[0]).unwrap(),
+            written_by_a_newer_version
+        );
+    }
+
+    #[test]
+    fn a_project_missing_any_key_loads_the_fresh_project_value() {
+        let mismatches =
+            crate::util::serde_defaults::missing_key_mismatches(&VideoEditorState::default());
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
 
     #[test]
     fn loaded_camera_ranges_follow_video_duration_and_keep_valid_ranges() {

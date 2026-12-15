@@ -407,7 +407,6 @@ pub fn render(canvas: &mut Canvas, timeline_time: f64, config: &RenderConfig<'_>
     canvas.restore();
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_sprite(
     canvas: &mut Canvas,
     sprite: &Arc<Pixmap>,

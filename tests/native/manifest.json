@@ -1,0 +1,29 @@
+{
+  "ci": [
+    "display-coordinates.swift",
+    "recording-display-selection.swift",
+    "recording-empty-video.swift",
+    "recording-module-error-order.swift",
+    "recording-outline-lifecycle.swift",
+    "recording-start-stream-error.swift",
+    "recording-stop-stream-error.swift",
+    "recording-target-closed.swift",
+    "recording-timeline.swift",
+    "screenshot-capture-geometry.swift",
+    "scroll-capture-preview.swift",
+    "timer-control-lifecycle.swift",
+    "window-id-validation.swift"
+  ],
+  "probes": {
+    "blackout-coregraphics.swift": "Prints CoreGraphics blackout coverage at fractional scales and offsets for comparison with the Rust redaction.",
+    "camera-timeline-probe.swift": "Exercises pause and resume ordering of the camera recorder against a stub to inspect timeline offsets.",
+    "compare-wallpaper-margins.py": "Compares wallpaper margins between an actual and an expected export; run by hand during wallpaper QA.",
+    "macos-capture-history-probe.py": "Drives a parity build against a fixture daemon to inspect capture history entries on macOS.",
+    "macos-save-panel-ax.swift": "Accessibility helper that macos-save-panel-probe.py runs against the isolated Save panel process.",
+    "macos-save-panel-probe.py": "Builds the parity app and checks the native macOS Save panel through accessibility; needs a desktop session.",
+    "scroll-overlap-page.swift": "Shows a banded page that scrolls by known offsets, used as the target for manual scroll-capture QA.",
+    "timer-control-placement.swift": "Checks timer control placement for the display geometry given on the command line; needs a real display.",
+    "video-chroma-analysis.py": "Compares the chroma of an exported video frame with its reference using FFmpeg.",
+    "wallpaper-sampling.rs": "Samples wallpaper pixels from an exported PNG at given coordinates for manual comparison."
+  }
+}

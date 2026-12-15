@@ -27,13 +27,17 @@
     "build:gpui:linux": "bun run build-native-linux && bun run check:daemon-contract && cargo build --release --locked --manifest-path src/main/Cargo.toml --package poratake-daemon-linux --package poratake-gpui",
     "package:gpui:linux": "bash scripts/package-gpui-linux.sh",
     "build-daemon-win": "powershell -ExecutionPolicy Bypass -File scripts/build-daemon-win.ps1",
-    "build-ffmpeg-win": "powershell -ExecutionPolicy Bypass -File scripts/build-ffmpeg-win.ps1",
     "build-whisper-win": "powershell -ExecutionPolicy Bypass -File scripts/build-whisper-win.ps1",
-    "build-native-win": "bun run build-daemon-win && bun run build-ffmpeg-win && bun run build-whisper-win",
+    "build-native-win": "bun run build-daemon-win && bun run build-whisper-win",
     "build-native-mac": "./scripts/build-daemon.sh && ./scripts/build-ffmpeg.sh && ./scripts/build-whisper.sh",
     "build-native-linux": "./scripts/build-whisper.sh && ./scripts/build-tesseract.sh",
     "generate:daemon-contract": "bun scripts/generate-daemon-contract.mjs",
     "check:daemon-contract": "bun scripts/generate-daemon-contract.mjs --check",
+    "check:daemon-notices": "bun scripts/check-daemon-notices.mjs",
+    "generate:entry-points": "bun scripts/generate-entry-points.mjs",
+    "check:entry-points": "bun scripts/generate-entry-points.mjs --check",
+    "check:gpui-inventory": "bun scripts/check-gpui-inventory.mjs",
+    "drive": "bun scripts/drive.mjs",
     "lint": "oxlint . --report-unused-disable-directives --deny-warnings",
     "format": "oxfmt .",
     "format:check": "oxfmt --check .",
@@ -42,7 +46,7 @@
     "test:coverage": "vitest run --coverage",
     "test:daemon-win": "bun scripts/check-daemon-win.mjs",
     "test:visual": "bun scripts/parity/visual.mjs",
-    "checks": "bun run check:daemon-contract && bun run lint && bun run format:check && bun run test && bun run test:daemon-win"
+    "checks": "bun run check:daemon-contract && bun run check:entry-points && bun run check:gpui-inventory && bun run check:daemon-notices && bun run lint && bun run format:check && bun run test && bun run test:daemon-win"
   },
   "devDependencies": {
     "@vitest/coverage-v8": "^4.1.11",

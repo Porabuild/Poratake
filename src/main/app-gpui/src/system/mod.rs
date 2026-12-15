@@ -2,6 +2,7 @@ pub mod accelerator;
 pub mod capabilities;
 pub mod click_through;
 pub mod clipboard;
+pub mod crash_report;
 pub mod desktop;
 pub mod device_test;
 pub mod devices;

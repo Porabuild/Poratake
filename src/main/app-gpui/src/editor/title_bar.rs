@@ -105,7 +105,6 @@ fn action_button(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn action_button_spinning(
     id: &'static str,
     icon: &'static str,

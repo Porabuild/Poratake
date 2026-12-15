@@ -319,7 +319,7 @@ pub(crate) fn tone_strength(samples: &[i16], frequency: f64) -> f64 {
 mod backend {
     use std::path::Path;
 
-    use windows::core::{Interface, HSTRING, PCWSTR};
+    use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
@@ -413,12 +413,6 @@ mod backend {
         }
 
         (!samples.is_empty()).then_some(samples)
-    }
-
-    /// Keeps the `Interface` import meaningful on every build configuration.
-    #[allow(dead_code)]
-    fn _assert_interface_in_scope(sample: &IMFSample) -> bool {
-        sample.as_raw().is_null()
     }
 }
 

@@ -9,8 +9,6 @@ use crate::ui::chrome;
 
 #[test]
 fn overlay_dim_label_and_handles_match_electron() {
-    assert_eq!(chrome::OVERLAY_DIM, 0.5);
-    assert_eq!(chrome::OVERLAY_FRAME_BORDER, 1.0);
     assert!(chrome::overlay_label_below(20.0, 80.0, 200.0));
     assert!(!chrome::overlay_label_below(150.0, 40.0, 200.0));
     assert_eq!(chrome::overlay_label_top(20.0, 80.0, 200.0), 108.0);

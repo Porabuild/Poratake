@@ -2203,6 +2203,10 @@ mod tests {
     #[ignore = "benchmarks real screen capture; run with --ignored --nocapture"]
     fn measures_capture_monitor_timings() {
         prewarm_capture();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "lets the prewarmed capture devices settle before the benchmark"
+        )]
         std::thread::sleep(Duration::from_millis(500));
 
         let start = std::time::Instant::now();
@@ -2298,6 +2302,10 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "idle cleanup worker did not finish in time"
             );
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the idle cleanup worker exposes no completion signal to tests"
+            )]
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(capture_devices().lock().unwrap().is_empty());

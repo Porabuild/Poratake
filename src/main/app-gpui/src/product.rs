@@ -4,6 +4,7 @@ pub const PORABUILD_URL: &str = "https://porabuild.com";
 pub const PRODUCT_HOMEPAGE: &str = "https://porabuild.com/poratake";
 pub const UPSTREAM_URL: &str = "https://github.com/capty-app/capty";
 pub const VERSION: &str = env!("PORATAKE_PACKAGE_VERSION");
+pub const DEVELOPMENT_BUILD: bool = cfg!(any(debug_assertions, feature = "parity"));
 
 pub fn source_url_for_version() -> String {
     format!("{SOURCE_URL}/tree/v{VERSION}")

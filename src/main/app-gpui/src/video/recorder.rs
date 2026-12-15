@@ -1,5 +1,6 @@
+mod state;
+
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
 
 #[cfg(not(target_os = "macos"))]
 use poratake_daemon_common::contract::ScreenRecorderMicrophoneRequest;
@@ -8,44 +9,8 @@ use poratake_daemon_common::contract::ScreenRecorderStartRequest;
 use crate::config::store::ConfigStore;
 use crate::daemon::DaemonHandle;
 use crate::video::project::PROJECT_EXTENSION;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum RecorderState {
-    Idle,
-    Starting,
-    Stopping,
-    Recording,
-    Paused,
-}
-
-static STATE: AtomicU8 = AtomicU8::new(0);
-
-fn store_state(state: RecorderState) {
-    STATE.store(
-        match state {
-            RecorderState::Idle => 0,
-            RecorderState::Starting => 3,
-            RecorderState::Stopping => 4,
-            RecorderState::Recording => 1,
-            RecorderState::Paused => 2,
-        },
-        Ordering::SeqCst,
-    );
-}
-
-pub fn state() -> RecorderState {
-    match STATE.load(Ordering::SeqCst) {
-        1 => RecorderState::Recording,
-        2 => RecorderState::Paused,
-        3 => RecorderState::Starting,
-        4 => RecorderState::Stopping,
-        _ => RecorderState::Idle,
-    }
-}
-
-pub fn is_recording() -> bool {
-    state() != RecorderState::Idle
-}
+use state::{apply, Transition};
+pub use state::{is_recording, state, RecorderState};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RecordingTarget {
@@ -81,9 +46,7 @@ pub fn recordings_dir(store: &ConfigStore) -> PathBuf {
     if !custom.is_empty() && std::path::Path::new(&custom).is_dir() {
         return PathBuf::from(custom);
     }
-    dirs::video_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Poratake")
+    crate::config::store::default_media_dir(dirs::video_dir())
 }
 
 pub fn project_name(store: &ConfigStore, at: chrono::DateTime<chrono::Local>) -> String {
@@ -160,16 +123,16 @@ pub fn start(
         }
     };
     match &result {
-        crate::daemon::ScreenRecordingStart::Started => store_state(RecorderState::Recording),
+        crate::daemon::ScreenRecordingStart::Started => apply(Transition::Started),
         #[cfg(target_os = "macos")]
-        crate::daemon::ScreenRecordingStart::Pending(_) => store_state(RecorderState::Starting),
-    }
+        crate::daemon::ScreenRecordingStart::Pending(_) => apply(Transition::StartPending),
+    };
     Ok(result)
 }
 
 #[cfg(target_os = "macos")]
 pub fn confirm_started() {
-    let _ = STATE.compare_exchange(3, 1, Ordering::SeqCst, Ordering::SeqCst);
+    apply(Transition::StartConfirmed);
 }
 
 fn start_request(config: &RecordingConfig) -> ScreenRecorderStartRequest {
@@ -202,7 +165,9 @@ pub fn pause(daemon: &DaemonHandle) {
         return;
     }
     match daemon.screen_recorder().pause() {
-        Ok(()) => store_state(RecorderState::Paused),
+        Ok(()) => {
+            apply(Transition::PauseConfirmed);
+        }
         Err(error) => eprintln!("[recorder] pause failed: {error}"),
     }
 }
@@ -213,18 +178,20 @@ pub fn resume(daemon: &DaemonHandle) {
         return;
     }
     match daemon.screen_recorder().resume() {
-        Ok(()) => store_state(RecorderState::Recording),
+        Ok(()) => {
+            apply(Transition::ResumeConfirmed);
+        }
         Err(error) => eprintln!("[recorder] resume failed: {error}"),
     }
 }
 
 #[cfg(target_os = "macos")]
 pub fn confirm_pause_change(confirmed: RecorderState) {
-    match (state(), confirmed) {
-        (RecorderState::Recording, RecorderState::Paused)
-        | (RecorderState::Paused, RecorderState::Recording) => store_state(confirmed),
-        _ => {}
-    }
+    match confirmed {
+        RecorderState::Paused => apply(Transition::PauseConfirmed),
+        RecorderState::Recording => apply(Transition::ResumeConfirmed),
+        _ => false,
+    };
 }
 
 pub enum RecordingStop {
@@ -252,7 +219,7 @@ pub fn stop(daemon: &DaemonHandle) -> anyhow::Result<RecordingStop> {
         }
         #[cfg(target_os = "macos")]
         crate::daemon::ScreenRecordingStop::Pending(response) => {
-            store_state(RecorderState::Stopping);
+            apply(Transition::StopPending);
             Ok(RecordingStop::Pending(response, previous))
         }
     }
@@ -265,7 +232,7 @@ pub fn complete_stop(daemon: &DaemonHandle) {
     if let Err(error) = set_camera_content_protection(daemon, false) {
         eprintln!("[recorder] camera content protection failed: {error}");
     }
-    store_state(RecorderState::Idle);
+    apply(Transition::Stopped);
 }
 
 #[cfg(target_os = "macos")]
@@ -283,13 +250,11 @@ pub fn release_camera_protection(daemon: &DaemonHandle) {
 
 #[cfg(target_os = "macos")]
 pub fn restore_after_failed_stop(previous: RecorderState) {
-    if state() == RecorderState::Stopping {
-        store_state(previous);
-    }
+    apply(Transition::StopFailed(previous));
 }
 
 pub fn force_idle() {
-    store_state(RecorderState::Idle);
+    apply(Transition::Stopped);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -401,25 +366,6 @@ mod tests {
         };
 
         assert_eq!(start_request(&config).display_id, Some(73));
-    }
-
-    #[test]
-    fn state_transitions_are_observable() {
-        store_state(RecorderState::Idle);
-        assert!(!is_recording());
-        store_state(RecorderState::Starting);
-        assert!(is_recording());
-        assert_eq!(state(), RecorderState::Starting);
-        #[cfg(target_os = "macos")]
-        {
-            confirm_started();
-            assert_eq!(state(), RecorderState::Recording);
-        }
-        store_state(RecorderState::Recording);
-        assert!(is_recording());
-        store_state(RecorderState::Paused);
-        assert_eq!(state(), RecorderState::Paused);
-        store_state(RecorderState::Idle);
     }
 
     /// The calls need a live daemon, so this is a source-level regression

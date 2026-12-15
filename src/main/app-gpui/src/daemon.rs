@@ -133,12 +133,26 @@ impl Drop for EventSubscription {
     }
 }
 
+fn daemon_path_override() -> Option<PathBuf> {
+    development_daemon_path(
+        crate::product::DEVELOPMENT_BUILD,
+        std::env::var_os("PORATAKE_DAEMON_PATH"),
+    )
+}
+
+fn development_daemon_path(
+    development_build: bool,
+    value: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    value
+        .filter(|_| development_build)
+        .map(PathBuf::from)
+        .filter(|path| path.exists())
+}
+
 fn find_daemon_binary() -> PathBuf {
-    if let Ok(path) = std::env::var("PORATAKE_DAEMON_PATH") {
-        let path = PathBuf::from(path);
-        if path.exists() {
-            return path;
-        }
+    if let Some(path) = daemon_path_override() {
+        return path;
     }
 
     const BINARY: &str = if cfg!(windows) {
@@ -193,7 +207,7 @@ fn resolve_windows_daemon_launch(
     current_exe: Option<PathBuf>,
     fallback: impl FnOnce() -> PathBuf,
 ) -> DaemonLaunch {
-    if let Some(path) = env_override.filter(|path| path.exists()) {
+    if let Some(path) = env_override {
         return DaemonLaunch {
             binary_path: path,
             args: Vec::new(),
@@ -215,7 +229,7 @@ fn resolve_daemon_launch() -> DaemonLaunch {
     #[cfg(all(windows, not(test)))]
     {
         resolve_windows_daemon_launch(
-            std::env::var_os("PORATAKE_DAEMON_PATH").map(PathBuf::from),
+            daemon_path_override(),
             std::env::current_exe().ok(),
             find_daemon_binary,
         )
@@ -269,7 +283,7 @@ impl DaemonHandle {
         }
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub(crate) fn emit_for_test(&self, event: &str) {
         self.inner.dispatch_event(event, &Value::Null);
     }
@@ -445,6 +459,7 @@ impl DaemonHandle {
                     Err(error) => eprintln!("[daemon] failed to watch child exit: {error}"),
                 }
                 loop {
+                    #[expect(clippy::disallowed_methods, reason = "polls the shared child handle for exit where no exit watcher is available")]
                     thread::sleep(Duration::from_millis(250));
                     let status = {
                         let mut guard = inner.child.lock();
@@ -748,7 +763,9 @@ impl CameraPreviewClient<'_> {
     }
 
     pub fn hide(&self) -> Result<()> {
-        self.daemon.ensure_running()?;
+        if !self.daemon.is_running() {
+            return Ok(());
+        }
         self.call(CameraPreviewMethod::Hide, None)
     }
 
@@ -1643,6 +1660,10 @@ impl DaemonInner {
             "[daemon] Restarting in {delay}ms (attempt {})",
             attempts + 1
         );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "spaces daemon restarts with exponential backoff"
+        )]
         thread::sleep(Duration::from_millis(delay));
 
         if self.shutting_down.load(Ordering::SeqCst) || self.child.lock().is_some() {
@@ -2015,6 +2036,10 @@ done
         let deadline = Instant::now() + Duration::from_secs(3);
         while !directory.path().join("daemon.started").is_file() || !daemon.is_running() {
             assert!(Instant::now() < deadline, "fixture daemon did not start");
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the fixture script signals readiness only through a file"
+            )]
             thread::sleep(Duration::from_millis(5));
         }
         let pid = daemon.inner.child.lock().as_ref().unwrap().id();
@@ -2103,6 +2128,10 @@ done
         let deadline = Instant::now() + Duration::from_secs(2);
         while !directory.path().join("daemon.closed").is_file() {
             assert!(Instant::now() < deadline, "fixture did not close stdout");
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the fixture script signals progress only through a file"
+            )]
             thread::sleep(Duration::from_millis(5));
         }
         assert!(daemon.is_running());
@@ -2235,24 +2264,39 @@ done
     }
 
     #[test]
-    fn windows_daemon_launch_ignores_missing_env_override_and_falls_back_when_exe_unavailable() {
-        let missing = PathBuf::from("/nonexistent/poratake-daemon-override");
-        let exe = PathBuf::from(r"C:\Poratake\poratake-gpui.exe");
-        let self_launch =
-            resolve_windows_daemon_launch(Some(missing.clone()), Some(exe.clone()), || {
-                PathBuf::from("fallback")
-            });
-        assert_eq!(self_launch.binary_path, exe);
-        assert_eq!(self_launch.args, vec![DAEMON_SUBPROCESS_ARG.to_string()]);
-
-        let fallback_launch =
-            resolve_windows_daemon_launch(Some(missing), None, || PathBuf::from("fallback"));
+    fn windows_daemon_launch_falls_back_when_exe_unavailable() {
+        let launch = resolve_windows_daemon_launch(None, None, || PathBuf::from("fallback"));
         assert_eq!(
-            fallback_launch,
+            launch,
             DaemonLaunch {
                 binary_path: PathBuf::from("fallback"),
                 args: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn the_daemon_path_override_applies_only_to_existing_paths_in_development_builds() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let existing = Some(temp.path().as_os_str().to_owned());
+        let missing = Some(std::ffi::OsString::from(
+            "/nonexistent/poratake-daemon-override",
+        ));
+
+        assert_eq!(
+            development_daemon_path(true, existing.clone()),
+            Some(temp.path().to_path_buf())
+        );
+        assert_eq!(development_daemon_path(false, existing), None);
+        assert_eq!(development_daemon_path(true, missing), None);
+        assert_eq!(development_daemon_path(true, None), None);
+    }
+
+    #[test]
+    fn hiding_camera_preview_when_daemon_is_stopped_does_not_restart_it() {
+        let daemon = DaemonHandle::with_binary(PathBuf::from("/nonexistent/poratake-daemon"));
+        assert!(!daemon.is_running());
+        daemon.camera_preview().hide().unwrap();
+        assert!(!daemon.is_running());
     }
 }

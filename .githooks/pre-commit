@@ -13,6 +13,33 @@ find_bun() {
   return 1
 }
 
+find_rustfmt() {
+  command -v rustfmt > /dev/null 2>&1 && return 0
+  for DIR in "${CARGO_HOME:-$HOME/.cargo}/bin" /opt/homebrew/bin /usr/local/bin; do
+    if [ -x "$DIR/rustfmt" ]; then
+      PATH="$DIR:$PATH"
+      export PATH
+      return 0
+    fi
+  done
+  return 1
+}
+
+crate_edition() {
+  DIR="$(dirname "$1")"
+  while [ "$DIR" != "." ] && [ "$DIR" != "/" ]; do
+    if [ -f "$ROOT/$DIR/Cargo.toml" ]; then
+      EDITION="$(sed -n 's/^edition *= *"\([0-9]*\)".*/\1/p' "$ROOT/$DIR/Cargo.toml" | head -n 1)"
+      if [ -n "$EDITION" ]; then
+        echo "$EDITION"
+        return
+      fi
+    fi
+    DIR="$(dirname "$DIR")"
+  done
+  echo 2021
+}
+
 if ! find_bun; then
   echo "pre-commit: bun was not found on PATH or in its standard install locations. Install bun or add it to PATH." >&2
   exit 1
@@ -28,12 +55,18 @@ cleanup() {
 trap cleanup EXIT
 
 MATCHED=0
+RUST_FILES=""
 set --
 IFS='
 '
 for FILE in $(git diff --cached --name-only --diff-filter=ACMR); do
   case "$FILE" in
     vendor/*) continue ;;
+    *.rs)
+      RUST_FILES="$RUST_FILES$FILE
+"
+      continue
+      ;;
     *.ts | *.mjs | *.json | *.md) ;;
     *) continue ;;
   esac
@@ -44,6 +77,27 @@ for FILE in $(git diff --cached --name-only --diff-filter=ACMR); do
   git show ":$FILE" | sed 's/\r$//' > "$TMP_FILE"
   set -- "$@" "$TMP_FILE"
 done
+
+if [ -n "$RUST_FILES" ]; then
+  if ! find_rustfmt; then
+    echo "pre-commit: rustfmt was not found on PATH or in \$CARGO_HOME/bin. Install the toolchain from rust-toolchain.toml." >&2
+    exit 1
+  fi
+  UNFORMATTED=""
+  mkdir -p "$TMP_DIR"
+  for FILE in $RUST_FILES; do
+    STAGED="$TMP_DIR/staged.rs"
+    git show ":$FILE" > "$STAGED"
+    if ! (cd "$ROOT" && rustfmt --edition "$(crate_edition "$FILE")" --emit stdout < "$STAGED" 2> /dev/null | cmp -s - "$STAGED"); then
+      UNFORMATTED="$UNFORMATTED  $FILE
+"
+    fi
+  done
+  if [ -n "$UNFORMATTED" ]; then
+    printf 'rustfmt: staged Rust files are not formatted. Run: cargo fmt --manifest-path src/main/Cargo.toml --all\n%s' "$UNFORMATTED"
+    FAILED=1
+  fi
+fi
 
 if [ "$MATCHED" -eq 1 ]; then
   if ! bunx oxfmt --check "$@" > /dev/null 2>&1; then
@@ -60,6 +114,21 @@ fi
 if ! (cd "$ROOT" && bun run check:daemon-contract > /dev/null 2>&1); then
   echo "Generated daemon contract is stale. Run: bun run check:daemon-contract"
   FAILED=1
+fi
+
+if ! (cd "$ROOT" && bun run check:entry-points > /dev/null 2>&1); then
+  echo "docs/agents/entry-points.md is stale. Run: bun run generate:entry-points"
+  FAILED=1
+fi
+
+if ! (cd "$ROOT" && bun scripts/check-gpui-inventory.mjs); then
+  FAILED=1
+fi
+
+if git diff --cached --name-only | grep -qE '^(src/main/(Cargo\.lock|[^/]+/Cargo\.toml|Cargo\.toml)|THIRD_PARTY_NOTICES\.md)$'; then
+  if ! (cd "$ROOT" && bun scripts/check-daemon-notices.mjs); then
+    FAILED=1
+  fi
 fi
 
 exit $FAILED

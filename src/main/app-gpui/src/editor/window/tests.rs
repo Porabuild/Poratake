@@ -58,13 +58,13 @@ fn blackout_patch_covers_fractional_extents_and_clips_to_image() {
         image::Rgba([255, 255, 255, 255]),
     ));
     for (rect, expected) in [
-        ((8.8, 3.8, 12.3, 12.3), (8., 3., 14., 14.)),
-        ((21.1, 16.1, -12.3, -12.3), (8., 3., 14., 14.)),
-        ((-2.5, 3.8, 12.3, 12.3), (0., 3., 10., 14.)),
-        ((28.8, 20.8, 12.3, 12.3), (28., 20., 4., 4.)),
+        ((8.8, 3.8, 12.3, 12.3), (8, 3, 14, 14)),
+        ((21.1, 16.1, -12.3, -12.3), (8, 3, 14, 14)),
+        ((-2.5, 3.8, 12.3, 12.3), (0, 3, 10, 14)),
+        ((28.8, 20.8, 12.3, 12.3), (28, 20, 4, 4)),
     ] {
+        assert_eq!(redact_patch_bounds((32, 24), rect), Some(expected));
         let patch = render_redact_patch(&source, rect, "blackout", 5., 1.).unwrap();
-        assert_eq!((patch.x, patch.y, patch.width, patch.height), expected);
         assert!(patch
             .image
             .as_bytes(0)
@@ -2278,4 +2278,46 @@ fn delete_file_waits_for_an_explicit_confirmation(cx: &mut gpui::TestAppContext)
     cx.run_until_parked();
     assert!(cx.windows().is_empty());
     assert_eq!(&*notifications.borrow(), &["Screenshot deleted"]);
+}
+
+#[herogpui::test]
+fn a_rerun_upload_keeps_its_outcome_for_the_full_display_time(cx: &mut gpui::TestAppContext) {
+    use crate::cloud::UploadState;
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("upload.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 40, 60, 255]))
+        .save(&source)
+        .unwrap();
+    let store = Arc::new(
+        crate::config::store::ConfigStore::load_at(directory.path().join("config.json")).unwrap(),
+    );
+    store.update(|config| {
+        config.cloud.enabled = true;
+        config.cloud.active_provider = "rest".into();
+        config.cloud.rest.url = "http://127.0.0.1:9/upload".into();
+        config.cloud.rest.response_is_plain_text = true;
+    });
+    cx.update(|cx| crate::state::set_test_state(cx, store));
+    let source_path = source.to_string_lossy().into_owned();
+    let (editor, cx) = herogpui::test::open_window(cx, |window, cx| {
+        EditorWindow::from_file(&source_path, window, cx)
+    });
+    let upload = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| editor.update(cx, |editor, cx| editor.upload_to_cloud(cx)));
+        cx.run_until_parked();
+    };
+    let outcome =
+        |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| editor.read(cx).cloud_upload);
+
+    upload(cx);
+    assert_eq!(outcome(cx), UploadState::Error);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1500));
+    upload(cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1000));
+    assert_eq!(outcome(cx), UploadState::Error);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1100));
+    assert_eq!(outcome(cx), UploadState::Idle);
 }

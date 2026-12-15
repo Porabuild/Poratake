@@ -513,7 +513,6 @@ impl ZoomCache {
         position
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn viewport(
         &mut self,
         cursor_data: &CursorData,
@@ -629,7 +628,6 @@ fn transition_viewport(
 }
 
 /// `calculateCursorFollowViewport`.
-#[allow(clippy::too_many_arguments)]
 fn cursor_follow_viewport(
     cache: &mut ZoomCache,
     state: &ZoomState<'_>,
@@ -695,7 +693,6 @@ fn cursor_follow_viewport(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn calculate_transform(
     cache: &mut ZoomCache,
     zoom_segments: &[ZoomSegment],

@@ -43,10 +43,6 @@ pub struct ToolOptionsState {
     pub redact_style: SharedString,
     pub redact_intensity: f64,
     pub shape_fill_mode: SharedString,
-    #[allow(dead_code)]
-    pub wallpaper: crate::editor::wallpaper::WallpaperSettings,
-    #[allow(dead_code)]
-    pub has_layers: bool,
 }
 
 fn thickness_bar(width: f32, height: f32, color: Hsla) -> AnyElement {
@@ -294,11 +290,7 @@ mod tests {
 
     #[test]
     fn toolbar_panels_match_electron() {
-        assert_eq!(chrome::TOOL_OPTION_HEIGHT, 28.0);
         assert_eq!(chrome::TOOL_OPTION_RADIUS, chrome::RADIUS_3XL);
-        assert_eq!(chrome::TOOL_OPTION_PAD_X, 8.0);
-        assert_eq!(chrome::TOOL_OPTION_GAP, 8.0);
-        assert_eq!(chrome::TOOL_OPTION_CHEVRON, 14.0);
         assert_eq!(panels_for(Tool::Pen), &["thickness"]);
         assert_eq!(panels_for(Tool::Arrow), &["thickness", "arrow"]);
         assert_eq!(panels_for(Tool::Rectangle), &["thickness", "shape"]);

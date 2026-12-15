@@ -212,4 +212,17 @@ mod tests {
             .iter()
             .all(|(intent, _)| *intent != Intent::CaptureText));
     }
+
+    #[test]
+    fn every_default_binding_registers_its_own_hotkey() {
+        let mut ids = std::collections::HashMap::new();
+        for (intent, value) in bindings(&SettingsConfig::default()) {
+            let hotkey = accelerator::parse(&value)
+                .unwrap_or_else(|| panic!("{intent:?} default {value:?} does not parse"))
+                .hotkey();
+            if let Some(previous) = ids.insert(hotkey.id(), intent) {
+                panic!("{intent:?} and {previous:?} both default to {value:?}");
+            }
+        }
+    }
 }

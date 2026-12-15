@@ -1,4 +1,3 @@
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Feature {
     ScreenshotScreen,

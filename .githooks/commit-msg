@@ -1,0 +1,15 @@
+#!/bin/sh
+
+SUBJECT="$(grep -v '^#' "$1" | sed -n '/[^[:space:]]/{p;q;}')"
+
+if printf '%s\n' "$SUBJECT" | grep -qE '^(feat|fix|internal)(\([^)]+\))?: [^[:space:]]'; then
+  exit 0
+fi
+
+if [ "$2" != "--pr-title" ] && printf '%s\n' "$SUBJECT" | grep -qE '^Merge |^Revert "|^(fixup|squash|amend)! |^chore: bump version to [0-9]'; then
+  exit 0
+fi
+
+echo "commit-msg: start the subject with feat:, fix: or internal:. Release notes list only feat: and fix: subjects." >&2
+echo "  subject: $SUBJECT" >&2
+exit 1

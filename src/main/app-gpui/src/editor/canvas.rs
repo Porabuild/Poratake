@@ -21,13 +21,8 @@ use crate::ui::colors::Tool;
 pub type SnapshotCell = Rc<RefCell<CanvasSnapshot>>;
 
 #[derive(Clone)]
-#[allow(dead_code)]
 pub struct RedactPatch {
     pub image: std::sync::Arc<gpui::RenderImage>,
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
 }
 
 #[derive(Clone, Default)]
@@ -816,7 +811,6 @@ fn live_box_shadow(shadow_value: f64, scale: f64, zoom: f32) -> Option<gpui::Box
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn live_preview_card(
     wallpaper: &crate::editor::wallpaper::WallpaperSettings,
     frame_scale: f64,
@@ -1500,7 +1494,6 @@ fn paint_annotations(
     preview_raster::end_frame(window);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_active_annotation(
     window: &mut gpui::Window,
     origin: gpui::Point<Pixels>,
@@ -1572,7 +1565,6 @@ fn paint_active_annotation(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_draft_annotation(
     window: &mut gpui::Window,
     origin: gpui::Point<Pixels>,
@@ -2363,7 +2355,6 @@ fn draw_selection_halo(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn halo_rect(
     window: &mut gpui::Window,
     x: f64,

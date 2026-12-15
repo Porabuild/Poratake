@@ -979,14 +979,15 @@ impl RecordingRuntime {
         let mut clock = self.camera_clock.ok_or_else(|| {
             RecorderError::invalid_state("Camera cannot start before the first screen frame")
         })?;
-        clock.prior_pause = self.timeline.pause_duration();
         let mut camera = RecordingCamera::new();
         camera.start(self.camera_config.clone())?;
+        self.timeline.observe(unsafe { MFGetSystemTime() });
+        clock.prior_pause = self.timeline.pause_duration();
         camera.sync_with_screen_start(clock)?;
-        camera.set_enabled(true)?;
         if paused {
             camera.pause()?;
         }
+        camera.set_enabled(true)?;
         self.camera = Some(camera);
         Ok(())
     }
@@ -1049,7 +1050,6 @@ impl RecordingRuntime {
                 thread
                     .join()
                     .map_err(|_| RecorderError::stop("Camera finalizer terminated unexpectedly"))?
-                    .map(Some)
             })
             .unwrap_or(Ok(None));
         let input_result = self
@@ -1991,7 +1991,6 @@ struct TextureReleaseCallback {
     releases: Sender<usize>,
 }
 
-#[allow(non_snake_case)]
 impl IMFAsyncCallback_Impl for TextureReleaseCallback_Impl {
     fn GetParameters(&self, _flags: *mut u32, _queue: *mut u32) -> windows::core::Result<()> {
         Err(windows::core::Error::from_hresult(

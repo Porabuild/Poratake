@@ -790,7 +790,6 @@ mod tests {
 
     #[test]
     fn every_range_track_resizes_down_to_the_renderer_minimum() {
-        assert_eq!(MIN_RESIZE_DURATION, 0.3);
         let mut music = vec![MusicTrack {
             id: "m".into(),
             start_time: 0.0,
@@ -821,7 +820,6 @@ mod tests {
 
     #[test]
     fn a_drawing_splits_no_closer_than_the_renderer_minimum() {
-        assert_eq!(MIN_DRAWING_SEGMENT_DURATION, 0.3);
         let mut drawings = vec![DrawingSegment {
             id: "d".into(),
             start_time: 0.0,

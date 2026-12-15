@@ -1,6 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -67,6 +67,10 @@ pub fn replace(temp: &Path, path: &Path) -> io::Result<()> {
                         ERROR_ACCESS_DENIED_HRESULT | ERROR_SHARING_VIOLATION_HRESULT
                     ) =>
             {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "backs off while another process holds the destination open"
+                )]
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             Err(error) => return Err(io::Error::other(error)),
@@ -90,9 +94,55 @@ fn sync_parent(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub fn set_aside_unreadable(path: &Path) -> Option<PathBuf> {
+    let stem = path.file_stem()?.to_string_lossy();
+    let extension = path
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis());
+    let recovery = path.with_file_name(format!("{stem}.corrupt-{millis}{extension}"));
+    match fs::rename(path, &recovery) {
+        Ok(()) => {
+            eprintln!(
+                "[files] kept unreadable {} as {}",
+                path.display(),
+                recovery.display()
+            );
+            Some(recovery)
+        }
+        Err(error) => {
+            eprintln!(
+                "[files] could not set aside unreadable {}: {error}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_file_is_moved_aside_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Recording.state.json");
+        fs::write(&path, b"{\"version\": \"two\"}").unwrap();
+        let recovery = set_aside_unreadable(&path).unwrap();
+        let name = recovery.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("Recording.state.corrupt-") && name.ends_with(".json"),
+            "{name}"
+        );
+        assert_eq!(recovery.parent(), path.parent());
+        assert_eq!(fs::read(&recovery).unwrap(), b"{\"version\": \"two\"}");
+        assert!(!path.exists());
+        assert_eq!(set_aside_unreadable(&path), None);
+    }
 
     #[test]
     fn replaces_the_file_and_removes_the_temporary() {

@@ -1086,7 +1086,6 @@ fn shape_stroke(stroke_width: f64) -> Stroke {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_rectangle(
     canvas: &mut Canvas,
     x: f64,

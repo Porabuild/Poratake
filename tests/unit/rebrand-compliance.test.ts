@@ -96,7 +96,6 @@ describe('Poratake release compliance', () => {
     const packageJson = read('package.json');
     const notices = read('THIRD_PARTY_NOTICES.md');
     const ffmpegMacBuild = read('scripts/build-ffmpeg.sh');
-    const ffmpegWinBuild = read('scripts/build-ffmpeg-win.sh');
     const whisperMacBuild = read('scripts/build-whisper.sh');
     const whisperWinBuild = read('scripts/build-whisper-win.ps1');
     const ffmpegVersion = ffmpegMacBuild.match(/FFMPEG_VERSION="([^"]+)"/)?.[1];
@@ -134,40 +133,26 @@ describe('Poratake release compliance', () => {
     expect(ffmpegSha).toBe(
       'cf38e0e28c7e5605942c4a77755349b0145804a397af37eb1fb4c77cb237f635'
     );
-    expect(ffmpegWinBuild).toContain(`FFMPEG_VERSION="${ffmpegVersion}"`);
-    expect(ffmpegWinBuild).toContain(`FFMPEG_SHA256="${ffmpegSha}"`);
     expect(notices).toContain(`FFmpeg ${ffmpegVersion} release archive`);
     expect(notices).toContain(ffmpegSha);
-    expect(notices).toContain('scripts/build-ffmpeg-win.sh');
+    expect(notices).toContain('Windows packages contain no FFmpeg binary');
+    expect(packageWinScript).not.toContain('ffmpeg.exe');
+    expect(packageWinScript).toContain('FFmpeg-LGPL-2.1.txt');
+    expect(packageJson).not.toContain('build-ffmpeg-win');
     expect(ffmpegMacBuild).toContain('--retry-all-errors');
     expect(ffmpegMacBuild).toContain('.ffmpeg-build');
     expect(ffmpegMacBuild).toContain(
       'VERSION_OUTPUT="$("$candidate" -version 2>&1)"'
     );
     expect(ffmpegMacBuild).not.toContain('"$candidate" -version 2>&1 |');
-    expect(ffmpegWinBuild).toContain('--retry-all-errors');
-    expect(ffmpegWinBuild).toContain('.ffmpeg-win-build');
-    for (const build of [ffmpegMacBuild, ffmpegWinBuild]) {
-      expect(build).toContain('--disable-autodetect');
-      expect(build).toContain('--disable-gpl');
-      expect(build).toContain('--disable-nonfree');
-      expect(build).not.toMatch(/^\s+--enable-(?:gpl|nonfree|version3)/m);
-    }
+    expect(ffmpegMacBuild).toContain('--disable-autodetect');
+    expect(ffmpegMacBuild).toContain('--disable-gpl');
+    expect(ffmpegMacBuild).toContain('--disable-nonfree');
+    expect(ffmpegMacBuild).not.toMatch(
+      /^\s+--enable-(?:gpl|nonfree|version3)/m
+    );
     expect(ffmpegMacBuild).toContain(
       "grep -q -- '--enable-gpl\\|--enable-nonfree'"
-    );
-    expect(ffmpegWinBuild).toContain(
-      'sha256sum "$SCRIPT_DIR/build-ffmpeg-win.sh"'
-    );
-    expect(ffmpegWinBuild).toContain('"$SCRIPT_DIR/build-ffmpeg-win.ps1"');
-    expect(ffmpegWinBuild).toContain("| awk '{print $1}' | sha256sum");
-    expect(ffmpegWinBuild).toContain('):$ARCH"');
-    expect(ffmpegWinBuild.indexOf('already built, skipping')).toBeLessThan(
-      ffmpegWinBuild.indexOf('REQUIRED_COMMANDS=')
-    );
-    expect(ffmpegWinBuild).not.toContain('rm -f "$OUTPUT_DIR/ffmpeg.exe"');
-    expect(ffmpegWinBuild).toContain(
-      'FFMPEG_TOOLCHAIN_ARGS=(--cc=clang --cxx=clang++ --as=clang)'
     );
     expect(whisperVersion).toBe('v1.9.2');
     expect(whisperCommit).toBe('306c88f4d1286aec1bf96e544632897886af5501');

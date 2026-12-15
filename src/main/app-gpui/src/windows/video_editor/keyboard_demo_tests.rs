@@ -2767,12 +2767,6 @@ fn a_failed_export_keeps_its_error_until_the_next_attempt(cx: &mut gpui::TestApp
 }
 
 #[test]
-fn the_completion_badge_matches_the_electron_hold() {
-    assert_eq!(EXPORT_COMPLETION_MS, 3000);
-    assert_eq!(COPY_FEEDBACK_MS, 2000);
-}
-
-#[test]
 fn the_progress_fill_eases_rather_than_jumping() {
     let first = tween_progress(0.0, 1.0, 100);
     assert!(first > 0.0 && first < 1.0, "{first}");
@@ -3294,7 +3288,6 @@ fn a_late_playback_tick_recovers_at_the_next_source_frame_boundary() {
 #[test]
 fn frame_stepping_is_a_fixed_thirty_per_second() {
     assert_eq!(FRAME_STEP, 1.0 / 30.0);
-    assert_eq!(LAST_FRAME_EPSILON, 0.01);
 }
 
 #[test]

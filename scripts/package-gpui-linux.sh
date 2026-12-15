@@ -64,7 +64,7 @@ trap cleanup EXIT
 mkdir -p "$STAGING/daemon" "$STAGING/binaries/whisper" "$STAGING/binaries/tesseract" "$STAGING/licenses" "$STAGING/sounds" "$STAGING/share/applications" "$STAGING/share/icons/hicolor/256x256/apps"
 cp "$GPUI" "$STAGING/poratake-gpui"
 cp "$DAEMON" "$STAGING/daemon/poratake-daemon-linux"
-cp "$ROOT_DIR/public/sounds/capture.wav" "$STAGING/sounds/capture.wav"
+cp -R "$ROOT_DIR/public/sounds/." "$STAGING/sounds/"
 cp "$WHISPER" "$STAGING/binaries/whisper/whisper"
 cp "$TESSERACT" "$STAGING/binaries/tesseract/tesseract"
 cp -R "$TESSDATA" "$STAGING/binaries/tesseract/tessdata"

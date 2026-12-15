@@ -654,7 +654,10 @@ pub(crate) fn pooled_count(cx: &App) -> usize {
 
 #[cfg_attr(
     not(any(all(target_os = "macos", not(test)), all(windows, test))),
-    allow(dead_code)
+    expect(
+        dead_code,
+        reason = "idle reclaim calls it on macOS; Windows exercises it only in tests"
+    )
 )]
 pub(crate) fn evict_pooled(cx: &mut App) {
     #[cfg(any(windows, target_os = "macos"))]
@@ -1071,8 +1074,7 @@ fn overlay_options(
     };
     #[cfg(not(target_os = "macos"))]
     let window_bounds = display_bounds;
-    #[allow(unused_mut)]
-    let mut options = crate::windows::popup_window_options(
+    let options = crate::windows::popup_window_options(
         window_bounds,
         crate::windows::PopupWindowConfig {
             focus: focus && show,
@@ -1085,7 +1087,10 @@ fn overlay_options(
     if crate::system::linux_session::current()
         == crate::system::linux_session::LinuxSession::Wayland
     {
-        options.window_bounds = Some(gpui::WindowBounds::Fullscreen(window_bounds));
+        return WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Fullscreen(window_bounds)),
+            ..options
+        };
     }
     options
 }

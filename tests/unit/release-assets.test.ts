@@ -162,32 +162,20 @@ describe('release asset validation', () => {
     expect(macPackageScript).toContain('stapler validate');
   });
 
-  it('bundles only capture.wav in Linux staging while keeping the deb sounds copy intact', () => {
-    const linuxPackageScript = readFileSync(
-      path.join(process.cwd(), 'scripts', 'package-gpui-linux.sh'),
-      'utf8'
+  it('ships every bundled sound, keyboard samples included, on every platform', () => {
+    const script = (name: string) =>
+      readFileSync(path.join(process.cwd(), 'scripts', name), 'utf8');
+    expect(script('package-gpui-linux.sh')).toContain(
+      'cp -R "$ROOT_DIR/public/sounds/." "$STAGING/sounds/"'
     );
-    const macPackageScript = readFileSync(
-      path.join(process.cwd(), 'scripts', 'package-gpui-mac.sh'),
-      'utf8'
-    );
-    const winPackageScript = readFileSync(
-      path.join(process.cwd(), 'scripts', 'package-gpui-win.mjs'),
-      'utf8'
-    );
-    expect(linuxPackageScript).toContain('"$STAGING/sounds"');
-    expect(linuxPackageScript).toContain(
-      'cp "$ROOT_DIR/public/sounds/capture.wav" "$STAGING/sounds/capture.wav"'
-    );
-    expect(linuxPackageScript).not.toContain('public/sounds/.');
-    expect(linuxPackageScript).toContain(
+    expect(script('package-gpui-linux.sh')).toContain(
       'cp -R "$STAGING/sounds" "$DEB_ROOT/opt/Poratake/sounds"'
     );
-    expect(macPackageScript).toContain(
+    expect(script('package-gpui-mac.sh')).toContain(
       'cp -R "$ROOT_DIR/public/sounds/." "$RESOURCES/sounds/"'
     );
-    expect(winPackageScript).toContain(
-      "path.join(ROOT_DIR, 'public', 'sounds')"
+    expect(script('package-gpui-win.mjs')).toMatch(
+      /cpSync\(\s*path\.join\(ROOT_DIR, 'public', 'sounds'\),\s*path\.join\(stageDir, 'sounds'\),\s*\{\s*recursive: true/
     );
   });
 });

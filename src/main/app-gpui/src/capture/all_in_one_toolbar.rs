@@ -276,7 +276,6 @@ mod tests {
 
     #[test]
     fn target_icon_group_has_a_fixed_centered_footprint() {
-        assert_eq!(TARGET_ICON_GROUP_WIDTH, 32.0);
         assert_eq!(
             chrome::OVERLAY_TARGET_TRIGGER_WIDTH
                 - chrome::OVERLAY_TARGET_TRIGGER_PAD_X * 2.0

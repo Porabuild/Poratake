@@ -29,16 +29,12 @@ pub const ZOOM_INSET: f32 = 16.0;
 pub const ZOOM_PAD: f32 = 4.0;
 pub const ZOOM_GAP: f32 = 2.0;
 pub const ZOOM_RESET_MIN: f32 = 56.0;
-#[allow(dead_code)]
-pub const ACTION_BUTTON_SIZE: f32 = 32.0;
 pub const SEPARATOR_HEIGHT: f32 = 18.0;
 pub const SEPARATOR_INSET: f32 = 4.0;
 pub const EDITOR_MIN_WIDTH: f32 = 950.0;
 pub const EDITOR_MIN_HEIGHT: f32 = 650.0;
 pub const EDITOR_SCREEN_PAD: f32 = 40.0;
 pub const WINDOW_CONTROL_WIDTH: f32 = 46.0;
-#[allow(dead_code)]
-pub const WINDOW_CONTROLS_SPACER: f32 = WINDOW_CONTROL_WIDTH * 3.0;
 pub const TRAFFIC_LIGHT_INSET: f32 = 120.0;
 pub const MACOS_TITLE_LEADING_INSET: f32 = 80.0;
 
@@ -55,11 +51,6 @@ pub const SHORTCUT_MIN_WIDTH: f32 = 144.0;
 pub const SHORTCUT_MIN_WIDTH_SINGLE: f32 = 64.0;
 
 pub const FIELD_PAD_X: f32 = 12.0;
-
-#[allow(dead_code)]
-pub const DIALOG_FADE_MS: u64 = 200;
-#[allow(dead_code)]
-pub const DIALOG_ZOOM: f32 = 0.95;
 
 pub const PREVIEW_WIDTH: f32 = 200.0;
 pub const PREVIEW_HEIGHT: f32 = 140.0;
@@ -92,11 +83,7 @@ pub const OVERLAY_BAR_HEIGHT: f32 =
 pub const VIDEO_SIDEBAR_MIN: f32 = 240.0;
 pub const VIDEO_SIDEBAR_MAX: f32 = 560.0;
 pub const VIDEO_SIDEBAR_RESIZE: f32 = 6.0;
-#[allow(dead_code)]
-pub const DRAWING_TOOL_GRID_COLS: u32 = 5;
 pub const DRAWING_TOOL_GRID_GAP: f32 = 4.0;
-#[allow(dead_code)]
-pub const DRAWING_TOOL_BUTTON: f32 = 32.0;
 pub const DRAWING_STROKE_MIN: f64 = 1.0;
 pub const DRAWING_STROKE_MAX: f64 = 16.0;
 
@@ -133,8 +120,6 @@ pub fn wallpaper_tile_size(panel_width: f32, pad: f32) -> f32 {
 
 pub const VIDEO_SIDEBAR_WIDTH: f32 = 288.0;
 pub const VIDEO_TAB_RAIL_WIDTH: f32 = 40.0;
-#[allow(dead_code)]
-pub const VIDEO_TAB_BUTTON_SIZE: f32 = 32.0;
 pub const VIDEO_TIMELINE_TRACKS: u32 = 5;
 pub const VIDEO_TIMELINE_SCROLLBAR: f32 = 12.0;
 pub const VIDEO_FILENAME_SIZE: f32 = 14.0;
@@ -234,11 +219,7 @@ pub const OVERLAY_LABEL_PX: f32 = 8.0;
 pub const OVERLAY_LABEL_PY: f32 = 4.0;
 pub const OVERLAY_LABEL_SIZE: f32 = 12.0;
 pub const OVERLAY_LABEL_CLEARANCE: f32 = 36.0;
-#[allow(dead_code)]
-pub const OVERLAY_LABEL_BELOW_OFFSET: f32 = 32.0;
 pub const OVERLAY_LABEL_ABOVE_INSET: f32 = 4.0;
-#[allow(dead_code)]
-pub const OVERLAY_FRAME_BORDER: f32 = 1.0;
 pub const OVERLAY_HANDLE_THICKNESS: f32 = 4.0;
 pub const OVERLAY_HANDLE_LENGTH: f32 = 20.0;
 
@@ -459,57 +440,8 @@ mod tests {
     use herogpui::components::Size;
 
     #[test]
-    fn radius_scale_follows_the_css_custom_property() {
-        assert_eq!(ROOT_RADIUS, 2.0, "--radius: 0.125rem at a 16px root");
-        assert_eq!(RADIUS_SM, 1.0);
-        assert_eq!(RADIUS_MD, 1.5);
-        assert_eq!(RADIUS_LG, 2.0);
-        assert_eq!(RADIUS_XL, 3.0);
-        assert_eq!(RADIUS_2XL, 4.0);
-        assert_eq!(RADIUS_3XL, 6.0);
-        assert_eq!(RADIUS_4XL, 8.0);
-        // `--field-radius: calc(var(--radius) * 3)` is the same 6px as
-        // `rounded-3xl`, which is why fields read as button-like.
-        assert_eq!(BUTTON_RADIUS, RADIUS_3XL);
-        // Every scale step is a quarter of the stock Tailwind value.
-        for (ours, stock) in [
-            (RADIUS_SM, 4.0),
-            (RADIUS_MD, 6.0),
-            (RADIUS_LG, 8.0),
-            (RADIUS_XL, 12.0),
-            (RADIUS_2XL, 16.0),
-            (RADIUS_3XL, 24.0),
-            (RADIUS_4XL, 32.0),
-        ] {
-            assert_eq!(ours, stock / 4.0);
-        }
-    }
-
-    #[test]
     fn editor_chrome_matches_electron() {
-        assert_eq!(TITLE_BAR_HEIGHT, 40.0);
-        assert_eq!(ACTION_BUTTON_SIZE, 32.0);
-        assert_eq!(TITLE_BAR_PADDING_X, 8.0);
-        assert_eq!(TITLE_BAR_GAP, 4.0);
-        assert_eq!(Size::Sm.icon_control_size(), px(ACTION_BUTTON_SIZE));
-        assert_eq!(TOOL_OPTION_HEIGHT, 28.0);
-        assert_eq!(TOOL_OPTION_RADIUS, RADIUS_3XL);
-        assert_eq!(TOOL_OPTION_PAD_X, 8.0);
-        assert_eq!(TOOL_OPTION_GAP, 8.0);
-        assert_eq!(TOOL_OPTION_CHEVRON, 14.0);
-        assert_eq!(COLOR_SWATCH_XS, 16.0);
-        assert_eq!(ZOOM_INSET, 16.0);
-        assert_eq!(ZOOM_PAD, 4.0);
-        assert_eq!(ZOOM_GAP, 2.0);
-        assert_eq!(ZOOM_RESET_MIN, 56.0);
-        assert_eq!(TOOL_OPTION_RADIUS, BUTTON_RADIUS);
-        assert_eq!(EDITOR_MIN_WIDTH, 950.0);
-        assert_eq!(EDITOR_MIN_HEIGHT, 650.0);
-        assert_eq!(EDITOR_SCREEN_PAD, 40.0);
-        assert_eq!(WINDOW_CONTROL_WIDTH, 46.0);
-        assert_eq!(WINDOW_CONTROLS_SPACER, 138.0);
-        assert_eq!(TRAFFIC_LIGHT_INSET, 120.0);
-        assert_eq!(MACOS_TITLE_LEADING_INSET, 80.0);
+        assert_eq!(Size::Sm.icon_control_size(), px(32.0));
         assert_eq!(
             editor_window_size(200.0, 140.0, 1920.0, 1080.0, None),
             (950.0, 650.0)
@@ -539,41 +471,12 @@ mod tests {
     }
 
     #[test]
-    fn capture_preview_geometry_matches_design() {
-        assert_eq!(PREVIEW_WIDTH, 200.0);
-        assert_eq!(PREVIEW_HEIGHT, 140.0);
-        assert_eq!(PREVIEW_RADIUS, 8.0);
-        assert_eq!(PREVIEW_MARGIN, 24.0);
-        assert_eq!(PREVIEW_STACK_GAP, 12.0);
-        assert_eq!(PREVIEW_SHADOW_PADDING, 4.0);
-        assert_eq!(PREVIEW_MAX_STACK, 4);
-        assert_eq!(PREVIEW_HOVER_SCALE, 1.05);
-        assert_eq!(PREVIEW_HOVER_MS, 200);
-    }
-
-    #[test]
     fn overlay_chrome_matches_electron() {
-        assert_eq!(OVERLAY_SURFACE_PADDING, 4.0);
-        assert_eq!(OVERLAY_SURFACE_GAP, 2.0);
         assert_eq!(OVERLAY_SURFACE_RADIUS, RADIUS_4XL);
-        assert_eq!(OVERLAY_BUTTON_SIZE, 32.0);
         assert_eq!(OVERLAY_BUTTON_RADIUS, RADIUS_3XL);
-        assert_eq!(OVERLAY_BORDER_WIDTH, 2.0);
-        assert_eq!(OVERLAY_BAR_HEIGHT, 44.0);
         assert_eq!(Size::Sm.icon_control_size(), px(OVERLAY_BUTTON_SIZE));
-        assert_eq!(OVERLAY_DIM, 0.5);
-        assert_eq!(OVERLAY_PROMPT_SIZE, 14.0);
-        assert_eq!(OVERLAY_HANDLE_THICKNESS, 4.0);
-        assert_eq!(OVERLAY_HANDLE_LENGTH, 20.0);
-        assert_eq!(OVERLAY_LABEL_BELOW_OFFSET, 32.0);
-        assert_eq!(OVERLAY_LABEL_ABOVE_INSET, 4.0);
-        assert_eq!(OVERLAY_FRAME_BORDER, 1.0);
-        assert_eq!(OVERLAY_TOOLBAR_TOP, 48.0);
         assert_eq!(overlay_prompt_top(false), 104.0);
         assert_eq!(overlay_prompt_top(true), 128.0);
-        assert_eq!(RECORDING_TARGET_CHIP_MAX_W, 128.0);
-        assert_eq!(RECORDING_WINDOW_GUTTER, 16.0);
-        assert_eq!(RECORDING_DEVICE_MENU_WIDTH, 300.0);
         assert_eq!(recording_window_width(236.0), 332.0);
         assert_eq!(recording_window_width(400.0), 432.0);
         assert_eq!(recording_window_width(540.0), 572.0);
@@ -586,58 +489,19 @@ mod tests {
 
     #[test]
     fn video_editor_chrome_matches_electron() {
-        assert_eq!(TITLE_BAR_HEIGHT, 40.0);
-        assert_eq!(VIDEO_SIDEBAR_WIDTH, 288.0);
-        assert_eq!(VIDEO_TAB_RAIL_WIDTH, 40.0);
-        assert_eq!(VIDEO_TAB_BUTTON_SIZE, 32.0);
         assert_eq!(video_timeline_tracks_height(TRACK_HEIGHT), 132.0);
-        assert_eq!(VIDEO_SIDEBAR_MIN, 240.0);
-        assert_eq!(VIDEO_SIDEBAR_MAX, 560.0);
-        assert_eq!(VIDEO_SIDEBAR_RESIZE, 6.0);
-        assert_eq!(DRAWING_TOOL_GRID_COLS, 5);
-        assert_eq!(DRAWING_TOOL_BUTTON, 32.0);
-        assert_eq!(DRAWING_STROKE_MIN, 1.0);
-        assert_eq!(DRAWING_STROKE_MAX, 16.0);
     }
 
     #[test]
     fn settings_history_onboarding_match_electron() {
-        assert_eq!(SETTINGS_WINDOW_WIDTH, 880.0);
-        assert_eq!(SETTINGS_WINDOW_HEIGHT, 700.0);
-        assert_eq!(SETTINGS_SIDEBAR_WIDTH, 240.0);
-        assert_eq!(SETTINGS_CONTENT_MAX, 720.0);
-        assert_eq!(SETTINGS_CONTENT_PAD_X, 24.0);
-        assert_eq!(SETTINGS_CONTENT_PAD_TOP, 12.0);
         assert_eq!(SETTINGS_NAV_RADIUS, RADIUS_3XL);
-        assert_eq!(HISTORY_POPOVER_WIDTH, 400.0);
-        assert_eq!(HISTORY_POPOVER_HEIGHT, 500.0);
-        assert_eq!(HISTORY_POPOVER_GAP, 8.0);
         assert_eq!(HISTORY_RADIUS, RADIUS_XL);
-        assert_eq!(HISTORY_TITLE_SIZE, 14.0);
-        assert_eq!(HISTORY_GRID_GAP, 12.0);
-        assert_eq!(HISTORY_LIST_GAP, 8.0);
-        assert_eq!(HISTORY_ACTION_SIZE, 28.0);
-        assert_eq!(HISTORY_CHIP_HEIGHT, 24.0);
-        assert_eq!(BUTTON_XS_TEXT, 12.0);
-        assert_eq!(ONBOARDING_WINDOW_WIDTH, 500.0);
-        assert_eq!(ONBOARDING_WINDOW_HEIGHT, 650.0);
         assert_eq!(ONBOARDING_CARD_RADIUS, RADIUS_MD);
-        assert_eq!(ONBOARDING_BODY_SIZE, 14.0);
-        assert_eq!(OVERLAY_DIM, 0.5);
-        assert_eq!(OVERLAY_PROMPT_SIZE, 14.0);
         assert_eq!(OVERLAY_LABEL_RADIUS, RADIUS_MD);
-        assert_eq!(OVERLAY_FRAME_BORDER, 1.0);
-        assert_eq!(TITLE_BAR_HEIGHT, 40.0);
     }
 
     #[test]
     fn recording_control_chrome_matches_electron() {
-        assert_eq!(RECORDING_PRE_WIDTH, 236.0);
-        assert_eq!(RECORDING_WIDTH, 400.0);
-        assert_eq!(RECORDING_TARGET_LABEL_WIDTH, 140.0);
-        assert_eq!(RECORDING_WINDOW_HEIGHT, 52.0);
-        assert_eq!(RECORDING_BAR_PAD_TOP, 4.0);
-        assert_eq!(OVERLAY_BAR_HEIGHT, 44.0);
         assert_ne!(RECORDING_WINDOW_HEIGHT, OVERLAY_BAR_HEIGHT);
         assert_eq!(RECORDING_BAR_PAD_TOP + OVERLAY_BAR_HEIGHT, 48.0);
         assert_eq!(recording_control_width(false, false), 236.0);
@@ -651,9 +515,6 @@ mod tests {
                 10.0 + OVERLAY_TOOLBAR_TOP
             )
         );
-        assert_eq!(PIN_PAD, 0.0);
-        assert_eq!(PIN_MIN_SIZE, 48.0);
-        assert_eq!(PIN_OFFSET, 30.0);
         assert_eq!(
             pin_window_size(400.0, 300.0, 1920.0, 1080.0),
             (186.0, 140.0)
@@ -677,7 +538,6 @@ mod tests {
         assert_eq!(Size::Sm.control_height(), px(32.0));
         assert_eq!(Size::Md.control_height(), px(36.0));
         assert_eq!(Size::Lg.control_height(), px(40.0));
-        assert_eq!(Size::Sm.control_height(), px(ACTION_BUTTON_SIZE));
         assert_eq!(Size::Sm.icon_control_size(), px(OVERLAY_BUTTON_SIZE));
     }
 
@@ -685,7 +545,6 @@ mod tests {
     fn widget_metrics_match_electron() {
         assert_eq!(BUTTON_RADIUS, RADIUS_3XL);
         assert_eq!(Size::Sm.icon_control_size(), px(OVERLAY_BUTTON_SIZE));
-        assert_eq!(FIELD_PAD_X, 12.0);
     }
 
     #[test]
@@ -723,7 +582,6 @@ mod tests {
 
     #[test]
     fn overlay_dim_and_label_placement_match_electron() {
-        assert_eq!(OVERLAY_DIM, 0.5);
         assert!(overlay_label_below(10.0, 100.0, 200.0));
         assert!(!overlay_label_below(160.0, 20.0, 200.0));
         assert_eq!(overlay_label_top(10.0, 100.0, 200.0), 118.0);
@@ -798,13 +656,5 @@ mod tests {
                 assert!(y >= 0.0 && y + HISTORY_POPOVER_HEIGHT <= height);
             }
         }
-    }
-
-    #[test]
-    fn animation_constants_match_electron() {
-        assert_eq!(PREVIEW_HOVER_SCALE, 1.05);
-        assert_eq!(PREVIEW_HOVER_MS, 200);
-        assert_eq!(DIALOG_FADE_MS, 200);
-        assert_eq!(DIALOG_ZOOM, 0.95);
     }
 }

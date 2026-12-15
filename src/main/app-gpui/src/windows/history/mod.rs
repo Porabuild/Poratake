@@ -144,7 +144,7 @@ impl HistoryWindow {
         )
     }
 
-    #[cfg(feature = "parity")]
+    #[cfg(all(feature = "parity", target_os = "macos"))]
     pub(crate) fn has_items_for_parity(&self) -> bool {
         !self.loading && !self.items.is_empty()
     }

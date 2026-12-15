@@ -101,7 +101,7 @@ jobs:
             windows=true
           fi
 
-          if [ "$windows" = "true" ] || has_match '^scripts/parity/'; then
+          if [ "$windows" = "true" ] || has_match '^(scripts/parity/|scripts/(drive|dev-session|dev-lock)\.mjs$)'; then
             windows_e2e=true
           fi
 
@@ -123,6 +123,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -143,6 +145,15 @@ jobs:
       - name: Check daemon contract
         run: bun run check:daemon-contract
 
+      - name: Check entry-point map
+        run: bun run check:entry-points
+
+      - name: Check vendored GPUI patch inventory
+        run: bun run check:gpui-inventory HEAD^1
+
+      - name: Check Windows daemon notices
+        run: bun run check:daemon-notices
+
       - name: Lint
         run: bun run lint
 
@@ -151,6 +162,16 @@ jobs:
 
       - name: Tests
         run: bun run test
+
+  rust-format:
+    name: Rust format
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Format check
+        run: cargo fmt --manifest-path src/main/Cargo.toml --all -- --check
 
   test:
     name: macOS
@@ -262,6 +283,25 @@ jobs:
           for pid in "${pids[@]}"; do
             wait "$pid"
           done
+          pids=()
+
+          for test in \
+            tests/native/recording-display-selection.swift \
+            tests/native/recording-empty-video.swift \
+            tests/native/recording-module-error-order.swift \
+            tests/native/recording-start-stream-error.swift \
+            tests/native/recording-stop-stream-error.swift; do
+            (
+              find src/main/daemon -name '*.swift' -type f ! -name main.swift -print0 |
+                xargs -0 swiftc -target "$arch-apple-macosx13.0" -D RECORDING_TIMELINE_TEST -suppress-warnings \
+                  "$test" -o "$RUNNER_TEMP/$(basename "$test" .swift)-test"
+            ) &
+            pids+=($!)
+          done
+
+          for pid in "${pids[@]}"; do
+            wait "$pid"
+          done
 
       - name: Run macOS Swift tests
         if: ${{ needs.changes.outputs.macos_swift == 'true' }}
@@ -324,6 +364,11 @@ jobs:
             "$RUNNER_TEMP/recording-timeline-test"
           "$RUNNER_TEMP/screenshot-capture-geometry-test"
           "$RUNNER_TEMP/display-coordinates-test"
+          "$RUNNER_TEMP/recording-display-selection-test"
+          "$RUNNER_TEMP/recording-empty-video-test"
+          "$RUNNER_TEMP/recording-module-error-order-test"
+          "$RUNNER_TEMP/recording-start-stream-error-test"
+          "$RUNNER_TEMP/recording-stop-stream-error-test"
 
       - name: Install cargo-nextest
         if: ${{ needs.changes.outputs.rust_shared == 'true' }}
@@ -389,6 +434,9 @@ jobs:
 
       - name: Clippy GPUI shell and Linux daemon
         run: cargo clippy --locked --manifest-path src/main/Cargo.toml --package poratake-daemon-common --package poratake-daemon-linux --package poratake-gpui --all-targets -- -D warnings
+
+      - name: Clippy parity harness on Linux
+        run: cargo clippy --locked --manifest-path src/main/Cargo.toml --package poratake-gpui --all-targets --features parity -- -D warnings
 
       - name: Test GPUI shell and Linux daemon
         run: cargo nextest run --locked --manifest-path src/main/Cargo.toml --package poratake-daemon-common --package poratake-daemon-linux --package poratake-gpui --no-fail-fast
@@ -463,8 +511,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Install rustfmt and clippy
-        run: rustup component add rustfmt clippy
+      - name: Install clippy
+        run: rustup component add clippy
 
       - name: Install cargo-nextest and cargo-deny
         uses: taiki-e/install-action@v2
@@ -476,11 +524,11 @@ jobs:
         with:
           shared-key: windows-x64-gpui
 
-      - name: Format check
-        run: cargo fmt --manifest-path src/main/Cargo.toml --all -- --check
-
       - name: Clippy Windows workspace
         run: cargo clippy --locked --manifest-path src/main/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Clippy parity harness on Windows
+        run: cargo clippy --locked --manifest-path src/main/Cargo.toml --workspace --all-targets --features poratake-gpui/parity -- -D warnings
 
       - name: Check licenses and advisories
         run: cargo deny --manifest-path src/main/Cargo.toml check
@@ -530,6 +578,17 @@ jobs:
       - name: Test native GPUI recording tooltips
         run: pwsh -NoProfile -File scripts/parity/windows-recording-tooltip-test.ps1
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+
+      - name: Drive a full-screen capture on a scratch profile
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: bun run drive capture-screen
+
       - name: Preserve visual evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -542,6 +601,10 @@ jobs:
             ${{ runner.temp }}/poratake-visual-*/*.log
             ${{ runner.temp }}/poratake-visual-tooltip-*/recording/*.mp4
             ${{ runner.temp }}/poratake-scroll-capture-*/**
+            ${{ runner.temp }}/poratake-drive-*/*.json
+            ${{ runner.temp }}/poratake-drive-*/*.log
+            ${{ runner.temp }}/poratake-drive-*/profile/logs/*
+            ${{ runner.temp }}/poratake-drive-*/profile/history.json
           if-no-files-found: ignore
 
   windows-visual-regressions:

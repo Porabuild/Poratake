@@ -190,9 +190,5 @@ mod tests {
                 "redact",
             ]
         );
-        assert_eq!(
-            VIDEO_DRAWING_TOOLS.len(),
-            crate::ui::chrome::DRAWING_TOOL_GRID_COLS as usize * 2
-        );
     }
 }

@@ -575,14 +575,10 @@ mod tests {
             options.window_background,
             WindowBackgroundAppearance::Opaque
         );
-        assert_eq!(chrome::PIN_PAD, 0.0);
     }
 
     #[test]
     fn pin_defaults_to_preview_size_at_top_right() {
-        assert_eq!(chrome::PIN_PAD, 0.0);
-        assert_eq!(chrome::PIN_MIN_SIZE, 48.0);
-        assert_eq!(chrome::PIN_OFFSET, 30.0);
         assert_eq!(
             chrome::pin_window_size(800.0, 600.0, 1920.0, 1080.0),
             (186.0, 140.0)

@@ -73,6 +73,15 @@ pub struct ScreenRecorderModule {
     setup_pending: Arc<Mutex<Option<u64>>>,
 }
 
+impl Drop for ScreenRecorderModule {
+    fn drop(&mut self) {
+        self.recording
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+}
+
 /// One live recording session. `stop` takes the whole value out of the module
 /// slot, so every field is owned by whoever holds the slot.
 struct ActiveRecording {
@@ -86,13 +95,29 @@ struct ActiveRecording {
     generation: u64,
     /// Signalled when the pump — which runs on the session-setup thread —
     /// exits, letting `stop` bound its wait.
-    pump_done: Receiver<()>,
+    pump_done: Option<Receiver<()>>,
     /// Audio tracks and camera picture-in-picture; the recording stays
     /// video-only when none could be started.
     tracks: Vec<Track>,
     /// Passive input capture (cursor + keyboard timelines), `None` when the
     /// display cannot support it.
     input: Option<InputRecorder>,
+}
+
+impl Drop for ActiveRecording {
+    fn drop(&mut self) {
+        signal_pump_stop(&self.control);
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        if let Ok(mut stdin) = self.stdin.try_lock() {
+            stdin.take();
+        }
+        if let Some(input) = self.input.as_mut() {
+            input.shutdown();
+        }
+    }
 }
 
 /// Shared between the module (control) and the pump thread (worker).
@@ -410,7 +435,7 @@ impl ScreenRecorderModule {
                 output_path: output_path.clone(),
                 frame_rate,
                 generation,
-                pump_done: done_rx,
+                pump_done: Some(done_rx),
                 tracks,
                 input,
             });
@@ -419,6 +444,7 @@ impl ScreenRecorderModule {
 
             let completion_request_id = request_id.clone();
             let completion_slot = recording_slot.clone();
+            drop(recording_slot);
             let completion_prefs = track_prefs.clone();
             let completion_output = output_path.clone();
             let completion_setup_pending = setup_pending.clone();
@@ -698,13 +724,19 @@ fn finalize_stop(
     for track in &mut active.tracks {
         track.request_finalize();
     }
-    let (pump_finished, finalized) = finish_pump_and_encoder(
-        &active.pump_done,
-        &active.stdin,
-        &mut active.child,
-        PUMP_EXIT_TIMEOUT,
-        FINALIZE_TIMEOUT,
-    );
+    let (pump_finished, finalized) = match active.pump_done.as_ref() {
+        Some(pump_done) => finish_pump_and_encoder(
+            pump_done,
+            &active.stdin,
+            &mut active.child,
+            PUMP_EXIT_TIMEOUT,
+            FINALIZE_TIMEOUT,
+        ),
+        None => (
+            true,
+            ffmpeg::wait_for_exit(&mut active.child, FINALIZE_TIMEOUT),
+        ),
+    };
     for track in &mut active.tracks {
         track.wait_finalized();
     }
@@ -729,15 +761,14 @@ fn finalize_stop(
         None => Some((None, None)),
     };
     if !finalized || !pump_finished || input_files.is_none() {
-        if pump_finished {
-            clear_setup_pending(&setup_pending, active.generation);
-        } else {
-            release_setup_when_pump_stops(
-                active.pump_done,
+        match (pump_finished, active.pump_done.take()) {
+            (false, Some(pump_done)) => release_setup_when_pump_stops(
+                pump_done,
                 setup_pending,
                 active.generation,
                 Duration::ZERO,
-            );
+            ),
+            _ => clear_setup_pending(&setup_pending, active.generation),
         }
         respond_error(
             &request_id,
@@ -799,7 +830,11 @@ fn cleanup_failed_start(
         let _ = std::fs::remove_file(&track.path);
     }
     let _ = ffmpeg::wait_for_exit(&mut active.child, pump_timeout);
-    release_setup_when_pump_stops(active.pump_done, setup_pending, generation, pump_timeout);
+    if let Some(pump_done) = active.pump_done.take() {
+        release_setup_when_pump_stops(pump_done, setup_pending, generation, pump_timeout);
+    } else {
+        clear_setup_pending(&setup_pending, generation);
+    }
 }
 
 fn spawn_failed_start_cleanup(
@@ -1045,7 +1080,7 @@ mod tests {
             output_path: std::path::PathBuf::from("/tmp/recording.mov"),
             frame_rate: 30,
             generation: 0,
-            pump_done: std::sync::mpsc::channel().1,
+            pump_done: Some(std::sync::mpsc::channel().1),
             tracks: Vec::new(),
             input: None,
         };
@@ -1341,7 +1376,7 @@ mod tests {
             output_path: std::path::PathBuf::from("/tmp/failed-start.mp4"),
             frame_rate: 30,
             generation: 0,
-            pump_done: done_receiver,
+            pump_done: Some(done_receiver),
             tracks: Vec::new(),
             input: None,
         };
@@ -1426,7 +1461,7 @@ mod tests {
                 output_path: std::path::PathBuf::from("/tmp/stuck-start.mp4"),
                 frame_rate: 30,
                 generation: 0,
-                pump_done: done_receiver,
+                pump_done: Some(done_receiver),
                 tracks: Vec::new(),
                 input: None,
             },
@@ -1539,7 +1574,7 @@ mod tests {
             output_path: std::path::PathBuf::from("/tmp/same-output.mp4"),
             frame_rate: 30,
             generation: 1,
-            pump_done: std::sync::mpsc::channel().1,
+            pump_done: Some(std::sync::mpsc::channel().1),
             tracks: Vec::new(),
             input: None,
         })));
@@ -1570,6 +1605,102 @@ mod tests {
         assert!(reserve_setup(&recording, &setup_pending, 2));
         clear_setup_pending(&setup_pending, 1);
         assert_eq!(*setup_pending.lock().unwrap(), Some(2));
+    }
+
+    #[test]
+    fn dropping_module_terminates_live_recording_and_tracks_with_arc_clones_held() {
+        let module = ScreenRecorderModule::new(Backend::X11);
+        let held_arc = module.recording.clone();
+        let video_child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn video sleep");
+        let video_pid = video_child.id() as libc::pid_t;
+        let track_child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn track sleep");
+        let track_pid = track_child.id() as libc::pid_t;
+        let control = Arc::new(PumpControl {
+            state: AtomicU8::new(STATE_RECORDING),
+            stop: AtomicBool::new(false),
+            frames: AtomicU64::new(0),
+            failures: AtomicU32::new(0),
+            first_frame: Mutex::new(None),
+            done: Mutex::new(None),
+            pace: Mutex::new(Instant::now()),
+            pace_changed: Condvar::new(),
+        });
+        *module.recording.lock().unwrap() = Some(ActiveRecording {
+            control,
+            child: video_child,
+            stdin: Arc::new(Mutex::new(None)),
+            output_path: std::path::PathBuf::from("/tmp/drop-module.mp4"),
+            frame_rate: 30,
+            generation: 1,
+            pump_done: Some(std::sync::mpsc::channel().1),
+            tracks: vec![Track::for_test(
+                TrackKind::Microphone,
+                std::path::PathBuf::from("/tmp/mic.m4a"),
+                track_child,
+            )],
+            input: None,
+        });
+        drop(module);
+        assert!(held_arc.lock().unwrap().is_none());
+        assert_eq!(unsafe { libc::kill(video_pid, 0) }, -1);
+        assert_eq!(unsafe { libc::kill(track_pid, 0) }, -1);
+        drop(held_arc);
+    }
+
+    #[test]
+    fn dropping_active_recording_does_not_deadlock_while_stdin_lock_is_held() {
+        let child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn blocked sleep");
+        let pid = child.id() as libc::pid_t;
+        let stdin = Arc::new(Mutex::new(None));
+        let control = Arc::new(PumpControl {
+            state: AtomicU8::new(STATE_RECORDING),
+            stop: AtomicBool::new(false),
+            frames: AtomicU64::new(0),
+            failures: AtomicU32::new(0),
+            first_frame: Mutex::new(None),
+            done: Mutex::new(None),
+            pace: Mutex::new(Instant::now()),
+            pace_changed: Condvar::new(),
+        });
+        let active = ActiveRecording {
+            control,
+            child,
+            stdin: stdin.clone(),
+            output_path: std::path::PathBuf::from("/tmp/drop-deadlock.mp4"),
+            frame_rate: 30,
+            generation: 1,
+            pump_done: Some(std::sync::mpsc::channel().1),
+            tracks: Vec::new(),
+            input: None,
+        };
+        let guard = stdin.lock().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            drop(active);
+            let _ = done_tx.send(());
+        });
+        assert!(done_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        drop(guard);
+        handle.join().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     }
 
     fn ffmpeg_placeholder_child() -> Child {

@@ -169,7 +169,7 @@ impl RecordingCamera {
         }
     }
 
-    pub fn stop(&mut self) -> Result<CameraRecordingResult, RecorderError> {
+    pub fn stop(&mut self) -> Result<Option<CameraRecordingResult>, RecorderError> {
         let session = self
             .session
             .take()
@@ -226,7 +226,7 @@ enum CameraCommand {
     Pause(Sender<Result<(), RecorderError>>),
     Resume(Sender<Result<(), RecorderError>>),
     SetEnabled(bool, Sender<Result<(), RecorderError>>),
-    Stop(Sender<Result<CameraRecordingResult, RecorderError>>),
+    Stop(Sender<Result<Option<CameraRecordingResult>, RecorderError>>),
     Abort(Sender<()>),
 }
 
@@ -255,7 +255,6 @@ struct SourceReaderCallback {
     events: Sender<WorkerEvent>,
 }
 
-#[allow(non_snake_case)]
 impl IMFSourceReaderCallback_Impl for SourceReaderCallback_Impl {
     fn OnReadSample(
         &self,
@@ -1067,19 +1066,20 @@ impl CameraRuntime {
     fn finish(
         &mut self,
         events: &Receiver<WorkerEvent>,
-    ) -> Result<CameraRecordingResult, RecorderError> {
-        if self.sync_clock.is_none() {
-            self.abort(events);
-            return Err(RecorderError::stop(
-                "Camera was not synchronized to the first screen frame",
-            ));
-        }
-        if self.last_written.is_none() {
-            self.abort(events);
-            return Err(RecorderError::stop(
-                "Camera did not record a synchronized frame",
-            ));
-        }
+    ) -> Result<Option<CameraRecordingResult>, RecorderError> {
+        let last_written = match classify_finish(self.sync_clock.is_some(), self.last_written) {
+            CameraFinishAction::Finalize(last_written) => last_written,
+            CameraFinishAction::OmitTrack => {
+                self.abort(events);
+                return Ok(None);
+            }
+            CameraFinishAction::Unsynchronized => {
+                self.abort(events);
+                return Err(RecorderError::stop(
+                    "Camera was not synchronized to the first screen frame",
+                ));
+            }
+        };
         self.stop_capture(events);
         let writer = self
             .writer
@@ -1090,12 +1090,11 @@ impl CameraRuntime {
         })?;
         drop(writer);
         let duration =
-            camera_duration_hns(self.last_written.unwrap_or_default(), self.frame_duration) as f64
-                / HNS_PER_SECOND;
+            camera_duration_hns(last_written, self.frame_duration) as f64 / HNS_PER_SECOND;
         self.close_visible_span();
         self.write_metadata(duration)?;
         self.committed = true;
-        Ok(CameraRecordingResult {
+        Ok(Some(CameraRecordingResult {
             video_path: self.video_path.clone(),
             staged_assets: vec![
                 StagedAsset {
@@ -1107,7 +1106,7 @@ impl CameraRuntime {
                     output_path: self.metadata_path.clone(),
                 },
             ],
-        })
+        }))
     }
 
     fn write_metadata(&self, duration: f64) -> Result<(), RecorderError> {
@@ -1363,6 +1362,23 @@ fn add_pause_duration(total_pause: i64, pause_started: i64, pause_ended: i64) ->
     total_pause.saturating_add(pause_ended.saturating_sub(pause_started))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CameraFinishAction {
+    Finalize(i64),
+    OmitTrack,
+    Unsynchronized,
+}
+
+fn classify_finish(synchronized: bool, last_written: Option<i64>) -> CameraFinishAction {
+    if !synchronized {
+        return CameraFinishAction::Unsynchronized;
+    }
+    match last_written {
+        Some(timestamp) => CameraFinishAction::Finalize(timestamp),
+        None => CameraFinishAction::OmitTrack,
+    }
+}
+
 fn camera_duration_hns(last_written: i64, frame_duration: i64) -> i64 {
     last_written.saturating_add(frame_duration).max(0)
 }
@@ -1462,6 +1478,19 @@ mod tests {
         assert_eq!(
             camera_duration_hns(frame_duration * 4, frame_duration),
             frame_duration * 5
+        );
+    }
+
+    #[test]
+    fn synchronized_camera_without_written_frames_omits_track_instead_of_failing() {
+        assert_eq!(
+            classify_finish(false, None),
+            CameraFinishAction::Unsynchronized
+        );
+        assert_eq!(classify_finish(true, None), CameraFinishAction::OmitTrack);
+        assert_eq!(
+            classify_finish(true, Some(5_000_000)),
+            CameraFinishAction::Finalize(5_000_000)
         );
     }
 }

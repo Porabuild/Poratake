@@ -41,6 +41,10 @@ static ANIMATION_FRAME_SENDER: LazyLock<SyncSender<usize>> = LazyLock::new(|| {
                 let started_at = std::time::Instant::now();
                 let wait_succeeded = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_ok();
                 if needs_vsync_fallback(wait_succeeded, started_at.elapsed()) {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "paces frames when DwmFlush returns without waiting for vblank"
+                    )]
                     std::thread::sleep(Duration::from_millis(8));
                 }
                 drain_animation_windows(&receiver, &mut windows);

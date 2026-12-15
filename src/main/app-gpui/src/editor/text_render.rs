@@ -242,7 +242,7 @@ pub fn rasterize(
     true
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn is_available() -> bool {
     !fonts().is_empty()
 }

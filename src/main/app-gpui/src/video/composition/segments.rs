@@ -1,6 +1,6 @@
 use crate::windows::video_editor::model::Segment;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoSegment {
     pub start_time: f64,
     pub end_time: f64,
@@ -8,48 +8,47 @@ pub struct VideoSegment {
     pub speed: f64,
 }
 
-pub fn to_video_segments(segments: &[Segment]) -> Vec<VideoSegment> {
-    let mut result = Vec::with_capacity(segments.len());
-    let mut timeline_start = 0.0;
-    for segment in segments {
-        let speed = segment.speed.unwrap_or(1.0);
-        let effective_duration = (segment.original_end - segment.original_start) / speed.max(0.01);
-        result.push(VideoSegment {
-            start_time: segment.original_start,
-            end_time: segment.original_end,
-            timeline_start,
-            speed,
-        });
-        timeline_start += effective_duration;
+impl VideoSegment {
+    pub fn timeline_end(&self) -> f64 {
+        self.timeline_start + ((self.end_time - self.start_time) / self.speed).max(0.0)
     }
-    result
+}
+
+pub fn to_video_segments(segments: &[Segment]) -> Vec<VideoSegment> {
+    let mut timeline_start = 0.0;
+    segments
+        .iter()
+        .map(|segment| {
+            let converted = VideoSegment {
+                start_time: segment.original_start,
+                end_time: segment.original_end,
+                timeline_start,
+                speed: segment.playback_speed(),
+            };
+            timeline_start += segment.timeline_duration();
+            converted
+        })
+        .collect()
 }
 
 pub fn map_timeline_to_video_time(timeline_time: f64, segments: &[VideoSegment]) -> Option<f64> {
-    for segment in segments {
-        let speed = if segment.speed == 0.0 {
-            1.0
-        } else {
-            segment.speed
-        };
-        let effective_duration = (segment.end_time - segment.start_time) / speed;
-        let segment_end = segment.timeline_start + effective_duration;
-        if timeline_time >= segment.timeline_start && timeline_time < segment_end {
-            let offset = timeline_time - segment.timeline_start;
-            return Some(segment.start_time + offset * speed);
-        }
-    }
-    None
+    segments
+        .iter()
+        .find(|segment| {
+            timeline_time >= segment.timeline_start && timeline_time < segment.timeline_end()
+        })
+        .map(|segment| {
+            segment.start_time + (timeline_time - segment.timeline_start) * segment.speed
+        })
 }
 
 pub fn map_video_to_timeline(video_time: f64, segments: &[Segment]) -> f64 {
     let mut accumulated = 0.0;
     for segment in segments {
-        let speed = segment.speed.unwrap_or(1.0).max(0.01);
         if video_time >= segment.original_start && video_time <= segment.original_end {
-            return accumulated + (video_time - segment.original_start) / speed;
+            return accumulated + (video_time - segment.original_start) / segment.playback_speed();
         }
-        accumulated += (segment.original_end - segment.original_start) / speed;
+        accumulated += segment.timeline_duration();
     }
     accumulated
 }
@@ -103,6 +102,75 @@ mod tests {
         let converted = to_video_segments(&[segment(0.0, 4.0, None)]);
         assert_eq!(map_timeline_to_video_time(4.0, &converted), None);
         assert_eq!(map_timeline_to_video_time(-1.0, &converted), None);
+    }
+
+    const SPEEDS: [Option<f64>; 8] = [
+        None,
+        Some(-1.0),
+        Some(0.0),
+        Some(0.005),
+        Some(0.5),
+        Some(1.0),
+        Some(2.0),
+        Some(4.0),
+    ];
+    const RANGES: [(f64, f64); 4] = [(0.0, 4.0), (6.0, 9.0), (12.0, 13.0), (20.0, 18.0)];
+
+    fn timelines() -> impl Iterator<Item = Vec<Segment>> {
+        (1..=RANGES.len()).flat_map(|count| {
+            (0..SPEEDS.len().pow(count as u32)).map(move |code| {
+                RANGES[..count]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &(start, end))| {
+                        let speed = SPEEDS[code / SPEEDS.len().pow(index as u32) % SPEEDS.len()];
+                        segment(start, end, speed)
+                    })
+                    .collect()
+            })
+        })
+    }
+
+    #[test]
+    fn playback_covers_exactly_the_timeline_the_editor_draws() {
+        for segments in timelines() {
+            let video = to_video_segments(&segments);
+            let total = total_duration(&segments, 0.0);
+            let mut start = 0.0;
+            for (index, segment) in segments.iter().enumerate() {
+                let length = segment.timeline_duration();
+                assert!(
+                    (video[index].timeline_start - start).abs() < 1e-9,
+                    "segment {index} of {segments:?} starts at {} instead of {start}",
+                    video[index].timeline_start
+                );
+                assert!(
+                    (video[index].timeline_end() - (start + length)).abs() < 1e-9,
+                    "segment {index} of {segments:?} plays audio until {} instead of {}",
+                    video[index].timeline_end(),
+                    start + length
+                );
+                for fraction in [0.0, 0.25, 0.5, 0.999] {
+                    let time = start + length * fraction;
+                    if length == 0.0 {
+                        continue;
+                    }
+                    let source = map_timeline_to_video_time(time, &video)
+                        .unwrap_or_else(|| panic!("no frame at {time} in {segments:?}"));
+                    assert!(
+                        (segment.original_start..=segment.original_end).contains(&source),
+                        "{time} played {source} outside segment {index} of {segments:?}"
+                    );
+                    let back = map_video_to_timeline(source, &segments);
+                    assert!(
+                        (back - time).abs() < 1e-6 * total.max(1.0),
+                        "{time} played {source}, which maps back to {back} in {segments:?}"
+                    );
+                }
+                start += length;
+            }
+            assert_eq!(map_timeline_to_video_time(total + 1e-6, &video), None);
+        }
     }
 
     #[test]

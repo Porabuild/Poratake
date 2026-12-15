@@ -42,9 +42,7 @@ target/
 *.profraw
 parity-window-*.png
 src/main/binaries/ffmpeg/ffmpeg
-src/main/binaries/ffmpeg/ffmpeg.exe
 src/main/binaries/ffmpeg/.ffmpeg-build
-src/main/binaries/ffmpeg/.ffmpeg-win-build
 src/main/binaries/ffmpeg/.ffmpeg-next-*
 src/main/binaries/ffmpeg/.ffmpeg-stamp-next-*
 src/main/binaries/whisper/whisper

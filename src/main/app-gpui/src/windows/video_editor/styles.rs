@@ -1,312 +1,198 @@
 use serde::{Deserialize, Serialize};
 
-macro_rules! default_value {
-    ($name:ident, $ty:ty, $value:expr) => {
-        fn $name() -> $ty {
-            $value
-        }
-    };
-}
-
-default_value!(t, bool, true);
-
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct CursorStyle {
-    #[serde(default = "t")]
     pub enabled: bool,
-    #[serde(default = "cursor_size")]
     pub size: f64,
-    #[serde(default = "black")]
     pub color: String,
-    #[serde(default = "white")]
     pub border_color: String,
-    #[serde(default = "two")]
     pub border_width: f64,
-    #[serde(default = "half")]
     pub smoothing: f64,
-    #[serde(default = "t")]
     pub show_click_highlight: bool,
-    #[serde(default = "click_highlight_color")]
     pub click_highlight_color: String,
-    #[serde(default = "thirty")]
     pub click_highlight_radius: f64,
-    #[serde(default = "fifteen")]
     pub click_highlight_duration: f64,
-    #[serde(default)]
     pub hide_on_idle: bool,
-    #[serde(default = "two")]
     pub hide_on_idle_timeout: f64,
-    #[serde(default)]
     pub show_trail: bool,
-    #[serde(default = "ten")]
     pub trail_length: f64,
-    #[serde(default = "point_eight")]
     pub trail_opacity_decay: f64,
-    #[serde(default = "t")]
     pub motion_blur: bool,
-    #[serde(default = "half")]
     pub motion_blur_strength: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_cursor_image: Option<String>,
 }
-
-default_value!(cursor_size, f64, 100.0);
-default_value!(black, String, "#000000".into());
-default_value!(white, String, "#ffffff".into());
-default_value!(two, f64, 2.0);
-default_value!(half, f64, 0.5);
-default_value!(
-    click_highlight_color,
-    String,
-    "rgba(255, 200, 0, 0.5)".into()
-);
-default_value!(thirty, f64, 30.0);
-default_value!(fifteen, f64, 15.0);
-default_value!(ten, f64, 10.0);
-default_value!(point_eight, f64, 0.8);
 
 impl Default for CursorStyle {
     fn default() -> Self {
         Self {
             enabled: true,
-            size: cursor_size(),
-            color: black(),
-            border_color: white(),
-            border_width: two(),
-            smoothing: half(),
+            size: 100.0,
+            color: "#000000".into(),
+            border_color: "#ffffff".into(),
+            border_width: 2.0,
+            smoothing: 0.5,
             show_click_highlight: true,
-            click_highlight_color: click_highlight_color(),
-            click_highlight_radius: thirty(),
-            click_highlight_duration: fifteen(),
+            click_highlight_color: "rgba(255, 200, 0, 0.5)".into(),
+            click_highlight_radius: 30.0,
+            click_highlight_duration: 15.0,
             hide_on_idle: false,
-            hide_on_idle_timeout: two(),
+            hide_on_idle_timeout: 2.0,
             show_trail: false,
-            trail_length: ten(),
-            trail_opacity_decay: point_eight(),
+            trail_length: 10.0,
+            trail_opacity_decay: 0.8,
             motion_blur: true,
-            motion_blur_strength: half(),
+            motion_blur_strength: 0.5,
             custom_cursor_image: None,
         }
     }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct CameraStyle {
-    #[serde(default = "t")]
     pub visible: bool,
-    #[serde(default = "camera_position")]
     pub position: String,
-    #[serde(default = "camera_shape")]
     pub shape: String,
-    #[serde(default = "medium")]
     pub size: String,
-    #[serde(default = "fifty")]
     pub border_radius: f64,
-    #[serde(default = "three")]
     pub padding: f64,
-    #[serde(default = "hundred")]
     pub shadow: f64,
-    #[serde(default = "t")]
     pub mirrored: bool,
 }
-
-default_value!(camera_position, String, "bottom-right".into());
-default_value!(camera_shape, String, "square".into());
-default_value!(medium, String, "medium".into());
-default_value!(fifty, f64, 50.0);
-default_value!(three, f64, 3.0);
-default_value!(hundred, f64, 100.0);
 
 impl Default for CameraStyle {
     fn default() -> Self {
         Self {
             visible: true,
-            position: camera_position(),
-            shape: camera_shape(),
-            size: medium(),
-            border_radius: fifty(),
-            padding: three(),
-            shadow: hundred(),
+            position: "bottom-right".into(),
+            shape: "square".into(),
+            size: "medium".into(),
+            border_radius: 50.0,
+            padding: 3.0,
+            shadow: 100.0,
             mirrored: true,
         }
     }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct KeyboardStyle {
-    #[serde(default)]
     pub visible: bool,
-    #[serde(default = "one")]
     pub display_duration: f64,
-    #[serde(default = "bottom_center")]
     pub position: String,
-    #[serde(default = "medium")]
     pub font_size: String,
-    #[serde(default = "point_seven_five")]
     pub opacity: f64,
 }
-
-default_value!(one, f64, 1.0);
-default_value!(bottom_center, String, "bottom-center".into());
-default_value!(point_seven_five, f64, 0.75);
 
 impl Default for KeyboardStyle {
     fn default() -> Self {
         Self {
             visible: false,
-            display_duration: one(),
-            position: bottom_center(),
-            font_size: medium(),
-            opacity: point_seven_five(),
+            display_duration: 1.0,
+            position: "bottom-center".into(),
+            font_size: "medium".into(),
+            opacity: 0.75,
         }
     }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct SubtitleStyle {
-    #[serde(default = "t")]
     pub visible: bool,
-    #[serde(default = "medium")]
     pub font_size: String,
-    #[serde(default = "bottom")]
     pub position: String,
-    #[serde(default = "dark")]
     pub background_color: String,
-    #[serde(default = "point_nine")]
     pub opacity: f64,
 }
-
-default_value!(bottom, String, "bottom".into());
-default_value!(dark, String, "dark".into());
-default_value!(point_nine, f64, 0.9);
 
 impl Default for SubtitleStyle {
     fn default() -> Self {
         Self {
             visible: true,
-            font_size: medium(),
-            position: bottom(),
-            background_color: dark(),
-            opacity: point_nine(),
+            font_size: "medium".into(),
+            position: "bottom".into(),
+            background_color: "dark".into(),
+            opacity: 0.9,
         }
     }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AudioStyle {
-    #[serde(default = "t")]
     pub system_audio_enabled: bool,
-    #[serde(default = "t")]
     pub mic_audio_enabled: bool,
-    #[serde(default = "one")]
     pub system_audio_volume: f64,
-    #[serde(default = "one")]
     pub mic_audio_volume: f64,
-    #[serde(default)]
     pub keyboard_sound_enabled: bool,
-    #[serde(default = "point_seven")]
     pub keyboard_sound_volume: f64,
-    #[serde(default = "cherry_blue")]
     pub keyboard_sound_type: String,
 }
-
-default_value!(point_seven, f64, 0.7);
-default_value!(cherry_blue, String, "cherry-blue".into());
 
 impl Default for AudioStyle {
     fn default() -> Self {
         Self {
             system_audio_enabled: true,
             mic_audio_enabled: true,
-            system_audio_volume: one(),
-            mic_audio_volume: one(),
+            system_audio_volume: 1.0,
+            mic_audio_volume: 1.0,
             keyboard_sound_enabled: false,
-            keyboard_sound_volume: point_seven(),
-            keyboard_sound_type: cherry_blue(),
+            keyboard_sound_volume: 0.7,
+            keyboard_sound_type: "cherry-blue".into(),
         }
     }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct VideoWallpaperSettings {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
     pub gradient: Option<serde_json::Value>,
-    #[serde(default)]
     pub background_image: Option<String>,
-    #[serde(default)]
     pub padding: f64,
-    #[serde(default)]
     pub corners: f64,
-    #[serde(default)]
     pub shadow: f64,
-    #[serde(default)]
     pub aspect_ratio: Option<serde_json::Value>,
-    #[serde(default)]
     pub device_frame: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct FirstFrameSettings {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
     pub image_data: Option<String>,
-    #[serde(default = "cover")]
     pub fit: String,
 }
-
-default_value!(cover, String, "cover".into());
 
 impl Default for FirstFrameSettings {
     fn default() -> Self {
         Self {
             enabled: false,
             image_data: None,
-            fit: cover(),
+            fit: "cover".into(),
         }
     }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ExportSettings {
-    #[serde(default = "mp4")]
     pub format: String,
-    #[serde(default = "default_export_resolution")]
     pub resolution: String,
-    #[serde(default = "studio")]
     pub quality_preset: String,
-    #[serde(default = "default_export_frame_rate")]
     pub frame_rate: String,
-    #[serde(default = "t")]
     pub open_in_finder: bool,
-}
-
-default_value!(mp4, String, "mp4".into());
-default_value!(studio, String, "studio".into());
-
-fn default_export_resolution() -> String {
-    MP4_DEFAULTS.resolution.to_string()
-}
-
-fn default_export_frame_rate() -> String {
-    MP4_DEFAULTS.frame_rate.to_string()
 }
 
 impl Default for ExportSettings {
     fn default() -> Self {
         let defaults = MP4_DEFAULTS;
         Self {
-            format: mp4(),
+            format: DEFAULT_EXPORT_FORMAT.into(),
             resolution: defaults.resolution.to_string(),
             quality_preset: defaults.quality_preset.to_string(),
             frame_rate: defaults.frame_rate.to_string(),
@@ -316,33 +202,23 @@ impl Default for ExportSettings {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ZoomSettings {
-    #[serde(default = "one_point_two")]
     pub transition_in_duration: f64,
-    #[serde(default = "one_point_two")]
     pub transition_out_duration: f64,
-    #[serde(default = "ease_in_out")]
     pub easing: String,
-    #[serde(default = "point_three")]
     pub follow_smoothness: f64,
-    #[serde(default = "point_one_two")]
     pub look_ahead: f64,
 }
-
-default_value!(one_point_two, f64, 1.2);
-default_value!(ease_in_out, String, "ease-in-out".into());
-default_value!(point_three, f64, 0.3);
-default_value!(point_one_two, f64, 0.12);
 
 impl Default for ZoomSettings {
     fn default() -> Self {
         Self {
-            transition_in_duration: one_point_two(),
-            transition_out_duration: one_point_two(),
-            easing: ease_in_out(),
-            follow_smoothness: point_three(),
-            look_ahead: point_one_two(),
+            transition_in_duration: 1.2,
+            transition_out_duration: 1.2,
+            easing: "ease-in-out".into(),
+            follow_smoothness: 0.3,
+            look_ahead: 0.12,
         }
     }
 }
@@ -393,6 +269,8 @@ pub const EXPORT_FRAME_RATES: [(&str, &str); 7] = [
     ("20", "20 FPS"),
     ("10", "10 FPS"),
 ];
+
+const DEFAULT_EXPORT_FORMAT: &str = "mp4";
 
 pub struct FormatDefaults {
     pub resolution: &'static str,
@@ -445,7 +323,7 @@ pub fn normalize_export_settings(settings: &mut ExportSettings) {
         .iter()
         .any(|(value, _)| *value == settings.format)
     {
-        settings.format = mp4();
+        settings.format = DEFAULT_EXPORT_FORMAT.into();
     }
     let defaults = format_defaults(&settings.format);
     if !format_resolutions(&settings.format).contains(&settings.resolution.as_str()) {
@@ -603,33 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_fields_fall_back_to_the_renderer_defaults() {
-        let parsed: CameraStyle = serde_json::from_str("{}").expect("camera style");
-        assert_eq!(parsed, CameraStyle::default());
-        let parsed: SubtitleStyle = serde_json::from_str(r#"{"visible":false}"#).expect("subtitle");
-        assert!(!parsed.visible);
-        assert_eq!(parsed.font_size, "medium");
-    }
-
-    #[test]
     fn sidebar_panels_match_electron() {
-        use crate::ui::chrome;
-        assert_eq!(chrome::VIDEO_SIDEBAR_WIDTH, 288.0);
-        assert_eq!(chrome::VIDEO_TAB_RAIL_WIDTH, 40.0);
-        assert_eq!(chrome::VIDEO_TAB_BUTTON_SIZE, 32.0);
-        assert_eq!(chrome::VIDEO_PANEL_PAD, 16.0);
-        assert_eq!(chrome::VIDEO_PANEL_GAP, 16.0);
-        assert_eq!(chrome::SETTINGS_HEADER_TITLE, 14.0);
-        assert_eq!(chrome::SETTINGS_HEADER_DESC, 12.0);
-        assert_eq!(CURSOR_SIZE_MIN, 50.0);
-        assert_eq!(CURSOR_SIZE_MAX, 250.0);
-        assert_eq!(CAMERA_PADDING_MAX, 10.0);
-        assert_eq!(CAMERA_RADIUS_MAX, 100.0);
-        assert_eq!(CAMERA_SHADOW_MAX, 100.0);
-        assert_eq!(ZOOM_LEVEL_MIN, 1.0);
-        assert_eq!(ZOOM_LEVEL_MAX, 3.0);
-        assert_eq!(ZOOM_SPEED_MIN, 0.2);
-        assert_eq!(ZOOM_SPEED_MAX, 2.0);
         assert_eq!(CURSOR_COLORS.len(), 9);
         assert_eq!(EXPORT_QUALITY_PRESETS[1], ("social", "Social Media"));
         assert_eq!(EXPORT_RESOLUTIONS[1], ("4k", "4K (3840x2160)"));

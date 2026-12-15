@@ -152,6 +152,10 @@ fn wait_for_command(
                 Err(_) => exit = None,
             }
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "std::process::Child has no wait with a timeout"
+        )]
         std::thread::sleep(remaining.min(Duration::from_millis(10)));
     }
 }

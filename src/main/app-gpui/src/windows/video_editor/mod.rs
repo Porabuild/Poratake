@@ -1792,7 +1792,7 @@ impl VideoEditorWindow {
         cx.notify();
     }
 
-    #[cfg(feature = "parity")]
+    #[cfg(all(feature = "parity", any(windows, target_os = "macos")))]
     pub(crate) fn parity_cut_tool_active(&self) -> bool {
         self.is_cut_tool_active
     }
@@ -4511,6 +4511,7 @@ fn play_keyboard_demo_loop(kind: &str, stop: Arc<AtomicBool>) {
             let _ = crate::system::sound::play_file(&path);
         }
         index = if index >= 4 { 1 } else { index + 1 };
+        #[expect(clippy::disallowed_methods, reason = "paces the keyboard sound demo")]
         std::thread::sleep(Duration::from_millis(160));
     }
 }

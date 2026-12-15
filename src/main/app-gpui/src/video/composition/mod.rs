@@ -413,7 +413,6 @@ impl Engine {
     ) {
         canvas.save();
         if !transform.is_identity() {
-            canvas.save();
             canvas.translate(layout.video_x as f32, layout.video_y as f32);
             canvas.scale(transform.scale as f32, transform.scale as f32);
             canvas.translate(
@@ -421,7 +420,6 @@ impl Engine {
                 (transform.translate_y / transform.scale) as f32,
             );
             self.draw_screen(canvas, video, device.screen_x, device.screen_y, device);
-            canvas.restore();
             device_frame::render(canvas, device, 0.0, 0.0, layout.shadow);
         } else {
             self.draw_screen(
@@ -1010,5 +1008,79 @@ mod tests {
                 "scaled pixel at {x},{y} was {actual:?}, expected {expected:?}"
             );
         }
+    }
+
+    #[test]
+    fn zoomed_device_frame_stays_aligned_with_the_screen() {
+        let mut state = state();
+        state.wallpaper.enabled = true;
+        state.wallpaper.device_frame = true;
+        state.wallpaper.padding = 200.0;
+        state.wallpaper.shadow = 0.0;
+        state.wallpaper.gradient = Some(serde_json::json!({
+            "id": "white",
+            "colors": ["#FFFFFF", "#FFFFFF"],
+            "angle": 0.0
+        }));
+        state.zoom_segments = vec![crate::windows::video_editor::model::ZoomSegment {
+            id: "zoom-1".into(),
+            start_time: 0.0,
+            end_time: 4.0,
+            zoom_level: 1.2,
+            transition_in_duration: Some(0.0),
+            transition_out_duration: Some(0.0),
+            target_mode: Some("manual".into()),
+            focus_point: Some(crate::windows::video_editor::model::FocusPoint { x: 0.5, y: 0.5 }),
+        }];
+
+        let mut engine = Engine::new(Config::new(200.0, 400.0, state));
+        let mut video = Pixmap::new(200, 400).unwrap();
+        for pixel in video.data_mut().as_chunks_mut::<4>().0 {
+            *pixel = [0, 255, 0, 255];
+        }
+        let frames = Frames {
+            video: Some(video.as_ref()),
+            camera: None,
+        };
+        let rendered = engine.render_frame(2.0, frames).unwrap();
+        let pixel = |x: u32, y: u32| {
+            let offset = ((y * rendered.width() + x) * 4) as usize;
+            let data = rendered.data();
+            [data[offset], data[offset + 1], data[offset + 2]]
+        };
+
+        let origin_top_bezel = pixel(100, 2);
+        assert!(
+            origin_top_bezel.iter().all(|&channel| channel > 240),
+            "top-left origin must remain white wallpaper rather than an unzoomed bezel, got {origin_top_bezel:?}"
+        );
+
+        let mid_y = rendered.height() / 2;
+        let center_x = rendered.width() / 2;
+        let center = pixel(center_x, mid_y);
+        assert!(
+            center[1] > 200 && center[0] < 30 && center[2] < 30,
+            "zoomed screen center should remain green, got {center:?}"
+        );
+
+        let unzoomed_bezel_slot = pixel(202, mid_y);
+        assert!(
+            unzoomed_bezel_slot[1] > 200
+                && unzoomed_bezel_slot[0] < 30
+                && unzoomed_bezel_slot[2] < 30,
+            "unzoomed bezel x=202 should lie inside the zoomed green screen, got {unzoomed_bezel_slot:?}"
+        );
+
+        let outside_zoomed_bezel = pixel(170, mid_y);
+        assert!(
+            outside_zoomed_bezel.iter().all(|&channel| channel > 240),
+            "margin left of zoomed bezel must stay white wallpaper, got {outside_zoomed_bezel:?}"
+        );
+
+        let zoomed_bezel = pixel(181, mid_y);
+        assert!(
+            zoomed_bezel.iter().all(|&channel| channel < 60),
+            "zoomed device bezel should appear at the transformed outer edge x=181, got {zoomed_bezel:?}"
+        );
     }
 }

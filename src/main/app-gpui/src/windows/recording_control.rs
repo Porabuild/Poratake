@@ -11,7 +11,7 @@ use gpui::{
 use herogpui::gpui;
 use poratake_daemon_common::contract::{
     CameraPreviewRequest, CameraPreviewUpdateRequest, RECORDING_TARGET_CLOSED,
-    SCREEN_RECORDER_ERROR_EVENT,
+    SCREEN_RECORDER_ERROR_EVENT, SYSTEM_EXIT_EVENT,
 };
 
 use crate::capture::overlay::ScreenRect;
@@ -57,12 +57,26 @@ enum RecordingPreference {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeviceMenuKind {
     Media(crate::system::devices::DeviceKind),
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(dead_code, reason = "iPhone and iPad capture exists only on macOS")
+    )]
     Ios,
 }
 
 fn can_cancel_with_escape(mode: Mode) -> bool {
     mode == Mode::PreRecording
+}
+
+fn is_terminal_stop_error(error: &anyhow::Error, state: recorder::RecorderState) -> bool {
+    let Some(rpc) = error.downcast_ref::<crate::daemon::DaemonRpcError>() else {
+        return false;
+    };
+    match rpc.code.as_str() {
+        "CAPTURE_ERROR" | "DAEMON_UNAVAILABLE" => true,
+        "INVALID_STATE" => state != recorder::RecorderState::Starting,
+        _ => false,
+    }
 }
 
 pub(crate) fn set_pre_recording_escape(enabled: bool, cx: &App) {
@@ -1758,6 +1772,10 @@ impl RecordingControl {
         #[cfg(target_os = "macos")]
         if self.mode == Mode::Recording {
             let daemon = crate::state::state(cx).daemon;
+            if !daemon.is_running() {
+                self.camera_pending = false;
+                return;
+            }
             match daemon.camera_preview().begin_hide() {
                 Ok(wait) => {
                     self.await_recording_setting(wait, |this, _, _| this.camera_pending = false, cx)
@@ -2373,19 +2391,26 @@ impl RecordingControl {
         self.recorder_terminal_error = Some(terminal_error.clone());
         self.recorder_error_subscription =
             Some(service.daemon.subscribe(Arc::new(move |event, data| {
-                if event != SCREEN_RECORDER_ERROR_EVENT {
-                    return;
-                }
-                let code = data
-                    .get("code")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let message = data
-                    .get("message")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("Recording failed")
-                    .to_string();
+                let (code, message) = match event {
+                    SCREEN_RECORDER_ERROR_EVENT => {
+                        let code = data
+                            .get("code")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let message = data
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("Recording failed")
+                            .to_string();
+                        (code, message)
+                    }
+                    SYSTEM_EXIT_EVENT => (
+                        "DAEMON_UNAVAILABLE".to_string(),
+                        "The recorder stopped unexpectedly".to_string(),
+                    ),
+                    _ => return,
+                };
                 if code != RECORDING_TARGET_CLOSED {
                     let mut pending = terminal_error.lock();
                     if pending.is_none() {
@@ -2459,7 +2484,12 @@ impl RecordingControl {
             self.start_stop_requested = None;
         }
         self.hide_camera_preview(cx);
-        recorder::force_idle();
+        let daemon = crate::state::state(cx).daemon;
+        if daemon.is_running() {
+            recorder::complete_stop(&daemon);
+        } else {
+            recorder::force_idle();
+        }
         let message = match self.project.take() {
             Some(project) => format!(
                 "{message} Partial recording files may be available at {}.",
@@ -2521,6 +2551,7 @@ impl RecordingControl {
                         {
                             return;
                         }
+                        let initiated_state = previous;
                         let previous = this.stop_previous_state.take().unwrap_or(previous);
                         match result {
                             Ok(value) => {
@@ -2533,6 +2564,7 @@ impl RecordingControl {
                                 let target_closed = std::mem::take(&mut this.stop_target_closed);
                                 if !this.stop_failed(
                                     anyhow::Error::new(error),
+                                    initiated_state,
                                     target_closed,
                                     window,
                                     cx,
@@ -2548,7 +2580,7 @@ impl RecordingControl {
                 cx.notify();
                 return false;
             }
-            Err(error) => return self.stop_failed(error, false, window, cx),
+            Err(error) => return self.stop_failed(error, recorder::state(), false, window, cx),
         };
         self.finish_stopped(discard, result, fallback_duration, window, cx)
     }
@@ -2556,6 +2588,7 @@ impl RecordingControl {
     fn stop_failed(
         &mut self,
         error: anyhow::Error,
+        initiated_state: recorder::RecorderState,
         retry_queued: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2569,13 +2602,7 @@ impl RecordingControl {
             self.fail_recording(message, window, cx);
             return true;
         }
-        #[cfg(target_os = "macos")]
-        if error
-            .downcast_ref::<crate::daemon::DaemonRpcError>()
-            .is_some_and(|error| {
-                matches!(error.code.as_str(), "CAPTURE_ERROR" | "DAEMON_UNAVAILABLE")
-            })
-        {
+        if is_terminal_stop_error(&error, initiated_state) {
             self.fail_recording(error.to_string(), window, cx);
             return true;
         }

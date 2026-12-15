@@ -1171,6 +1171,7 @@ pub fn native_ui_probe() {
                                 assert!(std::env::var_os("PORATAKE_NATIVE_UI_FAKE_DAEMON").is_some());
                                 crate::state::state(cx).config.update(|config| config.recording.start_delay = 5.);
                                 handle.update(cx, |control, window, cx| control.start(window, cx)).unwrap();
+                                #[expect(clippy::disallowed_methods, reason = "the probe blocks the UI thread to simulate a stalled countdown")]
                                 std::thread::sleep(std::time::Duration::from_millis(2250));
                                 println!("recording countdown probe resumed");
                             } else {
@@ -2170,6 +2171,7 @@ pub fn open(cx: &mut App) {
                             .update(cx, |control, window, cx| {
                                 control.start(window, cx);
                                 if command == "start-stall" {
+                                    #[expect(clippy::disallowed_methods, reason = "the probe blocks the UI thread to simulate a stalled countdown")]
                                     std::thread::sleep(std::time::Duration::from_millis(2250));
                                 }
                                 recorder::is_recording()

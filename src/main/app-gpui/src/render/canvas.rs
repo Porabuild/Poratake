@@ -827,7 +827,6 @@ fn draw_pixmap_parallel(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_band_parallel(
     data: &mut [u8],
     width: u32,
@@ -1094,7 +1093,6 @@ pub struct PreviewEdge {
     pub pixels: Pixmap,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn preview_clip_edges(
     backdrop: &Pixmap,
     x: f64,

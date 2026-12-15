@@ -34,7 +34,7 @@ impl Default for UpdateState {
 
 impl gpui::Global for UpdateState {}
 
-struct NativeShell(Arc<NativeBridge>);
+struct NativeShell(std::rc::Rc<NativeBridge>);
 
 impl gpui::Global for NativeShell {}
 
@@ -139,17 +139,14 @@ pub fn set_test_state(cx: &mut gpui::App, config: Arc<ConfigStore>) {
 }
 
 pub fn set_native(cx: &mut gpui::App, bridge: NativeBridge) {
-    // The bridge lives only on the main thread (gpui globals are never touched
-    // from other threads), but macOS native objects keep it !Send.
-    #[allow(clippy::arc_with_non_send_sync)]
-    cx.set_global(NativeShell(Arc::new(bridge)));
+    cx.set_global(NativeShell(std::rc::Rc::new(bridge)));
 }
 
-pub fn native(cx: &gpui::App) -> Arc<NativeBridge> {
+pub fn native(cx: &gpui::App) -> std::rc::Rc<NativeBridge> {
     cx.global::<NativeShell>().0.clone()
 }
 
-pub fn try_native(cx: &gpui::App) -> Option<Arc<NativeBridge>> {
+pub fn try_native(cx: &gpui::App) -> Option<std::rc::Rc<NativeBridge>> {
     cx.try_global::<NativeShell>().map(|shell| shell.0.clone())
 }
 

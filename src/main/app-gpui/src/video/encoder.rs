@@ -243,12 +243,47 @@ fn wait_for_child(
             }
         }
         drop(guard);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "std::process::Child has no wait with a timeout"
+        )]
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
 /// `MFTIME` counts 100-nanosecond units.
 const UNITS_PER_SECOND: i64 = 10_000_000;
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn leading_silence_bytes(time: i64) -> Result<u64, String> {
+    if time <= 0 {
+        return Ok(0);
+    }
+    let frames = (time as u128 * u128::from(AUDIO_SAMPLE_RATE) + UNITS_PER_SECOND as u128 / 2)
+        / UNITS_PER_SECOND as u128;
+    u64::try_from(frames * u128::from(AUDIO_CHANNELS) * 2)
+        .map_err(|_| "audio padding is too large".to_string())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn write_padded_audio(
+    file: &mut std::fs::File,
+    written_len: &mut u64,
+    pcm: &[u8],
+    time: i64,
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+    if time > 0 && *written_len == 0 {
+        let bytes = leading_silence_bytes(time)?;
+        std::io::copy(&mut std::io::repeat(0).take(bytes), file)
+            .map_err(|error| format!("audio padding failed: {error}"))?;
+        *written_len += bytes;
+    }
+    file.write_all(pcm)
+        .map_err(|error| format!("audio staging failed: {error}"))?;
+    *written_len += pcm.len() as u64;
+    Ok(())
+}
 
 #[cfg(windows)]
 mod backend {
@@ -669,20 +704,7 @@ mod backend {
         let Some((file, written_len)) = handle.as_mut() else {
             return Err("audio staging failed".to_string());
         };
-        if time > 0 && *written_len == 0 {
-            let frames = (time as u128 * u128::from(AUDIO_SAMPLE_RATE)
-                + UNITS_PER_SECOND as u128 / 2)
-                / UNITS_PER_SECOND as u128;
-            let bytes = u64::try_from(frames * u128::from(AUDIO_CHANNELS) * 2)
-                .map_err(|_| "audio padding is too large".to_string())?;
-            std::io::copy(&mut std::io::repeat(0).take(bytes), file)
-                .map_err(|error| format!("audio padding failed: {error}"))?;
-            *written_len += bytes;
-        }
-        file.write_all(pcm)
-            .map_err(|error| format!("audio staging failed: {error}"))?;
-        *written_len += pcm.len() as u64;
-        Ok(())
+        write_padded_audio(file, written_len, pcm, time)
     }
 
     #[cfg(test)]
@@ -837,6 +859,7 @@ mod backend {
         video_temp: PathBuf,
         audio_temp: Option<PathBuf>,
         audio_file: Option<std::fs::File>,
+        audio_bytes_written: u64,
         /// The last line FFmpeg printed, surfaced when the encode fails so a
         /// bad pixel format or full disk is diagnosable.
         stderr_tail: Arc<Mutex<String>>,
@@ -888,10 +911,15 @@ mod backend {
             register_child(&child, process, cancelled)?;
             let stderr_tail = ffmpeg::spawn_stderr_tail(stderr, |_| {});
             let audio_file = match &audio_temp {
-                Some(audio_temp) => Some(
-                    std::fs::File::create(audio_temp)
-                        .map_err(|error| format!("could not stage export audio: {error}"))?,
-                ),
+                Some(audio_temp) => match std::fs::File::create(audio_temp) {
+                    Ok(file) => Some(file),
+                    Err(error) => {
+                        drop(stdin);
+                        stop_child(&child);
+                        let _ = std::fs::remove_file(&video_temp);
+                        return Err(format!("could not stage export audio: {error}"));
+                    }
+                },
                 None => None,
             };
             Ok(Self {
@@ -902,6 +930,7 @@ mod backend {
                 video_temp,
                 audio_temp,
                 audio_file,
+                audio_bytes_written: 0,
                 stderr_tail,
             })
         }
@@ -915,13 +944,11 @@ mod backend {
             })
         }
 
-        fn write_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        fn write_audio(&mut self, pcm: &[u8], time: i64) -> Result<(), String> {
             let Some(audio_file) = self.audio_file.as_mut() else {
                 return Ok(());
             };
-            audio_file
-                .write_all(pcm)
-                .map_err(|_| "could not stage export audio".to_string())
+            write_padded_audio(audio_file, &mut self.audio_bytes_written, pcm, time)
         }
 
         fn abort(self) {
@@ -953,6 +980,7 @@ mod backend {
                 video_temp,
                 audio_temp,
                 audio_file,
+                audio_bytes_written: _,
                 stderr_tail,
             } = self;
             drop(stdin);
@@ -963,8 +991,9 @@ mod backend {
                     let _ = std::fs::remove_file(audio_temp);
                 }
             };
-            let finished = wait_for_child(&child, FINALIZE_TIMEOUT).is_some();
-            if !finished || cancelled.load(Ordering::Acquire) {
+            let succeeded =
+                wait_for_child(&child, FINALIZE_TIMEOUT).is_some_and(|status| status.success());
+            if !succeeded || cancelled.load(Ordering::Acquire) {
                 remove_staged_files(&video_temp, &audio_temp);
                 return Err(format!(
                     "the export encoder did not finish: {}",
@@ -1037,12 +1066,13 @@ mod backend {
                 remove_staged_files(&video_temp, &Some(audio_temp));
                 return Err(error);
             }
-            let finished = wait_for_child(&child, FINALIZE_TIMEOUT).is_some();
+            let succeeded =
+                wait_for_child(&child, FINALIZE_TIMEOUT).is_some_and(|status| status.success());
             let mux_error = reader
                 .and_then(|reader| reader.join().ok())
                 .unwrap_or_default();
             remove_staged_files(&video_temp, &Some(audio_temp));
-            if !finished || cancelled.load(Ordering::Acquire) {
+            if !succeeded || cancelled.load(Ordering::Acquire) {
                 return Err(format!("the export muxer did not finish: {mux_error}"));
             }
             Ok(())
@@ -1105,8 +1135,8 @@ mod backend {
                     time,
                     duration,
                 } => {
-                    let _ = (time, duration);
-                    session.write_audio(&pcm)
+                    let _ = duration;
+                    session.write_audio(&pcm, time)
                 }
                 Command::Finish { reply } => {
                     let _ = reply.send(session.finalize(&cancelled));
@@ -1192,6 +1222,84 @@ mod backend {
                 fn kill(pid: i32, signal: i32) -> i32;
             }
             assert_eq!(unsafe { kill(pid, 0) }, -1);
+        }
+
+        #[test]
+        fn finalize_rejects_nonzero_video_encoder_exit() {
+            let directory = tempfile::tempdir().unwrap();
+            let fake = directory.path().join("ffmpeg");
+            std::fs::write(
+                &fake,
+                "#!/bin/sh\ncat >/dev/null\necho 'encoder boom' >&2\nexit 1\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let output = directory.path().join("output.mp4");
+            let video = staged_path(directory.path(), &output, "video");
+            let mut session = Session::start(
+                fake,
+                &output,
+                Settings {
+                    width: 2,
+                    height: 2,
+                    frame_rate: 25,
+                    bitrate: 1_000_000,
+                    has_audio: false,
+                },
+                Arc::new(Mutex::new(None)),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let _ = session.write_video(&[0; 16]);
+            let error = session
+                .finalize(&AtomicBool::new(false))
+                .expect_err("nonzero encoder exit must fail finalize");
+            assert!(error.contains("did not finish"), "{error}");
+            assert!(!video.exists());
+            assert!(!output.exists());
+        }
+
+        #[test]
+        fn finalize_rejects_nonzero_muxer_exit() {
+            let directory = tempfile::tempdir().unwrap();
+            let fake = directory.path().join("ffmpeg");
+            std::fs::write(
+                &fake,
+                "#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in\n  *.poratake-video.tmp)\n    cat >/dev/null\n    printf video > \"$last\"\n    exit 0\n    ;;\n  *)\n    echo 'mux boom' >&2\n    exit 1\n    ;;\nesac\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let output = directory.path().join("output.mp4");
+            let video = staged_path(directory.path(), &output, "video");
+            let audio = staged_path(directory.path(), &output, "audio");
+            let mut session = Session::start(
+                fake,
+                &output,
+                Settings {
+                    width: 2,
+                    height: 2,
+                    frame_rate: 25,
+                    bitrate: 1_000_000,
+                    has_audio: true,
+                },
+                Arc::new(Mutex::new(None)),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            session.write_video(&[0; 16]).unwrap();
+            session.write_audio(&[1, 2, 3, 4], 333_333).unwrap();
+            let staged_audio = std::fs::read(&audio).unwrap();
+            let expected_padding = 1_600 * AUDIO_CHANNELS as usize * 2;
+            assert_eq!(staged_audio.len(), expected_padding + 4);
+            assert!(staged_audio[..expected_padding].iter().all(|b| *b == 0));
+            assert_eq!(&staged_audio[expected_padding..], &[1, 2, 3, 4]);
+            let error = session
+                .finalize(&AtomicBool::new(false))
+                .expect_err("nonzero muxer exit must fail finalize");
+            assert!(error.contains("mux boom"), "{error}");
+            assert!(!video.exists());
+            assert!(!audio.exists());
+            assert!(!output.exists());
         }
 
         #[test]
@@ -1312,7 +1420,7 @@ mod backend {
             let mut session =
                 Session::start(fake, &output, settings, child.clone(), &cancelled).unwrap();
             session.write_video(&[0; 16]).unwrap();
-            session.write_audio(&[0; 8]).unwrap();
+            session.write_audio(&[0; 8], 0).unwrap();
             let (commands, receiver) = mpsc::sync_channel(4);
             let (_spare_tx, spare_rx) = mpsc::sync_channel(1);
             let worker_cancelled = cancelled.clone();
@@ -1562,5 +1670,31 @@ mod tests {
         spare_tx.try_send(bgra).unwrap();
         let recycled = encoder.take_reusable_buffer();
         assert_eq!(recycled.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn write_padded_audio_inserts_leading_silence_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let samples = [1_u8, 2, 3, 4, 5, 6, 7, 8];
+        for (time, frames) in [
+            (833_333, 4_000),
+            (666_667, 3_200),
+            (416_667, 2_000),
+            (400_000, 1_920),
+            (333_333, 1_600),
+            (166_667, 800),
+        ] {
+            let path = directory.path().join(format!("{time}.pcm"));
+            let mut file = std::fs::File::create(&path).unwrap();
+            let mut written = 0;
+            write_padded_audio(&mut file, &mut written, &samples, time).unwrap();
+            write_padded_audio(&mut file, &mut written, &samples, time).unwrap();
+            drop(file);
+            let audio = std::fs::read(&path).unwrap();
+            let offset = frames * AUDIO_CHANNELS as usize * 2;
+            assert_eq!(written as usize, offset + samples.len() * 2);
+            assert!(audio[..offset].iter().all(|sample| *sample == 0));
+            assert_eq!(&audio[offset..], [samples, samples].concat());
+        }
     }
 }

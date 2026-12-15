@@ -34,16 +34,15 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
 ### Windows
 
-Install Bun, Git, the Rust MSVC toolchain with the Windows SDK, CMake with the
-Visual Studio 2022 C++ toolchain, and MSYS2 UCRT64 with `gcc`, `make`, `nasm`,
-`pkg-config`, `curl`, and `tar`.
+Install Bun, Git, the Rust MSVC toolchain with the Windows SDK, and CMake with
+the Visual Studio 2022 C++ toolchain.
 
 ```powershell
 bun install
 bun run build-native-win
 ```
 
-`build-native-win` builds the Rust daemon, LGPL-compliant FFmpeg, and whisper.cpp.
+`build-native-win` builds the Rust daemon and whisper.cpp. Windows uses Media Foundation for video, so it ships no FFmpeg.
 Create the Windows installer with Velopack. Install the `vpk` CLI through the .NET SDK using `dotnet tool update -g vpk --version 1.2.161`, then run:
 
 ```powershell

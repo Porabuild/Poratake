@@ -1327,7 +1327,6 @@ pub(crate) fn preview_backdrop_scale(
 /// Renders just the wallpaper backdrop at `width` x `height`, for the editor
 /// preview to show behind the image.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub fn render_backdrop(
     wallpaper: &WallpaperSettings,
     width: u32,
@@ -1367,7 +1366,6 @@ pub fn render_backdrop(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_backdrop_cached(
     wallpaper: &WallpaperSettings,
     width: u32,

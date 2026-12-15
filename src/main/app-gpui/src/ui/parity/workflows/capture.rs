@@ -1526,7 +1526,6 @@ pub(super) fn check_redaction_draft(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn check_inset_reopen(
     cx: &mut HeadlessAppContext,
     editor: gpui::WindowHandle<EditorWindow>,

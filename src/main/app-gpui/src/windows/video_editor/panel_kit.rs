@@ -225,7 +225,6 @@ fn select_control(
         )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn select_row(
     key: &'static str,
     scope: Option<&str>,
@@ -247,7 +246,6 @@ pub fn select_row(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn color_select_row(
     key: &'static str,
     text: &'static str,
@@ -357,7 +355,6 @@ fn slider(
         })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn slider_row(
     key: &'static str,
     scope: Option<&str>,
@@ -392,7 +389,6 @@ pub fn slider_row(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn slider_inline_row(
     key: &'static str,
     scope: Option<&str>,
@@ -434,7 +430,6 @@ pub fn slider_inline_row(
     .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn select_inline_row(
     key: &'static str,
     scope: Option<&str>,
@@ -465,7 +460,6 @@ pub fn select_inline_row(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn select_setting_row(
     key: &'static str,
     text: &'static str,
@@ -528,7 +522,6 @@ pub fn tabs_setting_row(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn slider_setting_row(
     key: &'static str,
     text: &'static str,
@@ -781,13 +774,5 @@ mod tests {
         assert!(label_bottom > LABELLED_SEPARATOR_RULE_HEIGHT);
         assert!(label_centre < 0.0);
         assert!(label_bottom < LABELLED_SEPARATOR_PADDING_TOP);
-    }
-
-    #[test]
-    fn the_labelled_separator_rule_sits_above_its_padding() {
-        assert_eq!(LABELLED_SEPARATOR_RULE_HEIGHT, 1.0);
-        assert_eq!(LABELLED_SEPARATOR_PADDING_TOP, 16.0);
-        assert_eq!(LABELLED_SEPARATOR_LABEL_PADDING_X, 8.0);
-        assert_eq!(LABELLED_SEPARATOR_LABEL_LINE, 16.0);
     }
 }

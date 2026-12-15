@@ -20,12 +20,15 @@ const CONFIG_WRITE_DEBOUNCE_MS: u64 = 150;
 /// thumbnails.
 pub const CONFIG_DIR_ENV: &str = poratake_daemon_common::platform::CONFIG_DIR_ENV;
 
+pub(crate) fn config_dir_override() -> Option<PathBuf> {
+    std::env::var_os(CONFIG_DIR_ENV)
+        .map(PathBuf::from)
+        .filter(|dir| !dir.as_os_str().is_empty())
+}
+
 pub fn config_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os(CONFIG_DIR_ENV) {
-        let dir = PathBuf::from(dir);
-        if !dir.as_os_str().is_empty() {
-            return dir;
-        }
+    if let Some(dir) = config_dir_override() {
+        return dir;
     }
     let dir_name = if cfg!(debug_assertions) {
         "poratake-dev"
@@ -38,6 +41,23 @@ pub fn config_dir() -> PathBuf {
 
 pub fn config_file_path() -> PathBuf {
     config_dir().join("config.json")
+}
+
+pub fn default_media_dir(user_dir: Option<PathBuf>) -> PathBuf {
+    media_dir_for(config_dir_override(), user_dir)
+}
+
+fn media_dir_for(profile_override: Option<PathBuf>, user_dir: Option<PathBuf>) -> PathBuf {
+    match profile_override {
+        Some(profile) => profile.join("media"),
+        None => user_dir
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Poratake"),
+    }
+}
+
+pub fn owns_os_integration() -> bool {
+    !crate::product::DEVELOPMENT_BUILD && config_dir_override().is_none()
 }
 
 fn ensure_dir(dir: &Path) -> Result<()> {
@@ -70,12 +90,12 @@ impl ConfigStore {
     pub fn load_at(path: PathBuf) -> Result<Self> {
         ensure_dir(path.parent().unwrap_or(Path::new(".")))?;
 
-        let (mut config, existed) = match fs::read_to_string(&path) {
-            Ok(content) => match serde_json::from_str::<SettingsConfig>(&content) {
+        let (mut config, existed) = match fs::read(&path) {
+            Ok(content) => match serde_json::from_slice::<SettingsConfig>(&content) {
                 Ok(parsed) => (parsed, true),
                 Err(error) => {
-                    preserve_corrupt_config(&path, &content);
                     eprintln!("[settings] failed to parse config: {error}");
+                    crate::util::atomic_file::set_aside_unreadable(&path);
                     (SettingsConfig::default(), true)
                 }
             },
@@ -130,6 +150,10 @@ impl ConfigStore {
                     // Debounce: keep extending while updates keep arriving so a
                     // burst collapses into one write.
                     loop {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "debounces a burst of config writes into one"
+                        )]
                         thread::sleep(Duration::from_millis(CONFIG_WRITE_DEBOUNCE_MS));
                         match rx.try_recv() {
                             Ok(()) => continue,
@@ -232,11 +256,7 @@ fn write_sync(
     saved
 }
 
-fn preserve_corrupt_config(path: &Path, content: &str) {
-    let recovery = path.with_file_name(format!("config.corrupt-{}.json", timestamp_ms()));
-    let _ = fs::write(recovery, content);
-}
-
+#[cfg(test)]
 fn timestamp_ms() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -257,6 +277,11 @@ mod dir_tests {
         unsafe { std::env::set_var(super::CONFIG_DIR_ENV, &scratch) };
         assert_eq!(super::config_dir(), scratch);
         assert_eq!(super::config_file_path(), scratch.join("config.json"));
+        assert_eq!(super::default_media_dir(None), scratch.join("media"));
+        assert!(
+            !super::owns_os_integration(),
+            "a scratch profile must not rewrite the installed app's login item"
+        );
 
         unsafe { std::env::set_var(super::CONFIG_DIR_ENV, "") };
         assert!(
@@ -269,6 +294,25 @@ mod dir_tests {
             Some(value) => unsafe { std::env::set_var(super::CONFIG_DIR_ENV, value) },
             None => unsafe { std::env::remove_var(super::CONFIG_DIR_ENV) },
         }
+    }
+
+    #[test]
+    fn a_scratch_profile_keeps_its_media_inside_the_profile() {
+        let profile = std::path::PathBuf::from("scratch-profile");
+        let pictures = std::path::PathBuf::from("Pictures");
+
+        assert_eq!(
+            super::media_dir_for(Some(profile.clone()), Some(pictures.clone())),
+            profile.join("media")
+        );
+        assert_eq!(
+            super::media_dir_for(None, Some(pictures.clone())),
+            pictures.join("Poratake")
+        );
+        assert_eq!(
+            super::media_dir_for(None, None),
+            std::path::PathBuf::from(".").join("Poratake")
+        );
     }
 
     #[test]

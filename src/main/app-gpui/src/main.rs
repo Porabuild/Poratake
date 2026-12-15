@@ -18,7 +18,10 @@ mod update;
 mod util;
 mod video;
 #[cfg(test)]
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "the build scripts use the resource writer; the app compiles it only for its tests"
+)]
 #[path = "../../win_resource.rs"]
 mod win_resource;
 mod windows;
@@ -262,6 +265,7 @@ struct SingleInstanceState {
 impl gpui::Global for SingleInstanceState {}
 
 fn main() {
+    system::crash_report::install();
     #[cfg(feature = "parity")]
     if std::env::var_os(ui::parity::daemon_fixture::PROCESS_ENV).is_some() {
         ui::parity::daemon_fixture::run();
@@ -389,7 +393,9 @@ fn main() {
         // shell's half of that, so both shells agree on one entry. Comparing
         // first keeps every launch from rewriting a registry value that is
         // already correct.
-        system::startup::reconcile_open_at_login(settings.general.start_on_login);
+        if config::store::owns_os_integration() {
+            system::startup::reconcile_open_at_login(settings.general.start_on_login);
+        }
 
         let bridge = native::spawn(
             TrayMenuState::from_config(&settings, &crate::update::current_status(cx)),
