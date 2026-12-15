@@ -1,19 +1,11 @@
 use serde::{Deserialize, Serialize};
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct GeneralConfig {
-    #[serde(default = "default_true")]
     pub start_on_login: bool,
-    #[serde(default)]
     pub play_sound_on_screenshot: bool,
-    #[serde(default)]
     pub hide_menu_bar_icon: bool,
-    #[serde(default = "default_true")]
     pub show_deletion_notifications: bool,
 }
 
@@ -29,25 +21,16 @@ impl Default for GeneralConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ScreenshotConfig {
-    #[serde(default)]
     pub close_on_copy: bool,
-    #[serde(default)]
     pub close_on_save: bool,
-    #[serde(default)]
     pub capture_to_clipboard: bool,
-    #[serde(default = "default_true")]
     pub auto_copy_to_clipboard: bool,
-    #[serde(default = "default_true")]
     pub show_preview: bool,
-    #[serde(default)]
     pub hide_desktop_icons: bool,
-    #[serde(default = "default_true")]
     pub freeze_screen: bool,
-    #[serde(default = "default_format")]
     pub format: String,
-    #[serde(default = "default_attach_edge")]
     pub multi_image_attach_edge: String,
 }
 
@@ -61,184 +44,91 @@ impl Default for ScreenshotConfig {
             show_preview: true,
             hide_desktop_icons: false,
             freeze_screen: true,
-            format: default_format(),
-            multi_image_attach_edge: default_attach_edge(),
+            format: "png".to_string(),
+            multi_image_attach_edge: "right".to_string(),
         }
     }
 }
 
-fn default_format() -> String {
-    "png".to_string()
-}
-
-fn default_attach_edge() -> String {
-    "right".to_string()
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct EditorShortcuts {
-    #[serde(default = "sc_pen")]
     pub pen: String,
-    #[serde(default = "sc_highlight")]
     pub highlight: String,
-    #[serde(default = "sc_rectangle")]
     pub rectangle: String,
-    #[serde(default = "sc_circle")]
     pub circle: String,
-    #[serde(default = "sc_line")]
     pub line: String,
-    #[serde(default = "sc_arrow")]
     pub arrow: String,
-    #[serde(default = "sc_text")]
     pub text: String,
-    #[serde(default = "sc_number")]
     pub number: String,
-    #[serde(default = "sc_redact")]
     pub redact: String,
-    #[serde(default = "sc_select")]
     pub select: String,
-    #[serde(default = "sc_crop")]
     pub crop: String,
-    #[serde(default = "sc_wallpaper")]
     pub wallpaper: String,
 }
 
 impl Default for EditorShortcuts {
     fn default() -> Self {
         Self {
-            pen: sc_pen(),
-            highlight: sc_highlight(),
-            rectangle: sc_rectangle(),
-            circle: sc_circle(),
-            line: sc_line(),
-            arrow: sc_arrow(),
-            text: sc_text(),
-            number: sc_number(),
-            redact: sc_redact(),
-            select: sc_select(),
-            crop: sc_crop(),
+            pen: "p".into(),
+            highlight: "h".into(),
+            rectangle: "r".into(),
+            circle: "o".into(),
+            line: "l".into(),
+            arrow: "a".into(),
+            text: "t".into(),
+            number: "n".into(),
+            redact: "x".into(),
+            select: "v".into(),
+            crop: "c".into(),
             wallpaper: sc_wallpaper(),
         }
     }
 }
 
-fn sc_pen() -> String {
-    "p".into()
-}
-fn sc_highlight() -> String {
-    "h".into()
-}
-fn sc_rectangle() -> String {
-    "r".into()
-}
-fn sc_circle() -> String {
-    "o".into()
-}
-fn sc_line() -> String {
-    "l".into()
-}
-fn sc_arrow() -> String {
-    "a".into()
-}
-fn sc_text() -> String {
-    "t".into()
-}
-fn sc_number() -> String {
-    "n".into()
-}
-fn sc_redact() -> String {
-    "x".into()
-}
-fn sc_select() -> String {
-    "v".into()
-}
-fn sc_crop() -> String {
-    "c".into()
-}
 fn sc_wallpaper() -> String {
     "w".into()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct VideoEditorSidebarShortcuts {
-    #[serde(default = "ve_cursor")]
     pub cursor: String,
-    #[serde(default = "ve_zoom")]
     pub zoom: String,
-    #[serde(default = "ve_drawing")]
     pub drawing: String,
-    #[serde(default = "ve_camera")]
     pub camera: String,
-    #[serde(default = "ve_audio")]
     pub audio: String,
-    #[serde(default = "sc_wallpaper")]
     pub wallpaper: String,
-    #[serde(default = "ve_keyboard")]
     pub keyboard: String,
-    #[serde(default = "ve_subtitle")]
     pub subtitle: String,
-    #[serde(default = "ve_first_frame", rename = "first-frame")]
+    #[serde(rename = "first-frame")]
     pub first_frame: String,
-    #[serde(default = "ve_export")]
     pub export: String,
 }
 
 impl Default for VideoEditorSidebarShortcuts {
     fn default() -> Self {
         Self {
-            cursor: ve_cursor(),
-            zoom: ve_zoom(),
-            drawing: ve_drawing(),
-            camera: ve_camera(),
-            audio: ve_audio(),
+            cursor: "q".into(),
+            zoom: "z".into(),
+            drawing: "d".into(),
+            camera: "m".into(),
+            audio: "a".into(),
             wallpaper: sc_wallpaper(),
-            keyboard: ve_keyboard(),
-            subtitle: ve_subtitle(),
-            first_frame: ve_first_frame(),
-            export: ve_export(),
+            keyboard: "k".into(),
+            subtitle: "s".into(),
+            first_frame: "f".into(),
+            export: "e".into(),
         }
     }
 }
 
-fn ve_cursor() -> String {
-    "q".into()
-}
-fn ve_zoom() -> String {
-    "z".into()
-}
-fn ve_drawing() -> String {
-    "d".into()
-}
-fn ve_camera() -> String {
-    "m".into()
-}
-fn ve_audio() -> String {
-    "a".into()
-}
-fn ve_keyboard() -> String {
-    "k".into()
-}
-fn ve_subtitle() -> String {
-    "s".into()
-}
-fn ve_first_frame() -> String {
-    "f".into()
-}
-fn ve_export() -> String {
-    "e".into()
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 #[derive(Default)]
 pub struct RecordingShortcuts {
-    #[serde(default)]
     pub area: String,
-    #[serde(default)]
     pub screen: String,
-    #[serde(default)]
     pub window: String,
 }
 
@@ -301,9 +191,8 @@ impl Default for ScreenshotShortcuts {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct EditorActionShortcuts {
-    #[serde(default = "default_upload_to_cloud_shortcut")]
     pub upload_to_cloud: String,
 }
 

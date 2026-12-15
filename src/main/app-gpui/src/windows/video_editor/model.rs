@@ -173,15 +173,12 @@ impl Default for MusicTrack {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct EditorUiState {
-    #[serde(default = "default_true")]
     pub sidebar_open: bool,
-    #[serde(default = "default_sidebar_tab")]
     pub sidebar_tab: String,
-    #[serde(default)]
     pub scrub_audio_enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline_height: Option<f64>,
 }
 
@@ -189,15 +186,11 @@ fn default_true() -> bool {
     true
 }
 
-fn default_sidebar_tab() -> String {
-    "cursor".to_string()
-}
-
 impl Default for EditorUiState {
     fn default() -> Self {
         Self {
             sidebar_open: true,
-            sidebar_tab: default_sidebar_tab(),
+            sidebar_tab: "cursor".to_string(),
             scrub_audio_enabled: false,
             timeline_height: None,
         }
@@ -205,47 +198,30 @@ impl Default for EditorUiState {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct VideoEditorState {
-    #[serde(default = "default_version")]
     pub version: u32,
-    #[serde(default)]
     pub saved_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub recording_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source_duration: Option<f64>,
-    #[serde(default)]
     pub segments: Vec<Segment>,
-    #[serde(default)]
     pub cursor_style: CursorStyle,
-    #[serde(default)]
     pub camera_style: CameraStyle,
-    #[serde(default)]
     pub keyboard_style: KeyboardStyle,
-    #[serde(default)]
     pub subtitle_style: SubtitleStyle,
-    #[serde(default)]
     pub audio_style: AudioStyle,
-    #[serde(default)]
     pub zoom_settings: ZoomSettings,
-    #[serde(default)]
     pub wallpaper: VideoWallpaperSettings,
-    #[serde(default)]
     pub first_frame: FirstFrameSettings,
-    #[serde(default)]
     pub export_settings: ExportSettings,
-    #[serde(default)]
     pub zoom_segments: Vec<ZoomSegment>,
-    #[serde(default)]
     pub camera_segments: Vec<CameraSegment>,
-    #[serde(default)]
     pub drawing_segments: Vec<DrawingSegment>,
-    #[serde(default)]
     pub music_tracks: Vec<MusicTrack>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline_zoom: Option<f64>,
-    #[serde(default)]
     pub ui: EditorUiState,
 }
 
@@ -254,10 +230,6 @@ pub struct StateNormalization {
     pub source_duration_changed: bool,
     pub segments_changed: bool,
     pub camera_segments_changed: bool,
-}
-
-fn default_version() -> u32 {
-    EDITOR_STATE_VERSION
 }
 
 impl Default for VideoEditorState {
