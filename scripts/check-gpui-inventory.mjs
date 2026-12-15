@@ -34,12 +34,26 @@ export function uncoveredFiles(changed, inventory) {
   );
 }
 
-export function isUpgrade(cargoDiff) {
-  return /^[+-]version\s*=/m.test(cargoDiff);
+export function packageVersion(manifest) {
+  return (
+    manifest?.match(/^\[package\][^[]*?^version\s*=\s*"([^"]+)"/ms)?.[1] ?? null
+  );
 }
 
 function git(args) {
   return execFileSync('git', args, { cwd: root, encoding: 'utf8' });
+}
+
+function show(revision, file) {
+  try {
+    return execFileSync('git', ['show', `${revision}:${file}`], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch {
+    return null;
+  }
 }
 
 function main() {
@@ -54,9 +68,13 @@ function main() {
   const problems = [...inventory]
     .filter(file => !fs.existsSync(path.join(root, file)))
     .map(file => `${DOC} names ${file}, which does not exist`);
-  const upgrade = isUpgrade(
-    git(['diff', '-U0', ...range, '--', 'vendor/*/Cargo.toml'])
-  );
+  const [before, after] = base ? [base, 'HEAD'] : ['HEAD', ''];
+  const upgrade = changed
+    .filter(file => /^vendor\/[^/]+\/Cargo\.toml$/.test(file))
+    .some(
+      file =>
+        packageVersion(show(before, file)) !== packageVersion(show(after, file))
+    );
   if (!upgrade) {
     problems.push(
       ...uncoveredFiles(changed, inventory).map(

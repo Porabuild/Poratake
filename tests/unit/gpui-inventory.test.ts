@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { existsSync, readFileSync } from 'node:fs';
 import {
   inventoryFiles,
-  isUpgrade,
+  packageVersion,
   uncoveredFiles,
 } from '../../scripts/check-gpui-inventory.mjs';
 
@@ -42,13 +42,21 @@ describe('vendored GPUI patch inventory', () => {
     ).toEqual(['vendor/gpui_platform_windows/src/keyboard.rs']);
   });
 
-  it('treats a vendored version change as an upgrade', () => {
+  it('reads the package version, not a dependency version', () => {
+    const manifest = `[package]
+edition = "2021"
+name = "gpui"
+version = "0.3.0"
+
+[dependencies.anyhow]
+version = "1.0.86"
+`;
+    expect(packageVersion(manifest)).toBe('0.3.0');
+    expect(packageVersion(manifest.replace('1.0.86', '1.0.99'))).toBe('0.3.0');
     expect(
-      isUpgrade('@@ -3 +3 @@\n-version = "0.3.0"\n+version = "0.3.1"\n')
-    ).toBe(true);
-    expect(
-      isUpgrade('@@ -9 +9 @@\n-edition = "2021"\n+edition = "2024"\n')
-    ).toBe(false);
+      packageVersion('[dependencies.anyhow]\nversion = "1.0.86"\n')
+    ).toBeNull();
+    expect(packageVersion(null)).toBeNull();
   });
 
   it('names only files that exist in the current inventory document', () => {

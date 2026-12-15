@@ -197,6 +197,8 @@ export async function drive(options) {
         .filter(name => name.startsWith('panic-'))
         .map(name => path.join(logs, name))
     : [];
+  const appLog = fs.readFileSync(path.join(evidence, 'app.log'), 'utf8');
+  if (/panicked at/.test(appLog)) failure ??= 'the app log records a panic';
   if (panicReports.length)
     failure ??= `the app panicked: ${panicReports.join(', ')}`;
 

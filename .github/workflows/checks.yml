@@ -149,7 +149,7 @@ jobs:
         run: bun run check:entry-points
 
       - name: Check vendored GPUI patch inventory
-        run: bun run check:gpui-inventory $(git rev-parse --verify --quiet HEAD^1)
+        run: bun run check:gpui-inventory HEAD^1
 
       - name: Lint
         run: bun run lint

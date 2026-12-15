@@ -265,6 +265,7 @@ struct SingleInstanceState {
 impl gpui::Global for SingleInstanceState {}
 
 fn main() {
+    system::crash_report::install();
     #[cfg(feature = "parity")]
     if std::env::var_os(ui::parity::daemon_fixture::PROCESS_ENV).is_some() {
         ui::parity::daemon_fixture::run();
@@ -300,7 +301,6 @@ fn main() {
         eprintln!("[single-instance] another Poratake GPUI instance is running — exiting");
         std::process::exit(0);
     };
-    system::crash_report::install();
     let (instance_tx, instance_rx) = single_instance.start_listener();
     let url_tx = instance_tx.clone();
 
