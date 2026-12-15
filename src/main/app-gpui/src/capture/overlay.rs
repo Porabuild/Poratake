@@ -2243,7 +2243,7 @@ impl AreaOverlay {
         self.pointer_inside
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_os = "macos")))]
     pub(crate) fn is_handed_off(&self) -> bool {
         self.handed_off
     }
