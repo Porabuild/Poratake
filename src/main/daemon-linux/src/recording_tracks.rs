@@ -62,6 +62,11 @@ pub(super) struct Track {
 }
 
 impl Track {
+    #[cfg(test)]
+    pub(super) fn for_test(kind: TrackKind, path: PathBuf, child: Child) -> Self {
+        Self { kind, path, child }
+    }
+
     pub fn pause(&mut self) {
         self.signal(libc::SIGSTOP);
     }

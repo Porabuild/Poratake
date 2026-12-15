@@ -1049,10 +1049,10 @@ mod tests {
             [data[offset], data[offset + 1], data[offset + 2]]
         };
 
-        let top_left = pixel(20, 20);
+        let origin_top_bezel = pixel(100, 2);
         assert!(
-            top_left.iter().all(|&channel| channel > 240),
-            "top-left wallpaper margin should stay white, got {top_left:?}"
+            origin_top_bezel.iter().all(|&channel| channel > 240),
+            "top-left origin must remain white wallpaper rather than an unzoomed bezel, got {origin_top_bezel:?}"
         );
 
         let mid_y = rendered.height() / 2;
@@ -1063,13 +1063,24 @@ mod tests {
             "zoomed screen center should remain green, got {center:?}"
         );
 
-        let has_bezel_before_screen = (20..center_x).any(|x| {
-            let color = pixel(x, mid_y);
-            color.iter().all(|&channel| channel < 60)
-        });
+        let unzoomed_bezel_slot = pixel(202, mid_y);
         assert!(
-            has_bezel_before_screen,
-            "zoomed device bezel should surround the zoomed screen"
+            unzoomed_bezel_slot[1] > 200
+                && unzoomed_bezel_slot[0] < 30
+                && unzoomed_bezel_slot[2] < 30,
+            "unzoomed bezel x=202 should lie inside the zoomed green screen, got {unzoomed_bezel_slot:?}"
+        );
+
+        let outside_zoomed_bezel = pixel(170, mid_y);
+        assert!(
+            outside_zoomed_bezel.iter().all(|&channel| channel > 240),
+            "margin left of zoomed bezel must stay white wallpaper, got {outside_zoomed_bezel:?}"
+        );
+
+        let zoomed_bezel = pixel(181, mid_y);
+        assert!(
+            zoomed_bezel.iter().all(|&channel| channel < 60),
+            "zoomed device bezel should appear at the transformed outer edge x=181, got {zoomed_bezel:?}"
         );
     }
 }

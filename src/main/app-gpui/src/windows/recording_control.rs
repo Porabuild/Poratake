@@ -1724,6 +1724,10 @@ impl RecordingControl {
         #[cfg(target_os = "macos")]
         if self.mode == Mode::Recording {
             let daemon = crate::state::state(cx).daemon;
+            if !daemon.is_running() {
+                self.camera_pending = false;
+                return;
+            }
             match daemon.camera_preview().begin_hide() {
                 Ok(wait) => {
                     self.await_recording_setting(wait, |this, _, _| this.camera_pending = false, cx)
@@ -2428,7 +2432,12 @@ impl RecordingControl {
             self.start_stop_requested = None;
         }
         self.hide_camera_preview(cx);
-        recorder::force_idle();
+        let daemon = crate::state::state(cx).daemon;
+        if daemon.is_running() {
+            recorder::complete_stop(&daemon);
+        } else {
+            recorder::force_idle();
+        }
         let message = match self.project.take() {
             Some(project) => format!(
                 "{message} Partial recording files may be available at {}.",

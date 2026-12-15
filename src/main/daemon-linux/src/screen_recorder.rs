@@ -73,6 +73,14 @@ pub struct ScreenRecorderModule {
     setup_pending: Arc<Mutex<Option<u64>>>,
 }
 
+impl Drop for ScreenRecorderModule {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.recording.lock() {
+            slot.take();
+        }
+    }
+}
+
 /// One live recording session. `stop` takes the whole value out of the module
 /// slot, so every field is owned by whoever holds the slot.
 struct ActiveRecording {
@@ -98,15 +106,15 @@ struct ActiveRecording {
 impl Drop for ActiveRecording {
     fn drop(&mut self) {
         signal_pump_stop(&self.control);
-        if let Ok(mut stdin) = self.stdin.lock() {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        if let Ok(mut stdin) = self.stdin.try_lock() {
             stdin.take();
         }
         if let Some(input) = self.input.as_mut() {
             input.shutdown();
-        }
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
         }
     }
 }
@@ -435,6 +443,7 @@ impl ScreenRecorderModule {
 
             let completion_request_id = request_id.clone();
             let completion_slot = recording_slot.clone();
+            drop(recording_slot);
             let completion_prefs = track_prefs.clone();
             let completion_output = output_path.clone();
             let completion_setup_pending = setup_pending.clone();
@@ -1598,6 +1607,102 @@ mod tests {
         assert!(reserve_setup(&recording, &setup_pending, 2));
         clear_setup_pending(&setup_pending, 1);
         assert_eq!(*setup_pending.lock().unwrap(), Some(2));
+    }
+
+    #[test]
+    fn dropping_module_terminates_live_recording_and_tracks_with_arc_clones_held() {
+        let module = ScreenRecorderModule::new(Backend::X11);
+        let held_arc = module.recording.clone();
+        let video_child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn video sleep");
+        let video_pid = video_child.id() as libc::pid_t;
+        let track_child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn track sleep");
+        let track_pid = track_child.id() as libc::pid_t;
+        let control = Arc::new(PumpControl {
+            state: AtomicU8::new(STATE_RECORDING),
+            stop: AtomicBool::new(false),
+            frames: AtomicU64::new(0),
+            failures: AtomicU32::new(0),
+            first_frame: Mutex::new(None),
+            done: Mutex::new(None),
+            pace: Mutex::new(Instant::now()),
+            pace_changed: Condvar::new(),
+        });
+        *module.recording.lock().unwrap() = Some(ActiveRecording {
+            control,
+            child: video_child,
+            stdin: Arc::new(Mutex::new(None)),
+            output_path: std::path::PathBuf::from("/tmp/drop-module.mp4"),
+            frame_rate: 30,
+            generation: 1,
+            pump_done: Some(std::sync::mpsc::channel().1),
+            tracks: vec![Track::for_test(
+                TrackKind::Microphone,
+                std::path::PathBuf::from("/tmp/mic.m4a"),
+                track_child,
+            )],
+            input: None,
+        });
+        drop(module);
+        assert!(held_arc.lock().unwrap().is_none());
+        assert_eq!(unsafe { libc::kill(video_pid, 0) }, -1);
+        assert_eq!(unsafe { libc::kill(track_pid, 0) }, -1);
+        drop(held_arc);
+    }
+
+    #[test]
+    fn dropping_active_recording_does_not_deadlock_while_stdin_lock_is_held() {
+        let child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn blocked sleep");
+        let pid = child.id() as libc::pid_t;
+        let stdin = Arc::new(Mutex::new(None));
+        let control = Arc::new(PumpControl {
+            state: AtomicU8::new(STATE_RECORDING),
+            stop: AtomicBool::new(false),
+            frames: AtomicU64::new(0),
+            failures: AtomicU32::new(0),
+            first_frame: Mutex::new(None),
+            done: Mutex::new(None),
+            pace: Mutex::new(Instant::now()),
+            pace_changed: Condvar::new(),
+        });
+        let active = ActiveRecording {
+            control,
+            child,
+            stdin: stdin.clone(),
+            output_path: std::path::PathBuf::from("/tmp/drop-deadlock.mp4"),
+            frame_rate: 30,
+            generation: 1,
+            pump_done: Some(std::sync::mpsc::channel().1),
+            tracks: Vec::new(),
+            input: None,
+        };
+        let guard = stdin.lock().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            drop(active);
+            let _ = done_tx.send(());
+        });
+        assert!(done_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        drop(guard);
+        handle.join().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     }
 
     fn ffmpeg_placeholder_child() -> Child {

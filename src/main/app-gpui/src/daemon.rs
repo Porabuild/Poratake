@@ -763,7 +763,9 @@ impl CameraPreviewClient<'_> {
     }
 
     pub fn hide(&self) -> Result<()> {
-        self.daemon.ensure_running()?;
+        if !self.daemon.is_running() {
+            return Ok(());
+        }
         self.call(CameraPreviewMethod::Hide, None)
     }
 
@@ -2288,5 +2290,13 @@ done
         assert_eq!(development_daemon_path(false, existing), None);
         assert_eq!(development_daemon_path(true, missing), None);
         assert_eq!(development_daemon_path(true, None), None);
+    }
+
+    #[test]
+    fn hiding_camera_preview_when_daemon_is_stopped_does_not_restart_it() {
+        let daemon = DaemonHandle::with_binary(PathBuf::from("/nonexistent/poratake-daemon"));
+        assert!(!daemon.is_running());
+        daemon.camera_preview().hide().unwrap();
+        assert!(!daemon.is_running());
     }
 }
