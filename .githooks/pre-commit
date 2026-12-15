@@ -87,7 +87,7 @@ if [ -n "$RUST_FILES" ]; then
   mkdir -p "$TMP_DIR"
   for FILE in $RUST_FILES; do
     STAGED="$TMP_DIR/staged.rs"
-    git show ":$FILE" | sed 's/\r$//' > "$STAGED"
+    git show ":$FILE" > "$STAGED"
     if ! (cd "$ROOT" && rustfmt --edition "$(crate_edition "$FILE")" --emit stdout < "$STAGED" 2> /dev/null | cmp -s - "$STAGED"); then
       UNFORMATTED="$UNFORMATTED  $FILE
 "
