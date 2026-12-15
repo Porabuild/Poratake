@@ -80,6 +80,206 @@ fn windows_capture_affinity_accepts_gpui_transparent_window_style() {
     assert!(applied, "set capture affinity on GPUI-style native window");
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_toolbar_stays_above_overlay_while_preserving_owned_tooltip_order() {
+    use super::{is_occluded_by_other_topmost, raise_toolbar_hwnd_topmost};
+    use crate::capture::overlay::place_hwnd_below_toolbar;
+    use std::ffi::c_void;
+    use std::thread;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, CreateDesktopW, SetThreadDesktop, DESKTOP_CONTROL_FLAGS,
+        DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, HDESK,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetWindow, GetWindowLongPtrW, SetWindowPos, ShowWindow,
+        GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+
+    fn is_above(upper: HWND, lower: HWND) -> bool {
+        let mut current = lower;
+        for _ in 0..512 {
+            let Ok(prev) = (unsafe { GetWindow(current, GW_HWNDPREV) }) else {
+                return false;
+            };
+            if prev.0.is_null() {
+                return false;
+            }
+            if prev == upper {
+                return true;
+            }
+            current = prev;
+        }
+        false
+    }
+
+    let desktop_name = format!("PoratakeToolbarZOrderTest{}", std::process::id());
+    let desktop_name = desktop_name.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let desktop = unsafe {
+        CreateDesktopW(
+            PCWSTR(desktop_name.as_ptr()),
+            PCWSTR::null(),
+            None,
+            DESKTOP_CONTROL_FLAGS(0),
+            DESKTOP_CREATEWINDOW.0 | DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0,
+            None,
+        )
+    }
+    .expect("create isolated desktop");
+    let desktop_handle = desktop.0 as usize;
+    let result = thread::spawn(move || {
+        unsafe { SetThreadDesktop(HDESK(desktop_handle as *mut c_void)) }
+            .expect("attach isolated desktop");
+        let style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let toolbar = unsafe {
+            CreateWindowExW(
+                style,
+                w!("STATIC"),
+                w!("poratake-zorder-toolbar"),
+                WS_POPUP,
+                16,
+                16,
+                40,
+                24,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create toolbar test window");
+        let tooltip = unsafe {
+            CreateWindowExW(
+                style,
+                w!("STATIC"),
+                w!("poratake-zorder-tooltip"),
+                WS_POPUP,
+                16,
+                44,
+                40,
+                20,
+                Some(toolbar),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create owned tooltip test window");
+        let overlay = unsafe {
+            CreateWindowExW(
+                style,
+                w!("STATIC"),
+                w!("poratake-zorder-overlay"),
+                WS_POPUP,
+                16,
+                16,
+                80,
+                80,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create overlay test window");
+        let distant = unsafe {
+            CreateWindowExW(
+                style,
+                w!("STATIC"),
+                w!("poratake-zorder-distant"),
+                WS_POPUP,
+                200,
+                200,
+                40,
+                40,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create non-overlapping topmost window");
+
+        unsafe {
+            let _ = ShowWindow(toolbar, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(tooltip, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(overlay, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(distant, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                overlay,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+
+        let occluded_before = is_occluded_by_other_topmost(toolbar);
+        let overlay_above_before = is_above(overlay, toolbar);
+
+        raise_toolbar_hwnd_topmost(toolbar);
+
+        let toolbar_above_overlay = is_above(toolbar, overlay);
+        let tooltip_above_toolbar = is_above(tooltip, toolbar);
+        let occluded_after = is_occluded_by_other_topmost(toolbar);
+
+        unsafe {
+            let _ = SetWindowPos(
+                distant,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+        let occluded_by_distant = is_occluded_by_other_topmost(toolbar);
+
+        unsafe {
+            let _ = SetWindowPos(
+                overlay,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+        place_hwnd_below_toolbar(overlay, toolbar);
+        let overlay_promoted_topmost =
+            (unsafe { GetWindowLongPtrW(overlay, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize) != 0;
+        let toolbar_above_promoted_overlay = is_above(toolbar, overlay);
+
+        unsafe {
+            let _ = DestroyWindow(distant);
+            let _ = DestroyWindow(overlay);
+            let _ = DestroyWindow(tooltip);
+            let _ = DestroyWindow(toolbar);
+        }
+
+        assert!(occluded_before);
+        assert!(overlay_above_before);
+        assert!(toolbar_above_overlay);
+        assert!(tooltip_above_toolbar);
+        assert!(!occluded_after);
+        assert!(!occluded_by_distant);
+        assert!(overlay_promoted_topmost);
+        assert!(toolbar_above_promoted_overlay);
+    })
+    .join();
+    unsafe {
+        let _ = CloseDesktop(desktop);
+    }
+    result.unwrap();
+}
+
 #[test]
 fn the_bar_signals_state_by_icon_and_not_by_a_filled_background() {
     let source = include_str!("../recording_control.rs")

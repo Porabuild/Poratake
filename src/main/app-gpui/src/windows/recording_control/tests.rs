@@ -1149,7 +1149,7 @@ fn microphone_menu_matches_electron_rows(cx: &mut gpui::TestAppContext) {
             pending_device_menu: None,
             menu: MenuHandle::new(),
             bounds_subscription: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             activation_subscription: None,
             started_at: None,
             paused_at: None,
@@ -1400,7 +1400,7 @@ fn bounds_notification_opens_the_pending_device_menu(cx: &mut gpui::TestAppConte
             pending_device_menu: None,
             menu: MenuHandle::new(),
             bounds_subscription: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             activation_subscription: None,
             started_at: None,
             paused_at: None,
@@ -1639,4 +1639,95 @@ fn terminal_stop_failure_closes_recording_toolbar(cx: &mut gpui::TestAppContext)
         });
     }
     assert_eq!(recorder::state(), recorder::RecorderState::Idle);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[herogpui::test]
+fn delayed_start_hands_off_overlay_and_failure_rolls_back_only_area_targets(
+    cx: &mut gpui::TestAppContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = Arc::new(
+        crate::config::store::ConfigStore::load_at(directory.path().join("config.json")).unwrap(),
+    );
+    config.update(|config| config.recording.start_delay = 3.);
+    let rect = ScreenRect {
+        x: 100,
+        y: 120,
+        width: 400,
+        height: 250,
+    };
+    let (overlay, toolbar) = cx.update(|cx| {
+        crate::state::set_test_state(cx, config);
+        let display = cx.primary_display().expect("primary display");
+        let overlay = crate::capture::overlay::AreaOverlay::open(
+            crate::state::state(cx),
+            display.id(),
+            gpui::Bounds::new(gpui::point(px(0.), px(0.)), size(px(800.), px(600.))),
+            crate::capture::intent::CaptureIntent::Recording,
+            crate::capture::overlay::OverlayLaunch {
+                focus: true,
+                deferred_show: false,
+                generation: 0,
+            },
+            cx,
+        )
+        .expect("open recording overlay");
+        RecordingControl::open(
+            cx,
+            RecordingTarget::Area,
+            rect,
+            None,
+            None,
+            None,
+            PreferenceScope::Global,
+        );
+        let toolbar = registry::handle(RegistryKind::RecordingControl, cx)
+            .unwrap()
+            .downcast::<RecordingControl>()
+            .unwrap();
+        toolbar
+            .update(cx, |control, window, cx| control.start(window, cx))
+            .unwrap();
+        (overlay, toolbar)
+    });
+    assert!(overlay
+        .update(cx, |overlay, _, _| overlay.is_handed_off())
+        .unwrap());
+
+    let project = directory.path().join("failed-area.poratake");
+    std::fs::create_dir(&project).unwrap();
+    toolbar
+        .update(cx, |control, window, cx| {
+            control.countdown_active = false;
+            control.countdown_remaining = None;
+            control.start_failed(&project, anyhow::anyhow!("start rejected"), window, cx);
+        })
+        .unwrap();
+    assert!(!overlay
+        .update(cx, |overlay, _, _| overlay.is_handed_off())
+        .unwrap());
+
+    toolbar
+        .update(cx, |control, window, cx| {
+            control.target = RecordingTarget::Screen;
+            control.start(window, cx);
+        })
+        .unwrap();
+    assert!(overlay
+        .update(cx, |overlay, _, _| overlay.is_handed_off())
+        .unwrap());
+
+    toolbar
+        .update(cx, |control, _, cx| {
+            control.project_creation_failed(std::io::Error::other("disk full"), cx);
+        })
+        .unwrap();
+    assert!(overlay
+        .update(cx, |overlay, _, _| overlay.is_handed_off())
+        .unwrap());
+
+    cx.update(|cx| {
+        assert!(RecordingControl::cancel_pre_recording(cx));
+    });
 }

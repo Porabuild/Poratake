@@ -1,6 +1,5 @@
 pub mod accelerator;
 pub mod capabilities;
-#[cfg(any(target_os = "macos", test, all(windows, feature = "parity")))]
 pub mod click_through;
 pub mod clipboard;
 pub mod crash_report;

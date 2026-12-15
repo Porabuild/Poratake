@@ -4034,12 +4034,15 @@ try {
         try {
             $inside = [PoratakeTooltipProbe]::WindowRegionContainsScreenPoint($handoffOverlay, $handoffInsidePoint.X, $handoffInsidePoint.Y)
             $outside = [PoratakeTooltipProbe]::WindowRegionContainsScreenPoint($handoffOverlay, $handoffOutsidePoint.X, $handoffOutsidePoint.Y)
-            if (-not $inside -and $outside) { return $true }
+            $outsideHit = [PoratakeTooltipProbe]::WindowFromPoint($handoffOutsidePoint)
+            $outsidePassedThrough = ($outsideHit -eq [IntPtr]::Zero -or [PoratakeTooltipProbe]::GetAncestor($outsideHit, 2) -ne $handoffOverlay)
+            $controlAboveOverlay = ([PoratakeTooltipProbe]::ZOrderRelation($handoffControl, $handoffOverlay, 512) -eq 1)
+            if (-not $inside -and $outside -and $outsidePassedThrough -and $controlAboveOverlay) { return $true }
         } catch { }
         return $null
-    } 15000 'Starting the real area recording did not cut a hole in its selector window region.'
-    if (-not $regionHoleReady) { throw 'The recording selector window region does not exclude its selected area.' }
-    Write-Host "Recording handoff region excluded the selected point $($handoffInsidePoint.X),$($handoffInsidePoint.Y) and retained outside point $($handoffOutsidePoint.X),$($handoffOutsidePoint.Y) on HWND $($handoffOverlay.ToInt64())."
+    } 15000 'Starting the real area recording did not make the overlay click-through below the recording controls.'
+    if (-not $regionHoleReady) { throw 'The recording selector did not enter click-through handoff below the recording controls.' }
+    Write-Host "Recording handoff region excluded the selected point $($handoffInsidePoint.X),$($handoffInsidePoint.Y), passed through outside point $($handoffOutsidePoint.X),$($handoffOutsidePoint.Y), and kept controls above HWND $($handoffOverlay.ToInt64())."
     $handoffProject = Wait-Until {
         $projects = @(Get-ChildItem -LiteralPath $handoffRecordingRoot -Directory -Filter '*.poratake' -ErrorAction SilentlyContinue)
         if ($projects.Count -ne 1) { return $null }
@@ -4096,11 +4099,12 @@ try {
         if ($ownerProcess -ne [uint32]$handoffApplication.Id) { return $null }
         $inside = [PoratakeTooltipProbe]::WindowRegionContainsScreenPoint($handoffOverlay, $handoffInsidePoint.X, $handoffInsidePoint.Y)
         $outside = [PoratakeTooltipProbe]::WindowRegionContainsScreenPoint($handoffOverlay, $handoffOutsidePoint.X, $handoffOutsidePoint.Y)
-        if ($inside -and $outside) { return $handoffOverlay }
+        $outsideHit = [PoratakeTooltipProbe]::WindowFromPoint($handoffOutsidePoint)
+        if ($inside -and $outside -and $outsideHit -ne [IntPtr]::Zero -and [PoratakeTooltipProbe]::GetAncestor($outsideHit, 2) -eq $handoffOverlay) { return $handoffOverlay }
         return $null
-    } 15000 'The record-area hotkey did not reopen the same pooled overlay with its full region.'
+    } 15000 'The record-area hotkey did not reopen the same pooled overlay with its full interactive region.'
     if ($reopenedHandoffOverlay -ne $handoffOverlay) { throw 'The pooled selector HWND identity changed across stop and reopen.' }
-    Write-Host "Recording handoff restored the full region and reused pooled HWND $($handoffOverlay.ToInt64()) after reopen."
+    Write-Host "Recording handoff restored the full region, interactive hit testing, and reused pooled HWND $($handoffOverlay.ToInt64()) after reopen."
     [void][PoratakeTooltipProbe]::SetForegroundWindow($handoffOverlay)
     Wait-Until { [PoratakeTooltipProbe]::GetForegroundWindow() -eq $handoffOverlay } 3000 'The reopened record-area selector did not regain input focus.' | Out-Null
     [PoratakeTooltipProbe]::PressKey(0x1B)
