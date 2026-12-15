@@ -25,6 +25,8 @@ opt-level = 3
 debug = false
 
 [workspace.lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
 disallowed_methods = "deny"
 too_many_arguments = "allow"
 type_complexity = "allow"

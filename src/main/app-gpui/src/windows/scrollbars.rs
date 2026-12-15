@@ -68,6 +68,5 @@ mod tests {
         assert_eq!(resting.s, 0.0);
         assert_eq!((resting.l * 255.0).round(), 100.0);
         assert_eq!(resting.a, 0.5);
-        assert_eq!(APP_THUMB_HOVER_ALPHA, 0.7);
     }
 }

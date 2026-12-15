@@ -18,7 +18,10 @@ mod update;
 mod util;
 mod video;
 #[cfg(test)]
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "the build scripts use the resource writer; the app compiles it only for its tests"
+)]
 #[path = "../../win_resource.rs"]
 mod win_resource;
 mod windows;

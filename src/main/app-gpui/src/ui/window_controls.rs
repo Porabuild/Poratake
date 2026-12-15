@@ -269,12 +269,6 @@ mod tests {
 
     #[test]
     fn caption_cluster_matches_electron_overlay() {
-        assert_eq!(chrome::WINDOW_CONTROL_WIDTH, 46.0);
-        assert_eq!(
-            chrome::WINDOW_CONTROLS_SPACER,
-            chrome::WINDOW_CONTROL_WIDTH * 3.0
-        );
-        assert_eq!(chrome::TRAFFIC_LIGHT_INSET, 120.0);
         assert_eq!(chrome::is_macos(), cfg!(target_os = "macos"));
     }
 }

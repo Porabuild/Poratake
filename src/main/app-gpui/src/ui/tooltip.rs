@@ -35,7 +35,10 @@ pub struct NativeTooltipPresenter {
 }
 
 impl NativeTooltipPresenter {
-    #[allow(clippy::arc_with_non_send_sync)]
+    #[expect(
+        clippy::arc_with_non_send_sync,
+        reason = "HeroGPUI takes the presenter as an Arc; it stays on the UI thread"
+    )]
     pub fn new(_owner: &'static str) -> Arc<Self> {
         Arc::new(Self {
             #[cfg(all(test, windows))]

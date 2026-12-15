@@ -84,9 +84,6 @@ pub enum EditorOption {
     WallpaperInset(f64),
     /// The gap between the capture and the images attached to its edges.
     WallpaperSpacing(f64),
-    /// Removes every attached image.
-    #[allow(dead_code)]
-    ClearAttachedImages,
     /// Loads the desktop wallpaper through the daemon.
     WallpaperUseDesktop,
     /// Clears both the gradient and the background image.

@@ -1,13 +1,12 @@
 use gpui::{App, Hsla};
 use herogpui::gpui;
 
-use crate::theme::color::{mix_oklab, mix_parsed, mix_parsed_weights, Srgba};
+use crate::theme::color::{mix_oklab, mix_parsed, Srgba};
 use crate::theme::presets::{
     get_theme_preset, AppThemePreset, ThemeMode, ThemeVariant, DEFAULT_THEME_ID, DESTRUCTIVE,
 };
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct ThemeVars {
     pub background: Hsla,
     pub foreground: Hsla,
@@ -25,7 +24,6 @@ pub struct ThemeVars {
     pub field_foreground: Hsla,
     pub field_placeholder: Hsla,
     pub field_border: Hsla,
-    pub field_hover: Hsla,
     pub segment: Hsla,
     pub border: Hsla,
     pub separator: Hsla,
@@ -33,7 +31,6 @@ pub struct ThemeVars {
     pub content_background: Hsla,
     pub row_hover: Hsla,
     pub row_active: Hsla,
-    pub hairline: Hsla,
     pub card: Hsla,
     pub popover: Hsla,
     pub popover_foreground: Hsla,
@@ -48,7 +45,6 @@ pub struct ThemeVars {
     pub default_hover: Hsla,
     pub default_foreground: Hsla,
     pub danger: Hsla,
-    pub danger_hover: Hsla,
     pub danger_foreground: Hsla,
 }
 
@@ -102,12 +98,6 @@ impl ThemeVars {
             mix_oklab(variant.surface, 97.0, variant.bg)
         };
         let field_background = field_background_srgb.to_hsla();
-        // HeroUI `--field-hover: color-mix(in oklab, var(--field-background)
-        // 90%, var(--field-foreground) 2%)`; `--field-foreground` is the
-        // variant foreground in both modes.
-        let field_hover =
-            mix_parsed_weights(field_background_srgb, 90.0, Srgba::parse(variant.fg), 2.0)
-                .to_hsla();
         let accent_hover_target = if variant.accent_fg.to_lowercase() == "#ffffff" {
             "#000000"
         } else {
@@ -129,8 +119,6 @@ impl ThemeVars {
             mix_oklab_parsed_color_mix(default_surface_srgb, 96.0, default_foreground_srgb)
                 .to_hsla();
         let danger_foreground = snow;
-        let danger_hover =
-            mix_oklab_parsed_color_mix(danger_srgb, 90.0, danger_foreground).to_hsla();
 
         let separator = mix_parsed(border_srgb, 85.0, Srgba::TRANSPARENT).to_hsla();
 
@@ -151,7 +139,6 @@ impl ThemeVars {
             field_foreground: Srgba::parse(variant.fg).to_hsla(),
             field_placeholder: m(variant.fg, if dark { 82.0 } else { 73.0 }, variant.bg),
             field_border,
-            field_hover,
             segment: m(variant.surface, 82.0, variant.bg),
             border,
             separator,
@@ -159,7 +146,6 @@ impl ThemeVars {
             content_background: content,
             row_hover: m(variant.fg, 6.0, "transparent"),
             row_active: m(variant.fg, 11.0, "transparent"),
-            hairline: m(variant.fg, 9.0, "transparent"),
             card: Srgba::parse(variant.surface).to_hsla(),
             popover: Srgba::parse(variant.surface).to_hsla(),
             popover_foreground: Srgba::parse(variant.fg).to_hsla(),
@@ -174,7 +160,6 @@ impl ThemeVars {
             default_hover,
             default_foreground: default_foreground_srgb.to_hsla(),
             danger: danger_srgb.to_hsla(),
-            danger_hover,
             danger_foreground: danger_foreground.to_hsla(),
         }
     }
@@ -290,7 +275,6 @@ mod tests {
             mix_oklab(variant.surface, if dark { 91.0 } else { 86.0 }, variant.fg);
         let default_hover =
             mix_parsed(default_surface_parsed, 96.0, default_foreground_srgb).to_hsla();
-        let danger_hover = mix_parsed(danger_srgb, 90.0, snow).to_hsla();
 
         assert_eq!(
             vars.background,
@@ -391,11 +375,6 @@ mod tests {
             "{preset_id} row-active"
         );
         assert_eq!(
-            vars.hairline,
-            expected_mix(variant.fg, 9.0, "transparent"),
-            "{preset_id} hairline"
-        );
-        assert_eq!(
             vars.card,
             Srgba::parse(variant.surface).to_hsla(),
             "{preset_id} card"
@@ -447,7 +426,6 @@ mod tests {
             "{preset_id} default-foreground"
         );
         assert_eq!(vars.danger, danger_srgb.to_hsla(), "{preset_id} danger");
-        assert_eq!(vars.danger_hover, danger_hover, "{preset_id} danger-hover");
         assert_eq!(
             vars.danger_foreground,
             snow.to_hsla(),

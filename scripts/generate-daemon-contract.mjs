@@ -95,7 +95,6 @@ function featureType(feature) {
 
 function rustCapabilities() {
   const lines = [
-    '#[cfg_attr(target_os = "linux", allow(dead_code))]',
     '#[derive(Clone, Copy, PartialEq, Eq, Debug)]',
     'pub enum Feature {',
   ];

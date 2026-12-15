@@ -83,6 +83,77 @@ mod tests {
         );
     }
 
+    /// `assert_eq!(SOME_CONSTANT, 32.0)` restates the constant's definition: it
+    /// fails only when someone changes the value on purpose, so it tests
+    /// nothing, keeps dead constants alive and doubles every design change.
+    /// Assert the behavior the constant drives instead.
+    #[test]
+    fn constants_are_not_pinned_to_literals() {
+        fn top_level_args(arguments: &str) -> Vec<&str> {
+            let mut args = Vec::new();
+            let mut depth = 0i32;
+            let mut start = 0;
+            for (index, byte) in arguments.bytes().enumerate() {
+                match byte {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth -= 1,
+                    b',' if depth == 0 => {
+                        args.push(arguments[start..index].trim());
+                        start = index + 1;
+                    }
+                    _ => {}
+                }
+            }
+            args.push(arguments[start..].trim());
+            args
+        }
+        fn is_constant(arg: &str) -> bool {
+            let name = arg.rsplit("::").next().unwrap_or(arg);
+            arg.split("::").all(|segment| {
+                !segment.is_empty()
+                    && segment
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            }) && name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        }
+        fn is_number(arg: &str) -> bool {
+            let digits = arg.strip_prefix('-').unwrap_or(arg);
+            digits.chars().next().is_some_and(|c| c.is_ascii_digit())
+                && digits
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+        }
+
+        let mut offenders = Vec::new();
+        for path in rust_sources() {
+            let source = std::fs::read_to_string(&path).expect("read source");
+            let mut from = 0;
+            while let Some(found) = source[from..].find("assert_eq!(") {
+                let open = from + found + "assert_eq!".len();
+                let close = call_end(&source, open);
+                let args = top_level_args(&source[open + 1..close.saturating_sub(1)]);
+                if let [left, right, ..] = args[..] {
+                    if (is_constant(left) && is_number(right))
+                        || (is_number(left) && is_constant(right))
+                    {
+                        let line = source[..open].matches('\n').count() + 1;
+                        offenders.push(format!("{}:{line}", path.display()));
+                    }
+                }
+                from = close.max(open + 1);
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "a constant compared with a literal only restates its definition; \
+             test what the value drives. Found at:\n  {}",
+            offenders.join("\n  ")
+        );
+    }
+
     /// The argument of the call whose `(` is at `open`, as (start, end) byte
     /// offsets of the whole call including its name.
     fn call_end(source: &str, open: usize) -> usize {

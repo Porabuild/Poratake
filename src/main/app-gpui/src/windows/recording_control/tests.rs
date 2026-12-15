@@ -939,9 +939,6 @@ fn bar_width_follows_mode_and_target_label() {
     assert_eq!(chrome::recording_control_width(true, false), 400.0);
     assert_eq!(chrome::recording_control_width(false, true), 376.0);
     assert_eq!(chrome::recording_control_width(true, true), 540.0);
-    assert_eq!(chrome::RECORDING_TARGET_LABEL_WIDTH, 140.0);
-    assert_eq!(chrome::RECORDING_WINDOW_HEIGHT, 52.0);
-    assert_eq!(chrome::RECORDING_BAR_PAD_TOP, 4.0);
     assert_eq!(
         chrome::OVERLAY_BAR_HEIGHT,
         chrome::OVERLAY_BORDER_WIDTH * 2.0

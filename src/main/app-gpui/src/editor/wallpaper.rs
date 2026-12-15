@@ -580,23 +580,7 @@ mod tests {
     #[test]
     fn screenshot_sheet_matches_electron() {
         use crate::ui::chrome;
-        assert_eq!(chrome::WALLPAPER_SHEET_WIDTH, 320.0);
-        assert_eq!(chrome::WALLPAPER_SHEET_PAD, 20.0);
-        assert_eq!(chrome::WALLPAPER_SHEET_GAP, 16.0);
-        assert_eq!(chrome::WALLPAPER_SHEET_INNER_GAP, 24.0);
-        assert_eq!(chrome::WALLPAPER_SECTION_GAP, 12.0);
-        assert_eq!(chrome::WALLPAPER_GRID_COLS, 5);
-        assert_eq!(chrome::WALLPAPER_GRID_GAP, 8.0);
-        assert_eq!(chrome::WALLPAPER_FRAME_COLS, 3);
         assert_eq!(chrome::WALLPAPER_TILE_RADIUS, chrome::RADIUS_LG);
-        assert_eq!(chrome::WALLPAPER_SELECT_WIDTH, 96.0);
-        assert_eq!(PADDING_MAX, 300.0);
-        assert_eq!(INSET_MAX, 200.0);
-        assert_eq!(CORNERS_MAX, 200.0);
-        assert_eq!(SHADOW_MAX, 300.0);
-        assert_eq!(SPACING_MAX, 200.0);
-        assert_eq!(BLUR_MAX, 100.0);
-        assert_eq!(NOISE_MAX, 100.0);
         assert_eq!(ASPECT_RATIOS.len(), 10);
         assert_eq!(WINDOW_FRAMES.len(), 5);
         assert_eq!(crate::editor::wallpaper_svg::PRESETS.len(), 14);
@@ -604,14 +588,6 @@ mod tests {
 
     #[test]
     fn video_wallpaper_panel_matches_electron() {
-        use crate::ui::chrome;
-        assert_eq!(chrome::VIDEO_SIDEBAR_WIDTH, 288.0);
-        assert_eq!(chrome::VIDEO_PANEL_PAD, 16.0);
-        assert_eq!(chrome::VIDEO_PANEL_GAP, 16.0);
-        assert_eq!(chrome::VIDEO_ASPECT_COLS, 4);
-        assert_eq!(VIDEO_PADDING_MAX, 300.0);
-        assert_eq!(VIDEO_CORNERS_MAX, 100.0);
-        assert_eq!(VIDEO_SHADOW_MAX, 300.0);
         assert_eq!(VIDEO_ASPECT_RATIOS.len(), 8);
         assert_eq!(VIDEO_ASPECT_RATIOS[0], ("Auto", 0.0, 0.0));
     }

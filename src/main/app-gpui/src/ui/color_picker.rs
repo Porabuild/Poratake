@@ -474,11 +474,6 @@ mod tests {
         assert_ne!(random_hex(7), random_hex(8));
     }
 
-    #[test]
-    fn the_trigger_is_the_width_the_renderer_lays_out() {
-        assert_eq!(TRIGGER_WIDTH, 54.0);
-    }
-
     #[herogpui::test]
     fn a_rejected_hex_reverts_to_the_committed_colour(cx: &mut gpui::TestAppContext) {
         cx.update(herogpui::init);

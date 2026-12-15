@@ -1670,6 +1670,7 @@ impl EditorWindow {
         );
     }
 
+    #[cfg(feature = "parity")]
     pub fn clear_layers(&mut self, cx: &mut Context<Self>) {
         if self.layers.is_empty() {
             return;
@@ -2717,6 +2718,33 @@ impl EditorWindow {
     }
 }
 
+fn redact_patch_bounds(
+    image_size: (u32, u32),
+    rect: (f64, f64, f64, f64),
+) -> Option<(u32, u32, u32, u32)> {
+    let (image_width, image_height) = image_size;
+    let (x, y, width, height) = rect;
+    let (x, y, width, height) = crate::editor::annotations::normalize_rect(x, y, width, height);
+    if width <= 0. || height <= 0. {
+        return None;
+    }
+    let x0 = x.floor().max(0.0) as u32;
+    let y0 = y.floor().max(0.0) as u32;
+    if x0 >= image_width || y0 >= image_height {
+        return None;
+    }
+    let w = ((x + width).ceil() - f64::from(x0))
+        .max(0.0)
+        .min(f64::from(image_width - x0)) as u32;
+    let h = ((y + height).ceil() - f64::from(y0))
+        .max(0.0)
+        .min(f64::from(image_height - y0)) as u32;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((x0, y0, w, h))
+}
+
 fn render_redact_patch(
     base: &BaseImage,
     rect: (f64, f64, f64, f64),
@@ -2724,28 +2752,7 @@ fn render_redact_patch(
     intensity: f64,
     native_scale: f64,
 ) -> Option<crate::editor::canvas::RedactPatch> {
-    let (x, y, width, height) = rect;
-    let (x, y, width, height) = crate::editor::annotations::normalize_rect(x, y, width, height);
-    if width <= 0. || height <= 0. {
-        return None;
-    }
-    let left = x.floor();
-    let top = y.floor();
-    let x0 = left.max(0.0) as u32;
-    let y0 = top.max(0.0) as u32;
-    if x0 >= base.width() || y0 >= base.height() {
-        return None;
-    }
-    let w = ((x + width).ceil() - f64::from(x0))
-        .max(0.0)
-        .min(f64::from(base.width() - x0)) as u32;
-    let h = ((y + height).ceil() - f64::from(y0))
-        .max(0.0)
-        .min(f64::from(base.height() - y0)) as u32;
-    if w == 0 || h == 0 {
-        return None;
-    }
-
+    let (x0, y0, w, h) = redact_patch_bounds((base.width(), base.height()), rect)?;
     let mut patch = base.rgba_crop(x0, y0, w, h);
     crate::editor::export::redact_region(
         &mut patch,
@@ -2763,10 +2770,6 @@ fn render_redact_patch(
         image: Arc::new(gpui::RenderImage::new(smallvec::smallvec![
             image::Frame::new(patch)
         ])),
-        x: f64::from(x0),
-        y: f64::from(y0),
-        width: f64::from(w),
-        height: f64::from(h),
     })
 }
 
@@ -3600,8 +3603,6 @@ impl EditorWindow {
             redact_style: self.redact_style.clone().into(),
             redact_intensity: self.redact_intensity,
             shape_fill_mode: self.shape_fill_mode.clone().into(),
-            wallpaper: self.wallpaper.clone(),
-            has_layers: !self.layers.is_empty(),
         }
     }
 
@@ -3683,7 +3684,6 @@ impl EditorWindow {
             EditorOption::WallpaperNoise(value) => self.wallpaper.noise = value,
             EditorOption::WallpaperInset(value) => self.wallpaper.inset = value,
             EditorOption::WallpaperSpacing(value) => self.wallpaper.spacing = value,
-            EditorOption::ClearAttachedImages => self.clear_layers(cx),
             EditorOption::WallpaperUseDesktop => {
                 if !crate::system::capabilities::is_supported(
                     crate::system::capabilities::Feature::DesktopWallpaper,

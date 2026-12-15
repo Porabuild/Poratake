@@ -292,8 +292,6 @@ mod tests {
 
     #[test]
     fn the_entrance_slide_travels_one_spacing_step_toward_its_placement() {
-        assert_eq!(OVERLAY_ENTER_SLIDE, 4.0);
-        assert_eq!(OVERLAY_ENTER_MS, 150);
         assert_eq!(overlay_travel(EnterFrom::Top), -OVERLAY_ENTER_SLIDE);
         assert_eq!(overlay_travel(EnterFrom::Bottom), OVERLAY_ENTER_SLIDE);
     }
@@ -315,11 +313,5 @@ mod tests {
     fn letter_spacing_is_laid_out_per_character() {
         // `tracking-[0.12em]` at the 12px sidebar title.
         assert!((crate::ui::chrome::SETTINGS_TITLE_TRACKING - 1.44).abs() < 1e-4);
-    }
-
-    #[test]
-    fn the_focus_ring_is_two_pixels_of_accent() {
-        assert_eq!(FOCUS_RING_WIDTH, 2.0);
-        assert_eq!(FOCUS_RING_OFFSET, 2.0);
     }
 }

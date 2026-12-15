@@ -12,18 +12,6 @@ pub enum Edge {
 }
 
 impl Edge {
-    #[allow(dead_code)]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "left" => Some(Self::Left),
-            "right" => Some(Self::Right),
-            "top" => Some(Self::Top),
-            "bottom" => Some(Self::Bottom),
-            "self" => Some(Self::Primary),
-            _ => None,
-        }
-    }
-
     fn is_horizontal(self) -> bool {
         matches!(self, Self::Left | Self::Right)
     }
@@ -301,13 +289,6 @@ mod tests {
     fn a_self_layer_is_ignored() {
         let layout = compute(100.0, 100.0, &[layer("a", 50.0, 50.0, Edge::Primary)], 10.0);
         assert!(layout.layers.is_empty());
-    }
-
-    #[test]
-    fn edges_parse_from_the_persisted_names() {
-        assert_eq!(Edge::parse("left"), Some(Edge::Left));
-        assert_eq!(Edge::parse("self"), Some(Edge::Primary));
-        assert_eq!(Edge::parse("diagonal"), None);
     }
 
     #[test]

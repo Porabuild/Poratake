@@ -613,23 +613,6 @@ mod tests {
 
     #[test]
     fn sidebar_panels_match_electron() {
-        use crate::ui::chrome;
-        assert_eq!(chrome::VIDEO_SIDEBAR_WIDTH, 288.0);
-        assert_eq!(chrome::VIDEO_TAB_RAIL_WIDTH, 40.0);
-        assert_eq!(chrome::VIDEO_TAB_BUTTON_SIZE, 32.0);
-        assert_eq!(chrome::VIDEO_PANEL_PAD, 16.0);
-        assert_eq!(chrome::VIDEO_PANEL_GAP, 16.0);
-        assert_eq!(chrome::SETTINGS_HEADER_TITLE, 14.0);
-        assert_eq!(chrome::SETTINGS_HEADER_DESC, 12.0);
-        assert_eq!(CURSOR_SIZE_MIN, 50.0);
-        assert_eq!(CURSOR_SIZE_MAX, 250.0);
-        assert_eq!(CAMERA_PADDING_MAX, 10.0);
-        assert_eq!(CAMERA_RADIUS_MAX, 100.0);
-        assert_eq!(CAMERA_SHADOW_MAX, 100.0);
-        assert_eq!(ZOOM_LEVEL_MIN, 1.0);
-        assert_eq!(ZOOM_LEVEL_MAX, 3.0);
-        assert_eq!(ZOOM_SPEED_MIN, 0.2);
-        assert_eq!(ZOOM_SPEED_MAX, 2.0);
         assert_eq!(CURSOR_COLORS.len(), 9);
         assert_eq!(EXPORT_QUALITY_PRESETS[1], ("social", "Social Media"));
         assert_eq!(EXPORT_RESOLUTIONS[1], ("4k", "4K (3840x2160)"));

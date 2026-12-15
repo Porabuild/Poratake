@@ -99,22 +99,6 @@ impl MenuPlacement {
         }
     }
 
-    /// A dropdown rising above the trigger that renders it.
-    #[allow(dead_code)]
-    pub fn above(owner: impl Into<SharedString>) -> Self {
-        Self {
-            owner: Some(owner.into()),
-            position: None,
-            anchor: Anchor::BottomLeft,
-            offset: point(px(0.0), px(-8.0)),
-            min_width: None,
-            max_width: None,
-            max_height: None,
-            compact: false,
-            neutral_highlight: true,
-        }
-    }
-
     pub fn aligned_right(mut self) -> Self {
         self.anchor = match self.anchor {
             Anchor::TopLeft => Anchor::TopRight,
@@ -442,10 +426,6 @@ mod tests {
         let below = MenuPlacement::below("below");
         assert_eq!(f32::from(below.offset.y), 8.0);
         assert!(below.neutral_highlight);
-
-        let above = MenuPlacement::above("above");
-        assert_eq!(f32::from(above.offset.y), -8.0);
-        assert!(above.neutral_highlight);
     }
 
     #[test]

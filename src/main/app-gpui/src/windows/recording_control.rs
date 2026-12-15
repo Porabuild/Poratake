@@ -57,7 +57,10 @@ enum RecordingPreference {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeviceMenuKind {
     Media(crate::system::devices::DeviceKind),
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(dead_code, reason = "iPhone and iPad capture exists only on macOS")
+    )]
     Ios,
 }
 

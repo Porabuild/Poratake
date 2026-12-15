@@ -58,13 +58,13 @@ fn blackout_patch_covers_fractional_extents_and_clips_to_image() {
         image::Rgba([255, 255, 255, 255]),
     ));
     for (rect, expected) in [
-        ((8.8, 3.8, 12.3, 12.3), (8., 3., 14., 14.)),
-        ((21.1, 16.1, -12.3, -12.3), (8., 3., 14., 14.)),
-        ((-2.5, 3.8, 12.3, 12.3), (0., 3., 10., 14.)),
-        ((28.8, 20.8, 12.3, 12.3), (28., 20., 4., 4.)),
+        ((8.8, 3.8, 12.3, 12.3), (8, 3, 14, 14)),
+        ((21.1, 16.1, -12.3, -12.3), (8, 3, 14, 14)),
+        ((-2.5, 3.8, 12.3, 12.3), (0, 3, 10, 14)),
+        ((28.8, 20.8, 12.3, 12.3), (28, 20, 4, 4)),
     ] {
+        assert_eq!(redact_patch_bounds((32, 24), rect), Some(expected));
         let patch = render_redact_patch(&source, rect, "blackout", 5., 1.).unwrap();
-        assert_eq!((patch.x, patch.y, patch.width, patch.height), expected);
         assert!(patch
             .image
             .as_bytes(0)

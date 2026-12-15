@@ -342,7 +342,6 @@ pub fn draw(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn polyline(
     window: &mut Window,
     points: &[f64],
@@ -367,7 +366,6 @@ fn polyline(
     paint(window, builder, color, alpha);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn arrow(
     window: &mut Window,
     points: &[f64; 4],
@@ -421,7 +419,6 @@ fn arrow(
     paint(window, builder, color, 1.0);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn head_path(
     builder: &mut PathBuilder,
     tip_x: f64,

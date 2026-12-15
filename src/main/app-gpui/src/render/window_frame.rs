@@ -76,7 +76,6 @@ pub fn title_bar_height(style: &str, scale: f64) -> f64 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render(
     canvas: &mut Canvas,
     image: PixmapRef<'_>,
@@ -108,7 +107,6 @@ pub fn render(
 
 /// The frame without its image, which the editor preview draws behind the
 /// live canvas so the chrome is visible while editing.
-#[allow(clippy::too_many_arguments)]
 pub fn render_chrome(
     canvas: &mut Canvas,
     x: f64,

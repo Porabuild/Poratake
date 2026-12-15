@@ -240,6 +240,24 @@ fn is_rest(config: &SettingsConfig) -> bool {
     config.cloud.active_provider == "rest"
 }
 
+macro_rules! optional {
+    () => {
+        None
+    };
+    ($value:expr) => {
+        Some($value)
+    };
+}
+
+macro_rules! or_default {
+    ($default:expr) => {
+        $default
+    };
+    ($default:expr, $value:expr) => {
+        $value
+    };
+}
+
 macro_rules! switch {
     ($id:literal, $category:expr, $section:literal, $label:literal, $description:literal,
      $keywords:literal, $get:expr, $set:expr $(, feature = $feature:expr)?
@@ -251,12 +269,12 @@ macro_rules! switch {
             label: $label,
             description: $description,
             keywords: $keywords,
-            feature: { #[allow(unused_variables)] let value: Option<Feature> = None; $(let value = Some($feature);)? value },
-            visible_when: { #[allow(unused_variables)] let value: Option<fn(&SettingsConfig) -> bool> = None; $(let value = Some($visible as fn(&SettingsConfig) -> bool);)? value },
+            feature: optional!($($feature)?),
+            visible_when: optional!($($visible as fn(&SettingsConfig) -> bool)?),
             control: Control::Switch {
                 get: $get as fn(&SettingsConfig) -> bool,
                 set: $set as fn(&mut SettingsConfig, bool),
-                disabled: { #[allow(unused_variables)] let value: Option<fn(&SettingsConfig) -> bool> = None; $(let value = Some($disabled as fn(&SettingsConfig) -> bool);)? value },
+                disabled: optional!($($disabled as fn(&SettingsConfig) -> bool)?),
             },
         }
     };
@@ -273,8 +291,8 @@ macro_rules! select {
             label: $label,
             description: $description,
             keywords: $keywords,
-            feature: { #[allow(unused_variables)] let value: Option<Feature> = None; $(let value = Some($feature);)? value },
-            visible_when: { #[allow(unused_variables)] let value: Option<fn(&SettingsConfig) -> bool> = None; $(let value = Some($visible as fn(&SettingsConfig) -> bool);)? value },
+            feature: optional!($($feature)?),
+            visible_when: optional!($($visible as fn(&SettingsConfig) -> bool)?),
             control: Control::Select {
                 options: $options,
                 get: $get as fn(&SettingsConfig) -> String,
@@ -296,11 +314,11 @@ macro_rules! input {
             description: $description,
             keywords: $keywords,
             feature: None,
-            visible_when: { #[allow(unused_variables)] let value: Option<fn(&SettingsConfig) -> bool> = None; $(let value = Some($visible as fn(&SettingsConfig) -> bool);)? value },
+            visible_when: optional!($($visible as fn(&SettingsConfig) -> bool)?),
             control: Control::Input {
                 placeholder: $placeholder,
-                hint: { #[allow(unused_variables)] let value: Option<&'static str> = None; $(let value = Some($hint);)? value },
-                secret: { #[allow(unused_variables)] let value = false; $(let value = $secret;)? value },
+                hint: optional!($($hint)?),
+                secret: or_default!(false $(, $secret)?),
                 get: $get as fn(&SettingsConfig) -> String,
                 set: $set as fn(&mut SettingsConfig, &str),
             },

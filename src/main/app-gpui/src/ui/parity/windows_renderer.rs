@@ -83,7 +83,10 @@ pub(super) fn create(
         )?;
         BASELINE_PROFILE.set(profile).unwrap();
     }
-    #[allow(clippy::arc_with_non_send_sync)]
+    #[expect(
+        clippy::arc_with_non_send_sync,
+        reason = "GPUI's atlas handle is UI-thread only; the renderer API requires an Arc"
+    )]
     let atlas = Arc::new(TrackingAtlas {
         inner: window.sprite_atlas(),
         keys: parking_lot::Mutex::new(HashSet::new()),

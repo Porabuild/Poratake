@@ -381,7 +381,10 @@ impl TrayMenuWindow {
         }
     }
 
-    #[cfg_attr(not(all(windows, test)), allow(dead_code))]
+    #[cfg_attr(
+        not(all(windows, test)),
+        expect(dead_code, reason = "only the Windows idle-eviction test calls it")
+    )]
     pub(crate) fn evict_cached(cx: &mut App) {
         #[cfg(windows)]
         {

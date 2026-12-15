@@ -255,7 +255,6 @@ struct SourceReaderCallback {
     events: Sender<WorkerEvent>,
 }
 
-#[allow(non_snake_case)]
 impl IMFSourceReaderCallback_Impl for SourceReaderCallback_Impl {
     fn OnReadSample(
         &self,

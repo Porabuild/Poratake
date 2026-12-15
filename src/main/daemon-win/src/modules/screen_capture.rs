@@ -1991,7 +1991,6 @@ struct TextureReleaseCallback {
     releases: Sender<usize>,
 }
 
-#[allow(non_snake_case)]
 impl IMFAsyncCallback_Impl for TextureReleaseCallback_Impl {
     fn GetParameters(&self, _flags: *mut u32, _queue: *mut u32) -> windows::core::Result<()> {
         Err(windows::core::Error::from_hresult(
