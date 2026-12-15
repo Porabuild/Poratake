@@ -2279,3 +2279,45 @@ fn delete_file_waits_for_an_explicit_confirmation(cx: &mut gpui::TestAppContext)
     assert!(cx.windows().is_empty());
     assert_eq!(&*notifications.borrow(), &["Screenshot deleted"]);
 }
+
+#[herogpui::test]
+fn a_rerun_upload_keeps_its_outcome_for_the_full_display_time(cx: &mut gpui::TestAppContext) {
+    use crate::cloud::UploadState;
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("upload.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 40, 60, 255]))
+        .save(&source)
+        .unwrap();
+    let store = Arc::new(
+        crate::config::store::ConfigStore::load_at(directory.path().join("config.json")).unwrap(),
+    );
+    store.update(|config| {
+        config.cloud.enabled = true;
+        config.cloud.active_provider = "rest".into();
+        config.cloud.rest.url = "http://127.0.0.1:9/upload".into();
+        config.cloud.rest.response_is_plain_text = true;
+    });
+    cx.update(|cx| crate::state::set_test_state(cx, store));
+    let source_path = source.to_string_lossy().into_owned();
+    let (editor, cx) = herogpui::test::open_window(cx, |window, cx| {
+        EditorWindow::from_file(&source_path, window, cx)
+    });
+    let upload = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| editor.update(cx, |editor, cx| editor.upload_to_cloud(cx)));
+        cx.run_until_parked();
+    };
+    let outcome =
+        |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| editor.read(cx).cloud_upload);
+
+    upload(cx);
+    assert_eq!(outcome(cx), UploadState::Error);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1500));
+    upload(cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1000));
+    assert_eq!(outcome(cx), UploadState::Error);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1100));
+    assert_eq!(outcome(cx), UploadState::Idle);
+}

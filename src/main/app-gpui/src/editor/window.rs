@@ -405,6 +405,7 @@ pub struct EditorWindow {
     sheet_closing: bool,
     sheet_close_task: Option<gpui::Task<()>>,
     pub cloud_upload: crate::cloud::UploadState,
+    cloud_upload_task: Option<gpui::Task<()>>,
     redact_patches: std::collections::HashMap<String, crate::editor::canvas::RedactPatch>,
     pub snapshot: SnapshotCell,
     pub bounds: Rc<RefCell<Option<gpui::Bounds<Pixels>>>>,
@@ -613,6 +614,7 @@ impl EditorWindow {
             sheet_closing: false,
             sheet_close_task: None,
             cloud_upload: crate::cloud::UploadState::Idle,
+            cloud_upload_task: None,
             redact_patches: std::collections::HashMap::new(),
             snapshot: Rc::new(RefCell::new(CanvasSnapshot {
                 image: None,
@@ -4585,7 +4587,7 @@ impl EditorWindow {
         self.cloud_upload = UploadState::Uploading;
         cx.notify();
 
-        cx.spawn(async move |entity, cx| {
+        self.cloud_upload_task = Some(cx.spawn(async move |entity, cx| {
             let uploaded = cx
                 .background_executor()
                 .spawn(async move {
@@ -4622,13 +4624,10 @@ impl EditorWindow {
                 .timer(std::time::Duration::from_secs(2))
                 .await;
             let _ = entity.update(cx, |editor, cx| {
-                if editor.cloud_upload == state {
-                    editor.cloud_upload = UploadState::Idle;
-                    cx.notify();
-                }
+                editor.cloud_upload = UploadState::Idle;
+                cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     /// Prints the composed image through the daemon's `print` module.
