@@ -300,6 +300,7 @@ fn main() {
         eprintln!("[single-instance] another Poratake GPUI instance is running — exiting");
         std::process::exit(0);
     };
+    system::crash_report::install();
     let (instance_tx, instance_rx) = single_instance.start_listener();
     let url_tx = instance_tx.clone();
 

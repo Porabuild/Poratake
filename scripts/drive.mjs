@@ -190,6 +190,15 @@ export async function drive(options) {
     failure ??= 'the app did not exit after --intent quit';
   }
   fs.closeSync(log);
+  const logs = path.join(profile, 'logs');
+  const panicReports = fs.existsSync(logs)
+    ? fs
+        .readdirSync(logs)
+        .filter(name => name.startsWith('panic-'))
+        .map(name => path.join(logs, name))
+    : [];
+  if (panicReports.length)
+    failure ??= `the app panicked: ${panicReports.join(', ')}`;
 
   const manifest = {
     scenario: options.scenario,
@@ -200,6 +209,7 @@ export async function drive(options) {
     result,
     failure,
     exitCode,
+    panicReports,
   };
   fs.writeFileSync(
     path.join(evidence, 'manifest.json'),
