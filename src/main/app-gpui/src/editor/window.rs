@@ -405,7 +405,7 @@ pub struct EditorWindow {
     sheet_closing: bool,
     sheet_close_task: Option<gpui::Task<()>>,
     pub cloud_upload: crate::cloud::UploadState,
-    cloud_upload_task: Option<gpui::Task<()>>,
+    cloud_upload_reset: Option<gpui::Task<()>>,
     redact_patches: std::collections::HashMap<String, crate::editor::canvas::RedactPatch>,
     pub snapshot: SnapshotCell,
     pub bounds: Rc<RefCell<Option<gpui::Bounds<Pixels>>>>,
@@ -614,7 +614,7 @@ impl EditorWindow {
             sheet_closing: false,
             sheet_close_task: None,
             cloud_upload: crate::cloud::UploadState::Idle,
-            cloud_upload_task: None,
+            cloud_upload_reset: None,
             redact_patches: std::collections::HashMap::new(),
             snapshot: Rc::new(RefCell::new(CanvasSnapshot {
                 image: None,
@@ -4585,9 +4585,10 @@ impl EditorWindow {
         let name = crate::editor::filename::generate_screenshot_export_name("png");
 
         self.cloud_upload = UploadState::Uploading;
+        self.cloud_upload_reset = None;
         cx.notify();
 
-        self.cloud_upload_task = Some(cx.spawn(async move |entity, cx| {
+        cx.spawn(async move |entity, cx| {
             let uploaded = cx
                 .background_executor()
                 .spawn(async move {
@@ -4617,17 +4618,19 @@ impl EditorWindow {
             });
             let _ = entity.update(cx, |editor, cx| {
                 editor.cloud_upload = state;
+                editor.cloud_upload_reset = Some(cx.spawn(async move |editor, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(2))
+                        .await;
+                    let _ = editor.update(cx, |editor, cx| {
+                        editor.cloud_upload = UploadState::Idle;
+                        cx.notify();
+                    });
+                }));
                 cx.notify();
             });
-
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(2))
-                .await;
-            let _ = entity.update(cx, |editor, cx| {
-                editor.cloud_upload = UploadState::Idle;
-                cx.notify();
-            });
-        }));
+        })
+        .detach();
     }
 
     /// Prints the composed image through the daemon's `print` module.

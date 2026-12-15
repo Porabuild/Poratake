@@ -90,12 +90,12 @@ impl ConfigStore {
     pub fn load_at(path: PathBuf) -> Result<Self> {
         ensure_dir(path.parent().unwrap_or(Path::new(".")))?;
 
-        let (mut config, existed) = match fs::read_to_string(&path) {
-            Ok(content) => match serde_json::from_str::<SettingsConfig>(&content) {
+        let (mut config, existed) = match fs::read(&path) {
+            Ok(content) => match serde_json::from_slice::<SettingsConfig>(&content) {
                 Ok(parsed) => (parsed, true),
                 Err(error) => {
-                    crate::util::atomic_file::preserve_unreadable(&path, content.as_bytes());
                     eprintln!("[settings] failed to parse config: {error}");
+                    crate::util::atomic_file::set_aside_unreadable(&path);
                     (SettingsConfig::default(), true)
                 }
             },

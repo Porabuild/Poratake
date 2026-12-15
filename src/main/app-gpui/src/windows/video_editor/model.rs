@@ -296,10 +296,10 @@ pub fn load_state_with_camera_segments_presence(
     project_or_video: &Path,
 ) -> (VideoEditorState, bool) {
     let path = project::editor_state_path(project_or_video);
-    let Ok(contents) = std::fs::read_to_string(&path) else {
+    let Ok(contents) = std::fs::read(&path) else {
         return (VideoEditorState::default(), false);
     };
-    let parsed = serde_json::from_str::<serde_json::Value>(&contents).and_then(|value| {
+    let parsed = serde_json::from_slice::<serde_json::Value>(&contents).and_then(|value| {
         let has_camera_segments = value
             .as_object()
             .is_some_and(|object| object.contains_key("cameraSegments"));
@@ -307,7 +307,7 @@ pub fn load_state_with_camera_segments_presence(
     });
     parsed.unwrap_or_else(|error| {
         eprintln!("[video-editor] failed to parse {}: {error}", path.display());
-        crate::util::atomic_file::preserve_unreadable(&path, contents.as_bytes());
+        crate::util::atomic_file::set_aside_unreadable(&path);
         (VideoEditorState::default(), false)
     })
 }
@@ -484,17 +484,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_unparseable_project_state_is_kept_before_defaults_replace_it() {
+    fn an_unparseable_project_state_is_kept_once_before_defaults_replace_it() {
         let directory = tempfile::tempdir().unwrap();
         let project = directory.path().join("Recording.poratake");
         let state_path = project::editor_state_path(&project);
         std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
-        let written_by_a_newer_version = br#"{"version": 2, "segments": "unsupported"}"#;
+        let written_by_a_newer_version = b"{\"version\": 2, \"segments\": \"\xff\"}";
         std::fs::write(&state_path, written_by_a_newer_version).unwrap();
 
         let (state, _) = load_state_with_camera_segments_presence(&project);
+        let (reloaded, _) = load_state_with_camera_segments_presence(&project);
 
         assert_eq!(state, VideoEditorState::default());
+        assert_eq!(reloaded, VideoEditorState::default());
         let copies: Vec<_> = std::fs::read_dir(state_path.parent().unwrap())
             .unwrap()
             .map(|entry| entry.unwrap().path())

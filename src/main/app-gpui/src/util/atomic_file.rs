@@ -94,7 +94,7 @@ fn sync_parent(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn preserve_unreadable(path: &Path, content: &[u8]) -> Option<PathBuf> {
+pub fn set_aside_unreadable(path: &Path) -> Option<PathBuf> {
     let stem = path.file_stem()?.to_string_lossy();
     let extension = path
         .extension()
@@ -104,7 +104,23 @@ pub fn preserve_unreadable(path: &Path, content: &[u8]) -> Option<PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis());
     let recovery = path.with_file_name(format!("{stem}.corrupt-{millis}{extension}"));
-    fs::write(&recovery, content).ok().map(|()| recovery)
+    match fs::rename(path, &recovery) {
+        Ok(()) => {
+            eprintln!(
+                "[files] kept unreadable {} as {}",
+                path.display(),
+                recovery.display()
+            );
+            Some(recovery)
+        }
+        Err(error) => {
+            eprintln!(
+                "[files] could not set aside unreadable {}: {error}",
+                path.display()
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -112,10 +128,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_unreadable_file_is_copied_beside_itself() {
+    fn an_unreadable_file_is_moved_aside_once() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("Recording.state.json");
-        let recovery = preserve_unreadable(&path, b"{\"version\": \"two\"}").unwrap();
+        fs::write(&path, b"{\"version\": \"two\"}").unwrap();
+        let recovery = set_aside_unreadable(&path).unwrap();
         let name = recovery.file_name().unwrap().to_string_lossy().into_owned();
         assert!(
             name.starts_with("Recording.state.corrupt-") && name.ends_with(".json"),
@@ -123,6 +140,8 @@ mod tests {
         );
         assert_eq!(recovery.parent(), path.parent());
         assert_eq!(fs::read(&recovery).unwrap(), b"{\"version\": \"two\"}");
+        assert!(!path.exists());
+        assert_eq!(set_aside_unreadable(&path), None);
     }
 
     #[test]
