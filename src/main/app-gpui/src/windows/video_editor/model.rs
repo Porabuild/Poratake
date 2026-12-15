@@ -299,24 +299,17 @@ pub fn load_state_with_camera_segments_presence(
     let Ok(contents) = std::fs::read_to_string(&path) else {
         return (VideoEditorState::default(), false);
     };
-    match serde_json::from_str::<serde_json::Value>(&contents) {
-        Ok(value) => {
-            let has_camera_segments = value
-                .as_object()
-                .is_some_and(|object| object.contains_key("cameraSegments"));
-            match serde_json::from_value(value) {
-                Ok(state) => (state, has_camera_segments),
-                Err(error) => {
-                    eprintln!("[video-editor] failed to parse {}: {error}", path.display());
-                    (VideoEditorState::default(), false)
-                }
-            }
-        }
-        Err(error) => {
-            eprintln!("[video-editor] failed to parse {}: {error}", path.display());
-            (VideoEditorState::default(), false)
-        }
-    }
+    let parsed = serde_json::from_str::<serde_json::Value>(&contents).and_then(|value| {
+        let has_camera_segments = value
+            .as_object()
+            .is_some_and(|object| object.contains_key("cameraSegments"));
+        serde_json::from_value(value).map(|state| (state, has_camera_segments))
+    });
+    parsed.unwrap_or_else(|error| {
+        eprintln!("[video-editor] failed to parse {}: {error}", path.display());
+        crate::util::atomic_file::preserve_unreadable(&path, contents.as_bytes());
+        (VideoEditorState::default(), false)
+    })
 }
 
 pub fn normalize_loaded_state(
@@ -489,6 +482,30 @@ pub fn total_duration(segments: &[Segment], fallback: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unparseable_project_state_is_kept_before_defaults_replace_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("Recording.poratake");
+        let state_path = project::editor_state_path(&project);
+        std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        let written_by_a_newer_version = br#"{"version": 2, "segments": "unsupported"}"#;
+        std::fs::write(&state_path, written_by_a_newer_version).unwrap();
+
+        let (state, _) = load_state_with_camera_segments_presence(&project);
+
+        assert_eq!(state, VideoEditorState::default());
+        let copies: Vec<_> = std::fs::read_dir(state_path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(
+            std::fs::read(&copies[0]).unwrap(),
+            written_by_a_newer_version
+        );
+    }
 
     #[test]
     fn a_project_missing_any_key_loads_the_fresh_project_value() {

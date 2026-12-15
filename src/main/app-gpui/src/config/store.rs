@@ -94,7 +94,7 @@ impl ConfigStore {
             Ok(content) => match serde_json::from_str::<SettingsConfig>(&content) {
                 Ok(parsed) => (parsed, true),
                 Err(error) => {
-                    preserve_corrupt_config(&path, &content);
+                    crate::util::atomic_file::preserve_unreadable(&path, content.as_bytes());
                     eprintln!("[settings] failed to parse config: {error}");
                     (SettingsConfig::default(), true)
                 }
@@ -256,11 +256,7 @@ fn write_sync(
     saved
 }
 
-fn preserve_corrupt_config(path: &Path, content: &str) {
-    let recovery = path.with_file_name(format!("config.corrupt-{}.json", timestamp_ms()));
-    let _ = fs::write(recovery, content);
-}
-
+#[cfg(test)]
 fn timestamp_ms() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
