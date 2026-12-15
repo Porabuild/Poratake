@@ -109,9 +109,7 @@ pub(in crate::ui::parity) fn scaled_wallpaper_preview(cx: &mut HeadlessAppContex
         assert!(snapshot
             .backdrop
             .as_ref()
-            .map_or(true, |backdrop| !std::sync::Arc::ptr_eq(
-                backdrop, &previous
-            )));
+            .is_none_or(|backdrop| !std::sync::Arc::ptr_eq(backdrop, &previous)));
     });
     settle(cx, window);
     cx.update(|cx| {
@@ -134,7 +132,7 @@ pub(in crate::ui::parity) fn scaled_wallpaper_preview(cx: &mut HeadlessAppContex
     super::super::frame(cx, window);
     cx.update(|cx| {
         let snapshot = editor.read(cx).unwrap().snapshot.borrow();
-        assert!(snapshot.backdrop.as_ref().map_or(true, |backdrop| {
+        assert!(snapshot.backdrop.as_ref().is_none_or(|backdrop| {
             before_padding
                 .as_ref()
                 .is_none_or(|before| !std::sync::Arc::ptr_eq(backdrop, before))

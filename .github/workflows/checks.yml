@@ -516,6 +516,9 @@ jobs:
       - name: Clippy Windows workspace
         run: cargo clippy --locked --manifest-path src/main/Cargo.toml --workspace --all-targets -- -D warnings
 
+      - name: Clippy parity harness on Windows
+        run: cargo clippy --locked --manifest-path src/main/Cargo.toml --workspace --all-targets --features poratake-gpui/parity -- -D warnings
+
       - name: Check licenses and advisories
         run: cargo deny --manifest-path src/main/Cargo.toml check
 
