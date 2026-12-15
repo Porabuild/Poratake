@@ -84,4 +84,4 @@ Canonical workflow: `docs/gpui-vendoring.md`. Read it before changing HeroGPUI, 
 ## PR and Commits
 
 - After end of each task that has a chance to create a PR for it, suggest PR title and description
-- Add feat: or fix: or internal: prefixes to the PRs or Commits because thats how they will be appeared on release logs.
+- Add feat: or fix: or internal: prefixes to the PRs or Commits because thats how they will be appeared on release logs. The `commit-msg` hook checks commits and the Pull request title workflow checks PR titles.
