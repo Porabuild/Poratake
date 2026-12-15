@@ -86,13 +86,29 @@ struct ActiveRecording {
     generation: u64,
     /// Signalled when the pump — which runs on the session-setup thread —
     /// exits, letting `stop` bound its wait.
-    pump_done: Receiver<()>,
+    pump_done: Option<Receiver<()>>,
     /// Audio tracks and camera picture-in-picture; the recording stays
     /// video-only when none could be started.
     tracks: Vec<Track>,
     /// Passive input capture (cursor + keyboard timelines), `None` when the
     /// display cannot support it.
     input: Option<InputRecorder>,
+}
+
+impl Drop for ActiveRecording {
+    fn drop(&mut self) {
+        signal_pump_stop(&self.control);
+        if let Ok(mut stdin) = self.stdin.lock() {
+            stdin.take();
+        }
+        if let Some(input) = self.input.as_mut() {
+            input.shutdown();
+        }
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
 
 /// Shared between the module (control) and the pump thread (worker).
@@ -410,7 +426,7 @@ impl ScreenRecorderModule {
                 output_path: output_path.clone(),
                 frame_rate,
                 generation,
-                pump_done: done_rx,
+                pump_done: Some(done_rx),
                 tracks,
                 input,
             });
@@ -698,13 +714,19 @@ fn finalize_stop(
     for track in &mut active.tracks {
         track.request_finalize();
     }
-    let (pump_finished, finalized) = finish_pump_and_encoder(
-        &active.pump_done,
-        &active.stdin,
-        &mut active.child,
-        PUMP_EXIT_TIMEOUT,
-        FINALIZE_TIMEOUT,
-    );
+    let (pump_finished, finalized) = match active.pump_done.as_ref() {
+        Some(pump_done) => finish_pump_and_encoder(
+            pump_done,
+            &active.stdin,
+            &mut active.child,
+            PUMP_EXIT_TIMEOUT,
+            FINALIZE_TIMEOUT,
+        ),
+        None => (
+            true,
+            ffmpeg::wait_for_exit(&mut active.child, FINALIZE_TIMEOUT),
+        ),
+    };
     for track in &mut active.tracks {
         track.wait_finalized();
     }
@@ -731,13 +753,15 @@ fn finalize_stop(
     if !finalized || !pump_finished || input_files.is_none() {
         if pump_finished {
             clear_setup_pending(&setup_pending, active.generation);
-        } else {
+        } else if let Some(pump_done) = active.pump_done.take() {
             release_setup_when_pump_stops(
-                active.pump_done,
+                pump_done,
                 setup_pending,
                 active.generation,
                 Duration::ZERO,
             );
+        } else {
+            clear_setup_pending(&setup_pending, active.generation);
         }
         respond_error(
             &request_id,
@@ -799,7 +823,11 @@ fn cleanup_failed_start(
         let _ = std::fs::remove_file(&track.path);
     }
     let _ = ffmpeg::wait_for_exit(&mut active.child, pump_timeout);
-    release_setup_when_pump_stops(active.pump_done, setup_pending, generation, pump_timeout);
+    if let Some(pump_done) = active.pump_done.take() {
+        release_setup_when_pump_stops(pump_done, setup_pending, generation, pump_timeout);
+    } else {
+        clear_setup_pending(&setup_pending, generation);
+    }
 }
 
 fn spawn_failed_start_cleanup(
@@ -1045,7 +1073,7 @@ mod tests {
             output_path: std::path::PathBuf::from("/tmp/recording.mov"),
             frame_rate: 30,
             generation: 0,
-            pump_done: std::sync::mpsc::channel().1,
+            pump_done: Some(std::sync::mpsc::channel().1),
             tracks: Vec::new(),
             input: None,
         };
@@ -1341,7 +1369,7 @@ mod tests {
             output_path: std::path::PathBuf::from("/tmp/failed-start.mp4"),
             frame_rate: 30,
             generation: 0,
-            pump_done: done_receiver,
+            pump_done: Some(done_receiver),
             tracks: Vec::new(),
             input: None,
         };
@@ -1426,7 +1454,7 @@ mod tests {
                 output_path: std::path::PathBuf::from("/tmp/stuck-start.mp4"),
                 frame_rate: 30,
                 generation: 0,
-                pump_done: done_receiver,
+                pump_done: Some(done_receiver),
                 tracks: Vec::new(),
                 input: None,
             },
@@ -1539,7 +1567,7 @@ mod tests {
             output_path: std::path::PathBuf::from("/tmp/same-output.mp4"),
             frame_rate: 30,
             generation: 1,
-            pump_done: std::sync::mpsc::channel().1,
+            pump_done: Some(std::sync::mpsc::channel().1),
             tracks: Vec::new(),
             input: None,
         })));

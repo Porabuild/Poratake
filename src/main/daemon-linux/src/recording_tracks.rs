@@ -93,9 +93,21 @@ impl Track {
     }
 
     fn signal(&mut self, sig: i32) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
         unsafe {
             libc::kill(self.child.id() as i32, sig);
         }
+    }
+}
+
+impl Drop for Track {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        self.kill();
     }
 }
 
@@ -209,7 +221,11 @@ pub(super) fn spawn_tracks(
             .stderr(Stdio::null())
             .spawn();
         match child {
-            Ok(child) => spawned.push((*kind, path, child)),
+            Ok(child) => spawned.push(Track {
+                kind: *kind,
+                path,
+                child,
+            }),
             Err(error) => eprintln!(
                 "[recorder] could not spawn the {} track encoder: {error}",
                 kind.label()
@@ -228,15 +244,15 @@ pub(super) fn spawn_tracks(
     std::thread::sleep(Duration::from_millis(250));
     spawned
         .into_iter()
-        .filter_map(|(kind, path, mut child)| {
-            if let Ok(Some(_)) = child.try_wait() {
+        .filter_map(|mut track| {
+            if let Ok(Some(_)) = track.child.try_wait() {
                 eprintln!(
                     "[recorder] the {} track encoder exited immediately; recording without it",
-                    kind.label()
+                    track.kind.label()
                 );
                 return None;
             }
-            Some(Track { kind, path, child })
+            Some(track)
         })
         .collect()
 }
@@ -297,5 +313,33 @@ mod tests {
         assert_eq!(TrackKind::System.file_name(), "system.m4a");
         assert_eq!(TrackKind::Microphone.file_name(), "mic.m4a");
         assert_eq!(TrackKind::Camera.file_name(), "camera.mov");
+    }
+
+    #[test]
+    fn dropping_a_live_or_paused_track_terminates_its_child() {
+        for pause in [false, true] {
+            let child = Command::new("sleep")
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sleep child");
+            let pid = child.id() as libc::pid_t;
+            let mut track = Track {
+                kind: TrackKind::Microphone,
+                path: PathBuf::from("/tmp/mic.m4a"),
+                child,
+            };
+            if pause {
+                track.pause();
+            }
+            drop(track);
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            assert!(
+                !alive,
+                "child process {pid} survived Track::drop (pause={pause})"
+            );
+        }
     }
 }
