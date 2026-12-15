@@ -7,17 +7,17 @@ import path from 'node:path';
 const hook = path.resolve(__dirname, '../../.githooks/commit-msg');
 const dirs: string[] = [];
 
-function check(message: string) {
+function check(message: string, ...args: string[]) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'poratake-commit-msg-'));
   dirs.push(dir);
   const file = path.join(dir, 'COMMIT_EDITMSG');
   fs.writeFileSync(file, message);
-  return spawnSync('sh', [hook, file], { encoding: 'utf8' });
+  return spawnSync('sh', [hook, file, ...args], { encoding: 'utf8' });
 }
 
-function statuses(subjects: string[]) {
+function statuses(subjects: string[], ...args: string[]) {
   return Object.fromEntries(
-    subjects.map(subject => [subject, check(`${subject}\n`).status])
+    subjects.map(subject => [subject, check(`${subject}\n`, ...args).status])
   );
 }
 
@@ -40,7 +40,7 @@ describe.skipIf(process.platform === 'win32')('commit-msg hook', () => {
     expect(statuses(subjects)).toEqual(all(subjects, 0));
   });
 
-  it('accepts merges, reverts, autosquash markers and the release bump', () => {
+  it('accepts merges, reverts, autosquash markers and the release bump only in commits', () => {
     const subjects = [
       "Merge branch 'main' into topic",
       'Revert "fix: keep the outline on the window"',
@@ -48,6 +48,7 @@ describe.skipIf(process.platform === 'win32')('commit-msg hook', () => {
       'chore: bump version to 1.0.9',
     ];
     expect(statuses(subjects)).toEqual(all(subjects, 0));
+    expect(statuses(subjects, '--pr-title')).toEqual(all(subjects, 1));
   });
 
   it('reads the first non-comment line as the subject', () => {

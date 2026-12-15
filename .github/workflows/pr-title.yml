@@ -20,4 +20,4 @@ jobs:
           TITLE: ${{ github.event.pull_request.title }}
         run: |
           printf '%s\n' "$TITLE" > "$RUNNER_TEMP/title"
-          sh .githooks/commit-msg "$RUNNER_TEMP/title"
+          sh .githooks/commit-msg "$RUNNER_TEMP/title" --pr-title
