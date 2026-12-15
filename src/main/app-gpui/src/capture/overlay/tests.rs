@@ -2137,3 +2137,71 @@ fn selection_uses_the_release_position_when_moving_and_resizing(cx: &mut TestApp
         assert_eq!((rect.x, rect.y, rect.width, rect.height), expected);
     }
 }
+
+#[cfg(not(target_os = "macos"))]
+#[herogpui::test]
+fn recording_handoff_and_rollback_toggle_every_recording_overlay(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Arc::new(ConfigStore::load_at(dir.path().join("config.json")).unwrap());
+    cx.update(|cx| crate::state::set_test_state(cx, config));
+    let service = cx.read(crate::state::state);
+    let primary_bounds = gpui::Bounds::new(gpui::point(px(0.), px(0.)), size(px(800.), px(600.)));
+    let secondary_bounds =
+        gpui::Bounds::new(gpui::point(px(800.), px(0.)), size(px(800.), px(600.)));
+    let primary = cx.add_window(|window, cx| {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        super::AreaOverlay::with_focus(
+            primary_bounds,
+            1.,
+            service.clone(),
+            crate::capture::intent::CaptureIntent::Recording,
+            focus,
+        )
+    });
+    let secondary = cx.add_window(|window, cx| {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        super::AreaOverlay::with_focus(
+            secondary_bounds,
+            1.,
+            service,
+            crate::capture::intent::CaptureIntent::Recording,
+            focus,
+        )
+    });
+    cx.update(|cx| {
+        let display_id = cx.primary_display().expect("primary display").id();
+        super::track_overlay(primary.into(), display_id, 1, true, cx);
+        super::track_overlay(secondary.into(), display_id, 1, false, cx);
+        super::begin_recording_handoff(
+            super::ScreenRect {
+                x: 100,
+                y: 120,
+                width: 300,
+                height: 200,
+            },
+            cx,
+        );
+    });
+    let primary_after_handoff = primary
+        .update(cx, |overlay, _, _| (overlay.handed_off, overlay.rect))
+        .unwrap();
+    let secondary_after_handoff = secondary
+        .update(cx, |overlay, _, _| (overlay.handed_off, overlay.rect))
+        .unwrap();
+    assert!(primary_after_handoff.0);
+    assert!(primary_after_handoff.1.is_some());
+    assert!(secondary_after_handoff.0);
+    assert!(secondary_after_handoff.1.is_none());
+
+    cx.update(super::rollback_recording_handoff);
+    let primary_after_rollback = primary
+        .update(cx, |overlay, _, _| overlay.handed_off)
+        .unwrap();
+    let secondary_after_rollback = secondary
+        .update(cx, |overlay, _, _| overlay.handed_off)
+        .unwrap();
+    assert!(!primary_after_rollback);
+    assert!(!secondary_after_rollback);
+}

@@ -262,6 +262,7 @@ struct RecordingOutlineLifecycleTest {
             width: Int(screen.frame.width), height: Int(screen.frame.height))
         precondition(shown && module.testOverlayWindows.count == 1)
         let window = module.testOverlayWindows[0]
+        precondition(window.level == RecordingOverlayModule.overlayWindowLevel())
         let registry = RecordingCaptureWindowRegistry.shared
         var releaseRefresh: CheckedContinuation<Void, Never>?
         registry.setFilterUpdater { ids in
@@ -526,6 +527,7 @@ struct RecordingOutlineLifecycleTest {
             fatalError("outline not created")
         }
         precondition(highlight.alphaValue == 1)
+        precondition(highlight.level == RecordingOverlayModule.overlayWindowLevel())
         let outlineID = CGWindowID(highlight.windowNumber)
         precondition(RecordingCaptureWindowRegistry.shared.currentWindowIDs() == [outlineID])
         precondition(highlight.frame.equalTo(expectedFrame(target: initialBounds)))
@@ -643,6 +645,7 @@ struct RecordingOutlineLifecycleTest {
 
     static func verifyFreezePrewarm() {
         precondition(Int(FreezeScreenModule.overlayWindowLevel().rawValue) == Int(CGWindowLevelForKey(.popUpMenuWindow)) - 1)
+        precondition(Int(RecordingOverlayModule.overlayWindowLevel().rawValue) == Int(CGWindowLevelForKey(.popUpMenuWindow)) - 1)
         let cursorLevel = Int(CGWindowLevelForKey(.cursorWindow))
         let cursorEntry: [String: Any] = [
             kCGWindowNumber as String: 42,

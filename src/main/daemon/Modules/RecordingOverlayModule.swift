@@ -3,6 +3,10 @@ import Foundation
 import QuartzCore
 
 class RecordingOverlayModule: Module {
+    static func overlayWindowLevel() -> NSWindow.Level {
+        NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.popUpMenuWindow)) - 1)
+    }
+
     let name = DaemonContract.RecordingOverlay.module
     private var windows: [RecordingOverlayWindow] = []
     private var overlayViews: [NSScreen: RecordingOverlayView] = [:]
@@ -128,7 +132,7 @@ class RecordingOverlayModule: Module {
             backing: .buffered,
             defer: false
         )
-        window.level = .screenSaver
+        window.level = Self.overlayWindowLevel()
         window.isOpaque = false
         window.backgroundColor = .clear
         window.ignoresMouseEvents = true
@@ -268,7 +272,7 @@ class RecordingOverlayModule: Module {
                 defer: false
             )
             
-            window.level = .screenSaver
+            window.level = Self.overlayWindowLevel()
             window.isOpaque = false
             window.backgroundColor = .clear
             window.ignoresMouseEvents = true

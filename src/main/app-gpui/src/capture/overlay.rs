@@ -299,6 +299,8 @@ pub fn begin_recording_handoff(rect: ScreenRect, cx: &mut App) {
     if session(cx).outlined_window_id.is_some() {
         return;
     }
+    #[cfg(all(windows, not(test)))]
+    crate::windows::recording_control::ensure_toolbar_on_top();
     let handles = session(cx).handles.clone();
     for tracked in handles {
         let Some(handle) = tracked.handle.downcast::<AreaOverlay>() else {
@@ -313,6 +315,9 @@ pub fn begin_recording_handoff(rect: ScreenRect, cx: &mut App) {
             overlay.interaction = None;
             overlay.pointer = None;
             set_overlay_hole(window, overlay.rect);
+            crate::system::click_through::enable(window);
+            #[cfg(windows)]
+            order_overlay_below_recording_control(window);
             cx.notify();
         });
     }
@@ -371,6 +376,32 @@ pub fn end_recording_handoff(cx: &mut App) {
     clear_recording_handoff(cx);
     #[cfg(target_os = "macos")]
     crate::intents::hide_recording_outline(None, cx);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn rollback_recording_handoff(cx: &mut App) {
+    if session(cx).outlined_window_id.is_some() {
+        return;
+    }
+    let handles = session(cx).handles.clone();
+    for tracked in handles {
+        let Some(handle) = tracked.handle.downcast::<AreaOverlay>() else {
+            continue;
+        };
+        let _ = handle.update(cx, |overlay, window, cx| {
+            if overlay.intent != crate::capture::intent::CaptureIntent::Recording
+                || !overlay.handed_off
+            {
+                return;
+            }
+            overlay.handed_off = false;
+            crate::system::click_through::disable(window);
+            set_overlay_hole(window, None);
+            #[cfg(windows)]
+            order_overlay_below_recording_control(window);
+            cx.notify();
+        });
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -454,6 +485,9 @@ pub(crate) fn show_window_recording_outline(window_id: i64, cx: &mut App) -> boo
 
 #[cfg(all(windows, not(test)))]
 fn recording_control_window_id(cx: &mut App) -> Option<i64> {
+    if let Some(hwnd) = crate::windows::recording_control::toolbar_hwnd() {
+        return Some(hwnd.0 as isize as i64);
+    }
     for window_handle in cx.windows() {
         let Some(handle) =
             window_handle.downcast::<crate::windows::recording_control::RecordingControl>()
@@ -1057,6 +1091,63 @@ fn overlay_options(
 }
 
 #[cfg(windows)]
+pub(crate) fn place_hwnd_below_toolbar(
+    hwnd: windows::Win32::Foundation::HWND,
+    toolbar: windows::Win32::Foundation::HWND,
+) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, WS_EX_TOPMOST,
+    };
+
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    if (ex_style & WS_EX_TOPMOST.0 as isize) == 0 {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+    crate::windows::recording_control::raise_toolbar_hwnd_topmost(toolbar);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(toolbar),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+fn place_overlay_hwnd_below_toolbar(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    let Some(toolbar) = crate::windows::recording_control::toolbar_hwnd() else {
+        return false;
+    };
+    place_hwnd_below_toolbar(hwnd, toolbar);
+    true
+}
+
+#[cfg(all(windows, not(test)))]
+fn order_overlay_below_recording_control(window: &Window) {
+    if let Some(hwnd) = crate::windows::window_hwnd(window) {
+        let _ = place_overlay_hwnd_below_toolbar(hwnd);
+    }
+}
+
+#[cfg(all(windows, test))]
+fn order_overlay_below_recording_control(_window: &Window) {}
+
+#[cfg(windows)]
 fn show_noactivate_topmost(hwnd: windows::Win32::Foundation::HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{
         SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -1065,6 +1156,12 @@ fn show_noactivate_topmost(hwnd: windows::Win32::Foundation::HWND) {
 
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    #[cfg(not(test))]
+    if place_overlay_hwnd_below_toolbar(hwnd) {
+        return;
+    }
+    unsafe {
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -1177,6 +1274,7 @@ fn park_overlay(window: &Window) {
         SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOZORDER, SW_HIDE,
     };
 
+    crate::system::click_through::disable(window);
     if let Some(hwnd) = crate::windows::window_hwnd(window) {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1203,6 +1301,7 @@ fn hide_overlay_without_shrinking(window: &Window) {
     use windows::Win32::Graphics::Gdi::SetWindowRgn;
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
 
+    crate::system::click_through::disable(window);
     if let Some(hwnd) = crate::windows::window_hwnd(window) {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1381,6 +1480,7 @@ fn open_overlay_window(
     if active {
         if let Some(handle) = take_pooled_overlay(display_id, cx) {
             let updated = handle.update(cx, |overlay, window, cx| {
+                crate::system::click_through::disable(window);
                 #[cfg(windows)]
                 {
                     if launch.deferred_show {
@@ -1515,6 +1615,7 @@ fn open_overlay_window(
                 #[cfg(all(windows, not(test)))]
                 if active && !overlay.parked {
                     prepare_overlay_window(window, overlay.display_bounds);
+                    order_overlay_below_recording_control(window);
                 }
             })
             .detach();
@@ -1730,7 +1831,7 @@ fn begin_recording_after_icon_restore(
             let Some(handle) = tracked.handle.downcast::<AreaOverlay>() else {
                 continue;
             };
-            let _ = handle.update(cx, |overlay, _, cx| {
+            let _ = handle.update(cx, |overlay, window, cx| {
                 if overlay.intent != crate::capture::intent::CaptureIntent::Recording
                     || overlay.all_in_one.is_none()
                 {
@@ -1740,9 +1841,38 @@ fn begin_recording_after_icon_restore(
                 overlay.handed_off = true;
                 overlay.interaction = None;
                 overlay.pointer = None;
+                crate::system::click_through::enable(window);
                 cx.notify();
             });
         }
+        let restore_selected_area = move |cx: &mut App| {
+            let mut restored = false;
+            for tracked in session(cx).handles.clone() {
+                let Some(handle) = tracked.handle.downcast::<AreaOverlay>() else {
+                    continue;
+                };
+                let matches = restore_area
+                    && selected_overlay
+                        .upgrade()
+                        .is_some_and(|entity| handle.entity(cx).ok() == Some(entity));
+                let _ = handle.update(cx, |overlay, window, cx| {
+                    if matches {
+                        overlay.handed_off = false;
+                        crate::system::click_through::disable(window);
+                        restored = true;
+                        cx.notify();
+                    }
+                    #[cfg(windows)]
+                    order_overlay_below_recording_control(window);
+                });
+            }
+            if restore_area && !restored {
+                let _ = selected_overlay.update(cx, |overlay, cx| {
+                    overlay.handed_off = false;
+                    cx.notify();
+                });
+            }
+        };
         let Some(hide) = take_capture_hide(cx) else {
             begin_recording(
                 cx,
@@ -1754,12 +1884,7 @@ fn begin_recording_after_icon_restore(
                 preference_scope,
             );
             after_open(cx);
-            if restore_area {
-                let _ = selected_overlay.update(cx, |overlay, cx| {
-                    overlay.handed_off = false;
-                    cx.notify();
-                });
-            }
+            restore_selected_area(cx);
             return;
         };
         let transition = crate::capture::desktop_icons::track_transition();
@@ -1794,12 +1919,7 @@ fn begin_recording_after_icon_restore(
                     preference_scope,
                 );
                 after_open(cx);
-                if restore_area {
-                    let _ = selected_overlay.update(cx, |overlay, cx| {
-                        overlay.handed_off = false;
-                        cx.notify();
-                    });
-                }
+                restore_selected_area(cx);
             });
             drop(transition);
         })
@@ -1894,6 +2014,7 @@ impl AreaOverlay {
 
     #[cfg(any(windows, target_os = "macos"))]
     fn reset_for_park(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::system::click_through::disable(window);
         self.window_list_generation = self.window_list_generation.wrapping_add(1);
         self.picking_windows = false;
         self.windows.clear();
@@ -2120,6 +2241,11 @@ impl AreaOverlay {
     #[cfg(all(feature = "parity", target_os = "macos", not(test)))]
     pub(crate) fn parity_pointer_inside(&self) -> bool {
         self.pointer_inside
+    }
+
+    #[cfg(all(test, not(target_os = "macos")))]
+    pub(crate) fn is_handed_off(&self) -> bool {
+        self.handed_off
     }
 
     fn is_picking_windows(&self) -> bool {
@@ -2950,7 +3076,7 @@ fn hand_off_for_timer(cx: &mut Context<AreaOverlay>) -> bool {
     if !release_frozen_screen_in_place(cx) {
         return false;
     }
-    for_each_area_overlay(cx, |overlay, cx| {
+    for_each_area_overlay(cx, |overlay, window, cx| {
         if overlay.intent != crate::capture::intent::CaptureIntent::Timer {
             return;
         }
@@ -2958,6 +3084,7 @@ fn hand_off_for_timer(cx: &mut Context<AreaOverlay>) -> bool {
         overlay.interaction = None;
         overlay.pointer = None;
         overlay.handed_off = true;
+        crate::system::click_through::enable(window);
         cx.notify();
     });
     true
@@ -2973,7 +3100,7 @@ fn retains_overlay_after_selection(intent: crate::capture::intent::CaptureIntent
 
 fn for_each_area_overlay(
     cx: &mut Context<AreaOverlay>,
-    apply: impl Fn(&mut AreaOverlay, &mut Context<AreaOverlay>) + 'static,
+    apply: impl Fn(&mut AreaOverlay, &mut Window, &mut Context<AreaOverlay>) + 'static,
 ) {
     let handles = session(cx).handles.clone();
     App::defer(cx, move |cx| {
@@ -2981,7 +3108,7 @@ fn for_each_area_overlay(
             let Some(handle) = tracked.handle.downcast::<AreaOverlay>() else {
                 continue;
             };
-            let _ = handle.update(cx, |overlay, _window, cx| apply(overlay, cx));
+            let _ = handle.update(cx, |overlay, window, cx| apply(overlay, window, cx));
         }
     });
 }
@@ -2991,7 +3118,7 @@ fn sync_all_in_one(
     targets: [crate::capture::all_in_one::Target; 2],
     cx: &mut Context<AreaOverlay>,
 ) {
-    for_each_area_overlay(cx, move |overlay, cx| {
+    for_each_area_overlay(cx, move |overlay, _window, cx| {
         if overlay.all_in_one.is_none()
             || (overlay.all_in_one == Some(choices) && overlay.all_in_one_targets == targets)
         {
@@ -3006,7 +3133,7 @@ fn sync_all_in_one(
 }
 
 fn sync_color_picker(active: bool, excluded_window_ids: Vec<i64>, cx: &mut Context<AreaOverlay>) {
-    for_each_area_overlay(cx, move |overlay, cx| {
+    for_each_area_overlay(cx, move |overlay, _window, cx| {
         if overlay.all_in_one.is_none() || overlay.picking_color == active {
             return;
         }
@@ -3459,6 +3586,10 @@ impl AreaOverlay {
         if self.handed_off {
             return;
         }
+        #[cfg(windows)]
+        if self.intent == crate::capture::intent::CaptureIntent::Recording {
+            order_overlay_below_recording_control(window);
+        }
         if self.picking_color {
             if self.pick_color(event.position, cx) {
                 dismiss(window, cx);
@@ -3641,6 +3772,10 @@ impl AreaOverlay {
     fn on_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.handed_off {
             return;
+        }
+        #[cfg(windows)]
+        if self.intent == crate::capture::intent::CaptureIntent::Recording {
+            order_overlay_below_recording_control(window);
         }
         if self.is_picking_windows() {
             return;
