@@ -979,14 +979,15 @@ impl RecordingRuntime {
         let mut clock = self.camera_clock.ok_or_else(|| {
             RecorderError::invalid_state("Camera cannot start before the first screen frame")
         })?;
+        self.timeline.observe(unsafe { MFGetSystemTime() });
         clock.prior_pause = self.timeline.pause_duration();
         let mut camera = RecordingCamera::new();
         camera.start(self.camera_config.clone())?;
         camera.sync_with_screen_start(clock)?;
-        camera.set_enabled(true)?;
         if paused {
             camera.pause()?;
         }
+        camera.set_enabled(true)?;
         self.camera = Some(camera);
         Ok(())
     }
@@ -1049,7 +1050,6 @@ impl RecordingRuntime {
                 thread
                     .join()
                     .map_err(|_| RecorderError::stop("Camera finalizer terminated unexpectedly"))?
-                    .map(Some)
             })
             .unwrap_or(Ok(None));
         let input_result = self
