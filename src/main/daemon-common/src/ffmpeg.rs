@@ -111,6 +111,10 @@ pub fn wait_for_exit(child: &mut Child, timeout: Duration) -> bool {
                 let _ = child.wait();
                 return false;
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "std::process::Child has no wait with a timeout"
+            )]
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(_) => return false,
         }

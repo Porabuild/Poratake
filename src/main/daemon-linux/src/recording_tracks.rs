@@ -221,6 +221,10 @@ pub(super) fn spawn_tracks(
     }
     // A source that does not exist fails within the first samples; a healthy
     // encoder is still running after this grace period.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "an encoder with a missing source exits within its first samples and FFmpeg reports no readiness to wait on"
+    )]
     std::thread::sleep(Duration::from_millis(250));
     spawned
         .into_iter()

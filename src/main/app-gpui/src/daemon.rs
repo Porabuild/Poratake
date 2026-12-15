@@ -445,6 +445,7 @@ impl DaemonHandle {
                     Err(error) => eprintln!("[daemon] failed to watch child exit: {error}"),
                 }
                 loop {
+                    #[expect(clippy::disallowed_methods, reason = "polls the shared child handle for exit where no exit watcher is available")]
                     thread::sleep(Duration::from_millis(250));
                     let status = {
                         let mut guard = inner.child.lock();
@@ -1643,6 +1644,10 @@ impl DaemonInner {
             "[daemon] Restarting in {delay}ms (attempt {})",
             attempts + 1
         );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "spaces daemon restarts with exponential backoff"
+        )]
         thread::sleep(Duration::from_millis(delay));
 
         if self.shutting_down.load(Ordering::SeqCst) || self.child.lock().is_some() {
@@ -2015,6 +2020,10 @@ done
         let deadline = Instant::now() + Duration::from_secs(3);
         while !directory.path().join("daemon.started").is_file() || !daemon.is_running() {
             assert!(Instant::now() < deadline, "fixture daemon did not start");
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the fixture script signals readiness only through a file"
+            )]
             thread::sleep(Duration::from_millis(5));
         }
         let pid = daemon.inner.child.lock().as_ref().unwrap().id();
@@ -2103,6 +2112,10 @@ done
         let deadline = Instant::now() + Duration::from_secs(2);
         while !directory.path().join("daemon.closed").is_file() {
             assert!(Instant::now() < deadline, "fixture did not close stdout");
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the fixture script signals progress only through a file"
+            )]
             thread::sleep(Duration::from_millis(5));
         }
         assert!(daemon.is_running());

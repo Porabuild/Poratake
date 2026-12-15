@@ -1,3 +1,4 @@
 disallowed-methods = [
   { path = "smol::Timer::after", reason = "smol::Timer is outside the GPUI clock and is non-deterministic in tests", replacement = "gpui::BackgroundExecutor::timer" },
+  { path = "std::thread::sleep", reason = "wait on the event, channel, task or daemon response that signals the state" },
 ]

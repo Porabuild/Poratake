@@ -150,6 +150,10 @@ impl ConfigStore {
                     // Debounce: keep extending while updates keep arriving so a
                     // burst collapses into one write.
                     loop {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "debounces a burst of config writes into one"
+                        )]
                         thread::sleep(Duration::from_millis(CONFIG_WRITE_DEBOUNCE_MS));
                         match rx.try_recv() {
                             Ok(()) => continue,

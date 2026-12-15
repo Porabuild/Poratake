@@ -243,6 +243,10 @@ fn wait_for_child(
             }
         }
         drop(guard);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "std::process::Child has no wait with a timeout"
+        )]
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }

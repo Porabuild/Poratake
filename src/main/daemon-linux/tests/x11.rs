@@ -108,6 +108,10 @@ fn wait_for_named_window(connection: &xcb::Connection, root: x::Window, name: &[
             return window;
         }
         assert!(Instant::now() < deadline, "named window did not appear");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the X server sends no event when another client maps the window"
+        )]
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -116,6 +120,10 @@ fn wait_for_named_window_to_close(connection: &xcb::Connection, root: x::Window,
     let deadline = Instant::now() + Duration::from_secs(5);
     while find_named_window(connection, root, name).is_some() {
         assert!(Instant::now() < deadline, "named window did not close");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the X server sends no event when another client unmaps the window"
+        )]
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -239,6 +247,10 @@ impl DaemonProcess {
                 return status;
             }
             assert!(Instant::now() < deadline, "daemon did not exit in time");
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "std::process::Child has no wait with a timeout"
+            )]
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -269,6 +281,10 @@ fn wait_for_file(path: &std::path::Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while !path.exists() {
         assert!(Instant::now() < deadline, "proxy did not report readiness");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the proxy signals readiness only through a file"
+        )]
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -296,6 +312,10 @@ fn wait_for_raw_frame(
             Instant::now() < deadline,
             "expected raw frame was not captured"
         );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the capture writes frames to a file without a completion signal"
+        )]
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -613,6 +633,10 @@ fn blocked_encoder_proxy_reads_one_frame_then_stalls() {
             Instant::now() < marker_deadline,
             "encoder pipe did not fill"
         );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the kernel reports pipe fill level only on query"
+        )]
         std::thread::sleep(Duration::from_millis(1));
     }
     std::fs::write(ready, b"full").expect("write blocked-pipe marker");

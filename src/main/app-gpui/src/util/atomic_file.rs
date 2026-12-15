@@ -67,6 +67,10 @@ pub fn replace(temp: &Path, path: &Path) -> io::Result<()> {
                         ERROR_ACCESS_DENIED_HRESULT | ERROR_SHARING_VIOLATION_HRESULT
                     ) =>
             {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "backs off while another process holds the destination open"
+                )]
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             Err(error) => return Err(io::Error::other(error)),

@@ -156,6 +156,10 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path) {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream.read_exact(&mut [0]).unwrap();
                 if name == "finish-long-held" {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "holds the scroll session past its 30 second limit"
+                    )]
                     std::thread::sleep(std::time::Duration::from_secs(31));
                 }
                 let active = crate::capture::scroll::is_active();
