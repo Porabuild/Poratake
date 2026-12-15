@@ -11,7 +11,7 @@ use gpui::{
 use herogpui::gpui;
 use poratake_daemon_common::contract::{
     CameraPreviewRequest, CameraPreviewUpdateRequest, RECORDING_TARGET_CLOSED,
-    SCREEN_RECORDER_ERROR_EVENT,
+    SCREEN_RECORDER_ERROR_EVENT, SYSTEM_EXIT_EVENT,
 };
 
 use crate::capture::overlay::ScreenRect;
@@ -66,6 +66,17 @@ enum DeviceMenuKind {
 
 fn can_cancel_with_escape(mode: Mode) -> bool {
     mode == Mode::PreRecording
+}
+
+fn is_terminal_stop_error(error: &anyhow::Error, state: recorder::RecorderState) -> bool {
+    let Some(rpc) = error.downcast_ref::<crate::daemon::DaemonRpcError>() else {
+        return false;
+    };
+    match rpc.code.as_str() {
+        "CAPTURE_ERROR" | "DAEMON_UNAVAILABLE" => true,
+        "INVALID_STATE" => state != recorder::RecorderState::Starting,
+        _ => false,
+    }
 }
 
 pub(crate) fn set_pre_recording_escape(enabled: bool, cx: &App) {
@@ -2324,19 +2335,26 @@ impl RecordingControl {
         self.recorder_terminal_error = Some(terminal_error.clone());
         self.recorder_error_subscription =
             Some(service.daemon.subscribe(Arc::new(move |event, data| {
-                if event != SCREEN_RECORDER_ERROR_EVENT {
-                    return;
-                }
-                let code = data
-                    .get("code")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let message = data
-                    .get("message")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("Recording failed")
-                    .to_string();
+                let (code, message) = match event {
+                    SCREEN_RECORDER_ERROR_EVENT => {
+                        let code = data
+                            .get("code")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let message = data
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("Recording failed")
+                            .to_string();
+                        (code, message)
+                    }
+                    SYSTEM_EXIT_EVENT => (
+                        "DAEMON_UNAVAILABLE".to_string(),
+                        "The recorder stopped unexpectedly".to_string(),
+                    ),
+                    _ => return,
+                };
                 if code != RECORDING_TARGET_CLOSED {
                     let mut pending = terminal_error.lock();
                     if pending.is_none() {
@@ -2520,13 +2538,7 @@ impl RecordingControl {
             self.fail_recording(message, window, cx);
             return true;
         }
-        #[cfg(target_os = "macos")]
-        if error
-            .downcast_ref::<crate::daemon::DaemonRpcError>()
-            .is_some_and(|error| {
-                matches!(error.code.as_str(), "CAPTURE_ERROR" | "DAEMON_UNAVAILABLE")
-            })
-        {
+        if is_terminal_stop_error(&error, recorder::state()) {
             self.fail_recording(error.to_string(), window, cx);
             return true;
         }

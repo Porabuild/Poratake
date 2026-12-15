@@ -283,7 +283,7 @@ impl DaemonHandle {
         }
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub(crate) fn emit_for_test(&self, event: &str) {
         self.inner.dispatch_event(event, &Value::Null);
     }
