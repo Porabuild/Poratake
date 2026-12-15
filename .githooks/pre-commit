@@ -116,4 +116,9 @@ if ! (cd "$ROOT" && bun run check:daemon-contract > /dev/null 2>&1); then
   FAILED=1
 fi
 
+if ! (cd "$ROOT" && bun run check:entry-points > /dev/null 2>&1); then
+  echo "docs/agents/entry-points.md is stale. Run: bun run generate:entry-points"
+  FAILED=1
+fi
+
 exit $FAILED

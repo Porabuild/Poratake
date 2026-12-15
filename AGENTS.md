@@ -16,6 +16,7 @@ Poratake ships a Rust GPUI desktop app on macOS 15 or later (Intel and Apple Sil
 ## Development and Tests
 
 - Launch the native app with `bun run dev` or `bun run dev:gpui`. Use the platform daemon build and setup steps in [CONTRIBUTING.md](CONTRIBUTING.md). Leave packaged builds to the Release workflow.
+- To check a change in the running app, use `bun run drive <scenario>`: it launches a debug build on a scratch profile, drives one flow and saves evidence. [docs/agents/entry-points.md](docs/agents/entry-points.md) is generated and lists every CLI flag, tray intent and `PORATAKE_*` variable.
 - Write tests for new features and bug fixes. Run `bun run checks` for generated contract validation, Oxfmt, Oxlint, tooling tests and the Windows native checks when available.
 - The pre-commit hook (`bun install` enables it) checks staged Rust with rustfmt, and CI runs `cargo fmt --check` with every Rust job. Run Cargo tests and Clippy for the affected workspace crates. On macOS, use `cargo xwin clippy --locked --manifest-path src/main/Cargo.toml --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings` to cross-check Windows if cargo-xwin is available.
 - Native Swift regressions live in `tests/native/` and run in the macOS Checks job. `tests/native/manifest.json` must list each file there as a CI test or a manual probe; a unit test enforces it. The Windows native visual and desktop checks are documented in [scripts/parity/README.md](scripts/parity/README.md).

@@ -34,6 +34,9 @@
     "build-native-linux": "./scripts/build-whisper.sh && ./scripts/build-tesseract.sh",
     "generate:daemon-contract": "bun scripts/generate-daemon-contract.mjs",
     "check:daemon-contract": "bun scripts/generate-daemon-contract.mjs --check",
+    "generate:entry-points": "bun scripts/generate-entry-points.mjs",
+    "check:entry-points": "bun scripts/generate-entry-points.mjs --check",
+    "drive": "bun scripts/drive.mjs",
     "lint": "oxlint . --report-unused-disable-directives --deny-warnings",
     "format": "oxfmt .",
     "format:check": "oxfmt --check .",
@@ -42,7 +45,7 @@
     "test:coverage": "vitest run --coverage",
     "test:daemon-win": "bun scripts/check-daemon-win.mjs",
     "test:visual": "bun scripts/parity/visual.mjs",
-    "checks": "bun run check:daemon-contract && bun run lint && bun run format:check && bun run test && bun run test:daemon-win"
+    "checks": "bun run check:daemon-contract && bun run check:entry-points && bun run lint && bun run format:check && bun run test && bun run test:daemon-win"
   },
   "devDependencies": {
     "@vitest/coverage-v8": "^4.1.11",

@@ -11,20 +11,7 @@ import {
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-export async function runDevSession(label, start) {
-  const env = { ...process.env };
-
-  let stoppedPreviousSession = false;
-  while (!claimDevLock(root)) {
-    stoppedPreviousSession =
-      (await stopRunningDev(root)) || stoppedPreviousSession;
-    await new Promise(resolve => setTimeout(resolve, 50));
-  }
-
-  if (stoppedPreviousSession) {
-    console.log(`[${label}] previous dev session terminated`);
-  }
-
+export async function buildDaemon(label, env) {
   if (process.platform === 'win32') {
     execSync(
       'powershell -ExecutionPolicy Bypass -File scripts/build-daemon-win.ps1',
@@ -50,6 +37,23 @@ export async function runDevSession(label, start) {
       { stdio: 'inherit', cwd: root, env }
     );
   }
+}
+
+export async function runDevSession(label, start) {
+  const env = { ...process.env };
+
+  let stoppedPreviousSession = false;
+  while (!claimDevLock(root)) {
+    stoppedPreviousSession =
+      (await stopRunningDev(root)) || stoppedPreviousSession;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+
+  if (stoppedPreviousSession) {
+    console.log(`[${label}] previous dev session terminated`);
+  }
+
+  await buildDaemon(label, env);
 
   const child = start({ root, env });
   writeDevLock(root, child.pid);

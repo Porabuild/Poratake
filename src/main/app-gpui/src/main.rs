@@ -392,7 +392,9 @@ fn main() {
         // shell's half of that, so both shells agree on one entry. Comparing
         // first keeps every launch from rewriting a registry value that is
         // already correct.
-        system::startup::reconcile_open_at_login(settings.general.start_on_login);
+        if config::store::owns_os_integration() {
+            system::startup::reconcile_open_at_login(settings.general.start_on_login);
+        }
 
         let bridge = native::spawn(
             TrayMenuState::from_config(&settings, &crate::update::current_status(cx)),

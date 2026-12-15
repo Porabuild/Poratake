@@ -81,9 +81,7 @@ pub fn recordings_dir(store: &ConfigStore) -> PathBuf {
     if !custom.is_empty() && std::path::Path::new(&custom).is_dir() {
         return PathBuf::from(custom);
     }
-    dirs::video_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Poratake")
+    crate::config::store::default_media_dir(dirs::video_dir())
 }
 
 pub fn project_name(store: &ConfigStore, at: chrono::DateTime<chrono::Local>) -> String {

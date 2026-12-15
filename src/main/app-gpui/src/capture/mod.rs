@@ -297,10 +297,7 @@ impl CaptureService {
             if !custom.as_os_str().is_empty() && custom.is_dir() {
                 return custom.join(filename);
             }
-            dirs::picture_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("Poratake")
-                .join(filename)
+            crate::config::store::default_media_dir(dirs::picture_dir()).join(filename)
         }
     }
 

@@ -143,6 +143,9 @@ jobs:
       - name: Check daemon contract
         run: bun run check:daemon-contract
 
+      - name: Check entry-point map
+        run: bun run check:entry-points
+
       - name: Lint
         run: bun run lint
 
