@@ -222,7 +222,6 @@ installed app's profile and lock, so the installed app receives it.
 - `PORATAKE_DEV_PID`: `scripts/dev-lock.mjs`
 - `PORATAKE_DEV_UPDATE_VERSION`: `src/main/app-gpui/src/update.rs`
 - `PORATAKE_DISABLE_OS_KEYCHAIN`: `src/main/app-gpui/src/config/cloud_secrets.rs`
-- `PORATAKE_FFMPEG_BUILD_SCRIPT`: `scripts/build-ffmpeg-win.ps1`
 - `PORATAKE_FFMPEG_PATH`: `.github/workflows/checks.yml`, `src/main/app-gpui/src/daemon.rs`, `src/main/app-gpui/src/video/encoder.rs`, `src/main/app-gpui/src/video/mod.rs`, `src/main/daemon-common/src/ffmpeg.rs`, `src/main/daemon-linux/src/screen_recorder.rs`, `src/main/daemon-linux/tests/x11.rs`
 - `PORATAKE_GIF_DIAGNOSTIC_DIR`: `src/main/app-gpui/src/video/gif_parity_diagnostic.rs`
 - `PORATAKE_HISTORY_PROBE_CAMERA_RETRY`: `tests/native/macos-capture-history-probe.py`
@@ -232,9 +231,7 @@ installed app's profile and lock, so the installed app receives it.
 - `PORATAKE_HISTORY_PROBE_SCRIPT`: `tests/native/macos-capture-history-probe.py`
 - `PORATAKE_HISTORY_PROBE_THEME`: `tests/native/macos-capture-history-probe.py`
 - `PORATAKE_ISOLATED_CLIPBOARD_TEST`: `.github/workflows/checks.yml`
-- `PORATAKE_MSYS2_ROOT`: `.github/workflows/release.yml`, `scripts/build-ffmpeg-win.ps1`
 - `PORATAKE_PACKAGE_VERSION`: `src/main/app-gpui/build.rs`, `src/main/app-gpui/src/product.rs`
-- `PORATAKE_PROJECT_ROOT`: `scripts/build-ffmpeg-win.ps1`
 - `PORATAKE_RELEASE_NOTES_PATH`: `scripts/package-gpui-win.mjs`
 - `PORATAKE_REPLACEFILE_SACL_PROOF`: `scripts/parity/windows-recording-tooltip-test.ps1`, `src/main/app-gpui/src/config/store.rs`
 - `PORATAKE_RUN_WINDOWS_SCROLL_CAPTURE_TEST`: `.github/workflows/checks.yml`, `scripts/parity/windows-scroll-capture-test.ps1`
@@ -245,4 +242,4 @@ installed app's profile and lock, so the installed app receives it.
 - `PORATAKE_TRACE_FILE`: `scripts/parity/windows-recording-tooltip-test.ps1`, `scripts/parity/windows-scroll-capture-test.ps1`, `src/main/daemon-win/src/trace.rs`
 - `PORATAKE_VELOPACK_PREV_DIR`: `.github/workflows/release.yml`, `scripts/package-gpui-win.mjs`
 - `PORATAKE_WHISPER_PATH`: `src/main/app-gpui/src/video/transcription.rs`
-- `PORATAKE_WIN_ARCH`: `.github/workflows/release.yml`, `scripts/build-daemon-win.ps1`, `scripts/build-ffmpeg-win.ps1`, `scripts/build-ffmpeg-win.sh`, `scripts/build-whisper-win.ps1`, `scripts/package-gpui-win.mjs`
+- `PORATAKE_WIN_ARCH`: `.github/workflows/release.yml`, `scripts/build-daemon-win.ps1`, `scripts/build-whisper-win.ps1`, `scripts/package-gpui-win.mjs`

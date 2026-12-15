@@ -187,13 +187,9 @@ jobs:
           - arch: x64
             runner: windows-latest
             triple: x86_64-pc-windows-msvc
-            msystem: UCRT64
-            packages: mingw-w64-ucrt-x86_64-gcc make nasm pkgconf curl tar
           - arch: arm64
             runner: windows-11-arm
             triple: aarch64-pc-windows-msvc
-            msystem: CLANGARM64
-            packages: mingw-w64-clang-aarch64-clang make nasm pkgconf curl tar
     runs-on: ${{ matrix.runner }}
 
     steps:
@@ -224,13 +220,6 @@ jobs:
         with:
           shared-key: windows-${{ matrix.arch }}-gpui-release
 
-      - name: Setup MSYS2
-        id: msys2
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: ${{ matrix.msystem }}
-          install: ${{ matrix.packages }}
-
       - name: Setup .NET for Velopack CLI
         uses: actions/setup-dotnet@v4
         with:
@@ -242,14 +231,12 @@ jobs:
           dotnet tool update -g vpk --version 1.2.161
           Join-Path $env:USERPROFILE '.dotnet\tools' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Cache FFmpeg and Whisper binaries
+      - name: Cache Whisper binary
         if: ${{ !inputs.skip_cache }}
         uses: actions/cache@v5
         with:
-          path: |
-            src/main/binaries/ffmpeg
-            src/main/binaries/whisper
-          key: ${{ runner.os }}-${{ matrix.arch }}-ffmpeg-whisper-${{ hashFiles('scripts/build-ffmpeg-win.sh', 'scripts/build-ffmpeg-win.ps1', 'scripts/build-whisper-win.ps1') }}
+          path: src/main/binaries/whisper
+          key: ${{ runner.os }}-${{ matrix.arch }}-whisper-${{ hashFiles('scripts/build-whisper-win.ps1') }}
 
       - name: Cache Windows daemon binary
         if: ${{ !inputs.skip_cache }}
@@ -261,7 +248,6 @@ jobs:
       - name: Build Windows GPUI binaries
         shell: bash
         env:
-          PORATAKE_MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
           PORATAKE_WIN_ARCH: ${{ matrix.arch }}
         run: |
           bun run build-native-win
