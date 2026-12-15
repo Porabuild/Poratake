@@ -272,6 +272,25 @@ jobs:
           for pid in "${pids[@]}"; do
             wait "$pid"
           done
+          pids=()
+
+          for test in \
+            tests/native/recording-display-selection.swift \
+            tests/native/recording-empty-video.swift \
+            tests/native/recording-module-error-order.swift \
+            tests/native/recording-start-stream-error.swift \
+            tests/native/recording-stop-stream-error.swift; do
+            (
+              find src/main/daemon -name '*.swift' -type f ! -name main.swift -print0 |
+                xargs -0 swiftc -target "$arch-apple-macosx13.0" -D RECORDING_TIMELINE_TEST -suppress-warnings \
+                  "$test" -o "$RUNNER_TEMP/$(basename "$test" .swift)-test"
+            ) &
+            pids+=($!)
+          done
+
+          for pid in "${pids[@]}"; do
+            wait "$pid"
+          done
 
       - name: Run macOS Swift tests
         if: ${{ needs.changes.outputs.macos_swift == 'true' }}
@@ -334,6 +353,11 @@ jobs:
             "$RUNNER_TEMP/recording-timeline-test"
           "$RUNNER_TEMP/screenshot-capture-geometry-test"
           "$RUNNER_TEMP/display-coordinates-test"
+          "$RUNNER_TEMP/recording-display-selection-test"
+          "$RUNNER_TEMP/recording-empty-video-test"
+          "$RUNNER_TEMP/recording-module-error-order-test"
+          "$RUNNER_TEMP/recording-start-stream-error-test"
+          "$RUNNER_TEMP/recording-stop-stream-error-test"
 
       - name: Install cargo-nextest
         if: ${{ needs.changes.outputs.rust_shared == 'true' }}
