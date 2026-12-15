@@ -603,15 +603,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_fields_fall_back_to_the_renderer_defaults() {
-        let parsed: CameraStyle = serde_json::from_str("{}").expect("camera style");
-        assert_eq!(parsed, CameraStyle::default());
-        let parsed: SubtitleStyle = serde_json::from_str(r#"{"visible":false}"#).expect("subtitle");
-        assert!(!parsed.visible);
-        assert_eq!(parsed.font_size, "medium");
-    }
-
-    #[test]
     fn sidebar_panels_match_electron() {
         assert_eq!(CURSOR_COLORS.len(), 9);
         assert_eq!(EXPORT_QUALITY_PRESETS[1], ("social", "Social Media"));

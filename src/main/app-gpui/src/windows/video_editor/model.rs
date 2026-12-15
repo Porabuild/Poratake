@@ -491,6 +491,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_project_missing_any_key_loads_the_fresh_project_value() {
+        let mismatches =
+            crate::util::serde_defaults::missing_key_mismatches(&VideoEditorState::default());
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[test]
     fn loaded_camera_ranges_follow_video_duration_and_keep_valid_ranges() {
         let camera = |id: &str, start_time, end_time| CameraSegment {
             id: id.into(),
