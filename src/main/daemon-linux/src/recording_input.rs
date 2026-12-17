@@ -27,6 +27,7 @@ use poratake_daemon_common::geometry::CaptureRect;
 const KEYS_FILE: &str = "keys.json";
 const CURSOR_FILE: &str = "cursor.json";
 const WAKE_WINDOW_SIZE: u16 = 1;
+const MOVEMENT_THRESHOLD: f64 = 0.0005;
 
 /// One raw input observation, wall-clock stamped; timestamps become
 /// recording-relative only at write time.
@@ -109,25 +110,144 @@ struct EventMeta {
 }
 
 /// Shared between the module methods (router thread) and the listener thread.
-struct Shared {
-    keyboard_enabled: bool,
-    stop: AtomicBool,
+pub(crate) struct CursorTimeline {
+    frame: Mutex<CaptureRect>,
     origin: Mutex<Option<Instant>>,
     pauses: Mutex<Vec<(Instant, Instant)>>,
     pause_start: Mutex<Option<Instant>>,
-    modifiers: Mutex<Vec<keymap::ModifierKind>>,
-    key_events: Mutex<Vec<RawKeyEvent>>,
-    cursor_events: Mutex<Vec<RawCursorEvent>>,
+    events: Mutex<Vec<RawCursorEvent>>,
 }
 
-impl Shared {
-    /// Folds a finished pause into the pause list so timestamps after it are
-    /// shifted the same way the frame-indexed video shifts.
-    fn close_pause_span(&self) {
+impl CursorTimeline {
+    pub(crate) fn new(frame: CaptureRect) -> Self {
+        Self {
+            frame: Mutex::new(frame),
+            origin: Mutex::new(None),
+            pauses: Mutex::new(Vec::new()),
+            pause_start: Mutex::new(None),
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn set_frame(&self, frame: CaptureRect) {
+        *self.frame.lock().unwrap() = frame;
+    }
+
+    pub(crate) fn sync_origin(&self) {
+        let mut origin = self.origin.lock().unwrap();
+        if origin.is_none() {
+            *origin = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn pause(&self) {
+        let mut pause_start = self.pause_start.lock().unwrap();
+        if pause_start.is_none() {
+            *pause_start = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn resume(&self) {
         let mut pause_start = self.pause_start.lock().unwrap();
         if let Some(start) = pause_start.take() {
             self.pauses.lock().unwrap().push((start, Instant::now()));
         }
+    }
+
+    pub(crate) fn record_move(&self, x: f64, y: f64) {
+        self.push_event(RawCursorEvent {
+            wall_time: Instant::now(),
+            x,
+            y,
+            event_type: "move",
+            button: None,
+            scroll_delta: None,
+        });
+    }
+
+    fn push_event(&self, event: RawCursorEvent) {
+        let mut events = self.events.lock().unwrap();
+        if event.event_type == "move"
+            && let Some(last) = events.last()
+            && last.event_type == "move"
+            && (last.x - event.x).abs() < MOVEMENT_THRESHOLD
+            && (last.y - event.y).abs() < MOVEMENT_THRESHOLD
+        {
+            return;
+        }
+        events.push(event);
+    }
+
+    fn timing_snapshot(&self) -> Option<(Instant, Vec<(Instant, Instant)>)> {
+        let origin = (*self.origin.lock().unwrap())?;
+        let pauses = self.pauses.lock().unwrap().clone();
+        Some((origin, pauses))
+    }
+
+    fn write_cursor_file_with_time(
+        &self,
+        duration: f64,
+        start_time: &str,
+        output_directory: &Path,
+    ) -> Result<Option<PathBuf>> {
+        let Some((origin, pauses)) = self.timing_snapshot() else {
+            return Ok(None);
+        };
+        let frame = *self.frame.lock().unwrap();
+        let events: Vec<CursorEvent> = self
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| CursorEvent {
+                timestamp: event_timestamp(event.wall_time, origin, &pauses),
+                x: event.x,
+                y: event.y,
+                event_type: event.event_type,
+                button: event.button,
+                scroll_delta: event.scroll_delta.map(|(x, y)| ScrollDelta { x, y }),
+            })
+            .collect();
+        let cursor_count = events.len();
+        let cursor_file = CursorFile {
+            recording_area: RecordingArea {
+                width: frame.width,
+                height: frame.height,
+            },
+            events,
+            meta: EventMeta {
+                start_time: start_time.to_string(),
+                duration,
+                sample_rate: sample_rate(cursor_count, duration),
+                platform: Some("linux"),
+            },
+        };
+        let cursor_path = output_directory.join(CURSOR_FILE);
+        write_json_atomically(&cursor_path, &cursor_file)?;
+        Ok(Some(cursor_path))
+    }
+
+    pub(crate) fn write_cursor_file(
+        &self,
+        duration: f64,
+        output_directory: &Path,
+    ) -> Result<Option<PathBuf>> {
+        let start_time = format_system_time(SystemTime::now());
+        self.write_cursor_file_with_time(duration, &start_time, output_directory)
+    }
+}
+
+struct Shared {
+    keyboard_enabled: bool,
+    stop: AtomicBool,
+    modifiers: Mutex<Vec<keymap::ModifierKind>>,
+    key_events: Mutex<Vec<RawKeyEvent>>,
+    cursor: CursorTimeline,
+}
+
+impl Shared {
+    fn close_pause_span(&self) {
+        self.cursor.resume();
     }
 
     fn serialized_modifiers(&self) -> Vec<&'static str> {
@@ -164,19 +284,7 @@ impl Shared {
     }
 
     fn push_cursor(&self, event: RawCursorEvent) {
-        let mut events = self.cursor_events.lock().unwrap();
-        // Consecutive moves collapse to the latest position, matching the
-        // Windows tracker, so fast motion does not flood the file.
-        if event.event_type == "move"
-            && let Some(last) = events.last_mut()
-            && last.event_type == "move"
-        {
-            last.x = event.x;
-            last.y = event.y;
-            last.wall_time = event.wall_time;
-            return;
-        }
-        events.push(event);
+        self.cursor.push_event(event);
     }
 }
 
@@ -187,7 +295,6 @@ pub struct InputRecorder {
     control: Connection,
     wake_window: x::Window,
     listener: Option<std::thread::JoinHandle<()>>,
-    grab: CaptureRect,
     stopped: bool,
 }
 
@@ -215,12 +322,9 @@ impl InputRecorder {
         let shared = Arc::new(Shared {
             keyboard_enabled,
             stop: AtomicBool::new(false),
-            origin: Mutex::new(None),
-            pauses: Mutex::new(Vec::new()),
-            pause_start: Mutex::new(None),
             modifiers: Mutex::new(Vec::new()),
             key_events: Mutex::new(Vec::new()),
-            cursor_events: Mutex::new(Vec::new()),
+            cursor: CursorTimeline::new(frame),
         });
         let listener = std::thread::Builder::new()
             .name("linux-input-listener".into())
@@ -290,24 +394,16 @@ impl InputRecorder {
             control,
             wake_window,
             listener: Some(listener),
-            grab: frame,
             stopped: false,
         })
     }
 
-    /// Aligns event timestamps with the first captured video frame.
     pub fn sync_origin(&self) {
-        let mut origin = self.shared.origin.lock().unwrap();
-        if origin.is_none() {
-            *origin = Some(Instant::now());
-        }
+        self.shared.cursor.sync_origin();
     }
 
     pub fn pause(&self) {
-        let mut pause_start = self.shared.pause_start.lock().unwrap();
-        if pause_start.is_none() {
-            *pause_start = Some(Instant::now());
-        }
+        self.shared.cursor.pause();
     }
 
     pub fn resume(&self) {
@@ -341,43 +437,15 @@ impl InputRecorder {
     ) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
         self.shutdown();
 
-        let Some(origin) = *self.shared.origin.lock().unwrap() else {
+        let Some((origin, pauses)) = self.shared.cursor.timing_snapshot() else {
             return Ok((None, None));
         };
-        let pauses = self.shared.pauses.lock().unwrap().clone();
         let start_time = format_system_time(SystemTime::now());
-
-        let cursor_events: Vec<CursorEvent> = self
-            .shared
-            .cursor_events
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|event| CursorEvent {
-                timestamp: event_timestamp(event.wall_time, origin, &pauses),
-                x: event.x,
-                y: event.y,
-                event_type: event.event_type,
-                button: event.button,
-                scroll_delta: event.scroll_delta.map(|(x, y)| ScrollDelta { x, y }),
-            })
-            .collect();
-        let cursor_count = cursor_events.len();
-        let cursor_file = CursorFile {
-            recording_area: RecordingArea {
-                width: self.grab.width,
-                height: self.grab.height,
-            },
-            events: cursor_events,
-            meta: EventMeta {
-                start_time: start_time.clone(),
-                duration,
-                sample_rate: sample_rate(cursor_count, duration),
-                platform: Some("linux"),
-            },
-        };
-        let cursor_path = output_directory.join(CURSOR_FILE);
-        write_json_atomically(&cursor_path, &cursor_file)?;
+        let cursor_path = self.shared.cursor.write_cursor_file_with_time(
+            duration,
+            &start_time,
+            output_directory,
+        )?;
 
         let keys_path = if self.shared.keyboard_enabled {
             let events: Vec<KeyboardEvent> = self
@@ -411,7 +479,7 @@ impl InputRecorder {
             None
         };
 
-        Ok((Some(cursor_path), keys_path))
+        Ok((cursor_path, keys_path))
     }
 }
 
@@ -539,7 +607,7 @@ fn pointer_position(connection: &Connection, root: x::Window) -> (i32, i32) {
     (i32::from(reply.root_x()), i32::from(reply.root_y()))
 }
 
-fn area_cursor_position(
+pub(crate) fn area_cursor_position(
     point: (f64, f64),
     source: CaptureRect,
     frame: CaptureRect,
@@ -643,6 +711,37 @@ mod tests {
 
         assert_eq!(center, (0.5, 0.5));
         assert_eq!(left_edge, (0.25, 0.0));
+    }
+
+    #[test]
+    fn cursor_timeline_writes_normalized_wayland_moves_and_filters_subthreshold_duplicates() {
+        let dir =
+            std::env::temp_dir().join(format!("poratake-cursor-timeline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let timeline = CursorTimeline::new(rect(0, 0, 1280, 720));
+        timeline.sync_origin();
+        timeline.record_move(0.25, 0.5);
+        timeline.record_move(0.2501, 0.5001);
+        timeline.record_move(0.75, 0.25);
+
+        let path = timeline
+            .write_cursor_file(1.5, &dir)
+            .expect("write cursor json")
+            .expect("cursor path");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read cursor json")).expect("json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(parsed["recordingArea"]["width"], 1280);
+        assert_eq!(parsed["recordingArea"]["height"], 720);
+        assert_eq!(parsed["meta"]["platform"], "linux");
+        let events = parsed["events"].as_array().expect("events array");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], "move");
+        assert_eq!(events[0]["x"], 0.25);
+        assert_eq!(events[1]["x"], 0.75);
     }
 
     #[test]

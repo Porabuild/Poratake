@@ -12,7 +12,7 @@ const BUNDLED_TESSDATA: &str = "tessdata";
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
 
-fn user_tessdata_dir() -> PathBuf {
+pub(super) fn user_tessdata_dir() -> PathBuf {
     crate::config::store::config_dir().join("tessdata")
 }
 

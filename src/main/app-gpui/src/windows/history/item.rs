@@ -326,9 +326,14 @@ pub fn grid_card(
             div()
                 .px(px(8.0))
                 .py(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
                 .text_size(px(chrome::HISTORY_ITEM_TEXT))
                 .text_color(theme.muted_foreground)
-                .child(format_relative_time(view.item.timestamp, view.now_ms)),
+                .child(format_relative_time(view.item.timestamp, view.now_ms))
+                .when(view.item.pinned, |el| el.child(pin_badge(&id, theme))),
         )
         .when(show_actions, |el| {
             let inset = if columns == 1 { 8.0 } else { 4.0 };
@@ -476,6 +481,10 @@ pub fn list_row(view: &ItemView, width: f32, cx: &mut Context<HistoryWindow>) ->
         .text_color(theme.muted_foreground)
         .child(format_relative_time(view.item.timestamp, view.now_ms));
 
+    if view.item.pinned {
+        meta = meta.child(pin_badge(&id, theme));
+    }
+
     if is_video {
         let features = view.feature_icons();
         if !features.is_empty() {
@@ -621,6 +630,16 @@ pub fn list_row(view: &ItemView, width: f32, cx: &mut Context<HistoryWindow>) ->
     with_item_menu(view, row, cx)
 }
 
+fn pin_badge(id: &str, theme: &ThemeVars) -> gpui::Div {
+    let selector = format!("history-pinned-{id}");
+    div()
+        .debug_selector(move || selector.clone())
+        .flex()
+        .items_center()
+        .text_color(theme.primary)
+        .child(icon_element("pin", px(10.0)))
+}
+
 fn with_item_menu(
     view: &ItemView,
     content: impl IntoElement,
@@ -631,7 +650,13 @@ fn with_item_menu(
     crate::ui::menu::context_menu(
         view.element_id("history-item-menu"),
         content,
-        &item_menu_entries(view.index, view.is_video(), view.polish_available, entity),
+        &item_menu_entries(
+            view.index,
+            view.is_video(),
+            view.polish_available,
+            view.item.pinned,
+            entity,
+        ),
     )
     .on_open_change(move |open, _window, cx| {
         if let Some(entity) = open_state.upgrade() {
@@ -645,6 +670,7 @@ fn item_menu_entries(
     index: usize,
     is_video: bool,
     polish_available: bool,
+    pinned: bool,
     entity: WeakEntity<HistoryWindow>,
 ) -> Vec<MenuEntry> {
     let action = |run: fn(&mut HistoryWindow, usize, &mut Window, &mut Context<HistoryWindow>)| {
@@ -656,6 +682,15 @@ fn item_menu_entries(
         }
     };
     MenuBuilder::new()
+        .item_when(
+            !is_video,
+            MenuItem::new("Copy Image").icon("copy").on_select(action(
+                |this, index, window, cx| this.copy_image_index(index, window, cx),
+            )),
+        )
+        .item(MenuItem::new("Copy Path").icon("copy").on_select(action(
+            |this, index, _window, cx| this.copy_path_index(index, cx),
+        )))
         .item(
             MenuItem::new(if is_video {
                 "Open in Video Editor"
@@ -672,6 +707,13 @@ fn item_menu_entries(
             MenuItem::new("Polish").icon(POLISH_ICON).on_select(action(
                 |this, index, window, cx| this.polish_index(index, window, cx),
             )),
+        )
+        .item(
+            MenuItem::new(if pinned { "Unpin" } else { "Pin" })
+                .icon("pin")
+                .on_select(action(|this, index, _window, cx| {
+                    this.toggle_pin_index(index, cx)
+                })),
         )
         .item(
             MenuItem::new("Show in Folder")

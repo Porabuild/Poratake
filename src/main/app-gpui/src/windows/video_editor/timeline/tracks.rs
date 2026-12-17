@@ -169,6 +169,7 @@ pub struct Clip {
     pub selected: bool,
     pub gradient: (&'static str, &'static str),
     pub zoom_level: Option<f64>,
+    pub speed: Option<f64>,
 }
 
 impl Clip {
@@ -184,12 +185,20 @@ impl Clip {
             selected,
             gradient: TrackKind::Video.gradient(),
             zoom_level: None,
+            speed: None,
         }
     }
 
     fn end(&self) -> f64 {
         self.start + self.duration
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoLane {
+    pub playhead: f64,
+    pub audio_muted: bool,
+    pub has_cuts_or_trims: bool,
 }
 
 pub struct MusicLane {
@@ -204,6 +213,7 @@ pub struct Track {
     pub icon: &'static str,
     pub empty_text: Option<&'static str>,
     pub clips: Vec<Clip>,
+    pub video: Option<VideoLane>,
     pub music: Option<MusicLane>,
 }
 
@@ -215,6 +225,7 @@ impl Track {
             icon: kind.icon(),
             empty_text: kind.empty_text(),
             clips,
+            video: None,
             music: None,
         }
     }
@@ -226,6 +237,11 @@ impl Track {
 
     pub fn icon(mut self, icon: &'static str) -> Self {
         self.icon = icon;
+        self
+    }
+
+    pub fn video(mut self, video: VideoLane) -> Self {
+        self.video = Some(video);
         self
     }
 
@@ -505,6 +521,7 @@ struct ClipContext<'a> {
     is_moving: bool,
     is_reordering: bool,
     siblings: usize,
+    video: Option<&'a VideoLane>,
     music: Option<&'a MusicLane>,
     menu: &'a MenuHandle,
     scroll: &'a ScrollHandle,
@@ -606,6 +623,7 @@ fn clip_element(
     let entries = menu::clip_menu(
         kind,
         clip,
+        context.video,
         context.music,
         context.siblings,
         cx.entity().downgrade(),
@@ -618,7 +636,7 @@ fn clip_element(
                 let id = id.clone();
                 move |this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.select_clip(id.clone(), cx);
+                    this.ensure_clip_selected(id.clone(), cx);
                     menu.open_at(event.position, entries.clone(), window, cx);
                 }
             }),
@@ -718,6 +736,7 @@ fn lane(
         is_moving: false,
         is_reordering: false,
         siblings: track.clips.len(),
+        video: track.video.as_ref(),
         music: track.music.as_ref(),
         menu: timeline.menu,
         scroll: timeline.scroll,
@@ -909,6 +928,7 @@ pub fn video_clips(
         );
         clip.label = SharedString::from(crate::util::format::format_duration(duration));
         clip.gradient = TrackKind::Video.gradient();
+        clip.speed = segment.speed;
         if (speed - 1.0).abs() > f64::EPSILON {
             clip.badge = Some(SharedString::from(
                 crate::windows::video_editor::timeline::format_speed(speed),

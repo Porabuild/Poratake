@@ -2,7 +2,7 @@ use gpui::{div, prelude::*, px, AnyElement, ElementId, RenderOnce, SharedString,
 use herogpui::gpui;
 
 use crate::config::shortcuts::EditorShortcuts;
-use crate::editor::options::{EditorAction, EditorHandlers, EditorOption};
+use crate::editor::options::{EditorAction, EditorHandlers, EditorOption, ExtraTool};
 use crate::editor::tool_options::{self, ToolOptionsState};
 use crate::system::accelerator;
 use crate::theme::vars::active_theme;
@@ -62,6 +62,30 @@ fn tool_button(tool: Tool, shortcut: &str, active: bool, handlers: &EditorHandle
         .sx(|el| el.flex_shrink_0())
         .child(
             icon_button::compact(tool.id(), tool.icon(), name)
+                .variant(if active {
+                    Variant::Tertiary
+                } else {
+                    Variant::Ghost
+                })
+                .on_press(move |_event, window, cx| select(window, cx)),
+        )
+        .into_any_element()
+}
+
+fn extra_tool_button(
+    tool: ExtraTool,
+    icon_name: &'static str,
+    shortcut: &str,
+    active: bool,
+    handlers: &EditorHandlers,
+) -> AnyElement {
+    let label = tool.label();
+    let select = handlers.option(EditorOption::ExtraTool(tool));
+    herogpui::components::Tooltip::new(icon_button::hinted(label, shortcut))
+        .placement(herogpui::components::TooltipPlacement::Bottom)
+        .sx(|el| el.flex_shrink_0())
+        .child(
+            icon_button::compact(tool.id(), icon_name, label)
                 .variant(if active {
                     Variant::Tertiary
                 } else {
@@ -156,6 +180,7 @@ pub struct TitleBar {
     pub is_uploading: bool,
     pub is_upload_done: bool,
     pub is_capture_mode: bool,
+    pub is_auto_redacting: bool,
     pub handlers: EditorHandlers,
 }
 
@@ -171,7 +196,7 @@ impl RenderOnce for TitleBar {
             tool_items.push(tool_button(
                 tool,
                 tool_shortcut(&self.shortcuts, tool),
-                state.tool == tool,
+                state.extra_tool.is_none() && state.tool == tool,
                 &handlers,
             ));
         }
@@ -180,13 +205,13 @@ impl RenderOnce for TitleBar {
         tool_items.push(tool_button(
             Tool::Crop,
             &self.shortcuts.crop,
-            state.tool == Tool::Crop,
+            state.extra_tool.is_none() && state.tool == Tool::Crop,
             &handlers,
         ));
         tool_items.push(tool_button(
             Tool::Wallpaper,
             &self.shortcuts.wallpaper,
-            state.tool == Tool::Wallpaper,
+            state.extra_tool.is_none() && state.tool == Tool::Wallpaper,
             &handlers,
         ));
 
@@ -289,15 +314,9 @@ impl RenderOnce for TitleBar {
         ));
 
         let macos = chrome::is_macos();
-        let reveal = macos.then(|| {
-            crate::ui::focus_reveal::FocusReveal::new("editor-toolbar-scroll", window, cx)
-        });
+        let reveal = crate::ui::focus_reveal::FocusReveal::new("editor-toolbar-scroll", window, cx);
         let tool_items = tool_items.into_iter().enumerate().map(|(index, item)| {
-            if let Some(reveal) = &reveal {
-                reveal.wrap(format!("editor-toolbar-tool-{index}"), item, window, cx)
-            } else {
-                item
-            }
+            reveal.wrap(format!("editor-toolbar-tool-{index}"), item, window, cx)
         });
         let tools = div()
             .flex()
@@ -334,11 +353,7 @@ impl RenderOnce for TitleBar {
             cx,
         ));
         let option_items = option_items.into_iter().enumerate().map(|(index, item)| {
-            if let Some(reveal) = &reveal {
-                reveal.wrap(format!("editor-toolbar-option-{index}"), item, window, cx)
-            } else {
-                item
-            }
+            reveal.wrap(format!("editor-toolbar-option-{index}"), item, window, cx)
         });
         let options = div()
             .flex()
@@ -354,6 +369,63 @@ impl RenderOnce for TitleBar {
             crate::ui::parity::record("editor-options", bounds);
         });
 
+        let extra_raw_items = vec![
+            extra_tool_button(
+                ExtraTool::Spotlight,
+                "aperture",
+                &accelerator::display("Shift+S"),
+                state.extra_tool == Some(ExtraTool::Spotlight),
+                &handlers,
+            ),
+            extra_tool_button(
+                ExtraTool::Callout,
+                "subtitles",
+                &accelerator::display("Shift+C"),
+                state.extra_tool == Some(ExtraTool::Callout),
+                &handlers,
+            ),
+            extra_tool_button(
+                ExtraTool::Magnifier,
+                "zoom-in",
+                &accelerator::display("Shift+M"),
+                state.extra_tool == Some(ExtraTool::Magnifier),
+                &handlers,
+            ),
+            separator(&theme).into_any_element(),
+            action_button_spinning(
+                "action-auto-redact",
+                if self.is_auto_redacting {
+                    "loader-2"
+                } else {
+                    "scan-text"
+                },
+                if self.is_auto_redacting {
+                    "Scanning…"
+                } else {
+                    "Auto-redact PII & Secrets"
+                },
+                accelerator::display("CommandOrControl+Shift+R"),
+                EditorAction::AutoRedact,
+                &handlers,
+                self.is_auto_redacting,
+                |button| button.size(Size::Sm).is_icon_only(true),
+                self.is_auto_redacting,
+            ),
+        ];
+        let extra_items = extra_raw_items
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| {
+                reveal.wrap(format!("editor-toolbar-extra-{index}"), item, window, cx)
+            });
+        let extra_tools = div()
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(chrome::TITLE_BAR_GAP))
+            .children(extra_items);
+
         let cluster = if macos {
             div()
                 .flex()
@@ -364,6 +436,8 @@ impl RenderOnce for TitleBar {
                 .child(options)
                 .child(separator(&theme))
                 .child(tools)
+                .child(separator(&theme))
+                .child(extra_tools)
         } else {
             div()
                 .flex()
@@ -374,15 +448,15 @@ impl RenderOnce for TitleBar {
                 .child(tools)
                 .child(separator(&theme))
                 .child(options)
+                .child(separator(&theme))
+                .child(extra_tools)
         };
-        let mut cluster = cluster
+        let cluster = cluster
             .id("editor-title-cluster")
             .min_w_0()
             .flex_shrink_1()
-            .overflow_x_scroll();
-        if let Some(reveal) = &reveal {
-            cluster = cluster.track_scroll(&reveal.scroll);
-        }
+            .overflow_x_scroll()
+            .track_scroll(&reveal.scroll);
 
         let drag = crate::ui::window_controls::drag_area("editor-title-drag")
             .flex_1()

@@ -20,7 +20,8 @@ pub fn open_clipboard(cx: &mut App) {
                     .context("The clipboard image could not be decoded")?;
                 let path = resolve_destination();
                 let temporary = crate::capture::prepare_screenshot(&path)?;
-                if let Err(error) = buffer.save(&temporary) {
+                let format = crate::render::images::ImageOutputFormat::from_path(&path);
+                if let Err(error) = format.save(&buffer.into_rgba8(), &temporary) {
                     let _ = std::fs::remove_file(&temporary);
                     return Err(error).context("Could not write the clipboard image");
                 }

@@ -179,7 +179,9 @@ pub fn sync_tray_status(cx: &mut gpui::App) {
     };
     let config = service.config.get();
     bridge.send(crate::system::native::NativeCommand::RebuildMenu(
-        crate::system::tray::TrayMenuState::from_config(&config, &status).into(),
+        crate::system::tray::TrayMenuState::from_config(&config, &status)
+            .with_click_through_pin(crate::windows::pin::any_click_through(cx))
+            .into(),
     ));
 }
 
@@ -420,28 +422,115 @@ fn latest_release_url() -> String {
 
 /// `tag_name` with a leading `v` removed, which is how the tags are written.
 pub fn version_from_tag(tag: &str) -> &str {
-    tag.strip_prefix('v').unwrap_or(tag)
+    tag.strip_prefix('v')
+        .or_else(|| tag.strip_prefix('V'))
+        .unwrap_or(tag)
 }
 
-/// Compares dotted numeric versions, longest-wins on a prefix tie so `1.2.1`
-/// beats `1.2`. A non-numeric component compares as zero rather than making the
-/// whole comparison fail.
-pub fn is_newer(candidate: &str, current: &str) -> bool {
-    let parse = |value: &str| -> Vec<u64> {
-        value
-            .split(['.', '-', '+'])
-            .map(|part| part.parse::<u64>().unwrap_or(0))
-            .collect()
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SemVer<'a> {
+    core: Vec<u64>,
+    pre: Option<Vec<&'a str>>,
+}
+
+fn parse_semver(value: &str) -> Option<SemVer<'_>> {
+    let trimmed = version_from_tag(value.trim());
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (without_build, _) = trimmed.split_once('+').unwrap_or((trimmed, ""));
+    let (core_str, pre_str) = match without_build.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (without_build, None),
     };
-    let (a, b) = (parse(candidate), parse(current));
-    for index in 0..a.len().max(b.len()) {
-        let left = a.get(index).copied().unwrap_or(0);
-        let right = b.get(index).copied().unwrap_or(0);
-        if left != right {
-            return left > right;
+    let mut core = Vec::new();
+    for part in core_str.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        core.push(part.parse::<u64>().ok()?);
+    }
+    if core.is_empty() {
+        return None;
+    }
+    let pre = match pre_str {
+        Some(raw) => {
+            if raw.is_empty() {
+                return None;
+            }
+            let mut ids = Vec::new();
+            for id in raw.split('.') {
+                if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                    return None;
+                }
+                ids.push(id);
+            }
+            Some(ids)
+        }
+        None => None,
+    };
+    Some(SemVer { core, pre })
+}
+
+fn compare_numeric_identifiers(left: &str, right: &str) -> std::cmp::Ordering {
+    let left_trimmed = left.trim_start_matches('0');
+    let right_trimmed = right.trim_start_matches('0');
+    left_trimmed
+        .len()
+        .cmp(&right_trimmed.len())
+        .then_with(|| left_trimmed.cmp(right_trimmed))
+}
+
+fn compare_prerelease_identifier(left: &str, right: &str) -> std::cmp::Ordering {
+    let left_num = left.bytes().all(|b| b.is_ascii_digit());
+    let right_num = right.bytes().all(|b| b.is_ascii_digit());
+    match (left_num, right_num) {
+        (true, true) => compare_numeric_identifiers(left, right),
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => left.cmp(right),
+    }
+}
+
+impl Ord for SemVer<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let max_core = self.core.len().max(other.core.len());
+        for index in 0..max_core {
+            let left = self.core.get(index).copied().unwrap_or(0);
+            let right = other.core.get(index).copied().unwrap_or(0);
+            let ord = left.cmp(&right);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        match (&self.pre, &other.pre) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(left), Some(right)) => {
+                for (l, r) in left.iter().zip(right.iter()) {
+                    let ord = compare_prerelease_identifier(l, r);
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                left.len().cmp(&right.len())
+            }
         }
     }
-    false
+}
+
+impl PartialOrd for SemVer<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+pub fn is_newer(candidate: &str, current: &str) -> bool {
+    let (Some(candidate), Some(current)) = (parse_semver(candidate), parse_semver(current)) else {
+        return false;
+    };
+    candidate > current
 }
 
 /// Runs the check synchronously. Callers put it on a background thread.
@@ -773,11 +862,28 @@ mod tests {
         assert!(is_newer("1.0.0", "0.99.99"));
         assert!(!is_newer("0.9.5", "0.9.5"));
         assert!(!is_newer("0.9.4", "0.9.5"));
-        // A shorter version is not newer than a longer one that extends it.
         assert!(!is_newer("1.2", "1.2.1"));
         assert!(is_newer("1.2.1", "1.2"));
-        // Junk compares as zero rather than panicking or reading as newest.
         assert!(!is_newer("nightly", "0.9.5"));
+    }
+
+    #[test]
+    fn versions_follow_semver_prerelease_and_build_metadata_precedence() {
+        assert!(is_newer("1.0.8", "1.0.8-rc.1"));
+        assert!(!is_newer("1.0.8-rc.1", "1.0.8"));
+        assert!(is_newer("1.0.8-rc.2", "1.0.8-rc.1"));
+        assert!(is_newer("1.0.8-rc.10", "1.0.8-rc.2"));
+        assert!(is_newer("1.0.8-beta", "1.0.8-alpha.1"));
+        assert!(is_newer("1.0.8-alpha.1", "1.0.8-alpha"));
+        assert!(is_newer("1.0.8-alpha", "1.0.8-1"));
+        assert!(is_newer("1.0.8-10", "1.0.8-2"));
+        assert!(!is_newer("1.0.8+build.2", "1.0.8+build.1"));
+        assert!(!is_newer("v1.0.8+build", "1.0.8"));
+        assert!(is_newer("v1.0.9+build", "1.0.8"));
+        assert!(is_newer("1.0.9-alpha.1+exp.sha", "1.0.8"));
+        assert!(!is_newer("1.0.8-rc.1+build.2", "1.0.8-rc.1+build.1"));
+        assert!(!is_newer("1.0.8-", "1.0.8"));
+        assert!(!is_newer("1.0.8-alpha..1", "1.0.8-alpha"));
     }
 
     #[test]

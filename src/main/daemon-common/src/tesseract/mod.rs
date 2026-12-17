@@ -5,13 +5,16 @@ mod tessdata;
 #[cfg(test)]
 mod test_support;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+pub use command::{normalize_ocr_box, parse_tsv_output};
 pub use languages::{ENGLISH, installed_languages, is_language_code};
 pub use pgm::encode_pgm;
 
+use crate::contract::OcrRecognizeResult;
 use crate::process::run_with_input;
 
 pub const BINARY_ENV: &str = "PORATAKE_TESSERACT_PATH";
@@ -49,14 +52,40 @@ impl Engine {
 
     pub fn recognize(&self, languages: &[String], image: &[u8]) -> Result<String, String> {
         let view = tessdata::TessdataView::select(languages, &self.tessdata_dirs)?;
+        let stdout = self.run_engine(
+            command::recognition_args(languages, view.directory()),
+            image,
+        )?;
+        Ok(command::recognized_text(&stdout))
+    }
+
+    pub fn recognize_with_boxes(
+        &self,
+        languages: &[String],
+        image: &[u8],
+        image_size: (u32, u32),
+    ) -> Result<OcrRecognizeResult, String> {
+        let view = tessdata::TessdataView::select(languages, &self.tessdata_dirs)?;
+        let stdout = self.run_engine(
+            command::tsv_recognition_args(languages, view.directory()),
+            image,
+        )?;
+        Ok(command::parse_tsv_output(
+            &stdout,
+            image_size.0,
+            image_size.1,
+        ))
+    }
+
+    fn run_engine(&self, args: Vec<OsString>, image: &[u8]) -> Result<Vec<u8>, String> {
         let mut process = Command::new(&self.binary);
-        process.args(command::recognition_args(languages, view.directory()));
+        process.args(args);
         let output = run_with_input(&mut process, image, RECOGNITION_TIMEOUT)
             .map_err(|error| format!("Tesseract {error}"))?;
         if !output.status.success() {
             return Err(command::failure_message(&output));
         }
-        Ok(command::recognized_text(&output.stdout))
+        Ok(output.stdout)
     }
 }
 
@@ -212,6 +241,36 @@ printf 'Hello\n\n  world \n\f'
                 "/home/user/.config/poratake/tessdata:/opt/Poratake/binaries/tesseract/tessdata"
             ))
         )));
+    }
+
+    #[test]
+    fn recognizes_tsv_output_and_boxes_with_single_pass() {
+        let directory = TempDirectory::new("engine-tsv");
+        let tessdata = TempDirectory::new("engine-tsv-data");
+        tessdata.write("eng.traineddata");
+        let script = r#"#!/bin/sh
+printf '%s\n' "$@" > "$0.args"
+cat >/dev/null
+printf 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n'
+printf '5\t1\t1\t1\t1\t1\t10\t20\t40\t10\t92\tPoratake\n'
+"#;
+        let engine = engine(&directory, script, vec![tessdata.path().to_path_buf()]);
+        let image = encode_pgm(100, 100, &vec![255; 10_000]).expect("greymap");
+
+        let result = engine
+            .recognize_with_boxes(&["eng".into()], &image, (100, 100))
+            .expect("recognized TSV result");
+
+        assert_eq!(result.text, "Poratake");
+        assert_eq!(result.boxes.len(), 1);
+        assert!((result.boxes[0].x - 0.1).abs() < 1e-12);
+        assert!((result.boxes[0].y - 0.2).abs() < 1e-12);
+        assert!((result.boxes[0].width - 0.4).abs() < 1e-12);
+        assert!((result.boxes[0].height - 0.1).abs() < 1e-12);
+        assert_eq!(result.boxes[0].confidence, Some(0.92));
+        let args = std::fs::read_to_string(directory.path().join("tesseract.args")).expect("args");
+        assert!(args.contains("tessedit_create_tsv=1\n"), "{args}");
+        assert!(args.contains("tessedit_create_txt=0\n"), "{args}");
     }
 
     #[test]

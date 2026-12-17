@@ -10,22 +10,24 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use parking_lot::{Condvar, Mutex};
+#[cfg(any(target_os = "macos", windows))]
+use poratake_daemon_common::contract::CameraPreviewUpdateRequest;
 #[cfg(target_os = "linux")]
 use poratake_daemon_common::contract::ScreenshotLinuxMethod;
 use poratake_daemon_common::contract::{
-    CameraPreviewMethod, CameraPreviewRequest, CameraPreviewUpdateRequest,
-    ContentProtectionRequest, DesktopHelperMethod, DesktopWallpaperMethod, DesktopWallpaperResult,
-    FreezeScreenMethod, IosDeviceList, MediaDevice, MediaDeviceKind, MediaDeviceListRequest,
-    MediaDeviceLists, MediaDevicesMethod, MicrophoneTestRequest, OcrMethod, OcrRecognizeRequest,
-    OcrRecognizeResult, PrintImageRequest, PrintMethod, QrCodeMethod, RecordingControlMethod,
-    RecordingOverlayMethod, RecordingOverlayShowWindowRequest, RecordingOverlayVisibilityResult,
-    ScreenRecorderMethod, ScreenRecorderMicrophoneRequest, ScreenRecorderStartRequest,
-    ScreenRecorderToggleRequest, ScreenshotMethod, ScrollCaptureFinishRequest,
-    ScrollCaptureFinishResult, ScrollCaptureMethod, ScrollCaptureStartRequest, TimerControlMethod,
-    TimerShowRequest, WindowSelectorMethod, CAMERA_PREVIEW_MODULE, DESKTOP_HELPER_MODULE,
-    DESKTOP_WALLPAPER_MODULE, FREEZE_SCREEN_MODULE, MEDIA_DEVICES_MODULE, OCR_MODULE, PRINT_MODULE,
-    QRCODE_MODULE, RECORDING_CONTROL_MODULE, RECORDING_OVERLAY_MODULE, SCREENSHOT_MODULE,
-    SCREEN_RECORDER_MODULE, SCROLL_CAPTURE_MODULE, TIMER_CONTROL_MODULE, WINDOW_SELECTOR_MODULE,
+    CameraPreviewMethod, CameraPreviewRequest, ContentProtectionRequest, DesktopHelperMethod,
+    DesktopWallpaperMethod, DesktopWallpaperResult, FreezeScreenMethod, IosDeviceList, MediaDevice,
+    MediaDeviceKind, MediaDeviceListRequest, MediaDeviceLists, MediaDevicesMethod,
+    MicrophoneTestRequest, OcrMethod, OcrRecognizeRequest, OcrRecognizeResult, PrintImageRequest,
+    PrintMethod, QrCodeMethod, RecordingControlMethod, RecordingOverlayMethod,
+    RecordingOverlayShowWindowRequest, RecordingOverlayVisibilityResult, ScreenRecorderMethod,
+    ScreenRecorderMicrophoneRequest, ScreenRecorderStartRequest, ScreenRecorderToggleRequest,
+    ScreenshotMethod, ScrollCaptureFinishRequest, ScrollCaptureFinishResult, ScrollCaptureMethod,
+    ScrollCaptureStartRequest, TimerControlMethod, TimerShowRequest, WindowSelectorMethod,
+    CAMERA_PREVIEW_MODULE, DESKTOP_HELPER_MODULE, DESKTOP_WALLPAPER_MODULE, FREEZE_SCREEN_MODULE,
+    MEDIA_DEVICES_MODULE, OCR_MODULE, PRINT_MODULE, QRCODE_MODULE, RECORDING_CONTROL_MODULE,
+    RECORDING_OVERLAY_MODULE, SCREENSHOT_MODULE, SCREEN_RECORDER_MODULE, SCROLL_CAPTURE_MODULE,
+    TIMER_CONTROL_MODULE, WINDOW_SELECTOR_MODULE,
 };
 #[cfg(target_os = "macos")]
 use poratake_daemon_common::geometry::CaptureRect;
@@ -719,19 +721,29 @@ pub struct OcrClient<'a> {
 }
 
 impl OcrClient<'_> {
+    pub fn recognize_full(
+        &self,
+        request: &OcrRecognizeRequest,
+    ) -> std::result::Result<OcrRecognizeResult, String> {
+        self.daemon
+            .ensure_running()
+            .map_err(|error| error.to_string())?;
+        let params = serde_json::to_value(request).map_err(|error| error.to_string())?;
+        let response = self
+            .daemon
+            .call(OCR_MODULE, OcrMethod::Recognize.id(), Some(params))
+            .map_err(|error| error.to_string())?;
+        serde_json::from_value(response).map_err(|error| error.to_string())
+    }
+
     pub fn recognize(&self, image_path: &Path, languages: Vec<String>) -> Result<String> {
-        self.daemon.ensure_running()?;
         let request = OcrRecognizeRequest {
             image_path: image_path.to_path_buf(),
             languages,
         };
-        let response = self.daemon.call(
-            OCR_MODULE,
-            OcrMethod::Recognize.id(),
-            Some(serde_json::to_value(request)?),
-        )?;
-        let result: OcrRecognizeResult = serde_json::from_value(response)?;
-        Ok(result.text)
+        self.recognize_full(&request)
+            .map(|result| result.text)
+            .map_err(|error| anyhow!(error))
     }
 }
 
@@ -810,7 +822,7 @@ impl CameraPreviewClient<'_> {
         )
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     pub fn update(&self, request: &CameraPreviewUpdateRequest) -> Result<()> {
         self.daemon.ensure_running()?;
         self.call(
@@ -2298,5 +2310,34 @@ done
         assert!(!daemon.is_running());
         daemon.camera_preview().hide().unwrap();
         assert!(!daemon.is_running());
+    }
+
+    #[test]
+    fn ocr_recognize_full_returns_error_when_daemon_unavailable_and_deserializes_boxes() {
+        let daemon = DaemonHandle::with_binary(PathBuf::from("/nonexistent/poratake-daemon"));
+        let request = OcrRecognizeRequest {
+            image_path: PathBuf::from("capture.png"),
+            languages: vec!["en-US".into()],
+        };
+        assert!(daemon.ocr().recognize_full(&request).is_err());
+
+        let parsed: OcrRecognizeResult = serde_json::from_value(json!({
+            "text": "alice@example.com",
+            "boxes": [
+                {
+                    "x": 0.1,
+                    "y": 0.2,
+                    "width": 0.3,
+                    "height": 0.05,
+                    "text": "alice@example.com",
+                    "confidence": 0.99
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(parsed.text, "alice@example.com");
+        assert_eq!(parsed.boxes.len(), 1);
+        assert_eq!(parsed.boxes[0].text, "alice@example.com");
+        assert_eq!(parsed.boxes[0].confidence, Some(0.99));
     }
 }

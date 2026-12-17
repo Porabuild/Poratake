@@ -14,7 +14,6 @@ use crate::ui::shortcut_input::{self, ShortcutRecorder};
 use crate::windows::registry::{self, WindowKind};
 use herogpui::components::{Button, Variant};
 
-/// `ONBOARDING_STEPS` for a non-macOS platform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Welcome,
@@ -23,7 +22,43 @@ enum Step {
     Permissions,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OnboardingProfile {
+    is_macos: bool,
+    is_wayland: bool,
+}
+
+fn is_wayland_session() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::system::linux_session::current()
+            == crate::system::linux_session::LinuxSession::Wayland
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+impl OnboardingProfile {
+    fn current() -> Self {
+        Self {
+            is_macos: cfg!(target_os = "macos"),
+            is_wayland: is_wayland_session(),
+        }
+    }
+
+    #[cfg(test)]
+    fn wayland() -> Self {
+        Self {
+            is_macos: false,
+            is_wayland: true,
+        }
+    }
+}
+
 const WINDOWS_STEPS: [Step; 2] = [Step::Welcome, Step::Shortcuts];
+const WAYLAND_STEPS: [Step; 3] = [Step::Welcome, Step::Shortcuts, Step::Permissions];
 const MAC_STEPS: [Step; 4] = [
     Step::Welcome,
     Step::DisableMacShortcuts,
@@ -31,9 +66,11 @@ const MAC_STEPS: [Step; 4] = [
     Step::Permissions,
 ];
 
-fn steps() -> &'static [Step] {
-    if cfg!(target_os = "macos") {
+fn steps_for(profile: OnboardingProfile) -> &'static [Step] {
+    if profile.is_macos {
         &MAC_STEPS
+    } else if profile.is_wayland {
+        &WAYLAND_STEPS
     } else {
         &WINDOWS_STEPS
     }
@@ -45,8 +82,69 @@ const SHORTCUT_FIELDS: [(&str, &str); 3] = [
     ("onboarding-shortcut-screen", "Capture Full Screen"),
 ];
 
+const WAYLAND_SHORTCUT_INTENTS: [(&str, &str, &str); 4] = [
+    (
+        "onboarding-wayland-area",
+        "Capture Area",
+        "poratake-gpui --intent capture-area",
+    ),
+    (
+        "onboarding-wayland-screen",
+        "Capture Full Screen",
+        "poratake-gpui --intent capture-screen",
+    ),
+    (
+        "onboarding-wayland-all-in-one",
+        "All-in-One",
+        "poratake-gpui --intent all-in-one",
+    ),
+    (
+        "onboarding-wayland-history",
+        "History",
+        "poratake-gpui --intent history",
+    ),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WelcomeCopy {
+    surface_title: &'static str,
+    surface_description: &'static str,
+    capture_icon: &'static str,
+    capture_title: &'static str,
+    capture_description: &'static str,
+}
+
+fn welcome_copy(profile: OnboardingProfile) -> WelcomeCopy {
+    if profile.is_macos {
+        return WelcomeCopy {
+            surface_title: "Lives in Your Menu Bar",
+            surface_description: "Poratake runs quietly in your menu bar. Click the icon to access all features or use keyboard shortcuts for quick captures.",
+            capture_icon: "keyboard",
+            capture_title: "Powerful Shortcuts",
+            capture_description: "Capture screenshots instantly with customizable keyboard shortcuts for area, window, and full screen captures.",
+        };
+    }
+    if profile.is_wayland {
+        return WelcomeCopy {
+            surface_title: "Lives in Your System Tray",
+            surface_description: "Poratake runs quietly in your system tray. Click the icon to access features or trigger captures through compositor CLI intents.",
+            capture_icon: "monitor",
+            capture_title: "Wayland Portal & Compositor",
+            capture_description: "Captures screens, areas, and recordings via xdg-desktop-portal ScreenCast. Configure global shortcuts directly in your Wayland compositor.",
+        };
+    }
+    WelcomeCopy {
+        surface_title: "Lives in Your System Tray",
+        surface_description: "Poratake runs quietly in your system tray. Click the icon to access all features or use keyboard shortcuts for quick captures.",
+        capture_icon: "keyboard",
+        capture_title: "Powerful Shortcuts",
+        capture_description: "Capture screenshots instantly with customizable keyboard shortcuts for area, window, and full screen captures.",
+    }
+}
+
 pub struct OnboardingWindow {
     store: std::sync::Arc<ConfigStore>,
+    profile: OnboardingProfile,
     step: usize,
     recording_shortcut: Option<&'static str>,
     scroll: ScrollHandle,
@@ -119,6 +217,7 @@ impl OnboardingWindow {
                 |window, cx| {
                     let view = cx.new(|cx| Self {
                         store: store.clone(),
+                        profile: OnboardingProfile::current(),
                         step: 0,
                         recording_shortcut: None,
                         scroll: ScrollHandle::new(),
@@ -139,13 +238,17 @@ impl OnboardingWindow {
         });
     }
 
+    fn steps(&self) -> &'static [Step] {
+        steps_for(self.profile)
+    }
+
     fn current(&self) -> Step {
-        let steps = steps();
+        let steps = self.steps();
         steps[self.step.min(steps.len() - 1)]
     }
 
     fn is_last_step(&self) -> bool {
-        self.step + 1 >= steps().len()
+        self.step + 1 >= self.steps().len()
     }
 
     #[cfg(all(feature = "parity", target_os = "macos", not(test)))]
@@ -155,7 +258,7 @@ impl OnboardingWindow {
 
     #[cfg(all(feature = "parity", target_os = "macos"))]
     pub(crate) fn parity_set_step(&mut self, step: usize, cx: &mut Context<Self>) {
-        self.step = step.min(steps().len() - 1);
+        self.step = step.min(self.steps().len() - 1);
         cx.notify();
     }
 
@@ -166,6 +269,7 @@ impl OnboardingWindow {
     ) -> Self {
         Self {
             store,
+            profile: OnboardingProfile::current(),
             step: 0,
             recording_shortcut: None,
             scroll: ScrollHandle::new(),
@@ -269,25 +373,12 @@ impl OnboardingWindow {
     }
 
     fn welcome_step(&self, theme: &ThemeVars) -> gpui::AnyElement {
-        let (status_title, status_description) = if cfg!(target_os = "macos") {
-            (
-                "Lives in Your Menu Bar",
-                "Poratake runs quietly in your menu bar. Click the icon to access all features or use keyboard shortcuts for quick captures.",
-            )
-        } else {
-            (
-                "Lives in Your System Tray",
-                "Poratake runs quietly in your system tray. Click the icon to access all features or use keyboard shortcuts for quick captures.",
-            )
-        };
+        let copy = welcome_copy(self.profile);
         div()
             .flex()
             .flex_col()
             .items_center()
             .text_center()
-            // `<img src={appIcon} className="mx-auto mb-4 h-16 w-16
-            // rounded-2xl">`. The tile is only a fallback for an icon that
-            // failed to decode.
             .child(
                 div().mb(px(16.0)).child(
                     crate::ui::app_icon::element(
@@ -330,15 +421,15 @@ impl OnboardingWindow {
                     .w_full()
                     .child(feature_card(
                         "monitor",
-                        status_title,
-                        status_description,
+                        copy.surface_title,
+                        copy.surface_description,
                         crate::ui::colors::blue_500(1.0),
                         theme,
                     ))
                     .child(feature_card(
-                        "keyboard",
-                        "Powerful Shortcuts",
-                        "Capture screenshots instantly with customizable keyboard shortcuts for area, window, and full screen captures.",
+                        copy.capture_icon,
+                        copy.capture_title,
+                        copy.capture_description,
                         crate::ui::colors::purple_500(1.0),
                         theme,
                     )),
@@ -346,7 +437,119 @@ impl OnboardingWindow {
             .into_any_element()
     }
 
+    fn wayland_shortcuts_step(&self, theme: &ThemeVars) -> gpui::AnyElement {
+        let mut fields = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .rounded(px(chrome::ONBOARDING_CARD_RADIUS))
+            .bg(theme.muted_background)
+            .p(px(chrome::ONBOARDING_CARD_PAD));
+
+        for (index, (id, label, command)) in WAYLAND_SHORTCUT_INTENTS.into_iter().enumerate() {
+            if index > 0 {
+                fields = fields.child(div().h(px(1.0)).w_full().bg(theme.border));
+            }
+            fields = fields.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(chrome::ONBOARDING_BODY_SIZE))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(crate::ui::font::MONO_FONT)
+                                    .text_size(px(chrome::ONBOARDING_HINT_SIZE))
+                                    .text_color(theme.muted_foreground)
+                                    .child(command),
+                            ),
+                    )
+                    .child(
+                        Button::new(id)
+                            .variant(Variant::Secondary)
+                            .recipe("compact")
+                            .is_icon_only(true)
+                            .aria_label(format!("Copy {label} command"))
+                            .child(icon_element("copy", px(14.0)))
+                            .on_press(move |_event, _window, cx| {
+                                crate::system::clipboard::ClipboardService::write_text(
+                                    cx,
+                                    command.to_string(),
+                                );
+                            }),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .mb(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .text_center()
+                    .child(
+                        div()
+                            .mb(px(16.0))
+                            .size(px(chrome::ONBOARDING_ICON))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(crate::ui::colors::green_500(0.1))
+                            .text_color(crate::ui::colors::green_500(1.0))
+                            .child(icon_element("keyboard", px(32.0))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(chrome::ONBOARDING_TITLE_SIZE))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Compositor Shortcuts"),
+                    )
+                    .child(
+                        div()
+                            .mt(px(4.0))
+                            .text_size(px(chrome::ONBOARDING_BODY_SIZE))
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "Wayland does not expose global shortcuts to apps. Bind these CLI commands in your compositor:",
+                            ),
+                    ),
+            )
+            .child(fields)
+            .child(
+                div()
+                    .mt(px(12.0))
+                    .text_center()
+                    .text_size(px(chrome::ONBOARDING_HINT_SIZE))
+                    .text_color(theme.muted_foreground)
+                    .child("Window capture, scroll capture, and desktop icon hiding are unavailable on Wayland."),
+            )
+            .into_any_element()
+    }
+
     fn shortcuts_step(&self, theme: &ThemeVars, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if self.profile.is_wayland {
+            return self.wayland_shortcuts_step(theme);
+        }
         let mut fields = div()
             .flex()
             .flex_col()
@@ -533,7 +736,74 @@ impl OnboardingWindow {
             .into_any_element()
     }
 
+    fn wayland_permissions_step(
+        &self,
+        screen_cast_ready: bool,
+        theme: &ThemeVars,
+    ) -> gpui::AnyElement {
+        let portal_description = if screen_cast_ready {
+            "xdg-desktop-portal ScreenCast is ready. Your desktop will show a screen-sharing prompt on first capture and reuse your selection afterward."
+        } else {
+            "Waiting for xdg-desktop-portal ScreenCast. Make sure a portal backend is active for screen and area capture on Wayland."
+        };
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .mb(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .text_center()
+                    .child(
+                        div()
+                            .mb(px(16.0))
+                            .size(px(chrome::ONBOARDING_ICON))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(theme.accent.opacity(0.1))
+                            .text_color(theme.accent)
+                            .child(icon_element("shield", px(32.0))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(chrome::ONBOARDING_TITLE_SIZE))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Wayland Permissions"),
+                    )
+                    .child(
+                        div()
+                            .mt(px(4.0))
+                            .text_size(px(chrome::ONBOARDING_BODY_SIZE))
+                            .text_color(theme.muted_foreground)
+                            .child("Wayland manages capture access through xdg-desktop-portal"),
+                    ),
+            )
+            .child(status_card(
+                "monitor",
+                "ScreenCast Portal",
+                portal_description,
+                screen_cast_ready,
+                theme,
+            ))
+            .child(div().h(px(12.0)))
+            .child(feature_card(
+                "info",
+                "Supported Wayland Features",
+                "Screen and area captures, recordings, OCR, QR scanning, timer capture, freeze screen, and editors run via Wayland portals; window capture, scroll capture, and desktop icon hiding stay disabled.",
+                crate::ui::colors::blue_500(1.0),
+                theme,
+            ))
+            .into_any_element()
+    }
+
     fn permissions_step(&self, theme: &ThemeVars) -> gpui::AnyElement {
+        if self.profile.is_wayland {
+            return self.wayland_permissions_step(wayland_screen_cast_ready(), theme);
+        }
         let screen = crate::system::permissions::screen_recording_granted();
         let accessibility = crate::system::permissions::accessibility_granted();
         div()
@@ -593,6 +863,91 @@ impl OnboardingWindow {
             ))
             .into_any_element()
     }
+}
+
+fn wayland_screen_cast_ready() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::system::linux_session::capabilities().screen_cast
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn status_card(
+    icon: &'static str,
+    title: &'static str,
+    description: &'static str,
+    ready: bool,
+    theme: &ThemeVars,
+) -> gpui::AnyElement {
+    let status = if ready { "check" } else { "clock" };
+    let status_color = if ready {
+        crate::ui::colors::green_500(1.0)
+    } else {
+        theme.muted_foreground
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(12.0))
+        .rounded(px(chrome::ONBOARDING_CARD_RADIUS))
+        .bg(theme.muted_background)
+        .p(px(chrome::ONBOARDING_CARD_PAD))
+        .child(
+            div()
+                .size(px(32.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme.accent.opacity(0.1))
+                .text_color(theme.accent)
+                .child(icon_element(icon, px(16.0))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(chrome::ONBOARDING_BODY_SIZE))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .size(px(20.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(status_color.opacity(0.2))
+                                .text_color(status_color)
+                                .child(icon_element(status, px(12.0))),
+                        ),
+                )
+                .child(
+                    div()
+                        .mt(px(2.0))
+                        .text_size(px(chrome::ONBOARDING_HINT_SIZE))
+                        .text_color(theme.muted_foreground)
+                        .child(description),
+                ),
+        )
+        .into_any_element()
 }
 
 fn feature_card(
@@ -732,15 +1087,14 @@ fn permission_card(
         .into_any_element()
 }
 
-/// `StepIndicator` — one dot per step, filled behind the current one.
-fn step_indicator(current: usize, theme: &ThemeVars) -> gpui::AnyElement {
+fn step_indicator(current: usize, total: usize, theme: &ThemeVars) -> gpui::AnyElement {
     let mut row = div()
         .flex()
         .flex_row()
         .items_center()
         .justify_center()
         .gap(px(8.0));
-    for position in 0..steps().len() {
+    for position in 0..total {
         let color = if position == current {
             theme.accent
         } else if position < current {
@@ -786,49 +1140,69 @@ impl Render for OnboardingWindow {
             Step::Shortcuts => self.shortcuts_step(&theme, cx),
             Step::Permissions => self.permissions_step(&theme),
         };
-        let all_permissions_granted = crate::system::permissions::screen_recording_granted()
-            && crate::system::permissions::accessibility_granted();
+        let permissions_blocked = self.profile.is_macos
+            && step == Step::Permissions
+            && !(crate::system::permissions::screen_recording_granted()
+                && crate::system::permissions::accessibility_granted());
 
         let mut actions = div().flex().flex_row().w_full().gap(px(8.0));
         if self.step > 0 {
             actions = actions.child(
-                crate::ui::rows::icon_text_button(
-                    "onboarding-back",
-                    "Back",
-                    "chevron-left",
-                    chrome::TOOL_BUTTON_ICON,
-                    4.0,
-                )
-                .variant(Variant::Ghost)
-                .height(px(36.0))
-                .grow(true)
-                .on_press(cx.listener(|this, _event, _window, cx| this.back(cx))),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .debug_selector(|| "onboarding-back".into())
+                    .child(
+                        crate::ui::rows::icon_text_button(
+                            "onboarding-back",
+                            "Back",
+                            "chevron-left",
+                            chrome::TOOL_BUTTON_ICON,
+                            4.0,
+                        )
+                        .variant(Variant::Ghost)
+                        .height(px(36.0))
+                        .full_width(true)
+                        .on_press(cx.listener(|this, _event, _window, cx| this.back(cx))),
+                    ),
             );
         }
         actions = actions.child(if self.is_last_step() {
-            Button::new("onboarding-continue")
-                .variant(Variant::Primary)
-                .height(px(36.0))
-                .label("Get Started")
-                .is_disabled(step == Step::Permissions && !all_permissions_granted)
-                .grow(true)
-                .on_press(cx.listener(|this, _event, window, cx| this.finish(window, cx)))
+            div()
+                .flex_1()
+                .min_w_0()
+                .debug_selector(|| "onboarding-continue".into())
+                .child(
+                    Button::new("onboarding-continue")
+                        .variant(Variant::Primary)
+                        .height(px(36.0))
+                        .label("Get Started")
+                        .is_disabled(permissions_blocked)
+                        .full_width(true)
+                        .on_press(cx.listener(|this, _event, window, cx| this.finish(window, cx))),
+                )
         } else {
-            Button::new("onboarding-next")
-                .variant(Variant::Tertiary)
-                .height(px(36.0))
-                .label("Next")
-                .content(|_| {
-                    crate::ui::primitives::icon_label(
-                        "chevron-right",
-                        "Next".into(),
-                        px(chrome::TOOL_BUTTON_ICON),
-                        px(4.0),
-                        true,
-                    )
-                })
-                .grow(true)
-                .on_press(cx.listener(|this, _event, window, cx| this.next(window, cx)))
+            div()
+                .flex_1()
+                .min_w_0()
+                .debug_selector(|| "onboarding-next".into())
+                .child(
+                    Button::new("onboarding-next")
+                        .variant(Variant::Tertiary)
+                        .height(px(36.0))
+                        .label("Next")
+                        .content(|_| {
+                            crate::ui::primitives::icon_label(
+                                "chevron-right",
+                                "Next".into(),
+                                px(chrome::TOOL_BUTTON_ICON),
+                                px(4.0),
+                                true,
+                            )
+                        })
+                        .full_width(true)
+                        .on_press(cx.listener(|this, _event, window, cx| this.next(window, cx))),
+                )
         });
 
         let content = crate::ui::font::root()
@@ -870,7 +1244,7 @@ impl Render for OnboardingWindow {
                                     .flex()
                                     .flex_col()
                                     .gap(px(16.0))
-                                    .child(step_indicator(self.step, &theme))
+                                    .child(step_indicator(self.step, self.steps().len(), &theme))
                                     .child(actions)
                                     .child(
                                         Button::new("onboarding-skip")
@@ -936,6 +1310,78 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), ids.len());
+    }
+
+    #[test]
+    fn the_wayland_flow_omits_macos_steps_and_includes_portal_permissions() {
+        let profile = OnboardingProfile::wayland();
+        assert_eq!(
+            steps_for(profile),
+            [Step::Welcome, Step::Shortcuts, Step::Permissions]
+        );
+        let copy = welcome_copy(profile);
+        assert!(copy.surface_title.contains("System Tray"));
+        assert!(!copy.surface_description.contains("Menu Bar"));
+        assert!(copy.capture_description.contains("xdg-desktop-portal"));
+        assert!(copy.capture_description.contains("Wayland compositor"));
+        assert!(!copy.capture_description.contains("window"));
+    }
+
+    #[herogpui::test]
+    fn wayland_onboarding_renders_without_macos_or_x11_shortcut_copy(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use herogpui::test::TestWindowExt;
+
+        let path = crate::util::test_paths::unique_temp("poratake-onboarding-wayland-test.json");
+        let _ = std::fs::remove_file(&path);
+        let store = std::sync::Arc::new(ConfigStore::load_at(path.clone()).expect("store"));
+        let (view, visual) = herogpui::test::open_window(cx, |_, cx| {
+            crate::theme::vars::init_theme(
+                cx,
+                crate::theme::presets::ThemeMode::Dark,
+                crate::theme::presets::DEFAULT_THEME_ID,
+            );
+            OnboardingWindow {
+                store: store.clone(),
+                profile: OnboardingProfile::wayland(),
+                step: 0,
+                recording_shortcut: None,
+                scroll: ScrollHandle::new(),
+                permission_polling: false,
+                focus_handle: cx.focus_handle(),
+            }
+        });
+        visual.simulate_resize(gpui::size(px(520.0), px(680.0)));
+        visual.settle();
+        assert_eq!(view.read_with(visual, |v, _| v.current()), Step::Welcome);
+        assert!(!view.read_with(visual, |v, _| v.is_last_step()));
+
+        visual.click("onboarding-next");
+        assert_eq!(view.read_with(visual, |v, _| v.current()), Step::Shortcuts);
+
+        visual.click("onboarding-next");
+        assert_eq!(
+            view.read_with(visual, |v, _| v.current()),
+            Step::Permissions
+        );
+        assert!(view.read_with(visual, |v, _| v.is_last_step()));
+
+        let finish_center = visual.expect("onboarding-continue").center();
+        visual.simulate_mouse_move(finish_center, None, gpui::Modifiers::none());
+        visual.simulate_mouse_down(
+            finish_center,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.simulate_mouse_up(
+            finish_center,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+        assert!(store.get().onboarding.completed);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

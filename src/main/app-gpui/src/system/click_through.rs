@@ -51,6 +51,15 @@ fn apply_hwnd(hwnd: windows::Win32::Foundation::HWND, enabled: bool) {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_input_region(enabled: bool) -> Option<&'static [gpui::Bounds<gpui::Pixels>]> {
+    if enabled {
+        Some(&[])
+    } else {
+        None
+    }
+}
+
 pub fn set_enabled(window: &Window, enabled: bool) {
     #[cfg(all(target_os = "macos", not(test)))]
     {
@@ -79,7 +88,14 @@ pub fn set_enabled(window: &Window, enabled: bool) {
         };
         apply_hwnd(hwnd, enabled);
     }
-    #[cfg(any(test, all(not(windows), not(target_os = "macos"))))]
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        window.set_input_region(linux_input_region(enabled));
+    }
+    #[cfg(any(
+        test,
+        all(not(windows), not(target_os = "macos"), not(target_os = "linux"))
+    ))]
     let _ = (window, enabled);
 }
 
@@ -95,6 +111,12 @@ mod tests {
         assert_eq!(enabled, base | flags);
         let disabled = click_through_ex_style(enabled, flags, false);
         assert_eq!(disabled, base);
+    }
+
+    #[test]
+    fn linux_input_region_maps_enable_to_empty_slice_and_disable_to_none() {
+        assert_eq!(super::linux_input_region(true), Some(&[][..]));
+        assert_eq!(super::linux_input_region(false), None);
     }
 
     #[cfg(windows)]

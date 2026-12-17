@@ -74,6 +74,7 @@ fn run(
                 let _ = tray_messages.send_blocking(DriverMessage::TrayMenu(rect.into()));
             }
         }));
+        let wayland_sender = sender.clone();
         global_hotkey::GlobalHotKeyEvent::set_event_handler(Some(
             move |event: global_hotkey::GlobalHotKeyEvent| {
                 if event.state() == global_hotkey::HotKeyState::Pressed {
@@ -89,6 +90,9 @@ fn run(
         }));
 
         let mut hotkeys = crate::system::hotkeys::HotkeyRegistry::new();
+        hotkeys.set_wayland_intent_sink(Box::new(move |intent| {
+            let _ = wayland_sender.send_blocking(DriverMessage::Intent(intent));
+        }));
         hotkeys.apply(&hotkey_bindings);
         let mut shell = Shell {
             tray: super::create_tray(

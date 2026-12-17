@@ -9,10 +9,12 @@ use ashpd::desktop::screencast::{
     StartCastOptions, Stream,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode, ResponseError, Session};
-use ashpd::enumflags2::BitFlags;
 use ashpd::{PortalError, zbus};
 
 use super::error::ScreencastError;
+use super::outputs::{
+    WaylandOutput, enrich_streams_with_outputs, list_outputs, select_stream_index,
+};
 use super::restore_token::RestoreTokens;
 use super::source::{
     CaptureCursor, SourceKind, SourceRequest, StreamInfo, logical_size, position, resolve_cursor,
@@ -32,9 +34,16 @@ pub struct SharedSource {
     pub remote: OwnedFd,
 }
 
+pub struct SharedAllSources {
+    pub session: PortalSession,
+    pub streams: Vec<StreamInfo>,
+    pub remote: OwnedFd,
+}
+
 struct Negotiated {
     session: Session<Screencast>,
-    info: StreamInfo,
+    streams: Vec<StreamInfo>,
+    selected_index: usize,
     remote: OwnedFd,
     restore_token: Option<String>,
 }
@@ -44,15 +53,45 @@ impl PortalSession {
         request: SourceRequest,
         tokens: &RestoreTokens,
     ) -> Result<SharedSource, ScreencastError> {
+        let negotiated = Self::share_with_restore(request, false, tokens)?;
+        let info = negotiated
+            .streams
+            .get(negotiated.selected_index)
+            .copied()
+            .ok_or_else(|| ScreencastError::Portal("no source was shared".into()))?;
+        Ok(SharedSource {
+            session: PortalSession(negotiated.session),
+            info,
+            remote: negotiated.remote,
+        })
+    }
+
+    pub fn share_all(
+        request: SourceRequest,
+        tokens: &RestoreTokens,
+    ) -> Result<SharedAllSources, ScreencastError> {
+        let negotiated = Self::share_with_restore(request, true, tokens)?;
+        Ok(SharedAllSources {
+            session: PortalSession(negotiated.session),
+            streams: negotiated.streams,
+            remote: negotiated.remote,
+        })
+    }
+
+    fn share_with_restore(
+        request: SourceRequest,
+        multiple: bool,
+        tokens: &RestoreTokens,
+    ) -> Result<Negotiated, ScreencastError> {
         let stored = tokens.load(request.kind).unwrap_or_else(|error| {
             eprintln!("[screencast] could not read the restore token: {error}");
             None
         });
-        let first = async_io::block_on(negotiate(request, stored.as_deref()));
+        let first = async_io::block_on(negotiate(request, multiple, stored.as_deref()));
         let outcome = match first {
             Err(error) if stored.is_some() && should_retry_without_token(&error) => {
                 eprintln!("[screencast] retrying without the stored restore token: {error}");
-                async_io::block_on(negotiate(request, None))
+                async_io::block_on(negotiate(request, multiple, None))
             }
             outcome => outcome,
         };
@@ -63,11 +102,7 @@ impl PortalSession {
         if let Err(error) = tokens.store(request.kind, restore_token) {
             eprintln!("[screencast] could not save the restore token: {error}");
         }
-        outcome.map(|negotiated| SharedSource {
-            session: PortalSession(negotiated.session),
-            info: negotiated.info,
-            remote: negotiated.remote,
-        })
+        outcome
     }
 }
 
@@ -81,6 +116,7 @@ impl Drop for PortalSession {
 
 async fn negotiate(
     request: SourceRequest,
+    multiple: bool,
     restore_token: Option<&str>,
 ) -> Result<Negotiated, ScreencastError> {
     let proxy = bounded("connecting to the portal", Screencast::new()).await?;
@@ -97,10 +133,21 @@ async fn negotiate(
         proxy.create_session(CreateSessionOptions::default()),
     )
     .await?;
-    match start(&proxy, &session, request.kind, cursor, restore_token).await {
-        Ok((info, remote, restore_token)) => Ok(Negotiated {
+    match start(
+        &proxy,
+        &session,
+        request.kind,
+        multiple,
+        request.target,
+        cursor,
+        restore_token,
+    )
+    .await
+    {
+        Ok((streams, selected_index, remote, restore_token)) => Ok(Negotiated {
             session,
-            info,
+            streams,
+            selected_index,
             remote,
             restore_token,
         }),
@@ -117,12 +164,14 @@ async fn start(
     proxy: &Screencast,
     session: &Session<Screencast>,
     kind: SourceKind,
+    multiple: bool,
+    target: Option<poratake_daemon_common::geometry::CaptureRect>,
     cursor: Option<CaptureCursor>,
     restore_token: Option<&str>,
-) -> Result<(StreamInfo, OwnedFd, Option<String>), ScreencastError> {
+) -> Result<(Vec<StreamInfo>, usize, OwnedFd, Option<String>), ScreencastError> {
     let mut options = SelectSourcesOptions::default()
-        .set_sources(BitFlags::from(portal_source(kind)))
-        .set_multiple(false)
+        .set_sources(portal_source(kind))
+        .set_multiple(multiple)
         .set_cursor_mode(cursor.map(portal_cursor));
     if proxy.version() >= PERSISTENCE_VERSION {
         options = options
@@ -145,17 +194,24 @@ async fn start(
     .await?
     .response()
     .map_err(portal_error)?;
-    let stream = streams
-        .streams()
-        .first()
-        .ok_or_else(|| ScreencastError::Portal("no source was shared".into()))?;
-    let info = stream_info(stream);
+    let mut infos: Vec<StreamInfo> = streams.streams().iter().map(stream_info).collect();
+    if infos.is_empty() {
+        return Err(ScreencastError::Portal("no source was shared".into()));
+    }
+    let outputs: Vec<WaylandOutput> = list_outputs();
+    enrich_streams_with_outputs(&mut infos, &outputs);
+    let selected_index = select_stream_index(&infos, target);
     let remote = bounded(
         "opening the PipeWire remote",
         proxy.open_pipe_wire_remote(session, OpenPipeWireRemoteOptions::default()),
     )
     .await?;
-    Ok((info, remote, streams.restore_token().map(str::to_owned)))
+    Ok((
+        infos,
+        selected_index,
+        remote,
+        streams.restore_token().map(str::to_owned),
+    ))
 }
 
 async fn cursor_mode(
@@ -242,24 +298,25 @@ fn bus_unreachable(error: &zbus::Error) -> bool {
 
 fn portal_source(kind: SourceKind) -> SourceType {
     match kind {
-        SourceKind::Monitor => SourceType::Monitor,
-        SourceKind::Window => SourceType::Window,
-        SourceKind::Virtual => SourceType::Virtual,
+        SourceKind::Monitor => SourceType::MONITOR,
+        SourceKind::Window => SourceType::WINDOW,
+        SourceKind::Virtual => SourceType::VIRTUAL,
     }
 }
 
 fn source_kind(source: SourceType) -> SourceKind {
     match source {
-        SourceType::Monitor => SourceKind::Monitor,
-        SourceType::Window => SourceKind::Window,
-        SourceType::Virtual => SourceKind::Virtual,
+        SourceType::MONITOR => SourceKind::Monitor,
+        SourceType::WINDOW => SourceKind::Window,
+        _ => SourceKind::Virtual,
     }
 }
 
 fn portal_cursor(cursor: CaptureCursor) -> CursorMode {
     match cursor {
-        CaptureCursor::Hidden => CursorMode::Hidden,
-        CaptureCursor::Embedded => CursorMode::Embedded,
+        CaptureCursor::Hidden => CursorMode::HIDDEN,
+        CaptureCursor::Metadata => CursorMode::METADATA,
+        CaptureCursor::Embedded => CursorMode::EMBEDDED,
     }
 }
 
@@ -353,8 +410,9 @@ mod tests {
 
     #[test]
     fn requests_the_matching_portal_cursor_mode() {
-        assert_eq!(portal_cursor(CaptureCursor::Hidden), CursorMode::Hidden);
-        assert_eq!(portal_cursor(CaptureCursor::Embedded), CursorMode::Embedded);
+        assert_eq!(portal_cursor(CaptureCursor::Hidden), CursorMode::HIDDEN);
+        assert_eq!(portal_cursor(CaptureCursor::Metadata), CursorMode::METADATA);
+        assert_eq!(portal_cursor(CaptureCursor::Embedded), CursorMode::EMBEDDED);
     }
 
     #[test]

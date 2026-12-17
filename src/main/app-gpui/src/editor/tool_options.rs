@@ -2,8 +2,9 @@ use gpui::{div, prelude::*, px, AnyElement, App, Hsla, SharedString, Styled};
 use herogpui::gpui;
 
 use crate::editor::options::{
-    self, EditorHandlers, EditorOption, ARROW_STYLES, HIGHLIGHT_OPACITIES, REDACT_STYLES,
-    SHAPE_FILL_MODES, THICKNESS_OPTIONS,
+    self, EditorHandlers, EditorOption, ExtraTool, MagnifierShape, ARROW_STYLES, FONT_SIZES,
+    HIGHLIGHT_OPACITIES, MAGNIFIER_ZOOMS, REDACT_STYLES, SHAPE_FILL_MODES, SPOTLIGHT_OPACITIES,
+    SPOTLIGHT_RADII, THICKNESS_OPTIONS,
 };
 use crate::editor::toolbar_select;
 use crate::theme::color::Srgba;
@@ -43,6 +44,11 @@ pub struct ToolOptionsState {
     pub redact_style: SharedString,
     pub redact_intensity: f64,
     pub shape_fill_mode: SharedString,
+    pub extra_tool: Option<ExtraTool>,
+    pub spotlight_opacity: f64,
+    pub spotlight_radius: f64,
+    pub magnifier_zoom: f64,
+    pub magnifier_shape: MagnifierShape,
 }
 
 fn thickness_bar(width: f32, height: f32, color: Hsla) -> AnyElement {
@@ -162,6 +168,21 @@ fn shape_entries(state: &ToolOptionsState, handlers: &EditorHandlers) -> Vec<Men
     builder.build()
 }
 
+fn choice_entries(
+    choices: impl IntoIterator<Item = (String, bool, EditorOption)>,
+    handlers: &EditorHandlers,
+) -> Vec<MenuEntry> {
+    let mut builder = MenuBuilder::new();
+    for (label, selected, option) in choices {
+        builder = builder.item(
+            MenuItem::new(label)
+                .trailing_check(selected)
+                .on_select(handlers.option(option)),
+        );
+    }
+    builder.build()
+}
+
 pub fn render(
     state: &ToolOptionsState,
     handlers: &EditorHandlers,
@@ -170,6 +191,133 @@ pub fn render(
 ) -> Vec<AnyElement> {
     let theme = active_theme(cx);
     let mut children: Vec<AnyElement> = Vec::new();
+
+    if let Some(extra_tool) = state.extra_tool {
+        match extra_tool {
+            ExtraTool::Spotlight => {
+                let dim_entries = choice_entries(
+                    SPOTLIGHT_OPACITIES.iter().map(|(value, label)| {
+                        (
+                            (*label).to_string(),
+                            (*value - state.spotlight_opacity).abs() < 0.01,
+                            EditorOption::SpotlightOpacity(*value),
+                        )
+                    }),
+                    handlers,
+                );
+                children.push(toolbar_select::render(
+                    "tool-option-spotlight-opacity",
+                    "Spotlight dim",
+                    dim_entries,
+                    || icon_element("aperture", px(16.0)),
+                    true,
+                ));
+                children.push(separator(&theme));
+                let radius_entries = choice_entries(
+                    SPOTLIGHT_RADII.iter().map(|(value, label)| {
+                        (
+                            (*label).to_string(),
+                            (*value - state.spotlight_radius).abs() < 0.5,
+                            EditorOption::SpotlightRadius(*value),
+                        )
+                    }),
+                    handlers,
+                );
+                children.push(toolbar_select::render(
+                    "tool-option-spotlight-radius",
+                    "Spotlight corners",
+                    radius_entries,
+                    || icon_element("square", px(16.0)),
+                    true,
+                ));
+                children.push(separator(&theme));
+            }
+            ExtraTool::Callout => {
+                let height = options::thickness_bar_height(state.stroke_width);
+                let bar_color = theme.muted_foreground;
+                children.push(toolbar_select::render(
+                    "tool-option-callout-thickness",
+                    "Border thickness",
+                    thickness_entries(state, handlers),
+                    move || thickness_bar(16.0, height, bar_color),
+                    false,
+                ));
+                children.push(separator(&theme));
+                let size_entries = choice_entries(
+                    FONT_SIZES.iter().map(|size| {
+                        (
+                            format!("{} px", *size as i32),
+                            (*size - state.text_font_size).abs() < 0.5,
+                            EditorOption::TextFontSize(*size),
+                        )
+                    }),
+                    handlers,
+                );
+                children.push(toolbar_select::render(
+                    "tool-option-callout-font-size",
+                    "Callout text size",
+                    size_entries,
+                    || icon_element("type", px(16.0)),
+                    true,
+                ));
+                children.push(separator(&theme));
+            }
+            ExtraTool::Magnifier => {
+                let zoom_entries = choice_entries(
+                    MAGNIFIER_ZOOMS.iter().map(|(value, label)| {
+                        (
+                            (*label).to_string(),
+                            (*value - state.magnifier_zoom).abs() < 0.05,
+                            EditorOption::MagnifierZoom(*value),
+                        )
+                    }),
+                    handlers,
+                );
+                children.push(toolbar_select::render(
+                    "tool-option-magnifier-zoom",
+                    "Magnifier zoom",
+                    zoom_entries,
+                    || icon_element("zoom-in", px(16.0)),
+                    true,
+                ));
+                children.push(separator(&theme));
+                let shape_entries = choice_entries(
+                    [
+                        (
+                            "Circle".to_string(),
+                            state.magnifier_shape == MagnifierShape::Circle,
+                            EditorOption::MagnifierShape(MagnifierShape::Circle),
+                        ),
+                        (
+                            "Rounded".to_string(),
+                            state.magnifier_shape == MagnifierShape::Rounded,
+                            EditorOption::MagnifierShape(MagnifierShape::Rounded),
+                        ),
+                    ],
+                    handlers,
+                );
+                children.push(toolbar_select::render(
+                    "tool-option-magnifier-shape",
+                    "Magnifier shape",
+                    shape_entries,
+                    || icon_element("circle", px(16.0)),
+                    true,
+                ));
+                children.push(separator(&theme));
+                let height = options::thickness_bar_height(state.stroke_width);
+                let bar_color = theme.muted_foreground;
+                children.push(toolbar_select::render(
+                    "tool-option-magnifier-thickness",
+                    "Ring thickness",
+                    thickness_entries(state, handlers),
+                    move || thickness_bar(16.0, height, bar_color),
+                    false,
+                ));
+                children.push(separator(&theme));
+            }
+        }
+        return children;
+    }
 
     if matches!(
         state.tool,

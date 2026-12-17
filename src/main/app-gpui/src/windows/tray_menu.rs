@@ -474,7 +474,8 @@ impl TrayMenuWindow {
         cx: &mut App,
     ) -> Option<WindowHandle<Self>> {
         let config = crate::state::state(cx).config.get();
-        let state = TrayMenuState::from_config(&config, &crate::update::current_status(cx));
+        let state = TrayMenuState::from_config(&config, &crate::update::current_status(cx))
+            .with_click_through_pin(crate::windows::pin::any_click_through(cx));
         let entries = crate::system::tray::entries(&state, tray_rect);
         #[cfg(windows)]
         let signature = entry_signature(&entries);
@@ -600,7 +601,8 @@ impl TrayMenuWindow {
     #[cfg(windows)]
     fn show(&mut self, tray_rect: Option<TrayRect>, window: &mut Window, cx: &mut Context<Self>) {
         let config = crate::state::state(cx).config.get();
-        let state = TrayMenuState::from_config(&config, &crate::update::current_status(cx));
+        let state = TrayMenuState::from_config(&config, &crate::update::current_status(cx))
+            .with_click_through_pin(crate::windows::pin::any_click_through(cx));
         let entries = crate::system::tray::entries(&state, tray_rect);
         let signature = entry_signature(&entries);
         let initial_height = self

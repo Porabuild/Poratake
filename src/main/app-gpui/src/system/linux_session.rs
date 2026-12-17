@@ -108,11 +108,21 @@ static OCR_ENGINE: LazyProbe = LazyProbe {
     probe: crate::capture::ocr::is_available,
 };
 
+static GLOBAL_SHORTCUTS: LazyProbe = LazyProbe {
+    value: AtomicBool::new(false),
+    in_flight: AtomicBool::new(false),
+    announced: AtomicBool::new(false),
+    last: Mutex::new(None),
+    label: "Wayland GlobalShortcuts portal",
+    probe: global_shortcuts_portal_available,
+};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LinuxCapabilities {
     pub screen_cast: bool,
     pub ffmpeg_encoder: bool,
     pub ocr_engine: bool,
+    pub global_shortcuts: bool,
 }
 
 pub struct DisplayEnvironment {
@@ -150,10 +160,10 @@ pub fn configure() -> DisplayEnvironment {
     match session {
         LinuxSession::Wayland => {
             SCREEN_CAST.seed();
+            FFMPEG_ENCODER.seed();
             OCR_ENGINE.seed();
+            GLOBAL_SHORTCUTS.seed();
         }
-        // Recording is an X11 feature on Linux, so the encoder only matters
-        // there; probing it on Wayland would log a warning nothing consumes.
         LinuxSession::X11 => {
             FFMPEG_ENCODER.seed();
             OCR_ENGINE.seed();
@@ -177,7 +187,7 @@ pub fn capabilities() -> LinuxCapabilities {
         } else {
             false
         },
-        ffmpeg_encoder: if session == Some(&LinuxSession::X11) {
+        ffmpeg_encoder: if matches!(session, Some(LinuxSession::X11 | LinuxSession::Wayland)) {
             FFMPEG_ENCODER.get()
         } else {
             false
@@ -187,24 +197,38 @@ pub fn capabilities() -> LinuxCapabilities {
         } else {
             false
         },
+        global_shortcuts: if session == Some(&LinuxSession::Wayland) {
+            GLOBAL_SHORTCUTS.get()
+        } else {
+            false
+        },
     }
 }
 
-fn screen_cast_portal_available() -> bool {
+fn desktop_portal_property<T>(interface: &str, property: &str) -> Option<T>
+where
+    T: dbus::arg::Arg + for<'z> dbus::arg::Get<'z> + 'static,
+{
     use dbus::blocking::stdintf::org_freedesktop_dbus::Properties as _;
     use dbus::blocking::Connection;
 
-    let Ok(connection) = Connection::new_session() else {
-        return false;
-    };
+    let connection = Connection::new_session().ok()?;
     let proxy = connection.with_proxy(
         "org.freedesktop.portal.Desktop",
         "/org/freedesktop/portal/desktop",
         Duration::from_secs(2),
     );
-    let source_types: Result<u32, _> =
-        proxy.get("org.freedesktop.portal.ScreenCast", "AvailableSourceTypes");
-    source_types.is_ok_and(|source_types| source_types & 1 == 1)
+    proxy.get(interface, property).ok()
+}
+
+fn screen_cast_portal_available() -> bool {
+    desktop_portal_property::<u32>("org.freedesktop.portal.ScreenCast", "AvailableSourceTypes")
+        .is_some_and(|source_types| source_types & 1 == 1)
+}
+
+fn global_shortcuts_portal_available() -> bool {
+    desktop_portal_property::<u32>("org.freedesktop.portal.GlobalShortcuts", "version")
+        .is_some_and(|version| version >= 1)
 }
 
 pub fn current() -> LinuxSession {
@@ -267,6 +291,7 @@ mod tests {
         assert!(!capabilities.screen_cast);
         assert!(!capabilities.ffmpeg_encoder);
         assert!(!capabilities.ocr_engine);
+        assert!(!capabilities.global_shortcuts);
     }
 
     #[test]

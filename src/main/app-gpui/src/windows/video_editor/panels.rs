@@ -2121,6 +2121,15 @@ fn subtitle_panel(
             |this, window, cx| this.import_subtitles(window, cx),
         ));
         children.push(kit::tertiary_button(
+            "subtitle-add-first-cue",
+            "Add Cue",
+            "plus",
+            false,
+            theme,
+            cx,
+            |this, cx| this.add_subtitle_cue(cx),
+        ));
+        children.push(kit::tertiary_button(
             "subtitle-create",
             "Create Manually",
             "edit-3",
@@ -2200,6 +2209,12 @@ fn subtitle_panel(
             },
         ),
     ]);
+    children.push(kit::separator(theme));
+    children.extend(
+        crate::windows::video_editor::subtitle_editor::render_cue_editor(
+            view, state, theme, window, cx,
+        ),
+    );
     children.push(kit::separator(theme));
     children.push(kit::data_editor_section(
         "Subtitle Data",

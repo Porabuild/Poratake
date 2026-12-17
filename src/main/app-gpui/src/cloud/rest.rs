@@ -2,16 +2,94 @@ use crate::config::schema::RestProviderConfig;
 
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+fn parse_path_segments(path: &str) -> Option<Vec<(String, bool)>> {
+    let trimmed = path.trim();
+    let trimmed = trimmed
+        .strip_prefix("$.")
+        .or_else(|| trimmed.strip_prefix('$'))
+        .unwrap_or(trimmed);
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut segments = Vec::new();
+    let chars = trimmed.as_bytes();
+    let mut index = 0;
+
+    while index < chars.len() {
+        match chars[index] {
+            b'.' => {
+                index += 1;
+            }
+            b'[' => {
+                index += 1;
+                if index >= chars.len() {
+                    return None;
+                }
+                let quote = match chars[index] {
+                    b'\'' | b'"' => {
+                        let q = chars[index];
+                        index += 1;
+                        Some(q)
+                    }
+                    _ => None,
+                };
+                let start = index;
+                let mut end = index;
+                let mut closed = false;
+                while index < chars.len() {
+                    let ch = chars[index];
+                    if let Some(q) = quote {
+                        if ch == q {
+                            end = index;
+                            index += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else if ch == b']' {
+                        end = index;
+                        closed = true;
+                        break;
+                    }
+                    index += 1;
+                }
+                if !closed || index >= chars.len() || chars[index] != b']' {
+                    return None;
+                }
+                let key = &trimmed[start..end];
+                index += 1;
+                if !key.is_empty() {
+                    segments.push((key.to_string(), quote.is_some()));
+                }
+            }
+            _ => {
+                let start = index;
+                while index < chars.len() && chars[index] != b'.' && chars[index] != b'[' {
+                    index += 1;
+                }
+                let segment = trimmed[start..index].trim();
+                if !segment.is_empty() {
+                    segments.push((segment.to_string(), false));
+                }
+            }
+        }
+    }
+
+    (!segments.is_empty()).then_some(segments)
+}
+
 pub fn value_at_path<'a>(
     source: &'a serde_json::Value,
     path: &str,
 ) -> Option<&'a serde_json::Value> {
-    let normalized = path.replace('[', ".").replace(']', "");
+    let segments = parse_path_segments(path)?;
     let mut current = source;
-    for segment in normalized.split('.').filter(|part| !part.is_empty()) {
+    for (segment, quoted) in segments {
         current = match current {
-            serde_json::Value::Array(items) => items.get(segment.parse::<usize>().ok()?)?,
-            serde_json::Value::Object(map) => map.get(segment)?,
+            serde_json::Value::Array(items) if !quoted => {
+                items.get(segment.parse::<usize>().ok()?)?
+            }
+            serde_json::Value::Object(map) => map.get(&segment)?,
             _ => return None,
         };
     }
@@ -28,21 +106,18 @@ pub fn extract_url(body: &str, config: &RestProviderConfig) -> anyhow::Result<St
         return Ok(trimmed.to_string());
     }
 
-    if config.response_url_path.is_empty() {
+    let path = config.response_url_path.trim();
+    if path.is_empty() {
         anyhow::bail!("Response URL path is not configured");
     }
 
     let parsed: serde_json::Value =
         serde_json::from_str(trimmed).map_err(|_| anyhow::anyhow!("Response is not valid JSON"))?;
-    let value = value_at_path(&parsed, &config.response_url_path)
+    let value = value_at_path(&parsed, path)
         .and_then(|value| value.as_str())
+        .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "URL not found at path \"{}\" in response",
-                config.response_url_path
-            )
-        })?;
+        .ok_or_else(|| anyhow::anyhow!("URL not found at path \"{path}\" in response"))?;
     Ok(value.to_string())
 }
 
@@ -73,6 +148,19 @@ fn boundary() -> String {
     format!("----PoratakeBoundary{nanos:032x}")
 }
 
+fn apply_custom_headers<B>(
+    mut request: ureq::RequestBuilder<B>,
+    headers: &[crate::config::schema::RestHeader],
+) -> ureq::RequestBuilder<B> {
+    for header in headers {
+        if header.key.trim().is_empty() {
+            continue;
+        }
+        request = request.header(header.key.trim(), &header.value);
+    }
+    request
+}
+
 pub fn upload(
     config: &RestProviderConfig,
     filename: &str,
@@ -91,20 +179,14 @@ pub fn upload(
     let boundary = boundary();
     let body = multipart_body(&boundary, field_name, filename, content_type, &bytes);
 
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(TIMEOUT))
-        .build()
-        .new_agent();
-    let mut request = agent.post(&config.url).header(
-        "Content-Type",
-        &format!("multipart/form-data; boundary={boundary}"),
+    let agent = super::build_agent(TIMEOUT);
+    let request = apply_custom_headers(
+        agent.post(&config.url).header(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={boundary}"),
+        ),
+        &config.headers,
     );
-    for header in &config.headers {
-        if header.key.trim().is_empty() {
-            continue;
-        }
-        request = request.header(header.key.trim(), &header.value);
-    }
 
     let mut response = request
         .send(&body[..])
@@ -127,15 +209,15 @@ pub fn probe(config: &RestProviderConfig) -> anyhow::Result<()> {
     if !config.response_is_plain_text && config.response_url_path.trim().is_empty() {
         anyhow::bail!("the response URL path is not configured");
     }
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(15)))
-        .build()
-        .new_agent();
-    agent
-        .head(&config.url)
+    let agent = super::build_agent(std::time::Duration::from_secs(15));
+    let response = apply_custom_headers(agent.head(&config.url), &config.headers)
         .call()
-        .map(|_| ())
-        .map_err(|error| anyhow::anyhow!("could not reach the endpoint: {error}"))
+        .map_err(|error| anyhow::anyhow!("could not reach the endpoint: {error}"))?;
+    let status = response.status().as_u16();
+    if (200..300).contains(&status) || status == 405 {
+        return Ok(());
+    }
+    anyhow::bail!("endpoint returned HTTP {status}")
 }
 
 #[cfg(test)]
@@ -159,13 +241,52 @@ mod tests {
 
     #[test]
     fn walks_dotted_json_paths_with_array_indexes() {
-        let body = r#"{"data":{"files":[{"url":"https://x/y.png"}]}}"#;
+        let body = r#"{"data":{"url":"https://x/d.png","files":[{"url":"https://x/y.png"}],"file.link":"https://x/z.png"},"items":[{"link":"https://x/i.png"}]}"#;
         let mut config = config();
+        config.response_url_path = "data.url".into();
+        assert_eq!(extract_url(body, &config).unwrap(), "https://x/d.png");
+
+        config.response_url_path = "data.files.0.url".into();
+        assert_eq!(extract_url(body, &config).unwrap(), "https://x/y.png");
+
         config.response_url_path = "data.files[0].url".into();
         assert_eq!(extract_url(body, &config).unwrap(), "https://x/y.png");
 
+        config.response_url_path = "items[0].link".into();
+        assert_eq!(extract_url(body, &config).unwrap(), "https://x/i.png");
+
+        config.response_url_path = "$.data['file.link']".into();
+        assert_eq!(extract_url(body, &config).unwrap(), "https://x/z.png");
+
+        let root_array = r#"[{"url":"https://x/root.png"}]"#;
+        config.response_url_path = "[0].url".into();
+        assert_eq!(
+            extract_url(root_array, &config).unwrap(),
+            "https://x/root.png"
+        );
+
         config.response_url_path = "data.missing".into();
         assert!(extract_url(body, &config).is_err());
+
+        config.response_url_path = "data.files[0".into();
+        assert!(extract_url(body, &config).is_err());
+    }
+
+    #[test]
+    fn decodes_multibyte_utf8_bracketed_keys_in_json_paths() {
+        let json: serde_json::Value = serde_json::from_str(
+            r#"{"café":"https://x/cafe.png","nested":{"日本語":{"url":"https://x/jp.png"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            value_at_path(&json, "$['café']").and_then(|v| v.as_str()),
+            Some("https://x/cafe.png")
+        );
+        assert_eq!(
+            value_at_path(&json, r#"$.nested["日本語"].url"#).and_then(|v| v.as_str()),
+            Some("https://x/jp.png")
+        );
+        assert_eq!(value_at_path(&json, "$['café"), None);
     }
 
     #[test]

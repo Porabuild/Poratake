@@ -23,6 +23,10 @@ actions!(
         ToolRedact,
         ToolCrop,
         ToolWallpaper,
+        ExtraSpotlight,
+        ExtraCallout,
+        ExtraMagnifier,
+        AutoRedact,
         ToggleCaptureMode,
         Undo,
         Redo,
@@ -134,6 +138,10 @@ fn command_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-0", ZoomReset, editor),
         KeyBinding::new("ctrl-p", PrintScreenshot, editor),
         KeyBinding::new("ctrl-backspace", DeleteScreenshot, editor),
+        KeyBinding::new("shift-s", ExtraSpotlight, editor),
+        KeyBinding::new("shift-c", ExtraCallout, editor),
+        KeyBinding::new("shift-m", ExtraMagnifier, editor),
+        KeyBinding::new("ctrl-shift-r", AutoRedact, editor),
         KeyBinding::new(
             "enter",
             ApplyCrop,
@@ -141,8 +149,6 @@ fn command_bindings() -> Vec<KeyBinding> {
         ),
         KeyBinding::new("escape", CancelCrop, editor),
     ];
-    // The renderer answers both Cmd and Control (`e.metaKey || e.ctrlKey`) while
-    // GPUI leaves `ctrl` on Control everywhere, so macOS gets the Cmd twins.
     if cfg!(target_os = "macos") {
         bindings.extend([
             KeyBinding::new("cmd-z", Undo, editor),
@@ -157,6 +163,7 @@ fn command_bindings() -> Vec<KeyBinding> {
             KeyBinding::new("cmd-0", ZoomReset, editor),
             KeyBinding::new("cmd-p", PrintScreenshot, editor),
             KeyBinding::new("cmd-backspace", DeleteScreenshot, editor),
+            KeyBinding::new("cmd-shift-r", AutoRedact, editor),
         ]);
     }
     bindings
@@ -240,10 +247,35 @@ mod tests {
     #[test]
     fn the_command_bindings_are_fixed() {
         let expected = if cfg!(target_os = "macos") {
-            16 + 12
+            20 + 13
         } else {
-            16
+            20
         };
         assert_eq!(command_bindings().len(), expected);
+    }
+
+    #[herogpui::test]
+    fn extra_tool_and_auto_redact_bindings_do_not_collide_with_defaults(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let mut seen = std::collections::HashSet::new();
+            for binding in tool_bindings(&EditorShortcuts::default(), cx)
+                .into_iter()
+                .chain(action_bindings(&EditorActionShortcuts::default(), cx))
+                .chain(command_bindings())
+            {
+                let key = binding
+                    .keystrokes()
+                    .iter()
+                    .map(|k| format!("{:?}:{}", k.modifiers(), k.key()))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    seen.insert(key.clone()),
+                    "duplicate editor keybinding: {key}"
+                );
+            }
+        });
     }
 }

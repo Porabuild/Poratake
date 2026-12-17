@@ -24,26 +24,54 @@ pub fn model_path(model: &str) -> PathBuf {
 
 /// `getNativeBinaryPath('whisper')`, resolved from the running executable the
 /// same way the daemon binary is.
-pub fn cli_path() -> PathBuf {
-    const BINARY: &str = if cfg!(windows) {
-        "whisper.exe"
-    } else {
-        "whisper"
-    };
+const BINARY: &str = if cfg!(windows) {
+    "whisper.exe"
+} else {
+    "whisper"
+};
 
-    if let Ok(path) = std::env::var("PORATAKE_WHISPER_PATH") {
-        let path = PathBuf::from(path);
-        if path.exists() {
-            return path;
-        }
+#[cfg(not(target_os = "macos"))]
+const VULKAN_BINARY: &str = if cfg!(windows) {
+    "whisper-vulkan.exe"
+} else {
+    "whisper-vulkan"
+};
+
+fn env_override_cli_path() -> Option<PathBuf> {
+    let path = std::env::var_os("PORATAKE_WHISPER_PATH")?;
+    if path.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(path);
+    path.exists().then_some(path)
+}
+
+pub fn cli_path() -> PathBuf {
+    if let Some(path) = env_override_cli_path() {
+        return path;
     }
 
     crate::util::resources::native_binary_path("binaries/whisper", BINARY)
         .unwrap_or_else(|| PathBuf::from(BINARY))
 }
 
+pub fn vulkan_cli_path() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if env_override_cli_path().is_some() {
+            return None;
+        }
+        crate::util::resources::native_binary_path("binaries/whisper", VULKAN_BINARY)
+            .filter(|path| path.is_file())
+    }
+}
+
 pub fn is_binary_available() -> bool {
-    cli_path().is_file()
+    cli_path().is_file() || vulkan_cli_path().is_some()
 }
 
 /// `-dtw` takes the model name as its preset.
@@ -454,8 +482,9 @@ pub fn transcribe(
     options: &Options,
     on_progress: impl Fn(u8) + Send,
 ) -> Result<SubtitleData, String> {
-    let cli = cli_path();
-    if !cli.is_file() {
+    let cpu_cli = cli_path();
+    let vulkan_cli = vulkan_cli_path();
+    if !cpu_cli.is_file() && vulkan_cli.is_none() {
         return Err("Whisper binary not found".to_string());
     }
     let model = model_path(&options.model);
@@ -479,7 +508,16 @@ pub fn transcribe(
         .map_err(|error| format!("could not write the audio: {error}"))?;
 
     on_progress(15);
-    let result = run_whisper(&cli, &model, &wav_path, &json_stem, options, &on_progress);
+    let result = run_whisper_with_fallback(
+        vulkan_cli.as_deref(),
+        &cpu_cli,
+        &model,
+        &wav_path,
+        &json_stem,
+        &json_path,
+        options,
+        &on_progress,
+    );
     let _ = std::fs::remove_file(&wav_path);
 
     on_progress(95);
@@ -525,6 +563,36 @@ fn audio_for(project: &Path) -> Option<Vec<i16>> {
     }
     let system = crate::video::project::system_audio_path(project);
     crate::video::audio::decode(&system)
+}
+
+fn run_whisper_with_fallback(
+    vulkan_cli: Option<&Path>,
+    cpu_cli: &Path,
+    model: &Path,
+    wav_path: &Path,
+    json_stem: &Path,
+    json_path: &Path,
+    options: &Options,
+    on_progress: &dyn Fn(u8),
+) -> Result<(), String> {
+    if let Some(gpu_cli) = vulkan_cli.filter(|path| path.is_file()) {
+        if run_whisper(gpu_cli, model, wav_path, json_stem, options, on_progress).is_ok()
+            && json_path.is_file()
+        {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(json_path);
+        on_progress(15);
+        if cpu_cli.is_file() {
+            return run_whisper(cpu_cli, model, wav_path, json_stem, options, on_progress);
+        }
+    }
+
+    if !cpu_cli.is_file() {
+        return Err("Whisper binary not found".to_string());
+    }
+
+    run_whisper(cpu_cli, model, wav_path, json_stem, options, on_progress)
 }
 
 fn run_whisper(
@@ -797,5 +865,60 @@ mod tests {
         let error = import_from(&std::env::temp_dir(), &source).unwrap_err();
         assert!(error.contains("no subtitle segments"), "{error}");
         let _ = std::fs::remove_file(&source);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vulkan_whisper_failure_falls_back_to_cpu_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::util::test_paths::unique_temp("poratake-whisper-fallback");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let gpu_cli = dir.join("whisper-vulkan");
+        let cpu_cli = dir.join("whisper");
+        let model = dir.join("ggml-base.bin");
+        let wav = dir.join("audio.wav");
+        let json_stem = dir.join("out");
+        let json_path = dir.join("out.json");
+        std::fs::write(&model, b"stub").expect("write model");
+        std::fs::write(&wav, b"stub").expect("write wav");
+        std::fs::write(
+            &gpu_cli,
+            "#!/bin/sh\necho 'vulkan init failed' >&2\nexit 1\n",
+        )
+        .expect("write gpu script");
+        std::fs::write(
+            &cpu_cli,
+            format!(
+                "#!/bin/sh\necho 'progress = 100%' >&2\nprintf '%s' '{{\"ok\":true}}' > '{}'\n",
+                json_path.display()
+            ),
+        )
+        .expect("write cpu script");
+        for script in [&gpu_cli, &cpu_cli] {
+            let mut perms = std::fs::metadata(script).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(script, perms).expect("chmod");
+        }
+
+        let progress = std::sync::Mutex::new(Vec::new());
+        let result = run_whisper_with_fallback(
+            Some(&gpu_cli),
+            &cpu_cli,
+            &model,
+            &wav,
+            &json_stem,
+            &json_path,
+            &Options::default(),
+            &|pct| progress.lock().expect("lock").push(pct),
+        );
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            std::fs::read_to_string(&json_path).expect("read json"),
+            "{\"ok\":true}"
+        );
+        assert!(progress.lock().expect("lock").contains(&15));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

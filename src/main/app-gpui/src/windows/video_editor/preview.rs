@@ -151,6 +151,25 @@ impl Source {
         }
     }
 
+    pub fn set_subtitle_data(&mut self, subtitle_data: Option<sidecars::SubtitleData>) {
+        if self.engine.config().subtitle_data == subtitle_data {
+            return;
+        }
+        let current = self.engine.config();
+        let mut next = Config::new(
+            current.video_width,
+            current.video_height,
+            current.state.clone(),
+        );
+        next.fps = current.fps;
+        next.cursor_data = current.cursor_data.clone();
+        next.keyboard_data = current.keyboard_data.clone();
+        next.subtitle_data = subtitle_data;
+        next.background_image = current.background_image.clone();
+        next.first_frame_image = current.first_frame_image.clone();
+        self.engine = Engine::new(next);
+    }
+
     /// Composes the frame at `timeline_time`.
     #[cfg(any(test, all(feature = "parity", any(windows, target_os = "macos"))))]
     pub fn compose(

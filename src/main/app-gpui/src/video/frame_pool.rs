@@ -12,21 +12,19 @@ impl FramePool {
         Self { tx, rx }
     }
 
+    #[cfg(any(not(all(feature = "parity", target_os = "macos")), test))]
     pub fn take(&self, byte_len: usize) -> Vec<u8> {
-        while let Ok(mut buffer) = self.rx.try_recv() {
-            if buffer.len() == byte_len {
-                return buffer;
-            }
-            if buffer.capacity() >= byte_len {
-                buffer.resize(byte_len, 0);
-                return buffer;
-            }
+        match self.try_take_inner(byte_len) {
+            Ok(buffer) | Err(buffer) => buffer,
         }
-        vec![0u8; byte_len]
     }
 
     #[cfg(all(feature = "parity", target_os = "macos"))]
     pub fn try_take(&self, byte_len: usize) -> Result<Vec<u8>, Vec<u8>> {
+        self.try_take_inner(byte_len)
+    }
+
+    fn try_take_inner(&self, byte_len: usize) -> Result<Vec<u8>, Vec<u8>> {
         while let Ok(mut buffer) = self.rx.try_recv() {
             if buffer.len() == byte_len {
                 return Ok(buffer);

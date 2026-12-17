@@ -90,6 +90,7 @@ fn run_case(
                 "windowFrame": {"style": style}
             }})),
             duration: None,
+            pinned: false,
         },
         100,
         true,

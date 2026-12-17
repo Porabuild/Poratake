@@ -93,6 +93,90 @@ fn srgb_png_writer<W: std::io::Write>(
     encoder.write_header()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageOutputFormat {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl ImageOutputFormat {
+    pub fn from_config(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "jpeg" | "jpg" => Self::Jpeg,
+            "webp" => Self::Webp,
+            _ => Self::Png,
+        }
+    }
+
+    pub fn from_extension(extension: &str) -> Option<Self> {
+        match extension.trim().to_ascii_lowercase().as_str() {
+            "png" => Some(Self::Png),
+            "jpg" | "jpeg" => Some(Self::Jpeg),
+            "webp" => Some(Self::Webp),
+            _ => None,
+        }
+    }
+
+    pub fn from_path(path: &Path) -> Self {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .and_then(Self::from_extension)
+            .unwrap_or(Self::Png)
+    }
+
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
+        }
+    }
+
+    pub const fn filter_label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG Image",
+            Self::Jpeg => "JPEG Image",
+            Self::Webp => "WebP Image",
+        }
+    }
+
+    pub const fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Webp => "image/webp",
+        }
+    }
+
+    pub fn encode(self, image: &RgbaImage) -> anyhow::Result<Vec<u8>> {
+        match self {
+            Self::Png => encode_srgb_png(image),
+            Self::Jpeg => Ok(encode_jpeg(image, 92)?),
+            Self::Webp => encode_webp(image),
+        }
+    }
+
+    pub fn save(self, image: &RgbaImage, path: &Path) -> anyhow::Result<()> {
+        let bytes = self.encode(image)?;
+        std::fs::write(path, bytes)?;
+        Ok(())
+    }
+}
+
+pub fn encode_webp(image: &RgbaImage) -> anyhow::Result<Vec<u8>> {
+    use image::ImageEncoder as _;
+
+    let mut bytes = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut bytes).write_image(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(bytes)
+}
+
 pub(crate) fn encode_jpeg(image: &RgbaImage, quality: u8) -> ImageResult<Vec<u8>> {
     let mut bytes = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
@@ -155,7 +239,7 @@ fn decode_reader(
     })
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub fn convert_icc_rgba8_to_srgb(pixels: &mut [u8], icc_profile: &[u8]) {
     let Some(transform) =
         rgb_profile(icc_profile).and_then(|profile| srgb_transform_8bit(&profile))
@@ -375,5 +459,70 @@ mod tests {
         let converted = converted.get_pixel(0, 0).0;
         assert!(converted[0] < pixel[0]);
         assert_eq!(converted[3], pixel[3]);
+    }
+
+    #[test]
+    fn image_output_format_maps_config_extensions_and_round_trips() {
+        assert_eq!(
+            ImageOutputFormat::from_config("png"),
+            ImageOutputFormat::Png
+        );
+        assert_eq!(
+            ImageOutputFormat::from_config("JPEG"),
+            ImageOutputFormat::Jpeg
+        );
+        assert_eq!(
+            ImageOutputFormat::from_config("jpg"),
+            ImageOutputFormat::Jpeg
+        );
+        assert_eq!(
+            ImageOutputFormat::from_config("WebP"),
+            ImageOutputFormat::Webp
+        );
+        assert_eq!(
+            ImageOutputFormat::from_config("unknown"),
+            ImageOutputFormat::Png
+        );
+
+        assert_eq!(ImageOutputFormat::Png.extension(), "png");
+        assert_eq!(ImageOutputFormat::Jpeg.extension(), "jpg");
+        assert_eq!(ImageOutputFormat::Webp.extension(), "webp");
+
+        assert_eq!(ImageOutputFormat::Png.mime_type(), "image/png");
+        assert_eq!(ImageOutputFormat::Jpeg.mime_type(), "image/jpeg");
+        assert_eq!(ImageOutputFormat::Webp.mime_type(), "image/webp");
+
+        assert_eq!(
+            ImageOutputFormat::from_path(Path::new("shot.webp")),
+            ImageOutputFormat::Webp
+        );
+        assert_eq!(
+            ImageOutputFormat::from_path(Path::new("shot.jpeg")),
+            ImageOutputFormat::Jpeg
+        );
+        assert_eq!(
+            ImageOutputFormat::from_path(Path::new("shot")),
+            ImageOutputFormat::Png
+        );
+
+        let image = RgbaImage::from_fn(4, 3, |x, y| {
+            image::Rgba([(x * 50) as u8, (y * 70) as u8, 160, 255])
+        });
+        for format in [
+            ImageOutputFormat::Png,
+            ImageOutputFormat::Jpeg,
+            ImageOutputFormat::Webp,
+        ] {
+            let encoded = format.encode(&image).unwrap();
+            let decoded = decode(&encoded).unwrap().into_rgba8();
+            assert_eq!(decoded.dimensions(), image.dimensions());
+            if format != ImageOutputFormat::Jpeg {
+                assert_eq!(decoded, image);
+            }
+        }
+
+        let translucent = RgbaImage::from_pixel(2, 2, image::Rgba([40, 120, 200, 128]));
+        let webp = ImageOutputFormat::Webp.encode(&translucent).unwrap();
+        assert_eq!(decode(&webp).unwrap().into_rgba8(), translucent);
     }
 }

@@ -198,7 +198,7 @@ mod tests {
 
     #[test]
     fn public_assets_resolve_from_the_running_executable() {
-        let asset = "sounds/keyboard/cherry-blue/press-1.mp3";
+        let asset = "sounds/keyboard/cherry-blue/press-1.wav";
         let resolved = public_asset_path(asset).unwrap();
         assert_eq!(
             resolved.canonicalize().unwrap(),
@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn the_build_checkout_serves_an_unlocatable_executable() {
-        let asset = "sounds/keyboard/cherry-blue/press-1.mp3";
+        let asset = "sounds/keyboard/cherry-blue/press-1.wav";
         assert_eq!(
             locate_from(None, Path::new(asset), "public"),
             Some(repository_root().join("public").join(asset))

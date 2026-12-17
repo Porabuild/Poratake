@@ -75,8 +75,13 @@ pub fn has_native_daemon() -> bool {
 
 pub fn global_shortcuts_supported() -> bool {
     #[cfg(target_os = "linux")]
-    return crate::system::linux_session::current()
-        == crate::system::linux_session::LinuxSession::X11;
+    return match crate::system::linux_session::current() {
+        crate::system::linux_session::LinuxSession::X11 => true,
+        crate::system::linux_session::LinuxSession::Wayland => {
+            crate::system::linux_session::capabilities().global_shortcuts
+        }
+        crate::system::linux_session::LinuxSession::Headless => false,
+    };
     #[cfg(not(target_os = "linux"))]
     true
 }
@@ -95,6 +100,7 @@ mod tests {
             screen_cast,
             ffmpeg_encoder,
             ocr_engine,
+            global_shortcuts: false,
         }
     }
 
@@ -110,13 +116,15 @@ mod tests {
         assert!(LINUX_X11_FEATURES.contains(&Feature::QrCode));
         assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::QrCode));
         assert!(LINUX_X11_FEATURES.contains(&Feature::TimerCapture));
-        assert!(!LINUX_WAYLAND_FEATURES.contains(&Feature::TimerCapture));
+        assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::TimerCapture));
         assert!(LINUX_X11_FEATURES.contains(&Feature::ScrollCapture));
         assert!(!LINUX_WAYLAND_FEATURES.contains(&Feature::ScrollCapture));
         assert!(LINUX_X11_FEATURES.contains(&Feature::FreezeScreen));
-        assert!(!LINUX_WAYLAND_FEATURES.contains(&Feature::FreezeScreen));
+        assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::FreezeScreen));
         assert!(LINUX_X11_FEATURES.contains(&Feature::DisplaySelector));
-        assert!(!LINUX_WAYLAND_FEATURES.contains(&Feature::DisplaySelector));
+        assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::DisplaySelector));
+        assert!(LINUX_X11_FEATURES.contains(&Feature::ColorPicker));
+        assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::ColorPicker));
         assert!(LINUX_X11_FEATURES.contains(&Feature::Print));
         assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::Print));
         assert!(LINUX_X11_FEATURES.contains(&Feature::DesktopWallpaper));
@@ -130,9 +138,17 @@ mod tests {
             probes(false, false, false)
         ));
         assert!(wayland_supported(Feature::Print, unprobed));
-        assert!(!wayland_supported(
+        assert!(wayland_supported(
             Feature::Recording,
             probes(true, true, true)
+        ));
+        assert!(!wayland_supported(
+            Feature::Recording,
+            probes(true, false, true)
+        ));
+        assert!(!wayland_supported(
+            Feature::Recording,
+            probes(false, true, true)
         ));
         assert!(!wayland_supported(
             Feature::Recording,
@@ -140,7 +156,7 @@ mod tests {
         ));
         assert!(wayland_supported(Feature::VideoEditor, unprobed));
         assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::VideoEditor));
-        assert!(!LINUX_WAYLAND_FEATURES.contains(&Feature::Recording));
+        assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::Recording));
         assert!(LINUX_X11_FEATURES.contains(&Feature::VideoEditor));
         assert!(LINUX_X11_FEATURES.contains(&Feature::Transcription));
         assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::Transcription));

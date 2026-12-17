@@ -3,6 +3,7 @@ use std::rc::Rc;
 use gpui::{App, CursorStyle, SharedString, Window};
 use herogpui::gpui;
 
+pub use crate::editor::effects::{ExtraTool, MagnifierShape};
 use crate::ui::colors::Tool;
 
 pub const THICKNESS_OPTIONS: [(f64, f32); 5] = [
@@ -50,6 +51,19 @@ pub const FONT_SIZES: [f64; 11] = [
 
 pub const FONT_FAMILIES: [(&str, &str); 3] =
     [("serif", "Serif"), ("mono", "Mono"), ("comic", "Comic")];
+
+pub const SPOTLIGHT_OPACITIES: [(f64, &str); 4] =
+    [(0.35, "35%"), (0.58, "58%"), (0.75, "75%"), (0.88, "88%")];
+
+pub const SPOTLIGHT_RADII: [(f64, &str); 4] = [
+    (0.0, "Sharp"),
+    (8.0, "8 px"),
+    (12.0, "12 px"),
+    (24.0, "24 px"),
+];
+
+pub const MAGNIFIER_ZOOMS: [(f64, &str); 4] =
+    [(1.5, "1.5x"), (2.0, "2.0x"), (2.5, "2.5x"), (3.0, "3.0x")];
 
 pub const MIN_ZOOM: f32 = 0.25;
 pub const MAX_ZOOM: f32 = 4.0;
@@ -109,6 +123,11 @@ pub enum EditorOption {
     WallpaperEditorTab(SharedString),
     WallpaperEditorPickImage,
     WallpaperEditorSave,
+    ExtraTool(ExtraTool),
+    SpotlightOpacity(f64),
+    SpotlightRadius(f64),
+    MagnifierZoom(f64),
+    MagnifierShape(MagnifierShape),
     Zoom(f32),
 }
 
@@ -121,6 +140,7 @@ pub enum EditorAction {
     Save,
     CloudUpload,
     Pin,
+    AutoRedact,
 }
 
 pub type OptionHandler = Rc<dyn Fn(EditorOption, &mut Window, &mut App)>;

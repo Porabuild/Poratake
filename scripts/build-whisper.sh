@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 BUILD_DIR="$PROJECT_ROOT/build-whisper"
 OUTPUT_PATH="$PROJECT_ROOT/src/main/binaries/whisper/whisper"
+VULKAN_OUTPUT_PATH="$PROJECT_ROOT/src/main/binaries/whisper/whisper-vulkan"
 STAMP_PATH="$PROJECT_ROOT/src/main/binaries/whisper/.whisper-build"
 
 RED='\033[0;31m'
@@ -33,9 +34,22 @@ esac
 
 BUILD_ID="$(shasum -a 256 "$SCRIPT_DIR/build-whisper.sh" | awk '{print $1}'):$BUILD_TARGET"
 
+has_linux_vulkan() {
+    [ "$HOST_OS" = "Linux" ] || return 1
+    [ -z "${PORATAKE_SKIP_WHISPER_VULKAN:-}" ] || return 1
+    command -v glslc >/dev/null 2>&1 || return 1
+    [ -f /usr/include/vulkan/vulkan.h ] || pkg-config --exists vulkan 2>/dev/null
+}
+
+if [ -n "${PORATAKE_SKIP_WHISPER_VULKAN:-}" ]; then
+    rm -f "$VULKAN_OUTPUT_PATH"
+fi
+
 if [ -f "$OUTPUT_PATH" ] && [ "$(cat "$STAMP_PATH" 2>/dev/null || true)" = "$BUILD_ID" ]; then
-    echo -e "${GREEN}whisper already built, skipping.${NC}"
-    exit 0
+    if ! has_linux_vulkan || [ -x "$VULKAN_OUTPUT_PATH" ]; then
+        echo -e "${GREEN}whisper already built, skipping.${NC}"
+        exit 0
+    fi
 fi
 
 cleanup() {
@@ -107,7 +121,8 @@ verify_macos() {
 }
 
 verify_linux() {
-    LINKED_LIBRARIES=$(ldd "$CANDIDATE_PATH")
+    local target="${1:-$CANDIDATE_PATH}"
+    LINKED_LIBRARIES=$(ldd "$target")
     if echo "$LINKED_LIBRARIES" | grep -qE 'libgomp|libstdc\+\+'; then
         echo -e "${RED}Error: whisper-cli links a shared GNU runtime:${NC}"
         echo "$LINKED_LIBRARIES"
@@ -115,6 +130,22 @@ verify_linux() {
     fi
     echo -e "${GREEN}Successfully built Linux binary${NC}"
     echo "$LINKED_LIBRARIES"
+}
+
+build_linux_vulkan() {
+    echo -e "${YELLOW}Building Vulkan GPU binary for $(uname -m)...${NC}"
+    cmake -B build-linux-vulkan \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_EXE_LINKER_FLAGS="-static-libgcc -static-libstdc++" \
+        -DGGML_NATIVE=OFF \
+        -DGGML_OPENMP=OFF \
+        -DGGML_VULKAN=ON \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DWHISPER_BUILD_TESTS=OFF \
+        -DWHISPER_BUILD_EXAMPLES=ON
+    cmake --build build-linux-vulkan --config Release -j
+
+    cp build-linux-vulkan/bin/whisper-cli "$VULKAN_CANDIDATE_PATH"
 }
 
 echo -e "${YELLOW}Building whisper.cpp for $HOST_OS ($BUILD_TARGET)...${NC}"
@@ -137,28 +168,46 @@ case "$HOST_OS" in
     Linux) build_linux ;;
 esac
 
-chmod +x "$CANDIDATE_PATH"
+verify_cli_flags() {
+    local target="$1"
+    local help_output
+    help_output=$("$target" --help 2>&1 || true)
+    if ! echo "$help_output" | grep -qF -- "-dtw"; then
+        echo -e "${RED}Error: whisper-cli does not support DTW timestamps${NC}"
+        exit 1
+    fi
+    if ! echo "$help_output" | grep -qF -- "-ojf"; then
+        echo -e "${RED}Error: whisper-cli does not support JSON full output${NC}"
+        exit 1
+    fi
+}
 
-HELP_OUTPUT=$("$CANDIDATE_PATH" --help 2>&1 || true)
-if ! echo "$HELP_OUTPUT" | grep -qF -- "-dtw"; then
-    echo -e "${RED}Error: whisper-cli does not support DTW timestamps${NC}"
-    exit 1
-fi
-if ! echo "$HELP_OUTPUT" | grep -qF -- "-ojf"; then
-    echo -e "${RED}Error: whisper-cli does not support JSON full output${NC}"
-    exit 1
-fi
+chmod +x "$CANDIDATE_PATH"
+verify_cli_flags "$CANDIDATE_PATH"
 
 case "$HOST_OS" in
     Darwin) verify_macos ;;
-    Linux) verify_linux ;;
+    Linux) verify_linux "$CANDIDATE_PATH" ;;
 esac
+
+VULKAN_CANDIDATE_PATH="$BUILD_DIR/whisper-vulkan"
+if has_linux_vulkan; then
+    build_linux_vulkan
+    chmod +x "$VULKAN_CANDIDATE_PATH"
+    verify_cli_flags "$VULKAN_CANDIDATE_PATH"
+    verify_linux "$VULKAN_CANDIDATE_PATH"
+fi
 
 NEXT_OUTPUT="$(dirname "$OUTPUT_PATH")/.whisper-next-$$"
 NEXT_STAMP="$(dirname "$OUTPUT_PATH")/.whisper-stamp-next-$$"
 cp "$CANDIDATE_PATH" "$NEXT_OUTPUT"
 printf '%s\n' "$BUILD_ID" > "$NEXT_STAMP"
 mv -f "$NEXT_OUTPUT" "$OUTPUT_PATH"
+if [ -f "$VULKAN_CANDIDATE_PATH" ]; then
+    NEXT_VULKAN="$(dirname "$VULKAN_OUTPUT_PATH")/.whisper-vulkan-next-$$"
+    cp "$VULKAN_CANDIDATE_PATH" "$NEXT_VULKAN"
+    mv -f "$NEXT_VULKAN" "$VULKAN_OUTPUT_PATH"
+fi
 mv -f "$NEXT_STAMP" "$STAMP_PATH"
 echo ""
 echo -e "${GREEN}Build complete!${NC}"

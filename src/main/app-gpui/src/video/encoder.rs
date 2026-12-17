@@ -835,6 +835,305 @@ mod backend {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+mod linux_probe {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    use poratake_daemon_common::ffmpeg::{self, VideoRate};
+
+    use super::Settings;
+
+    #[cfg(target_os = "linux")]
+    const PROBE_FRAME_SIZE: u32 = 256;
+    #[cfg(target_os = "linux")]
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    #[cfg(not(target_os = "linux"))]
+    const PROBE_FRAME_SIZE: u32 = 256;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) enum LinuxEncoderKind {
+        Nvenc,
+        Vaapi { device: PathBuf },
+        Qsv,
+        X264,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct AvailableEncoders {
+        pub nvenc: bool,
+        pub vaapi: bool,
+        pub qsv: bool,
+        pub x264: bool,
+    }
+
+    pub(super) fn parse_available_encoders(stdout: &str) -> AvailableEncoders {
+        let mut available = AvailableEncoders::default();
+        for line in stdout.lines() {
+            let mut tokens = line.split_whitespace();
+            let (Some(flags), Some(name)) = (tokens.next(), tokens.next()) else {
+                continue;
+            };
+            if flags.len() != 6 || !flags.starts_with('V') {
+                continue;
+            }
+            match name {
+                "h264_nvenc" => available.nvenc = true,
+                "h264_vaapi" => available.vaapi = true,
+                "h264_qsv" => available.qsv = true,
+                "libx264" => available.x264 = true,
+                _ => {}
+            }
+        }
+        available
+    }
+
+    pub(super) fn discover_vaapi_devices_in(dir: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut devices: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("renderD"))
+            })
+            .collect();
+        devices.sort();
+        devices
+    }
+
+    pub(super) fn candidate_encoders(
+        available: AvailableEncoders,
+        render_devices: &[PathBuf],
+    ) -> Vec<LinuxEncoderKind> {
+        let mut candidates = Vec::new();
+        if available.nvenc {
+            candidates.push(LinuxEncoderKind::Nvenc);
+        }
+        if available.vaapi {
+            for device in render_devices {
+                candidates.push(LinuxEncoderKind::Vaapi {
+                    device: device.clone(),
+                });
+            }
+        }
+        if available.qsv {
+            candidates.push(LinuxEncoderKind::Qsv);
+        }
+        candidates
+    }
+
+    pub(super) fn select_linux_encoder(
+        available: AvailableEncoders,
+        render_devices: &[PathBuf],
+        mut probe: impl FnMut(&LinuxEncoderKind) -> bool,
+    ) -> Option<LinuxEncoderKind> {
+        for candidate in candidate_encoders(available, render_devices) {
+            if probe(&candidate) {
+                return Some(candidate);
+            }
+        }
+        available.x264.then_some(LinuxEncoderKind::X264)
+    }
+
+    fn append_video_pipeline_args(
+        args: &mut Vec<String>,
+        kind: &LinuxEncoderKind,
+        width: u32,
+        height: u32,
+        frame_rate: u32,
+    ) {
+        if let LinuxEncoderKind::Vaapi { device } = kind {
+            args.push("-vaapi_device".into());
+            args.push(device.to_string_lossy().into_owned());
+        }
+        args.extend(ffmpeg::raw_video_input_args(
+            "bgra", width, height, frame_rate,
+        ));
+    }
+
+    pub(super) fn linux_ffmpeg_encode_args(
+        kind: &LinuxEncoderKind,
+        settings: Settings,
+    ) -> Vec<String> {
+        let mut args = ffmpeg::quiet_args();
+        append_video_pipeline_args(
+            &mut args,
+            kind,
+            settings.width,
+            settings.height,
+            settings.frame_rate,
+        );
+        let bitrate = settings.bitrate.to_string();
+        match kind {
+            LinuxEncoderKind::Nvenc => args.extend([
+                "-c:v".into(),
+                "h264_nvenc".into(),
+                "-preset".into(),
+                "p4".into(),
+                "-b:v".into(),
+                bitrate,
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+                "-movflags".into(),
+                "+faststart".into(),
+            ]),
+            LinuxEncoderKind::Vaapi { .. } => args.extend([
+                "-vf".into(),
+                "format=nv12,hwupload".into(),
+                "-c:v".into(),
+                "h264_vaapi".into(),
+                "-b:v".into(),
+                bitrate,
+                "-movflags".into(),
+                "+faststart".into(),
+            ]),
+            LinuxEncoderKind::Qsv => args.extend([
+                "-c:v".into(),
+                "h264_qsv".into(),
+                "-preset".into(),
+                "veryfast".into(),
+                "-b:v".into(),
+                bitrate,
+                "-pix_fmt".into(),
+                "nv12".into(),
+                "-movflags".into(),
+                "+faststart".into(),
+            ]),
+            LinuxEncoderKind::X264 => {
+                args.extend(ffmpeg::h264_encode_args(VideoRate::Bitrate(
+                    settings.bitrate,
+                )));
+            }
+        }
+        args.push("-y".into());
+        args
+    }
+
+    pub(super) fn probe_command_args(kind: &LinuxEncoderKind) -> Vec<String> {
+        let mut args = ffmpeg::quiet_args();
+        append_video_pipeline_args(&mut args, kind, PROBE_FRAME_SIZE, PROBE_FRAME_SIZE, 25);
+        args.extend(["-frames:v".into(), "1".into()]);
+        match kind {
+            LinuxEncoderKind::Nvenc => args.extend([
+                "-c:v".into(),
+                "h264_nvenc".into(),
+                "-preset".into(),
+                "p4".into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+            ]),
+            LinuxEncoderKind::Vaapi { .. } => args.extend([
+                "-vf".into(),
+                "format=nv12,hwupload".into(),
+                "-c:v".into(),
+                "h264_vaapi".into(),
+            ]),
+            LinuxEncoderKind::Qsv => args.extend([
+                "-c:v".into(),
+                "h264_qsv".into(),
+                "-preset".into(),
+                "veryfast".into(),
+                "-pix_fmt".into(),
+                "nv12".into(),
+            ]),
+            LinuxEncoderKind::X264 => args.extend([
+                "-c:v".into(),
+                "libx264".into(),
+                "-preset".into(),
+                "veryfast".into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+            ]),
+        }
+        args.extend(["-f".into(), "null".into(), "-".into()]);
+        args
+    }
+
+    pub(super) fn should_fallback_to_software(
+        kind: &LinuxEncoderKind,
+        frames_written: u64,
+        x264_available: bool,
+    ) -> bool {
+        x264_available && frames_written == 0 && !matches!(kind, LinuxEncoderKind::X264)
+    }
+
+    pub(super) fn resolve_cached_encoder_with(
+        cache: &Mutex<HashMap<PathBuf, LinuxEncoderKind>>,
+        ffmpeg: &Path,
+        probe: impl FnOnce(&Path) -> Option<LinuxEncoderKind>,
+    ) -> Option<LinuxEncoderKind> {
+        if let Some(cached) = cache.lock().unwrap().get(ffmpeg).cloned() {
+            return Some(cached);
+        }
+        let selected = probe(ffmpeg)?;
+        cache
+            .lock()
+            .unwrap()
+            .insert(ffmpeg.to_path_buf(), selected.clone());
+        Some(selected)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn encoder_cache() -> &'static Mutex<HashMap<PathBuf, LinuxEncoderKind>> {
+        static CACHE: std::sync::OnceLock<Mutex<HashMap<PathBuf, LinuxEncoderKind>>> =
+            std::sync::OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn query_available_encoders(ffmpeg: &Path) -> AvailableEncoders {
+        let Ok(output) = crate::util::process::command(ffmpeg)
+            .args(["-hide_banner", "-encoders"])
+            .output()
+        else {
+            return AvailableEncoders::default();
+        };
+        if !output.status.success() {
+            return AvailableEncoders::default();
+        }
+        parse_available_encoders(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn probe_hardware_encoder(ffmpeg: &Path, kind: &LinuxEncoderKind) -> bool {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let Ok(mut child) = crate::util::process::command(ffmpeg)
+            .args(probe_command_args(kind))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let frame = vec![0_u8; (PROBE_FRAME_SIZE * PROBE_FRAME_SIZE * 4) as usize];
+            let _ = stdin.write_all(&frame);
+        }
+        ffmpeg::wait_for_exit(&mut child, PROBE_TIMEOUT)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn resolve_system_encoder(
+        ffmpeg: &Path,
+        available: AvailableEncoders,
+    ) -> Option<LinuxEncoderKind> {
+        resolve_cached_encoder_with(encoder_cache(), ffmpeg, |binary| {
+            let render_devices = discover_vaapi_devices_in(Path::new("/dev/dri"));
+            select_linux_encoder(available, &render_devices, |kind| {
+                probe_hardware_encoder(binary, kind)
+            })
+        })
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod backend {
     use super::*;
@@ -845,34 +1144,65 @@ mod backend {
 
     use poratake_daemon_common::ffmpeg;
 
-    /// How long the encoders get to flush and finalize after their inputs
-    /// close; a wedged FFmpeg is killed past the deadline.
+    use super::linux_probe::{
+        linux_ffmpeg_encode_args, query_available_encoders, resolve_system_encoder,
+        should_fallback_to_software, LinuxEncoderKind,
+    };
+
     const FINALIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-    /// 128 kbps AAC, matching the rate the other platforms' mixers assume.
     const AUDIO_BIT_RATE: &str = "128k";
 
     struct Session {
         ffmpeg: PathBuf,
+        kind: LinuxEncoderKind,
+        x264_available: bool,
         child: ChildSlot,
-        stdin: ChildStdin,
+        stdin: Option<ChildStdin>,
         output: PathBuf,
         video_temp: PathBuf,
         audio_temp: Option<PathBuf>,
         audio_file: Option<std::fs::File>,
         audio_bytes_written: u64,
-        /// The last line FFmpeg printed, surfaced when the encode fails so a
-        /// bad pixel format or full disk is diagnosable.
         stderr_tail: Arc<Mutex<String>>,
     }
 
+    fn spawn_video_encoder(
+        ffmpeg: &Path,
+        video_temp: &Path,
+        settings: Settings,
+        kind: &LinuxEncoderKind,
+        child: &ChildSlot,
+        cancelled: &AtomicBool,
+    ) -> Result<(ChildStdin, Arc<Mutex<String>>), String> {
+        let args = linux_ffmpeg_encode_args(kind, settings);
+        let mut process = crate::util::process::command(ffmpeg)
+            .args(&args)
+            .arg(video_temp)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("could not spawn the export encoder: {error}"))?;
+        let stdin = process
+            .stdin
+            .take()
+            .ok_or("the export encoder has no stdin")?;
+        let stderr = process
+            .stderr
+            .take()
+            .ok_or("the export encoder has no stderr")?;
+        register_child(child, process, cancelled)?;
+        let stderr_tail = ffmpeg::spawn_stderr_tail(stderr, |_| {});
+        Ok((stdin, stderr_tail))
+    }
+
     impl Session {
-        /// Spawns the video-only encode. The composed frames stream through
-        /// stdin while audio accumulates beside it; [`Self::finalize`] muxes
-        /// the two into the output file.
         fn start(
             ffmpeg: PathBuf,
             path: &Path,
             settings: Settings,
+            kind: LinuxEncoderKind,
+            x264_available: bool,
             child: ChildSlot,
             cancelled: &AtomicBool,
         ) -> Result<Self, String> {
@@ -881,35 +1211,8 @@ mod backend {
             let audio_temp = settings
                 .has_audio
                 .then(|| staged_path(directory, path, "audio"));
-            let mut args = ffmpeg::quiet_args();
-            args.extend(ffmpeg::raw_video_input_args(
-                "bgra",
-                settings.width,
-                settings.height,
-                settings.frame_rate,
-            ));
-            args.extend(ffmpeg::h264_encode_args(ffmpeg::VideoRate::Bitrate(
-                settings.bitrate,
-            )));
-            args.push("-y".into());
-            let mut process = crate::util::process::command(&ffmpeg)
-                .args(&args)
-                .arg(&video_temp)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|error| format!("could not spawn the export encoder: {error}"))?;
-            let stdin = process
-                .stdin
-                .take()
-                .ok_or("the export encoder has no stdin")?;
-            let stderr = process
-                .stderr
-                .take()
-                .ok_or("the export encoder has no stderr")?;
-            register_child(&child, process, cancelled)?;
-            let stderr_tail = ffmpeg::spawn_stderr_tail(stderr, |_| {});
+            let (stdin, stderr_tail) =
+                spawn_video_encoder(&ffmpeg, &video_temp, settings, &kind, &child, cancelled)?;
             let audio_file = match &audio_temp {
                 Some(audio_temp) => match std::fs::File::create(audio_temp) {
                     Ok(file) => Some(file),
@@ -924,8 +1227,10 @@ mod backend {
             };
             Ok(Self {
                 ffmpeg,
+                kind,
+                x264_available,
                 child,
-                stdin,
+                stdin: Some(stdin),
                 output: path.to_path_buf(),
                 video_temp,
                 audio_temp,
@@ -935,8 +1240,37 @@ mod backend {
             })
         }
 
+        fn can_fallback_to_software(&self, frames_written: u64) -> bool {
+            should_fallback_to_software(&self.kind, frames_written, self.x264_available)
+        }
+
+        fn fallback_to_software(
+            &mut self,
+            settings: Settings,
+            cancelled: &AtomicBool,
+        ) -> Result<(), String> {
+            drop(self.stdin.take());
+            stop_child(&self.child);
+            let _ = std::fs::remove_file(&self.video_temp);
+            self.kind = LinuxEncoderKind::X264;
+            let (stdin, stderr_tail) = spawn_video_encoder(
+                &self.ffmpeg,
+                &self.video_temp,
+                settings,
+                &self.kind,
+                &self.child,
+                cancelled,
+            )?;
+            self.stdin = Some(stdin);
+            self.stderr_tail = stderr_tail;
+            Ok(())
+        }
+
         fn write_video(&mut self, bgra: &[u8]) -> Result<(), String> {
-            self.stdin.write_all(bgra).map_err(|_| {
+            let Some(stdin) = self.stdin.as_mut() else {
+                return Err("the export encoder has no stdin".to_string());
+            };
+            stdin.write_all(bgra).map_err(|_| {
                 format!(
                     "the export encoder stopped accepting frames: {}",
                     self.stderr_tail.lock().unwrap()
@@ -969,8 +1303,6 @@ mod backend {
             }
         }
 
-        /// Closes the inputs, muxes audio in when present, and moves the
-        /// result onto the output path.
         fn finalize(self, cancelled: &AtomicBool) -> Result<(), String> {
             let Session {
                 ffmpeg,
@@ -982,6 +1314,7 @@ mod backend {
                 audio_file,
                 audio_bytes_written: _,
                 stderr_tail,
+                ..
             } = self;
             drop(stdin);
             drop(audio_file);
@@ -1089,6 +1422,30 @@ mod backend {
         directory.join(format!(".{name}.poratake-{kind}.tmp"))
     }
 
+    fn write_video_with_fallback(
+        session: &mut Session,
+        frames_written: &mut u64,
+        settings: Settings,
+        cancelled: &AtomicBool,
+        bgra: &[u8],
+    ) -> Result<(), String> {
+        let error = match session.write_video(bgra) {
+            Ok(()) => {
+                *frames_written += 1;
+                return Ok(());
+            }
+            Err(error) => error,
+        };
+        if !session.can_fallback_to_software(*frames_written) {
+            return Err(error);
+        }
+        session
+            .fallback_to_software(settings, cancelled)
+            .and_then(|()| session.write_video(bgra))?;
+        *frames_written += 1;
+        Ok(())
+    }
+
     pub fn run(
         path: PathBuf,
         settings: Settings,
@@ -1098,7 +1455,7 @@ mod backend {
         cancelled: Arc<AtomicBool>,
         child: ChildSlot,
     ) {
-        let Some(ffmpeg) = ffmpeg::resolve_h264() else {
+        let Some(ffmpeg) = ffmpeg::resolve_h264().or_else(ffmpeg::resolve) else {
             let _ = ready.send(Err(
                 "video export needs FFmpeg with the libx264 encoder on PATH \
                  (or PORATAKE_FFMPEG_PATH)"
@@ -1106,14 +1463,49 @@ mod backend {
             ));
             return;
         };
-        let mut session = match Session::start(ffmpeg, &path, settings, child, &cancelled) {
+        let available = query_available_encoders(&ffmpeg);
+        let Some(kind) = resolve_system_encoder(&ffmpeg, available) else {
+            let _ = ready.send(Err(
+                "video export needs FFmpeg with an H.264 encoder on PATH \
+                 (or PORATAKE_FFMPEG_PATH)"
+                    .to_string(),
+            ));
+            return;
+        };
+        let mut session = match Session::start(
+            ffmpeg.clone(),
+            &path,
+            settings,
+            kind.clone(),
+            available.x264,
+            child.clone(),
+            &cancelled,
+        ) {
             Ok(session) => session,
+            Err(_error) if should_fallback_to_software(&kind, 0, available.x264) => {
+                match Session::start(
+                    ffmpeg,
+                    &path,
+                    settings,
+                    LinuxEncoderKind::X264,
+                    available.x264,
+                    child,
+                    &cancelled,
+                ) {
+                    Ok(session) => session,
+                    Err(fallback_error) => {
+                        let _ = ready.send(Err(fallback_error));
+                        return;
+                    }
+                }
+            }
             Err(error) => {
                 let _ = ready.send(Err(error));
                 return;
             }
         };
         let _ = ready.send(Ok(()));
+        let mut frames_written = 0_u64;
 
         while let Ok(command) = commands.recv() {
             if cancelled.load(Ordering::Acquire) {
@@ -1126,7 +1518,13 @@ mod backend {
                     duration,
                 } => {
                     let _ = (time, duration);
-                    let res = session.write_video(&bgra);
+                    let res = write_video_with_fallback(
+                        &mut session,
+                        &mut frames_written,
+                        settings,
+                        &cancelled,
+                        &bgra,
+                    );
                     let _ = spare_tx.try_send(bgra);
                     res
                 }
@@ -1196,6 +1594,8 @@ mod backend {
                     bitrate: 1_000_000,
                     has_audio: true,
                 },
+                LinuxEncoderKind::X264,
+                true,
                 Arc::new(Mutex::new(None)),
                 &AtomicBool::new(false),
             )
@@ -1246,6 +1646,8 @@ mod backend {
                     bitrate: 1_000_000,
                     has_audio: false,
                 },
+                LinuxEncoderKind::X264,
+                true,
                 Arc::new(Mutex::new(None)),
                 &AtomicBool::new(false),
             )
@@ -1282,6 +1684,8 @@ mod backend {
                     bitrate: 1_000_000,
                     has_audio: true,
                 },
+                LinuxEncoderKind::X264,
+                true,
                 Arc::new(Mutex::new(None)),
                 &AtomicBool::new(false),
             )
@@ -1323,8 +1727,16 @@ mod backend {
                 bitrate: 1_000_000,
                 has_audio: false,
             };
-            let mut session =
-                Session::start(fake, &output, settings, child.clone(), &cancelled).unwrap();
+            let mut session = Session::start(
+                fake,
+                &output,
+                settings,
+                LinuxEncoderKind::X264,
+                true,
+                child.clone(),
+                &cancelled,
+            )
+            .unwrap();
             let worker = std::thread::Builder::new()
                 .name("cancel-encoder".into())
                 .spawn(move || {
@@ -1417,8 +1829,16 @@ mod backend {
                 bitrate: 1_000_000,
                 has_audio: true,
             };
-            let mut session =
-                Session::start(fake, &output, settings, child.clone(), &cancelled).unwrap();
+            let mut session = Session::start(
+                fake,
+                &output,
+                settings,
+                LinuxEncoderKind::X264,
+                true,
+                child.clone(),
+                &cancelled,
+            )
+            .unwrap();
             session.write_video(&[0; 16]).unwrap();
             session.write_audio(&[0; 8], 0).unwrap();
             let (commands, receiver) = mpsc::sync_channel(4);
@@ -1696,5 +2116,198 @@ mod tests {
             assert!(audio[..offset].iter().all(|sample| *sample == 0));
             assert_eq!(&audio[offset..], [samples, samples].concat());
         }
+    }
+
+    #[test]
+    fn parses_linux_h264_encoders_from_ffmpeg_output() {
+        let output = "\
+Encoders:
+ V..... = Video
+ ------
+ V..... libx264              libx264 H.264 / AVC / MPEG-4 AVC / MPEG-2 (codec h264)
+ V....D h264_vaapi           H.264/AVC (VAAPI) (codec h264)
+ V..... h264_nvenc           NVIDIA NVENC H.264 encoder (codec h264)
+ V..... h264_qsv             H.264 / AVC / MPEG-4 AVC / MPEG-2 (Intel Quick Sync Video) (codec h264)
+ A..... aac                  AAC (Advanced Audio Coding)
+";
+        let parsed = super::linux_probe::parse_available_encoders(output);
+        assert!(parsed.nvenc);
+        assert!(parsed.vaapi);
+        assert!(parsed.qsv);
+        assert!(parsed.x264);
+
+        let legend_only = " V..... = Video\n libx264\n";
+        assert_eq!(
+            super::linux_probe::parse_available_encoders(legend_only),
+            super::linux_probe::AvailableEncoders::default()
+        );
+    }
+
+    #[test]
+    fn selects_linux_encoder_by_priority_and_probe_result() {
+        use super::linux_probe::{select_linux_encoder, AvailableEncoders, LinuxEncoderKind};
+
+        let available = AvailableEncoders {
+            nvenc: true,
+            vaapi: true,
+            qsv: true,
+            x264: true,
+        };
+        let render_nodes = vec![
+            PathBuf::from("/dev/dri/renderD128"),
+            PathBuf::from("/dev/dri/renderD129"),
+        ];
+
+        let mut probed = Vec::new();
+        let chosen = select_linux_encoder(available, &render_nodes, |kind| {
+            probed.push(kind.clone());
+            matches!(
+                kind,
+                LinuxEncoderKind::Vaapi { device } if device == Path::new("/dev/dri/renderD129")
+            )
+        });
+        assert_eq!(
+            chosen,
+            Some(LinuxEncoderKind::Vaapi {
+                device: PathBuf::from("/dev/dri/renderD129")
+            })
+        );
+        assert_eq!(
+            probed,
+            vec![
+                LinuxEncoderKind::Nvenc,
+                LinuxEncoderKind::Vaapi {
+                    device: PathBuf::from("/dev/dri/renderD128")
+                },
+                LinuxEncoderKind::Vaapi {
+                    device: PathBuf::from("/dev/dri/renderD129")
+                },
+            ]
+        );
+
+        let fallback = select_linux_encoder(available, &render_nodes, |_| false);
+        assert_eq!(fallback, Some(LinuxEncoderKind::X264));
+
+        let no_encoders = AvailableEncoders {
+            nvenc: true,
+            vaapi: true,
+            qsv: true,
+            x264: false,
+        };
+        assert_eq!(
+            select_linux_encoder(no_encoders, &render_nodes, |_| false),
+            None
+        );
+    }
+
+    #[test]
+    fn discovers_sorted_vaapi_render_nodes_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("card0"), b"").unwrap();
+        std::fs::write(dir.path().join("renderD129"), b"").unwrap();
+        std::fs::write(dir.path().join("renderD128"), b"").unwrap();
+
+        let devices = super::linux_probe::discover_vaapi_devices_in(dir.path());
+        assert_eq!(
+            devices,
+            vec![dir.path().join("renderD128"), dir.path().join("renderD129")]
+        );
+    }
+
+    #[test]
+    fn builds_linux_encode_and_probe_args_for_every_backend() {
+        use super::linux_probe::{linux_ffmpeg_encode_args, probe_command_args, LinuxEncoderKind};
+
+        let settings = Settings {
+            width: 1920,
+            height: 1080,
+            frame_rate: 60,
+            bitrate: 12_000_000,
+            has_audio: true,
+        };
+
+        let nvenc = linux_ffmpeg_encode_args(&LinuxEncoderKind::Nvenc, settings);
+        assert!(nvenc.windows(2).any(|pair| pair == ["-c:v", "h264_nvenc"]));
+        assert!(nvenc.windows(2).any(|pair| pair == ["-b:v", "12000000"]));
+
+        let vaapi = linux_ffmpeg_encode_args(
+            &LinuxEncoderKind::Vaapi {
+                device: PathBuf::from("/dev/dri/renderD128"),
+            },
+            settings,
+        );
+        assert!(vaapi
+            .windows(2)
+            .any(|pair| pair == ["-vaapi_device", "/dev/dri/renderD128"]));
+        assert!(vaapi
+            .windows(2)
+            .any(|pair| pair == ["-vf", "format=nv12,hwupload"]));
+        assert!(vaapi.windows(2).any(|pair| pair == ["-c:v", "h264_vaapi"]));
+
+        let qsv = linux_ffmpeg_encode_args(&LinuxEncoderKind::Qsv, settings);
+        assert!(qsv.windows(2).any(|pair| pair == ["-c:v", "h264_qsv"]));
+        assert!(qsv.windows(2).any(|pair| pair == ["-pix_fmt", "nv12"]));
+
+        let x264 = linux_ffmpeg_encode_args(&LinuxEncoderKind::X264, settings);
+        assert!(x264.windows(2).any(|pair| pair == ["-c:v", "libx264"]));
+        assert!(x264.windows(2).any(|pair| pair == ["-pix_fmt", "yuv420p"]));
+
+        for kind in [
+            LinuxEncoderKind::Nvenc,
+            LinuxEncoderKind::Vaapi {
+                device: PathBuf::from("/dev/dri/renderD128"),
+            },
+            LinuxEncoderKind::Qsv,
+            LinuxEncoderKind::X264,
+        ] {
+            let probe = probe_command_args(&kind);
+            assert!(probe.windows(2).any(|pair| pair == ["-frames:v", "1"]));
+            assert!(probe.ends_with(&["-f".to_string(), "null".to_string(), "-".to_string()]));
+        }
+    }
+
+    #[test]
+    fn linux_probe_caches_and_guards_runtime_fallback() {
+        use super::linux_probe::{
+            resolve_cached_encoder_with, should_fallback_to_software, LinuxEncoderKind,
+        };
+        use std::collections::HashMap;
+
+        let cache = Mutex::new(HashMap::new());
+        let ffmpeg = Path::new("/usr/bin/ffmpeg");
+        let mut calls = 0_usize;
+
+        let first = resolve_cached_encoder_with(&cache, ffmpeg, |_| {
+            calls += 1;
+            Some(LinuxEncoderKind::Nvenc)
+        });
+        let second = resolve_cached_encoder_with(&cache, ffmpeg, |_| {
+            calls += 1;
+            Some(LinuxEncoderKind::X264)
+        });
+        assert_eq!(first, Some(LinuxEncoderKind::Nvenc));
+        assert_eq!(second, Some(LinuxEncoderKind::Nvenc));
+        assert_eq!(calls, 1);
+
+        assert!(should_fallback_to_software(
+            &LinuxEncoderKind::Nvenc,
+            0,
+            true
+        ));
+        assert!(!should_fallback_to_software(
+            &LinuxEncoderKind::Nvenc,
+            1,
+            true
+        ));
+        assert!(!should_fallback_to_software(
+            &LinuxEncoderKind::X264,
+            0,
+            true
+        ));
+        assert!(!should_fallback_to_software(
+            &LinuxEncoderKind::Nvenc,
+            0,
+            false
+        ));
     }
 }

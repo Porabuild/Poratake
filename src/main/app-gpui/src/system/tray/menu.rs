@@ -33,6 +33,7 @@ pub struct TrayMenuState {
     pub update: UpdateStatus,
     pub is_recording: bool,
     pub dark_mode: bool,
+    pub any_click_through_pin: bool,
 }
 
 impl TrayMenuState {
@@ -50,7 +51,13 @@ impl TrayMenuState {
                 crate::theme::presets::resolve_theme_mode(appearance_mode),
                 crate::theme::presets::ThemeMode::Dark
             ),
+            any_click_through_pin: false,
         }
+    }
+
+    pub fn with_click_through_pin(mut self, active: bool) -> Self {
+        self.any_click_through_pin = active;
+        self
     }
 }
 
@@ -233,6 +240,13 @@ fn specs(state: &TrayMenuState) -> Vec<Spec> {
         .accelerator(&shortcuts.clipboard_in_editor),
     );
     specs.push(item(Intent::Pin, "Pin", "pin"));
+    if state.any_click_through_pin {
+        specs.push(item(
+            Intent::UnlockAllPins,
+            "Unlock Pinned Windows",
+            "mouse-pointer-click",
+        ));
+    }
     specs.push(Spec::Separator);
 
     push_gated(
@@ -396,6 +410,7 @@ mod tests {
             update: UpdateStatus::Idle,
             is_recording: crate::video::recorder::is_recording(),
             dark_mode: true,
+            any_click_through_pin: false,
         }
     }
 
@@ -547,5 +562,18 @@ mod tests {
             built.first().map(String::as_str),
             Some("Update Ready (v1.2.3)")
         );
+    }
+
+    #[test]
+    fn unlock_pinned_windows_appears_only_when_click_through_pins_exist() {
+        let mut current = state();
+        assert!(!labels(&specs(&current)).contains(&"Unlock Pinned Windows".to_string()));
+        current.any_click_through_pin = true;
+        let built = specs(&current);
+        assert!(built.iter().any(|spec| matches!(
+            spec,
+            Spec::Item { intent, label, .. }
+            if *intent == Intent::UnlockAllPins && label == "Unlock Pinned Windows"
+        )));
     }
 }

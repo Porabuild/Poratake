@@ -29,14 +29,13 @@ yanked = "warn"
 unused-ignored-advisory = "deny"
 ignore = [
   { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained but only reachable transitively via gpui 0.3, usvg and fontdue; no safe upgrade exists" },
-  { id = "RUSTSEC-2026-0206", reason = "rustybuzz is unmaintained but only reachable transitively via usvg; no safe upgrade exists" },
   { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained but only reachable as a build-time macro of pulp, through image's OpenEXR codec that gpui enables; no safe upgrade exists" },
   { id = "RUSTSEC-2024-0370", reason = "proc-macro-error is unmaintained but only used by the Linux GTK3 build-time macros; no safe upgrade exists" },
   { id = "RUSTSEC-2024-0429", reason = "glib VariantStrIter is unsound but that API is not referenced by Poratake or the tray-icon GTK3 closure; tray-icon cannot yet use fixed glib 0.20" },
   { id = "RUSTSEC-2026-0370", reason = "zvariant is unmaintained but only reachable on Linux through the D-Bus stack (zbus, atspi, accesskit_unix, ashpd, oo7, notify-rust) that gpui_platform_linux and rfd's desktop-portal backend pull in; no safe upgrade exists" },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names is unmaintained but only reachable on Linux through the D-Bus stack (zbus, atspi, accesskit_unix, ashpd, oo7, notify-rust) that gpui_platform_linux and rfd's desktop-portal backend pull in; no safe upgrade exists" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is unmaintained but only used at build time by zvariant on Linux (the D-Bus stack that gpui_platform_linux and rfd's desktop-portal backend pull in); no safe upgrade exists" },
-  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained but still required transitively by gpui / gpui_scheduler 0.3.0 (pinned by herogpui 0.16.3)" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained but used directly by poratake-gpui and transitively by gpui / gpui_scheduler 0.3.0 (pinned by herogpui 0.16.3)" },
 ]
 
 [bans]

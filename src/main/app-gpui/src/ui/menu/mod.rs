@@ -238,9 +238,10 @@ impl MenuHandle {
         let flag = exiting.clone();
         self.open_layer(
             placement,
-            move |dismiss, cx| {
+            move |dismiss, animation_id, cx| {
                 let view = cx.new(|cx| {
                     let menu = MenuView::new(entries, dismiss, cx)
+                        .instance_id(animation_id)
                         .compact(compact)
                         .neutral_highlight(neutral_highlight)
                         .exit_flag(flag);
@@ -269,38 +270,46 @@ impl MenuHandle {
     fn open_layer(
         &self,
         placement: MenuPlacement,
-        build: impl FnOnce(DismissHandler, &mut App) -> (AnyView, Option<gpui::FocusHandle>),
+        build: impl FnOnce(DismissHandler, u64, &mut App) -> (AnyView, Option<gpui::FocusHandle>),
         exiting: Option<Rc<Cell<bool>>>,
         window: &mut Window,
         cx: &mut App,
     ) {
+        let animation_id = {
+            let mut state = self.0.borrow_mut();
+            state.next_animation_id = state.next_animation_id.wrapping_add(1);
+            state.next_animation_id
+        };
         let shared = self.0.clone();
         let dismiss: DismissHandler = Rc::new(move |window: &mut Window, cx: &mut App| {
             let now = cx.background_executor().now();
             let mut state = shared.borrow_mut();
-            let owner = state.popup.as_ref().and_then(|popup| popup.owner.clone());
-            if let Some(popup) = state.popup.as_mut() {
-                popup.closing_at = Some(now);
-                start_exit(popup);
+            let Some(popup) = state.popup.as_mut() else {
+                return;
+            };
+            if popup.animation_id != animation_id {
+                return;
             }
+            let owner = popup.owner.clone();
+            popup.closing_at = Some(now);
+            start_exit(popup);
             state.suppressed = owner;
             drop(state);
             window.refresh();
         });
-        let (view, focus) = build(dismiss, cx);
+        let (view, focus) = build(dismiss, animation_id, cx);
         if let Some(focus) = focus {
             window.focus(&focus, cx);
         }
         let mut state = self.0.borrow_mut();
         state.suppressed = None;
-        state.next_animation_id = state.next_animation_id.wrapping_add(1);
         state.popup = Some(MenuPopup {
             view,
             owner: placement.owner,
             position: placement.position,
             anchor: placement.anchor,
             offset: placement.offset,
-            animation_id: state.next_animation_id,
+            animation_id,
             closing_at: None,
             exiting,
         });

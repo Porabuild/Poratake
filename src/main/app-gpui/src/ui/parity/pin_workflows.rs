@@ -121,6 +121,7 @@ pub(super) fn editor_roundtrip(cx: &mut HeadlessAppContext, output: &Path, scrat
                     r#type: HistoryItemType::Screenshot,
                     editor_state: None,
                     duration: None,
+                    pinned: false,
                 },
                 100,
                 true,

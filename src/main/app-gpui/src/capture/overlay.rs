@@ -1955,6 +1955,7 @@ pub struct AreaOverlay {
     all_in_one: Option<crate::capture::all_in_one::Choices>,
     all_in_one_targets: [crate::capture::all_in_one::Target; 2],
     picking_color: bool,
+    color_format: crate::capture::color_picker::ColorFormat,
     color_frame: Option<std::sync::Arc<image::RgbaImage>>,
     color_frame_generation: u64,
     handed_off: bool,
@@ -1979,6 +1980,9 @@ impl AreaOverlay {
         intent: crate::capture::intent::CaptureIntent,
         focus_handle: gpui::FocusHandle,
     ) -> Self {
+        let color_format = crate::capture::color_picker::ColorFormat::from_config(
+            &service.config.get().editor.color_picker_format,
+        );
         Self {
             focus_handle,
             display_id: None,
@@ -2000,6 +2004,7 @@ impl AreaOverlay {
             all_in_one: None,
             all_in_one_targets: [crate::capture::all_in_one::Target::Area; 2],
             picking_color: false,
+            color_format,
             color_frame: None,
             color_frame_generation: 0,
             handed_off: false,
@@ -2690,6 +2695,9 @@ impl AreaOverlay {
 
     fn activate_color_picker(&mut self, excluded_window_ids: Vec<i64>, cx: &mut Context<Self>) {
         self.picking_color = true;
+        self.color_format = crate::capture::color_picker::ColorFormat::from_config(
+            &self.service.config.get().editor.color_picker_format,
+        );
         self.color_frame = None;
         self.color_frame_generation = self.color_frame_generation.wrapping_add(1);
         self.cursor = gpui::CursorStyle::Crosshair;
@@ -2752,18 +2760,31 @@ impl AreaOverlay {
         cx.notify();
     }
 
+    fn cycle_color_format(&mut self, cx: &mut Context<Self>) {
+        let next = self.color_format.next();
+        self.color_format = next;
+        let persisted = next.as_config_str().to_string();
+        self.service
+            .config
+            .update(|config| config.editor.color_picker_format = persisted);
+        sync_color_picker_format(next, cx);
+        cx.notify();
+    }
+
     fn pick_color(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
         let Some(frame) = &self.color_frame else {
             return false;
         };
         let (x, y) = crate::capture::color_picker::frame_point(frame, position, self.viewport());
         let pixel = frame.get_pixel(x, y).0;
-        let hex = format!("#{:02x}{:02x}{:02x}", pixel[0], pixel[1], pixel[2]);
-        crate::system::clipboard::ClipboardService::write_text(cx, hex.clone());
+        let rgb = [pixel[0], pixel[1], pixel[2]];
+        let clipboard = self.color_format.format_clipboard(rgb);
+        let display = self.color_format.format_display(rgb);
+        crate::system::clipboard::ClipboardService::write_text(cx, clipboard);
         crate::windows::toast::Toast::show_transient(
             cx,
             "Color copied",
-            format!("{} copied to the clipboard", hex.to_uppercase()),
+            format!("{display} copied to the clipboard"),
         );
         true
     }
@@ -3152,6 +3173,19 @@ fn sync_color_picker(active: bool, excluded_window_ids: Vec<i64>, cx: &mut Conte
     });
 }
 
+fn sync_color_picker_format(
+    format: crate::capture::color_picker::ColorFormat,
+    cx: &mut Context<AreaOverlay>,
+) {
+    for_each_area_overlay(cx, move |overlay, _window, cx| {
+        if overlay.color_format == format {
+            return;
+        }
+        overlay.color_format = format;
+        cx.notify();
+    });
+}
+
 fn sync_window_recording_handoff(cx: &mut Context<AreaOverlay>) {
     let handles = session(cx).handles.clone();
     App::defer(cx, move |cx| {
@@ -3326,6 +3360,14 @@ impl AreaOverlay {
                 this.menu_return_focus = false;
             }))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.picking_color
+                    && event.keystroke.key == "tab"
+                    && !event.keystroke.modifiers.modified()
+                {
+                    this.cycle_color_format(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape" {
                     if this.menu.is_open(cx) {
                         this.menu.close(window, cx);
@@ -3379,9 +3421,22 @@ impl AreaOverlay {
         }));
 
         if self.picking_color {
+            let entity = cx.entity().downgrade();
+            let on_cycle = std::rc::Rc::new(move |_: &mut Window, cx: &mut App| {
+                let _ = entity.update(cx, |this, cx| {
+                    this.cycle_color_format(cx);
+                });
+            });
             return root.children(self.pointer.and_then(|pointer| {
                 self.color_frame.as_ref().map(|frame| {
-                    crate::capture::color_picker::render(frame, pointer, window, &theme)
+                    crate::capture::color_picker::render_interactive(
+                        frame,
+                        pointer,
+                        self.color_format,
+                        Some(on_cycle.clone()),
+                        window,
+                        &theme,
+                    )
                 })
             }));
         }

@@ -1,8 +1,10 @@
 pub mod actions;
 pub mod annotations;
+pub mod auto_redact;
 pub mod background;
 pub(crate) mod base_image;
 pub mod canvas;
+pub mod effects;
 pub mod export;
 pub mod filename;
 mod image_tiles;

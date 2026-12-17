@@ -27,6 +27,7 @@ pub struct EditorPreferences {
     pub redact_style: String,
     pub redact_intensity: f64,
     pub shape_fill_mode: String,
+    pub color_picker_format: String,
 }
 
 impl Default for EditorPreferences {
@@ -47,6 +48,7 @@ impl Default for EditorPreferences {
             redact_style: "pixelate".into(),
             redact_intensity: 5.0,
             shape_fill_mode: "outline".into(),
+            color_picker_format: "hex".into(),
         }
     }
 }
@@ -119,6 +121,7 @@ pub struct HistoryConfig {
     pub filter: String,
     pub sort_order: String,
     pub layout: String,
+    pub delete_files_on_evict: bool,
 }
 
 impl Default for HistoryConfig {
@@ -129,6 +132,7 @@ impl Default for HistoryConfig {
             filter: "all".into(),
             sort_order: "newest".into(),
             layout: "grid".into(),
+            delete_files_on_evict: false,
         }
     }
 }
@@ -152,7 +156,6 @@ pub struct OnboardingConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
-#[derive(Default)]
 pub struct S3ProviderConfig {
     pub endpoint: String,
     pub region: String,
@@ -161,6 +164,22 @@ pub struct S3ProviderConfig {
     pub secret_access_key: String,
     pub path_prefix: String,
     pub custom_domain: String,
+    pub acl: String,
+}
+
+impl Default for S3ProviderConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            region: String::new(),
+            bucket: String::new(),
+            access_key_id: String::new(),
+            secret_access_key: String::new(),
+            path_prefix: String::new(),
+            custom_domain: String::new(),
+            acl: "private".to_string(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

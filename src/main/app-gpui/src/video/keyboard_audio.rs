@@ -20,7 +20,7 @@ pub fn sample_index(timestamp: f64, count: u32) -> u32 {
 
 pub fn sample_path(sound_type: &str, index: u32) -> Option<PathBuf> {
     crate::util::resources::public_asset_path(&format!(
-        "sounds/keyboard/{sound_type}/press-{index}.mp3"
+        "sounds/keyboard/{sound_type}/press-{index}.wav"
     ))
 }
 
@@ -134,5 +134,19 @@ mod tests {
     fn a_project_without_presses_renders_no_track() {
         let data = KeyboardData::default();
         assert!(render(&data, &[segment(0.0, 2.0)], "cherry-blue", 2.0).is_none());
+    }
+
+    #[test]
+    fn bundled_keyboard_switch_samples_exist_as_valid_wavs() {
+        for sound_type in ["cherry-blue", "cherry-brown", "cherry-red"] {
+            for index in 1..=SAMPLES_PER_TYPE {
+                let path = sample_path(sound_type, index)
+                    .unwrap_or_else(|| panic!("missing sample {sound_type}/press-{index}.wav"));
+                let bytes = std::fs::read(&path).expect("read wav sample");
+                assert!(bytes.len() > 44);
+                assert_eq!(&bytes[0..4], b"RIFF");
+                assert_eq!(&bytes[8..12], b"WAVE");
+            }
+        }
     }
 }

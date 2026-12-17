@@ -169,6 +169,7 @@ fn failed_preview_deletion_reports_error_and_keeps_the_preview(cx: &mut gpui::Te
         r#type: crate::history_store::HistoryItemType::Screenshot,
         editor_state: None,
         duration: None,
+        pinned: false,
     }];
     let original_history = serde_json::to_vec_pretty(&history_items).unwrap();
     std::fs::write(&history_path, &original_history).unwrap();

@@ -23,6 +23,7 @@ pub struct FrozenFrame {
     pub height: u32,
     pub pixels: SharedPixels,
     pub origin: DisplayOrigin,
+    pub logical_size: Option<(u32, u32)>,
 }
 
 #[derive(Clone)]
@@ -52,18 +53,38 @@ impl FrozenFrames {
             .clear();
     }
 
-    fn crop(&self, rect: CaptureRect) -> Option<RgbaImage> {
+    fn crop(&self, capture: &DisplayCaptureContext) -> Option<RgbaImage> {
         let frames = self
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         frames.iter().find_map(|frame| {
+            #[cfg(feature = "wayland")]
+            if let Some(logical_size) = frame.logical_size {
+                let extent = crate::screencast::SourceExtent {
+                    pixel_size: (frame.width, frame.height),
+                    logical_size: Some(logical_size),
+                };
+                return crate::screencast::capture_crop_on(capture, extent, Some(frame.origin))
+                    .ok()
+                    .and_then(|pixel_rect| {
+                        crop_frozen_frame(
+                            frame,
+                            CaptureRect {
+                                x: frame.origin.x + pixel_rect.x as i32,
+                                y: frame.origin.y + pixel_rect.y as i32,
+                                width: pixel_rect.width as i32,
+                                height: pixel_rect.height as i32,
+                            },
+                        )
+                    });
+            }
             contains_region(
                 frame.origin,
                 (frame.width as i32, frame.height as i32),
-                rect,
+                capture.rect,
             )
-            .then(|| crop_frozen_frame(frame, rect))
+            .then(|| crop_frozen_frame(frame, capture.rect))
             .flatten()
         })
     }
@@ -89,10 +110,23 @@ pub(crate) fn x11_screen(connection: &xcb::Connection, screen_number: usize) -> 
 }
 
 pub fn list_displays(backend: Backend) -> Result<Vec<DisplayInfo>> {
-    if backend != Backend::X11 {
-        return Err(anyhow!(
-            "display discovery is only available in X11 sessions"
-        ));
+    match backend {
+        Backend::Wayland => {
+            #[cfg(feature = "wayland")]
+            {
+                return crate::screencast::list_displays();
+            }
+            #[cfg(not(feature = "wayland"))]
+            return Err(anyhow!(
+                "Wayland capture support was not included in this build"
+            ));
+        }
+        Backend::X11 => {}
+        Backend::Headless => {
+            return Err(anyhow!(
+                "display discovery is only available in X11 or Wayland sessions"
+            ));
+        }
     }
     let (connection, screen_number) = x11_connection()?;
     let screen = x11_screen(&connection, screen_number)?;
@@ -152,7 +186,7 @@ pub fn capture_area_to_file(
     }
 
     if capture.cached
-        && let Some(image) = frozen.crop(rect)
+        && let Some(image) = frozen.crop(&capture.capture)
     {
         return save_png(image, &capture.path);
     }
@@ -183,23 +217,48 @@ pub fn capture_area_pixels(backend: Backend, rect: CaptureRect) -> Result<RgbaIm
 }
 
 pub fn capture_display_frames(backend: Backend) -> Result<Vec<FrozenFrame>> {
-    if backend != Backend::X11 {
-        return Err(anyhow!("freeze screen is only available in X11 sessions"));
-    }
-    list_displays(backend)?
-        .into_iter()
-        .map(|display| {
-            let (image, origin) = capture_x11_frame(display.rect)?;
-            let width = image.width();
-            let height = image.height();
-            Ok(FrozenFrame {
-                width,
-                height,
-                pixels: SharedPixels(Arc::new(image.into_raw())),
-                origin,
+    match backend {
+        Backend::Wayland => {
+            #[cfg(feature = "wayland")]
+            {
+                crate::screencast::capture_display_frames().map(|frames| {
+                    frames
+                        .into_iter()
+                        .map(|(image, origin, logical)| {
+                            let (width, height) = image.dimensions();
+                            FrozenFrame {
+                                width,
+                                height,
+                                pixels: SharedPixels(Arc::new(image.into_raw())),
+                                origin,
+                                logical_size: Some(logical),
+                            }
+                        })
+                        .collect()
+                })
+            }
+            #[cfg(not(feature = "wayland"))]
+            Err(anyhow!(
+                "Wayland capture support was not included in this build"
+            ))
+        }
+        Backend::X11 => list_displays(backend)?
+            .into_iter()
+            .map(|display| {
+                let (image, origin) = capture_x11_frame(display.rect)?;
+                let width = image.width();
+                let height = image.height();
+                Ok(FrozenFrame {
+                    width,
+                    height,
+                    pixels: SharedPixels(Arc::new(image.into_raw())),
+                    origin,
+                    logical_size: None,
+                })
             })
-        })
-        .collect()
+            .collect(),
+        Backend::Headless => Err(anyhow!("freeze screen needs an X11 or Wayland session")),
+    }
 }
 
 pub struct X11FreezeOverlay {
@@ -219,12 +278,21 @@ impl Drop for X11FreezeOverlay {
     }
 }
 
-pub fn present_frozen_frames(backend: Backend, frames: &[FrozenFrame]) -> Result<X11FreezeOverlay> {
-    if backend != Backend::X11 {
-        return Err(anyhow!("freeze screen is only available in X11 sessions"));
+pub enum FreezeOverlay {
+    X11 { _overlay: X11FreezeOverlay },
+    Wayland,
+}
+
+pub fn present_frozen_frames(backend: Backend, frames: &[FrozenFrame]) -> Result<FreezeOverlay> {
+    match backend {
+        Backend::X11 => {
+            let (connection, screen_number) = x11_connection()?;
+            present_frozen_frames_on(Arc::new(connection), screen_number, frames)
+                .map(|_overlay| FreezeOverlay::X11 { _overlay })
+        }
+        Backend::Wayland => Ok(FreezeOverlay::Wayland),
+        Backend::Headless => Err(anyhow!("freeze screen needs an X11 or Wayland session")),
     }
-    let (connection, screen_number) = x11_connection()?;
-    present_frozen_frames_on(Arc::new(connection), screen_number, frames)
 }
 
 fn present_frozen_frames_on(
@@ -715,6 +783,20 @@ pub(crate) fn x11_window_bounds(
     client: x::Window,
 ) -> Result<CaptureRect> {
     x11_window_geometry(connection, root, client).map(|(bounds, _)| bounds)
+}
+
+pub(crate) fn x11_window_bounds_opt(window_id: u32) -> Option<CaptureRect> {
+    let (connection, screen_number) = x11_connection().ok()?;
+    let screen = x11_screen(&connection, screen_number).ok()?;
+    let window = x::Window::new(window_id);
+    let attributes = connection
+        .wait_for_reply(connection.send_request(&x::GetWindowAttributes { window }))
+        .ok()?;
+    if attributes.map_state() != x::MapState::Viewable {
+        return None;
+    }
+    let bounds = x11_window_bounds(&connection, screen.root(), window).ok()?;
+    bounds.has_positive_size().then_some(bounds)
 }
 
 fn x11_window_geometry(
@@ -1415,12 +1497,14 @@ mod tests {
                 height: 2,
                 pixels: SharedPixels(Arc::new(vec![255; 16])),
                 origin: DisplayOrigin { x: 0, y: 0 },
+                logical_size: None,
             },
             FrozenFrame {
                 width: 2,
                 height: 2,
                 pixels: SharedPixels(Arc::new(Vec::new())),
                 origin: DisplayOrigin { x: 2, y: 0 },
+                logical_size: None,
             },
         ];
         let error = match present_frozen_frames_on(connection.clone(), screen_number, &frames) {
@@ -1829,10 +1913,83 @@ mod tests {
             height: 1,
             pixels: SharedPixels(Arc::new(vec![1, 0, 0, 255, 2, 0, 0, 255])),
             origin: DisplayOrigin { x: -2, y: 5 },
+            logical_size: None,
         }]);
 
-        let cropped = frozen.crop(rect(-1, 5, 1, 1)).expect("cached crop");
+        let context =
+            DisplayCaptureContext::new(rect(-1, 5, 1, 1), 1.0, DisplayOrigin::default(), None);
+        let cropped = frozen.crop(&context).expect("cached crop");
         assert_eq!(cropped.into_raw(), vec![2, 0, 0, 255]);
+    }
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn wayland_frozen_frames_crop_with_fractional_scale_and_display_origin() {
+        let mut pixels = vec![0_u8; 300 * 200 * 4];
+        for y in 0..200_usize {
+            for x in 0..300_usize {
+                let offset = (y * 300 + x) * 4;
+                pixels[offset] = (x % 256) as u8;
+                pixels[offset + 1] = (y % 256) as u8;
+                pixels[offset + 2] = 77;
+                pixels[offset + 3] = 255;
+            }
+        }
+        let frozen = FrozenFrames::default();
+        frozen.replace(vec![FrozenFrame {
+            width: 300,
+            height: 200,
+            pixels: SharedPixels(Arc::new(pixels)),
+            origin: DisplayOrigin { x: 1000, y: 0 },
+            logical_size: Some((200, 133)),
+        }]);
+
+        let context = DisplayCaptureContext::new(
+            rect(1650, 75, 60, 45),
+            1.5,
+            DisplayOrigin { x: 1500, y: 0 },
+            None,
+        );
+        let cropped = frozen.crop(&context).expect("wayland fractional crop");
+        assert_eq!(cropped.dimensions(), (60, 45));
+        assert_eq!(cropped.get_pixel(0, 0).0, [150, 75, 77, 255]);
+    }
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn wayland_frozen_frames_crop_selects_second_monitor_on_mixed_dpi() {
+        let primary_pixels = RgbaImage::from_pixel(3840, 2160, Rgba([10, 20, 30, 255])).into_raw();
+        let secondary_pixels =
+            RgbaImage::from_pixel(2560, 1440, Rgba([200, 100, 50, 255])).into_raw();
+        let frozen = FrozenFrames::default();
+        frozen.replace(vec![
+            FrozenFrame {
+                width: 3840,
+                height: 2160,
+                pixels: SharedPixels(Arc::new(primary_pixels)),
+                origin: DisplayOrigin { x: 0, y: 0 },
+                logical_size: Some((1920, 1080)),
+            },
+            FrozenFrame {
+                width: 2560,
+                height: 1440,
+                pixels: SharedPixels(Arc::new(secondary_pixels)),
+                origin: DisplayOrigin { x: 1920, y: 0 },
+                logical_size: Some((2560, 1440)),
+            },
+        ]);
+
+        let context = DisplayCaptureContext::new(
+            rect(2000, 100, 400, 300),
+            1.0,
+            DisplayOrigin { x: 1920, y: 0 },
+            None,
+        );
+        let cropped = frozen
+            .crop(&context)
+            .expect("mixed-dpi secondary monitor crop");
+        assert_eq!(cropped.dimensions(), (400, 300));
+        assert_eq!(cropped.get_pixel(0, 0).0, [200, 100, 50, 255]);
     }
 
     #[test]

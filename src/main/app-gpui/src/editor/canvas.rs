@@ -87,6 +87,9 @@ pub struct CanvasSnapshot {
     /// inside the group they form.
     pub layers: Vec<crate::editor::layers::ImageLayer>,
     pub spacing: f64,
+    pub extra_annotations: Vec<crate::editor::effects::ExtraAnnotation>,
+    pub draft_extra: Option<crate::editor::effects::ExtraAnnotation>,
+    pub editing_callout: Option<String>,
 }
 
 #[derive(IntoElement)]
@@ -986,14 +989,27 @@ fn paint_selection_handles(
     let [selected] = snapshot.selected.as_slice() else {
         return;
     };
-    let Some(annotation) = snapshot
+    if let Some(annotation) = snapshot
         .annotations
         .iter()
         .find(|annotation| annotation.id() == selected)
-    else {
+    {
+        draw_selection_handles(window, annotation, snapshot.zoom, primary, primary_fg);
         return;
-    };
-    draw_selection_handles(window, annotation, snapshot.zoom, primary, primary_fg);
+    }
+    if let Some(extra) = snapshot
+        .draft_extra
+        .as_ref()
+        .filter(|extra| extra.id() == selected)
+        .or_else(|| {
+            snapshot
+                .extra_annotations
+                .iter()
+                .find(|extra| extra.id() == selected)
+        })
+    {
+        draw_extra_selection_handles(window, extra, snapshot.zoom, primary, primary_fg);
+    }
 }
 
 fn paint_annotations(
@@ -1490,6 +1506,78 @@ fn paint_annotations(
             scale,
             halo,
         );
+    }
+
+    if !snapshot.extra_annotations.is_empty() || snapshot.draft_extra.is_some() {
+        let image_rect = match snapshot.balance_crop {
+            Some((left, top, right, bottom)) => (
+                f64::from(left),
+                f64::from(top),
+                f64::from(snapshot.image_width - left - right).max(1.0),
+                f64::from(snapshot.image_height - top - bottom).max(1.0),
+            ),
+            None => (
+                0.0,
+                0.0,
+                f64::from(snapshot.image_width),
+                f64::from(snapshot.image_height),
+            ),
+        };
+        let image_corners = if !snapshot
+            .wallpaper
+            .is_active_with_layers(!snapshot.layers.is_empty())
+            || crate::render::window_frame::theme(&snapshot.wallpaper.window_frame.style).is_some()
+        {
+            0.0
+        } else if snapshot.layers.is_empty() {
+            if snapshot.wallpaper.inset <= 0.0 {
+                snapshot.wallpaper.corners.max(0.0) as f32
+            } else {
+                0.0
+            }
+        } else {
+            (snapshot.wallpaper.corners.max(0.0) - snapshot.wallpaper.inset.max(0.0)).max(0.0)
+                as f32
+        };
+        if let Some(patch) = preview_raster::extras_layer(
+            editor_id,
+            &committed_paints,
+            &snapshot.extra_annotations,
+            snapshot.draft_extra.as_ref(),
+            snapshot.editing_callout.as_deref(),
+            image_rect,
+            image_corners,
+            composite_surface,
+            stage_clip,
+            interactive_transform,
+        ) {
+            paint_layer(window, patch);
+        }
+        let paint_extra_halo =
+            |window: &mut gpui::Window, extra: &crate::editor::effects::ExtraAnnotation| {
+                if snapshot.selected.iter().any(|id| id == extra.id()) {
+                    let (rx, ry, rw, rh) = extra.rect();
+                    halo_rect(window, rx, ry, rw, rh, HALO_STROKE, zoom, halo);
+                }
+            };
+        let mut draft_used = false;
+        for extra in &snapshot.extra_annotations {
+            if let Some(draft) = snapshot
+                .draft_extra
+                .as_ref()
+                .filter(|draft| draft.id() == extra.id())
+            {
+                draft_used = true;
+                paint_extra_halo(window, draft);
+            } else {
+                paint_extra_halo(window, extra);
+            }
+        }
+        if !draft_used {
+            if let Some(draft) = snapshot.draft_extra.as_ref() {
+                paint_extra_halo(window, draft);
+            }
+        }
     }
     preview_raster::end_frame(window);
 }
@@ -2501,6 +2589,39 @@ fn draw_selection_handles(
     }
 }
 
+fn draw_extra_selection_handles(
+    window: &mut gpui::Window,
+    extra: &crate::editor::effects::ExtraAnnotation,
+    scale: f32,
+    primary: Hsla,
+    primary_fg: Hsla,
+) {
+    const HANDLE_SIZE: f32 = 12.0;
+    const HANDLE_STROKE: f32 = 2.0;
+    if scale <= 0.0 {
+        return;
+    }
+    let half = HANDLE_SIZE / 2.0 / scale;
+    let stroke = HANDLE_STROKE / scale;
+    for (_, x, y) in extra.handle_positions() {
+        handle_square(
+            window, x as f32, y as f32, half, 0.0, scale, primary_fg, primary, stroke,
+        );
+    }
+    if let Some((tip_x, tip_y)) = extra.callout_tip() {
+        handle_circle(
+            window,
+            tip_x as f32,
+            tip_y as f32,
+            half,
+            scale,
+            primary,
+            primary_fg,
+            stroke,
+        );
+    }
+}
+
 fn handle_square(
     window: &mut gpui::Window,
     x: f32,
@@ -3398,6 +3519,9 @@ mod tests {
             balance_crop: None,
             layers: Vec::new(),
             spacing: 0.0,
+            extra_annotations: Vec::new(),
+            draft_extra: None,
+            editing_callout: None,
         }));
         let (view, cx) = herogpui::test::open_window(cx, {
             let snapshot = snapshot.clone();

@@ -512,6 +512,7 @@ fn capture_history(
                 r#type: HistoryItemType::Screenshot,
                 editor_state: None,
                 duration: None,
+                pinned: false,
             }
         })
         .collect();

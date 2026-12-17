@@ -12,13 +12,19 @@ fn opaque_png_save_can_use_the_source_and_matches_the_composition() {
             width: 33,
             height: 25,
             annotations: Vec::new(),
+            extra_annotations: Vec::new(),
             wallpaper: Default::default(),
             layers: Vec::new(),
             scale: 2.0,
         };
         assert_eq!(snapshot().opaque_png_source().is_some(), alpha == 255);
         let composed = crate::render::images::encode_srgb_png(&snapshot().render()).unwrap();
-        let actual = image::load_from_memory(&snapshot().encode(false).unwrap()).unwrap();
+        let actual = image::load_from_memory(
+            &snapshot()
+                .encode(crate::render::images::ImageOutputFormat::Png)
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(actual, image::load_from_memory(&composed).unwrap());
 
         let mut framed = snapshot();
@@ -37,17 +43,53 @@ fn jpeg_save_matches_the_png_based_encoding() {
         width: 32,
         height: 24,
         annotations: Vec::new(),
+        extra_annotations: Vec::new(),
         wallpaper: Default::default(),
         layers: Vec::new(),
         scale: 1.0,
     };
-    let png = snapshot().encode(false).unwrap();
+    let png = snapshot()
+        .encode(crate::render::images::ImageOutputFormat::Png)
+        .unwrap();
     let rgb = image::load_from_memory(&png).unwrap().into_rgb8();
     let mut expected = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut expected, 92)
         .encode_image(&rgb)
         .unwrap();
-    assert_eq!(snapshot().encode(true).unwrap(), expected);
+    assert_eq!(
+        snapshot()
+            .encode(crate::render::images::ImageOutputFormat::Jpeg)
+            .unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn webp_save_round_trips_the_composition_and_preserves_alpha() {
+    let base = Arc::new(BaseImage::new(image::RgbaImage::from_fn(24, 18, |x, y| {
+        image::Rgba([
+            x as u8 * 10,
+            y as u8 * 12,
+            140,
+            if x < 12 { 255 } else { 128 },
+        ])
+    })));
+    let snapshot = || ScreenshotComposition {
+        base_image: Some(base.clone()),
+        width: 24,
+        height: 18,
+        annotations: Vec::new(),
+        extra_annotations: Vec::new(),
+        wallpaper: Default::default(),
+        layers: Vec::new(),
+        scale: 1.0,
+    };
+    let rendered = snapshot().render();
+    let webp = snapshot()
+        .encode(crate::render::images::ImageOutputFormat::Webp)
+        .unwrap();
+    let decoded = crate::render::images::decode(&webp).unwrap().into_rgba8();
+    assert_eq!(decoded, rendered);
 }
 
 #[test]
@@ -84,7 +126,11 @@ fn screenshot_save_failure_is_visible_to_the_user(cx: &mut gpui::TestAppContext)
     let notifications = crate::system::notification::capture_for_test();
     let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected failure");
     cx.update(|cx| {
-        report_screenshot_save_failure(cx, Path::new("capture.png"), &error);
+        crate::editor::window::state::report_screenshot_save_failure(
+            cx,
+            std::path::Path::new("capture.png"),
+            &error,
+        );
     });
     assert_eq!(&*notifications.borrow(), &["Screenshot Save Failed"]);
 }
@@ -935,6 +981,7 @@ fn reopening_framed_balanced_layers_restores_crop_and_inset(cx: &mut gpui::TestA
             stroke_width: 2.0,
             fill: None,
         }],
+        extra_annotations: Vec::new(),
         wallpaper,
         layers: vec![
             ImageLayer {
@@ -1929,7 +1976,7 @@ fn only_decodable_images_light_up_the_drop_zone() {
     assert!(is_image_path(std::path::Path::new("shot.PNG")));
     assert!(is_image_path(std::path::Path::new("shot.jpeg")));
     assert!(is_image_path(std::path::Path::new("shot.gif")));
-    assert!(!is_image_path(std::path::Path::new("shot.webp")));
+    assert!(is_image_path(std::path::Path::new("shot.webp")));
     assert!(!is_image_path(std::path::Path::new("notes.txt")));
     assert!(!is_image_path(std::path::Path::new("no-extension")));
 }
@@ -2320,4 +2367,680 @@ fn a_rerun_upload_keeps_its_outcome_for_the_full_display_time(cx: &mut gpui::Tes
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(1100));
     assert_eq!(outcome(cx), UploadState::Idle);
+}
+
+#[test]
+fn persisted_state_deserializes_mixed_and_separate_extra_annotations() {
+    let mixed_json = serde_json::json!({
+        "annotations": [
+            {
+                "type": "rectangle",
+                "id": "r1",
+                "x": 10.0,
+                "y": 10.0,
+                "width": 50.0,
+                "height": 40.0,
+                "stroke": "#ff0000",
+                "strokeWidth": 2.0
+            },
+            {
+                "type": "spotlight",
+                "id": "s1",
+                "x": 20.0,
+                "y": 20.0,
+                "width": 80.0,
+                "height": 60.0
+            },
+            {
+                "type": "callout",
+                "id": "c1",
+                "x": 100.0,
+                "y": 30.0,
+                "width": 140.0,
+                "height": 50.0,
+                "tipX": 85.0,
+                "tipY": 95.0,
+                "text": "API token",
+                "fill": "#18181b",
+                "stroke": "#ffffff"
+            }
+        ]
+    });
+    let state: PersistedEditorState = serde_json::from_value(mixed_json).unwrap();
+    assert_eq!(state.annotations.len(), 1);
+    assert_eq!(state.extra_annotations.len(), 2);
+
+    let serialized = state.to_json_value().unwrap();
+    let round_tripped: PersistedEditorState = serde_json::from_value(serialized).unwrap();
+    assert_eq!(round_tripped.annotations, state.annotations);
+    assert_eq!(round_tripped.extra_annotations, state.extra_annotations);
+}
+
+#[herogpui::test]
+fn extra_tools_draw_resize_apply_options_and_interleave_undo_redo(cx: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("extras.png");
+    image::RgbaImage::from_pixel(200, 160, image::Rgba([180, 180, 180, 255]))
+        .save(&source)
+        .unwrap();
+    let store = Arc::new(
+        crate::config::store::ConfigStore::load_at(directory.path().join("config.json")).unwrap(),
+    );
+    cx.update(|cx| crate::state::set_test_state(cx, store));
+    let source_path = source.to_string_lossy().into_owned();
+    let (editor, cx) = herogpui::test::open_window(cx, |window, cx| {
+        EditorWindow::from_file(&source_path, window, cx)
+    });
+
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.apply_option_for_test(
+                EditorOption::ExtraTool(crate::editor::effects::ExtraTool::Spotlight),
+                cx,
+            );
+            assert_eq!(
+                editor.extra_tool,
+                Some(crate::editor::effects::ExtraTool::Spotlight)
+            );
+            assert!(editor.tool_options_state().extra_tool.is_some());
+
+            editor.start_stroke(point(20.0, 20.0), false, window, cx);
+            editor.extend_stroke(point(100.0, 80.0));
+            editor.finish_stroke(cx);
+            assert_eq!(editor.extra_history.current().len(), 1);
+
+            editor.apply_option_for_test(EditorOption::SpotlightOpacity(0.75), cx);
+            assert!(matches!(
+                editor.extra_history.current()[0],
+                crate::editor::effects::ExtraAnnotation::Spotlight { dim_opacity, .. }
+                    if (dim_opacity - 0.75).abs() < 0.01
+            ));
+
+            editor.apply_option_for_test(
+                EditorOption::ExtraTool(crate::editor::effects::ExtraTool::Magnifier),
+                cx,
+            );
+            editor.start_stroke(point(110.0, 30.0), false, window, cx);
+            editor.extend_stroke(point(170.0, 90.0));
+            editor.finish_stroke(cx);
+            assert_eq!(editor.extra_history.current().len(), 2);
+
+            editor.apply_option_for_test(EditorOption::Tool(Tool::Rectangle), cx);
+            assert_eq!(editor.extra_tool, None);
+            editor.start_stroke(point(10.0, 100.0), false, window, cx);
+            editor.extend_stroke(point(60.0, 140.0));
+            editor.finish_stroke(cx);
+            assert_eq!(editor.history.current().len(), 1);
+
+            editor.undo(cx);
+            assert_eq!(editor.history.current().len(), 0);
+            assert_eq!(editor.extra_history.current().len(), 2);
+
+            editor.undo(cx);
+            assert_eq!(editor.extra_history.current().len(), 1);
+
+            editor.redo(cx);
+            assert_eq!(editor.extra_history.current().len(), 2);
+
+            editor.redo(cx);
+            assert_eq!(editor.history.current().len(), 1);
+        });
+    });
+}
+
+#[test]
+fn extra_composition_exports_cleanly_and_bypasses_opaque_png_fast_path() {
+    let base = Arc::new(BaseImage::new(image::RgbaImage::from_pixel(
+        100,
+        80,
+        image::Rgba([220, 220, 220, 255]),
+    )));
+    let extras = vec![
+        crate::editor::effects::ExtraAnnotation::Spotlight {
+            id: "s1".into(),
+            x: 20.0,
+            y: 20.0,
+            width: 40.0,
+            height: 40.0,
+            radius: 0.0,
+            dim_opacity: 0.6,
+        },
+        crate::editor::effects::ExtraAnnotation::Callout {
+            id: "c1".into(),
+            x: 50.0,
+            y: 10.0,
+            width: 45.0,
+            height: 30.0,
+            tip_x: 40.0,
+            tip_y: 55.0,
+            text: "Hi".into(),
+            fill: "#18181b".into(),
+            stroke: "#ffffff".into(),
+            text_color: "#ffffff".into(),
+            font_size: 12.0,
+            stroke_width: 2.0,
+            radius: 6.0,
+        },
+    ];
+    let composition = ScreenshotComposition {
+        base_image: Some(base),
+        width: 100,
+        height: 80,
+        annotations: Vec::new(),
+        extra_annotations: extras,
+        wallpaper: Default::default(),
+        layers: Vec::new(),
+        scale: 1.0,
+    };
+    assert!(composition.opaque_png_source().is_none());
+    let rendered = composition.render();
+    assert!(rendered.get_pixel(5, 5).0[0] < 120);
+    assert_eq!(rendered.get_pixel(30, 30).0[0], 220);
+}
+
+#[herogpui::test]
+fn auto_redact_detection_pushes_undoable_redact_annotations(cx: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("ocr-test.png");
+    image::RgbaImage::from_pixel(400, 200, image::Rgba([255, 255, 255, 255]))
+        .save(&source)
+        .unwrap();
+    let store = Arc::new(
+        crate::config::store::ConfigStore::load_at(directory.path().join("config.json")).unwrap(),
+    );
+    cx.update(|cx| crate::state::set_test_state(cx, store));
+    let source_path = source.to_string_lossy().into_owned();
+    let (editor, cx) = herogpui::test::open_window(cx, |window, cx| {
+        EditorWindow::from_file(&source_path, window, cx)
+    });
+    let boxes = vec![
+        poratake_daemon_common::contract::OcrBox {
+            x: 0.1,
+            y: 0.2,
+            width: 0.4,
+            height: 0.1,
+            text: "alice@example.com".into(),
+            confidence: Some(0.99),
+        },
+        poratake_daemon_common::contract::OcrBox {
+            x: 0.1,
+            y: 0.5,
+            width: 0.3,
+            height: 0.1,
+            text: "Public status ok".into(),
+            confidence: Some(0.99),
+        },
+    ];
+    cx.update(|_, cx| {
+        editor.update(cx, |editor, cx| {
+            let width = f64::from(editor.image_width);
+            let height = f64::from(editor.image_height);
+            let style = editor.redact_style.clone();
+            let intensity = editor.redact_intensity;
+            let added = crate::editor::auto_redact::detect_redactions(
+                &boxes,
+                width,
+                height,
+                &style,
+                intensity,
+                &mut || editor.annotation_id(),
+            );
+            assert_eq!(added.len(), 1);
+            editor.push_annotations(added, cx);
+            assert_eq!(editor.history.current().len(), 1);
+            editor.undo(cx);
+            assert_eq!(editor.history.current().len(), 0);
+            editor.redo(cx);
+            assert_eq!(editor.history.current().len(), 1);
+        });
+    });
+}
+
+#[test]
+fn preview_raster_extras_layer_matches_export_composition() {
+    use crate::editor::effects::{ExtraAnnotation, MagnifierShape};
+    use crate::editor::preview_raster::{self, Surface};
+    use crate::render::annotations as renderer;
+    use crate::render::annotations::ScreenshotPaint;
+    use crate::render::canvas::Canvas;
+
+    let mut raw = image::RgbaImage::new(120, 90);
+    for (x, y, pixel) in raw.enumerate_pixels_mut() {
+        let r = ((x * 3) % 256) as u8;
+        let g = ((y * 5) % 256) as u8;
+        let b = (((x + y) * 2) % 256) as u8;
+        *pixel = image::Rgba([r, g, b, 255]);
+    }
+    let base = Arc::new(BaseImage::new(raw));
+    let rect = Annotation::Rectangle {
+        id: "r1".into(),
+        x: 16.0,
+        y: 16.0,
+        width: 28.0,
+        height: 22.0,
+        stroke: "#ef4444".into(),
+        fill: Some("#22c55e".into()),
+        stroke_width: 2.0,
+    };
+    let extras = vec![
+        ExtraAnnotation::Spotlight {
+            id: "s1".into(),
+            x: 12.0,
+            y: 12.0,
+            width: 36.0,
+            height: 30.0,
+            radius: 4.0,
+            dim_opacity: 0.55,
+        },
+        ExtraAnnotation::Magnifier {
+            id: "m1".into(),
+            x: 20.0,
+            y: 18.0,
+            width: 32.0,
+            height: 32.0,
+            zoom_factor: 2.0,
+            stroke: "#ffffff".into(),
+            stroke_width: 2.0,
+            shape: MagnifierShape::Circle,
+        },
+        ExtraAnnotation::Callout {
+            id: "c1".into(),
+            x: 56.0,
+            y: 44.0,
+            width: 52.0,
+            height: 30.0,
+            tip_x: 34.0,
+            tip_y: 34.0,
+            text: "Zoom".into(),
+            fill: "#18181b".into(),
+            stroke: "#ffffff".into(),
+            text_color: "#ffffff".into(),
+            font_size: 11.0,
+            stroke_width: 2.0,
+            radius: 6.0,
+        },
+    ];
+    let annotations = vec![rect.clone()];
+    let composition = ScreenshotComposition {
+        base_image: Some(base.clone()),
+        width: 120,
+        height: 90,
+        annotations,
+        extra_annotations: extras.clone(),
+        wallpaper: Default::default(),
+        layers: Vec::new(),
+        scale: 1.0,
+    };
+    let expected = composition.render();
+
+    preview_raster::clear_cache();
+    preview_raster::advance_frame();
+    let render_image = base.render_image();
+    let surface = Surface {
+        image_id: Some(render_image.id),
+        width: 120,
+        height: 90,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        source_is_composed: false,
+        align_to_composition_grid: false,
+        native_scale: 1.0,
+        rounded_clip: None,
+        pixels: render_image.as_bytes(0),
+        matte: None,
+        matte_image: None,
+        composite_backdrop: false,
+    };
+    let paints = vec![ScreenshotPaint::Annotation(&rect)];
+    let patch = preview_raster::extras_layer(
+        None,
+        &paints,
+        &extras,
+        None,
+        None,
+        (0.0, 0.0, 120.0, 90.0),
+        0.0,
+        &surface,
+        (0.0, 0.0, 120.0, 90.0),
+        false,
+    )
+    .expect("extras_layer should produce a patch");
+
+    let (mut canvas_pixmap, _) = base.premultiplied().expect("premultiplied base");
+    let mut canvas = Canvas::from_pixmap(canvas_pixmap);
+    renderer::draw_screenshot_paint(&mut canvas, paints[0], 1.0);
+    canvas_pixmap = canvas.into_pixmap();
+
+    let patch_bytes = patch.image.as_bytes(0).expect("patch image bytes");
+    let patch_size = patch.image.size(0);
+    let pw = u32::from(patch_size.width);
+    let ph = u32::from(patch_size.height);
+    let px0 = patch.x.round() as i32;
+    let py0 = patch.y.round() as i32;
+    let dst_w = canvas_pixmap.width() as i32;
+    let dst_h = canvas_pixmap.height() as i32;
+    let dst = canvas_pixmap.data_mut();
+    for row in 0..ph as i32 {
+        let dy = py0 + row;
+        if !(0..dst_h).contains(&dy) {
+            continue;
+        }
+        for col in 0..pw as i32 {
+            let dx = px0 + col;
+            if !(0..dst_w).contains(&dx) {
+                continue;
+            }
+            let src_off = ((row as usize) * (pw as usize) + (col as usize)) * 4;
+            let dst_off = ((dy as usize) * (dst_w as usize) + (dx as usize)) * 4;
+            let sb = patch_bytes[src_off] as f32;
+            let sg = patch_bytes[src_off + 1] as f32;
+            let sr = patch_bytes[src_off + 2] as f32;
+            let sa = patch_bytes[src_off + 3] as f32 / 255.0;
+            let inv = 1.0 - sa;
+            dst[dst_off] = (sr * sa + dst[dst_off] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            dst[dst_off + 1] = (sg * sa + dst[dst_off + 1] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            dst[dst_off + 2] = (sb * sa + dst[dst_off + 2] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            dst[dst_off + 3] = ((sa * 255.0) + dst[dst_off + 3] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    let got = canvas_pixmap.take();
+    let exp = expected.as_raw();
+    let mut max_diff = 0u8;
+    for i in 0..got.len() {
+        let diff = got[i].abs_diff(exp[i]);
+        if diff > max_diff {
+            max_diff = diff;
+        }
+    }
+    assert!(
+        max_diff <= 2,
+        "preview extras_layer drifted from export by {max_diff}"
+    );
+}
+
+#[herogpui::test]
+fn persist_editor_state_tracks_extra_annotations(cx: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("extra-persist.png");
+    image::RgbaImage::from_pixel(200, 160, image::Rgba([255, 255, 255, 255]))
+        .save(&source)
+        .unwrap();
+    let store = Arc::new(
+        crate::config::store::ConfigStore::load_at(directory.path().join("config.json")).unwrap(),
+    );
+    cx.update(|cx| crate::state::set_test_state(cx, store));
+    let source_path = source.to_string_lossy().into_owned();
+    let (editor, visual) = herogpui::test::open_window(cx, |window, cx| {
+        EditorWindow::from_file(&source_path, window, cx)
+    });
+    visual.update(|_, app| {
+        editor.update(app, |editor, cx| {
+            let spotlight = crate::editor::effects::ExtraAnnotation::Spotlight {
+                id: "sp-persist".into(),
+                x: 20.0,
+                y: 20.0,
+                width: 80.0,
+                height: 60.0,
+                radius: 8.0,
+                dim_opacity: 0.5,
+            };
+            editor.push_extras(vec![spotlight.clone()], cx);
+            editor.sync_snapshot(cx);
+            let requested = editor
+                .requested_editor_state
+                .as_ref()
+                .expect("persist_editor_state must update requested_editor_state");
+            assert_eq!(requested.extra_annotations, vec![spotlight]);
+        });
+    });
+}
+
+#[herogpui::test]
+fn commit_active_text_commits_callout_and_stroke_width_before_crop(cx: &mut gpui::TestAppContext) {
+    let (_dir, editor, visual) = open_text_test_editor(cx);
+    visual.update(|window, app| {
+        editor.update(app, |editor, cx| {
+            let callout = crate::editor::effects::ExtraAnnotation::Callout {
+                id: "ann-1".into(),
+                x: 30.0,
+                y: 30.0,
+                width: 140.0,
+                height: 48.0,
+                tip_x: 20.0,
+                tip_y: 90.0,
+                text: String::new(),
+                fill: "#18181b".into(),
+                stroke: "#ffffff".into(),
+                text_color: String::new(),
+                font_size: 15.0,
+                stroke_width: 2.0,
+                radius: 8.0,
+            };
+            editor.push_extras(vec![callout], cx);
+            editor.selected_annotations = vec!["ann-1".into()];
+            editor.begin_callout_reedit("ann-1", window, cx);
+            assert!(editor.callout_text_editor.is_some());
+            if let Some((_, field)) = &editor.callout_text_editor {
+                let field = field.clone();
+                field.update(cx, |state, _| {
+                    state.insert_str("Callout note");
+                });
+            }
+            editor.apply_option(EditorOption::StrokeWidth(5.0), cx);
+            assert!(matches!(
+                editor.draft_extra.as_ref(),
+                Some(crate::editor::effects::ExtraAnnotation::Callout { stroke_width, .. })
+                    if (*stroke_width - 5.0).abs() < 0.01
+            ));
+            editor.commit_active_text(cx);
+            assert!(editor.callout_text_editor.is_none());
+            assert!(editor.draft_extra.is_none());
+            assert!(matches!(
+                editor.extra_history.current(),
+                [crate::editor::effects::ExtraAnnotation::Callout {
+                    text,
+                    stroke_width,
+                    ..
+                }] if text == "Callout note" && (*stroke_width - 5.0).abs() < 0.01
+            ));
+
+            editor.begin_callout_reedit("ann-1", window, cx);
+            if let Some((_, field)) = &editor.callout_text_editor {
+                let field = field.clone();
+                field.update(cx, |state, _| {
+                    state.select_all();
+                    state.insert_str("Cropped note");
+                });
+            }
+            editor.crop = Some((10.0, 10.0, 260.0, 200.0));
+            editor.apply_crop(cx);
+            assert!(editor.callout_text_editor.is_none());
+            assert!(matches!(
+                editor.extra_history.current(),
+                [crate::editor::effects::ExtraAnnotation::Callout { text, .. }]
+                    if text == "Cropped note"
+            ));
+        });
+    });
+}
+
+#[test]
+fn spotlight_rounded_corner_parity_between_preview_and_export() {
+    use crate::editor::effects::ExtraAnnotation;
+    use crate::editor::preview_raster::{self, Surface};
+    use crate::editor::wallpaper::{GradientOption, WallpaperSettings};
+
+    let raw = image::RgbaImage::from_pixel(100, 80, image::Rgba([210, 210, 210, 255]));
+    let base = Arc::new(BaseImage::new(raw));
+    let mut wallpaper = WallpaperSettings::default();
+    wallpaper.set_gradient(Some(GradientOption {
+        id: "solid".into(),
+        colors: vec!["#204080".into(), "#204080".into()],
+        angle: 0.0,
+    }));
+    wallpaper.padding = 20.0;
+    wallpaper.corners = 18.0;
+    wallpaper.shadow = 1.0;
+
+    let extras = vec![
+        ExtraAnnotation::Spotlight {
+            id: "s1".into(),
+            x: 30.0,
+            y: 25.0,
+            width: 40.0,
+            height: 30.0,
+            radius: 4.0,
+            dim_opacity: 0.6,
+        },
+        ExtraAnnotation::Callout {
+            id: "c1".into(),
+            x: 2.0,
+            y: 25.0,
+            width: 50.0,
+            height: 28.0,
+            tip_x: -14.0,
+            tip_y: 39.0,
+            text: "Tip".into(),
+            fill: "#ef4444".into(),
+            stroke: "#ef4444".into(),
+            text_color: "#ffffff".into(),
+            font_size: 12.0,
+            stroke_width: 2.0,
+            radius: 6.0,
+        },
+    ];
+
+    let mut uncomposited_wallpaper = wallpaper.clone();
+    assert!(crate::editor::export::composites_primary_backdrop(
+        &wallpaper,
+        &[]
+    ));
+    let exported = ScreenshotComposition {
+        base_image: Some(base.clone()),
+        width: 100,
+        height: 80,
+        annotations: Vec::new(),
+        extra_annotations: extras.clone(),
+        wallpaper,
+        layers: Vec::new(),
+        scale: 1.0,
+    }
+    .render();
+    let corner_px = exported.get_pixel(20, 20).0;
+    assert!(
+        corner_px[2] > 100,
+        "rounded capture corner should keep backdrop color, not spotlight dim: {corner_px:?}"
+    );
+    let outside_tail = exported.get_pixel(14, 59).0;
+    assert!(
+        outside_tail[0] > 140,
+        "callout tail outside rounded corner must not be clipped: {outside_tail:?}"
+    );
+
+    uncomposited_wallpaper.shadow = 0.0;
+    assert!(!crate::editor::export::composites_primary_backdrop(
+        &uncomposited_wallpaper,
+        &[]
+    ));
+    let exported_clipped = ScreenshotComposition {
+        base_image: Some(base.clone()),
+        width: 100,
+        height: 80,
+        annotations: Vec::new(),
+        extra_annotations: extras.clone(),
+        wallpaper: uncomposited_wallpaper,
+        layers: Vec::new(),
+        scale: 1.0,
+    }
+    .render();
+    assert_eq!(exported_clipped.get_pixel(14, 59).0, [32, 64, 128, 255]);
+
+    preview_raster::clear_cache();
+    preview_raster::advance_frame();
+    let render_image = base.render_image();
+    let surface = Surface {
+        image_id: Some(render_image.id),
+        width: 100,
+        height: 80,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        source_is_composed: false,
+        align_to_composition_grid: false,
+        native_scale: 1.0,
+        rounded_clip: None,
+        pixels: render_image.as_bytes(0),
+        matte: None,
+        matte_image: None,
+        composite_backdrop: true,
+    };
+    let patch = preview_raster::extras_layer(
+        None,
+        &[],
+        &extras,
+        None,
+        None,
+        (0.0, 0.0, 100.0, 80.0),
+        18.0,
+        &surface,
+        (-20.0, -20.0, 120.0, 100.0),
+        false,
+    )
+    .expect("extras_layer patch");
+    let size = patch.image.size(0);
+    let pw = u32::from(size.width) as i32;
+    let bytes = patch.image.as_bytes(0).unwrap();
+    let sample_alpha = |ix: f64, iy: f64| -> u8 {
+        let col = (ix - patch.x).round() as i32;
+        let row = (iy - patch.y).round() as i32;
+        let offset = ((row * pw + col) * 4 + 3) as usize;
+        bytes[offset]
+    };
+    assert_eq!(sample_alpha(0.0, 0.0), 0);
+    assert!(sample_alpha(-6.0, 39.0) > 0);
+}
+
+#[test]
+fn auto_redact_skips_matching_existing_redact_bounds() {
+    let existing = vec![Annotation::Redact {
+        id: "r1".into(),
+        x: 100.0,
+        y: 50.0,
+        width: -80.0,
+        height: 20.0,
+        style: "pixelate".into(),
+        intensity: 5.0,
+    }];
+    let duplicate = Annotation::Redact {
+        id: "r2".into(),
+        x: 21.5,
+        y: 49.0,
+        width: 79.5,
+        height: 21.0,
+        style: "blackout".into(),
+        intensity: 3.0,
+    };
+    let distinct = Annotation::Redact {
+        id: "r3".into(),
+        x: 30.0,
+        y: 50.0,
+        width: 80.0,
+        height: 20.0,
+        style: "pixelate".into(),
+        intensity: 5.0,
+    };
+    assert!(super::options_actions::has_matching_redact(
+        &existing, &duplicate
+    ));
+    assert!(!super::options_actions::has_matching_redact(
+        &existing, &distinct
+    ));
 }

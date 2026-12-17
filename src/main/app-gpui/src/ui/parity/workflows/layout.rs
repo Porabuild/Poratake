@@ -67,6 +67,7 @@ pub(in crate::ui::parity) fn simple_inset_preview(
                 }
             ]})),
             duration: None,
+            pinned: false,
         },
         100,
         true,
@@ -1443,6 +1444,7 @@ pub(in crate::ui::parity) fn balance_restoration(
                 }))
             }})),
             duration: None,
+            pinned: false,
         },
         100,
         true,
@@ -1889,6 +1891,7 @@ pub(in crate::ui::parity) fn balanced_attachment_edges(
                     }))
                 }})),
                 duration: None,
+                pinned: false,
             },
             100,
             true,
@@ -2150,6 +2153,7 @@ pub(in crate::ui::parity) fn framed_attachment_layout(
                     ]
                 })),
                 duration: None,
+                pinned: false,
             },
             100,
             true,
@@ -3035,6 +3039,7 @@ pub(in crate::ui::parity) fn restored_pixelation(
             r#type: HistoryItemType::Screenshot,
             editor_state: Some(serde_json::json!({"annotations": annotations})),
             duration: None,
+            pinned: false,
         },
         100,
         true,

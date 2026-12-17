@@ -66,6 +66,11 @@ cp "$GPUI" "$STAGING/poratake-gpui"
 cp "$DAEMON" "$STAGING/daemon/poratake-daemon-linux"
 cp -R "$ROOT_DIR/public/sounds/." "$STAGING/sounds/"
 cp "$WHISPER" "$STAGING/binaries/whisper/whisper"
+WHISPER_VULKAN="$ROOT_DIR/src/main/binaries/whisper/whisper-vulkan"
+if [[ -x "$WHISPER_VULKAN" ]]; then
+  cp "$WHISPER_VULKAN" "$STAGING/binaries/whisper/whisper-vulkan"
+  chmod 755 "$STAGING/binaries/whisper/whisper-vulkan"
+fi
 cp "$TESSERACT" "$STAGING/binaries/tesseract/tesseract"
 cp -R "$TESSDATA" "$STAGING/binaries/tesseract/tessdata"
 chmod 755 "$STAGING/poratake-gpui" "$STAGING/daemon/poratake-daemon-linux" "$STAGING/binaries/whisper/whisper" "$STAGING/binaries/tesseract/tesseract"

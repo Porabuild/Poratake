@@ -25,6 +25,7 @@ image = { version = "0.25", default-features = false, features = [
   "png",
   "jpeg",
   "gif",
+  "webp",
 ] }
 moxcms = "=0.8.1"
 parking_lot = "0.12"
@@ -38,9 +39,9 @@ global-hotkey = "0.8.0"
 tray-icon = { version = "0.24.2", default-features = false }
 md-5 = "0.11.0"
 fontdue = "0.9.4"
-tiny-skia = "0.11.4"
-usvg = "0.45.1"
-resvg = "0.45.1"
+tiny-skia = "0.12.0"
+usvg = "0.49.0"
+resvg = "0.49.0"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 sha2 = "0.11.0"
 hmac = "0.13.0"
@@ -50,7 +51,7 @@ rodio = "0.22"
 [target.'cfg(windows)'.dependencies]
 poratake-daemon = { path = "../daemon-win" }
 velopack = { version = "=1.3.39-g8d2844f", default-features = false }
-windows = { version = "0.61", features = [
+windows = { version = "0.62", features = [
   "Data_Xml_Dom",
   "Win32_Devices_Display",
   "Win32_Foundation",
