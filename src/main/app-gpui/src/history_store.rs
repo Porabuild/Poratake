@@ -29,6 +29,17 @@ pub struct HistoryItem {
     pub editor_state: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PinOutcome {
+    Updated,
+    UpdatedWithBackupWarning(String),
+    NotFound,
+    HistoryUnavailable(String),
+    PersistenceFailed(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -336,18 +347,58 @@ fn cleanup_is_referenced(
     Ok(false)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvictConfig {
+    #[serde(default)]
+    history: crate::config::schema::HistoryConfig,
+}
+
+fn delete_files_on_evict_enabled() -> bool {
+    delete_files_on_evict_from(&crate::config::store::config_file_path())
+}
+
+fn delete_files_on_evict_from(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    serde_json::from_slice::<EvictConfig>(&bytes)
+        .map(|config| config.history.delete_files_on_evict)
+        .unwrap_or(false)
+}
+
+pub fn enforce_limit(items: &mut Vec<HistoryItem>, max_items: usize) -> Vec<HistoryItem> {
+    let limit = max_items.max(1);
+    let mut evicted = Vec::new();
+    while items.len() > limit {
+        let Some(offset) = items.iter().skip(1).rposition(|item| !item.pinned) else {
+            break;
+        };
+        evicted.push(items.remove(offset + 1));
+    }
+    evicted
+}
+
 pub fn add_item(item: HistoryItem, max_items: usize, enabled: bool) -> AddOutcome {
     if !enabled {
         return AddOutcome::Disabled;
     }
+    let delete_files_on_evict = delete_files_on_evict_enabled();
     let _lock = HISTORY_MUTATION_LOCK.lock();
-    add_item_with(&history_file_path(), item, max_items, save_history_to)
+    add_item_with(
+        &history_file_path(),
+        item,
+        max_items,
+        delete_files_on_evict,
+        save_history_to,
+    )
 }
 
 fn add_item_with(
     history_path: &Path,
     item: HistoryItem,
     max_items: usize,
+    delete_files_on_evict: bool,
     mut save: impl FnMut(&Path, &[HistoryItem]) -> io::Result<Option<String>>,
 ) -> AddOutcome {
     let mut items = match load_history_from(history_path) {
@@ -359,13 +410,7 @@ fn add_item_with(
     };
     items.insert(0, item);
     let minimum_one_retained = max_items == 0;
-    let mut evicted = Vec::new();
-    while items.len() > max_items.max(1) {
-        let Some(removed) = items.pop() else {
-            break;
-        };
-        evicted.push(removed);
-    }
+    let evicted = enforce_limit(&mut items, max_items);
     let mut backup_warnings = Vec::new();
     match save(history_path, &items) {
         Ok(warning) => backup_warnings.extend(warning),
@@ -374,7 +419,7 @@ fn add_item_with(
             return AddOutcome::PersistenceFailed(error.to_string());
         }
     }
-    if evicted.is_empty() {
+    if evicted.is_empty() || !delete_files_on_evict {
         for warning in &backup_warnings {
             log_backup_warning(Some(warning));
         }
@@ -554,6 +599,44 @@ fn clear_history_with(
     })
 }
 
+pub fn set_pinned_at(history_path: &Path, id: &str, pinned: bool) -> PinOutcome {
+    let _lock = HISTORY_MUTATION_LOCK.lock();
+    set_pinned_with(history_path, id, pinned, save_history_to)
+}
+
+fn set_pinned_with(
+    history_path: &Path,
+    id: &str,
+    pinned: bool,
+    save: impl FnOnce(&Path, &[HistoryItem]) -> io::Result<Option<String>>,
+) -> PinOutcome {
+    let mut items = match load_history_from(history_path) {
+        Ok(items) => items,
+        Err(error) => {
+            eprintln!("[history] failed to load before updating pin state: {error}");
+            return PinOutcome::HistoryUnavailable(error.to_string());
+        }
+    };
+    let Some(item) = items.iter_mut().find(|item| item.id == id) else {
+        return PinOutcome::NotFound;
+    };
+    if item.pinned == pinned {
+        return PinOutcome::Updated;
+    }
+    item.pinned = pinned;
+    match save(history_path, &items) {
+        Ok(Some(warning)) => {
+            log_backup_warning(Some(&warning));
+            PinOutcome::UpdatedWithBackupWarning(warning)
+        }
+        Ok(None) => PinOutcome::Updated,
+        Err(error) => {
+            eprintln!("[history] failed to persist pin state: {error}");
+            PinOutcome::PersistenceFailed(error.to_string())
+        }
+    }
+}
+
 pub fn editor_state_for_path(path: &Path) -> Option<Value> {
     let path = path.to_string_lossy();
     load_history()
@@ -678,6 +761,14 @@ mod tests {
             r#type: HistoryItemType::Screenshot,
             editor_state: None,
             duration: None,
+            pinned: false,
+        }
+    }
+
+    fn pinned_item(id: &str, path: &Path) -> HistoryItem {
+        HistoryItem {
+            pinned: true,
+            ..item(id, path)
         }
     }
 
@@ -711,7 +802,7 @@ mod tests {
         save_history_to(&history_path, &previous).unwrap();
         let original = fs::read(&history_path).unwrap();
 
-        let outcome = add_item_with(&history_path, item("new", &new_source), 1, |_, _| {
+        let outcome = add_item_with(&history_path, item("new", &new_source), 1, true, |_, _| {
             Err(io::Error::other("injected candidate write failure"))
         });
 
@@ -739,6 +830,7 @@ mod tests {
             &history_path,
             item("new", &new_source),
             2,
+            true,
             save_history_to,
         ));
 
@@ -764,6 +856,7 @@ mod tests {
             &history_path,
             item("new", &new_source),
             1,
+            true,
             save_history_to,
         ));
 
@@ -785,7 +878,13 @@ mod tests {
         fs::write(&new_source, b"new").unwrap();
         save_history_to(&history_path, &[item("old", &old_source)]).unwrap();
 
-        let outcome = add_item_with(&history_path, item("new", &new_source), 1, save_history_to);
+        let outcome = add_item_with(
+            &history_path,
+            item("new", &new_source),
+            1,
+            true,
+            save_history_to,
+        );
 
         assert_eq!(
             outcome,
@@ -815,15 +914,21 @@ mod tests {
         save_history_to(&history_path, &previous).unwrap();
         let writes = std::cell::Cell::new(0);
 
-        let outcome = add_item_with(&history_path, item("new", &new_source), 1, |path, items| {
-            let write_index = writes.get();
-            writes.set(write_index + 1);
-            if write_index == 0 {
-                save_history_to(path, items)
-            } else {
-                Err(io::Error::other("injected repair write failure"))
-            }
-        });
+        let outcome = add_item_with(
+            &history_path,
+            item("new", &new_source),
+            1,
+            true,
+            |path, items| {
+                let write_index = writes.get();
+                writes.set(write_index + 1);
+                if write_index == 0 {
+                    save_history_to(path, items)
+                } else {
+                    Err(io::Error::other("injected repair write failure"))
+                }
+            },
+        );
 
         assert_eq!(
             outcome,
@@ -852,7 +957,13 @@ mod tests {
         fs::write(&new_source, b"new").unwrap();
         save_history_to(&history_path, &[item("old", &old_source)]).unwrap();
 
-        let outcome = add_item_with(&history_path, item("new", &new_source), 0, save_history_to);
+        let outcome = add_item_with(
+            &history_path,
+            item("new", &new_source),
+            0,
+            true,
+            save_history_to,
+        );
 
         assert_eq!(
             outcome,
@@ -887,6 +998,7 @@ mod tests {
             &history_path,
             item("new", &source),
             1,
+            true,
             save_history_to,
         ));
 
@@ -910,6 +1022,7 @@ mod tests {
             &history_path,
             item("new", &alias),
             1,
+            true,
             save_history_to,
         ));
 
@@ -934,6 +1047,7 @@ mod tests {
             &history_path,
             video_item("new-recording", &recording),
             1,
+            true,
             save_history_to,
         ));
         assert!(project.exists());
@@ -948,6 +1062,7 @@ mod tests {
             &history_path,
             video_item("new-project", &project),
             1,
+            true,
             save_history_to,
         ));
         assert!(project.exists());
@@ -970,6 +1085,7 @@ mod tests {
             &history_path,
             video_item("retained-audio-sidecar", &system_audio),
             1,
+            true,
             save_history_to,
         ));
         assert!(loose_video.exists());
@@ -1003,6 +1119,7 @@ mod tests {
             &history_path,
             item("new-capture", &new_capture),
             2,
+            true,
             save_history_to,
         ));
 
@@ -1040,6 +1157,7 @@ mod tests {
             &history_path,
             video_item("retained-recording", &recording),
             1,
+            true,
             save_history_to,
         ));
 
@@ -1407,5 +1525,162 @@ mod tests {
             DeleteOutcome::HistoryUnavailable
         );
         assert!(source.exists());
+    }
+
+    #[test]
+    fn legacy_history_json_defaults_pinned_to_false() {
+        let parsed: HistoryItem = serde_json::from_str(
+            r#"{"id":"legacy","timestamp":42,"originalPath":"/tmp/a.png","type":"screenshot"}"#,
+        )
+        .unwrap();
+        assert!(!parsed.pinned);
+    }
+
+    #[test]
+    fn eviction_preserves_pinned_entries_and_evicts_oldest_unpinned_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let history_path = directory.path().join("history.json");
+        let oldest_unpinned = directory.path().join("oldest-unpinned.png");
+        let pinned_old = directory.path().join("pinned-old.png");
+        let newer_unpinned = directory.path().join("newer-unpinned.png");
+        let brand_new = directory.path().join("brand-new.png");
+        for path in [&oldest_unpinned, &pinned_old, &newer_unpinned, &brand_new] {
+            fs::write(path, b"png").unwrap();
+        }
+        save_history_to(
+            &history_path,
+            &[
+                item("newer", &newer_unpinned),
+                pinned_item("pinned", &pinned_old),
+                item("oldest", &oldest_unpinned),
+            ],
+        )
+        .unwrap();
+
+        added_without_warnings(add_item_with(
+            &history_path,
+            item("new", &brand_new),
+            3,
+            true,
+            save_history_to,
+        ));
+
+        assert!(!oldest_unpinned.exists());
+        assert!(pinned_old.exists());
+        assert!(newer_unpinned.exists());
+        assert!(brand_new.exists());
+        assert_eq!(
+            load_history_from(&history_path).unwrap(),
+            [
+                item("new", &brand_new),
+                item("newer", &newer_unpinned),
+                pinned_item("pinned", &pinned_old),
+            ]
+        );
+    }
+
+    #[test]
+    fn eviction_does_not_evict_pinned_or_new_item_when_pinned_count_meets_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let history_path = directory.path().join("history.json");
+        let pinned_a = directory.path().join("a.png");
+        let pinned_b = directory.path().join("b.png");
+        let brand_new = directory.path().join("c.png");
+        for path in [&pinned_a, &pinned_b, &brand_new] {
+            fs::write(path, b"png").unwrap();
+        }
+        save_history_to(
+            &history_path,
+            &[pinned_item("a", &pinned_a), pinned_item("b", &pinned_b)],
+        )
+        .unwrap();
+
+        added_without_warnings(add_item_with(
+            &history_path,
+            item("c", &brand_new),
+            2,
+            true,
+            save_history_to,
+        ));
+
+        assert!(pinned_a.exists());
+        assert!(pinned_b.exists());
+        assert!(brand_new.exists());
+        assert_eq!(
+            load_history_from(&history_path).unwrap(),
+            [
+                item("c", &brand_new),
+                pinned_item("a", &pinned_a),
+                pinned_item("b", &pinned_b),
+            ]
+        );
+    }
+
+    #[test]
+    fn eviction_leaves_local_files_untouched_when_delete_files_on_evict_is_false() {
+        let directory = tempfile::tempdir().unwrap();
+        let history_path = directory.path().join("history.json");
+        let config_path = directory.path().join("config.json");
+        let old_source = directory.path().join("old.png");
+        let new_source = directory.path().join("new.png");
+        fs::write(&old_source, b"old").unwrap();
+        fs::write(&new_source, b"new").unwrap();
+        fs::write(&config_path, r#"{"history":{"deleteFilesOnEvict":false}}"#).unwrap();
+        save_history_to(&history_path, &[item("old", &old_source)]).unwrap();
+
+        assert!(!delete_files_on_evict_from(&config_path));
+        added_without_warnings(add_item_with(
+            &history_path,
+            item("new", &new_source),
+            1,
+            delete_files_on_evict_from(&config_path),
+            save_history_to,
+        ));
+
+        assert!(old_source.exists());
+        assert!(new_source.exists());
+        assert_eq!(
+            load_history_from(&history_path).unwrap(),
+            [item("new", &new_source)]
+        );
+    }
+
+    #[test]
+    fn eviction_reads_delete_files_on_evict_true_from_config_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.json");
+        let missing_path = directory.path().join("missing.json");
+        assert!(!delete_files_on_evict_from(&missing_path));
+        fs::write(&config_path, r#"{"history":{"deleteFilesOnEvict":true}}"#).unwrap();
+        assert!(delete_files_on_evict_from(&config_path));
+    }
+
+    #[test]
+    fn set_pinned_updates_and_persists_entry_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let history_path = directory.path().join("history.json");
+        let path = directory.path().join("a.png");
+        save_history_to(&history_path, &[item("a", &path)]).unwrap();
+
+        assert_eq!(
+            set_pinned_with(&history_path, "missing", true, save_history_to),
+            PinOutcome::NotFound
+        );
+        assert_eq!(
+            set_pinned_with(&history_path, "a", true, save_history_to),
+            PinOutcome::Updated
+        );
+        assert_eq!(
+            load_history_from(&history_path).unwrap(),
+            [pinned_item("a", &path)]
+        );
+        assert_eq!(
+            set_pinned_with(&history_path, "a", false, save_history_to),
+            PinOutcome::Updated
+        );
+        assert_eq!(
+            load_history_from(&history_path).unwrap(),
+            [item("a", &path)]
+        );
     }
 }

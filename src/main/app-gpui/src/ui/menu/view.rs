@@ -21,6 +21,7 @@ pub enum MenuEntrance {
 }
 
 pub struct MenuView {
+    instance_id: u64,
     entries: Vec<MenuEntry>,
     on_dismiss: DismissHandler,
     min_width: Option<Pixels>,
@@ -40,6 +41,7 @@ impl MenuView {
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
+            instance_id: 0,
             entries,
             on_dismiss,
             min_width: None,
@@ -51,6 +53,11 @@ impl MenuView {
             exiting: Rc::new(Cell::new(false)),
             focus_handle: cx.focus_handle(),
         }
+    }
+
+    pub fn instance_id(mut self, id: u64) -> Self {
+        self.instance_id = id;
+        self
     }
 
     pub fn min_width(mut self, width: Pixels) -> Self {
@@ -107,19 +114,21 @@ impl Render for MenuView {
         let compact = self.compact;
         let exiting = self.exiting.clone();
         let action = item_action(entries.clone());
-        let mut menu = Menu::new("menu", converted.items)
+        let mut menu = Menu::new(("menu", self.instance_id), converted.items)
             .focus_handle(self.focus_handle.clone())
             .animate_entry(self.entrance == MenuEntrance::Overlay)
             .exiting(self.exiting.get())
             .disabled_keys(converted.disabled)
             .selected_keys(converted.selected)
-            .on_dismiss(move |_, window, cx| dismiss(window, cx))
             .on_action(move |key, window, cx| {
                 if !exiting.get() {
                     action(key, window, cx);
                 }
             })
             .item_content(item_content(entries, compact));
+        if !self.exiting.get() {
+            menu = menu.on_dismiss(move |_, window, cx| dismiss(window, cx));
+        }
         if compact {
             menu = menu.recipe("compact");
         }

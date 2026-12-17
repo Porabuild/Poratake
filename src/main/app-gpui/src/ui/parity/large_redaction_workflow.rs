@@ -66,6 +66,7 @@ fn run_case(cx: &mut HeadlessAppContext, scratch: &Path, source_width: u32, styl
             r#type: HistoryItemType::Screenshot,
             editor_state: Some(serde_json::json!({"annotations": annotations})),
             duration: None,
+            pinned: false,
         },
         100,
         true,

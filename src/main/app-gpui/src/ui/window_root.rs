@@ -79,8 +79,8 @@ mod tests {
                 include_str!("../windows/tray_menu.rs"),
             ),
             (
-                "windows/video_editor/mod.rs",
-                include_str!("../windows/video_editor/mod.rs"),
+                "windows/video_editor/view.rs",
+                include_str!("../windows/video_editor/view.rs"),
             ),
         ];
         for (name, source) in roots {

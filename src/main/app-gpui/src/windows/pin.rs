@@ -1,15 +1,38 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui::{div, img, prelude::*, px, size, App, Bounds, Context, Render, Styled, Window};
+use gpui::{
+    div, img, prelude::*, px, size, App, Bounds, Context, Render, Styled, WeakEntity, Window,
+};
 use herogpui::gpui;
 
 use crate::ui::chrome;
+use crate::ui::menu::{MenuBuilder, MenuEntry, MenuItem};
+
+const MIN_OPACITY: f32 = 0.15;
+const MAX_OPACITY: f32 = 1.0;
+const OPACITY_STEP: f32 = 0.05;
+const OPACITY_PRESETS: [(&str, f32); 4] =
+    [("100%", 1.0), ("75%", 0.75), ("50%", 0.50), ("25%", 0.25)];
+
+fn clamp_opacity(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(MIN_OPACITY, MAX_OPACITY)
+    } else {
+        MAX_OPACITY
+    }
+}
+
+pub fn any_click_through(cx: &App) -> bool {
+    PinWindow::any_click_through(cx)
+}
 
 pub struct PinWindow {
     image: Arc<gpui::RenderImage>,
     restore: Option<(String, crate::editor::window::PersistedEditorState)>,
     hovered: bool,
+    opacity: f32,
+    click_through: bool,
 }
 
 impl PinWindow {
@@ -117,7 +140,7 @@ impl PinWindow {
             super::PopupWindowConfig {
                 movable: true,
                 resizable: true,
-                background: gpui::WindowBackgroundAppearance::Opaque,
+                background: gpui::WindowBackgroundAppearance::Transparent,
                 ..Default::default()
             },
         );
@@ -142,19 +165,136 @@ impl PinWindow {
                 image: render_image.clone(),
                 restore,
                 hovered: false,
+                opacity: MAX_OPACITY,
+                click_through: false,
             });
             let weak = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
-                let _ = weak.update(cx, |view, cx| {
-                    let _ = window.drop_image(view.image.clone());
-                    view.restore_editor(cx);
-                });
-                crate::system::memory::reclaim_idle_memory();
+                if weak
+                    .update(cx, |view, cx| view.teardown(window, cx))
+                    .is_err()
+                {
+                    crate::system::memory::reclaim_idle_memory();
+                }
                 true
             });
             view
         })
         .is_ok()
+    }
+
+    pub fn any_click_through(cx: &App) -> bool {
+        cx.windows().into_iter().any(|handle| {
+            handle
+                .downcast::<PinWindow>()
+                .and_then(|pin| pin.read(cx).ok())
+                .is_some_and(|pin| pin.click_through)
+        })
+    }
+
+    pub fn unlock_all(cx: &mut App) {
+        let pins: Vec<_> = cx
+            .windows()
+            .into_iter()
+            .filter_map(|handle| handle.downcast::<PinWindow>())
+            .collect();
+        for pin in pins {
+            let _ = pin.update(cx, |this, window, cx| {
+                this.apply_click_through(false, window, cx);
+            });
+        }
+        crate::intents::refresh_shell(cx);
+    }
+
+    #[cfg(test)]
+    pub fn opacity(&self) -> f32 {
+        self.opacity
+    }
+
+    pub fn set_opacity(&mut self, value: f32, cx: &mut Context<Self>) {
+        let next = clamp_opacity(value);
+        if (self.opacity - next).abs() < 0.001 {
+            return;
+        }
+        self.opacity = next;
+        cx.notify();
+    }
+
+    pub fn adjust_opacity(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.set_opacity(self.opacity + delta, cx);
+    }
+
+    #[cfg(test)]
+    pub fn is_click_through(&self) -> bool {
+        self.click_through
+    }
+
+    pub fn set_click_through(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_click_through(enabled, window, cx);
+        cx.defer(crate::intents::refresh_shell);
+    }
+
+    fn apply_click_through(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.click_through == enabled {
+            return;
+        }
+        self.click_through = enabled;
+        if enabled {
+            self.hovered = false;
+        }
+        crate::system::click_through::set_enabled(window, enabled);
+        cx.notify();
+    }
+
+    fn copy_image(&self, cx: &mut App) {
+        let image_size = self.image.size(0);
+        let Some(bytes) = self.image.as_bytes(0) else {
+            return;
+        };
+        let Ok(png) = crate::render::images::encode_bgra_srgb_png(
+            image_size.width.0 as u32,
+            image_size.height.0 as u32,
+            bytes,
+        ) else {
+            return;
+        };
+        crate::system::clipboard::ClipboardService::write_png(cx, png);
+    }
+
+    fn flip_horizontally(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let image_size = self.image.size(0);
+        let width = image_size.width.0 as usize;
+        let height = image_size.height.0 as usize;
+        let Some(bytes) = self.image.as_bytes(0) else {
+            return;
+        };
+        let Some(row_bytes) = width.checked_mul(4) else {
+            return;
+        };
+        let Some(expected_len) = row_bytes.checked_mul(height) else {
+            return;
+        };
+        if bytes.len() < expected_len {
+            return;
+        }
+        let mut flipped = bytes[..expected_len].to_vec();
+        for row in flipped.chunks_exact_mut(row_bytes) {
+            row.as_chunks_mut::<4>().0.reverse();
+        }
+        let Some(rgba) = image::RgbaImage::from_raw(width as u32, height as u32, flipped) else {
+            return;
+        };
+        let next = Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+            image::Frame::new(rgba)
+        ]));
+        let previous = std::mem::replace(&mut self.image, next);
+        let _ = window.drop_image(previous);
+        cx.notify();
     }
 
     fn restore_editor(&mut self, cx: &mut App) {
@@ -172,11 +312,89 @@ impl PinWindow {
         .detach();
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut App) {
+    fn teardown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_click_through = std::mem::replace(&mut self.click_through, false);
         let _ = window.drop_image(self.image.clone());
         self.restore_editor(cx);
+        if was_click_through {
+            cx.defer(crate::intents::refresh_shell);
+        }
         crate::system::memory::reclaim_idle_memory();
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.teardown(window, cx);
         window.remove_window();
+    }
+
+    fn menu_entries(&self, entity: WeakEntity<Self>) -> Vec<MenuEntry> {
+        let opacity = self.opacity;
+        let click_through = self.click_through;
+        let action = |run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            let entity = entity.clone();
+            move |window: &mut Window, cx: &mut App| {
+                if let Some(entity) = entity.upgrade() {
+                    entity.update(cx, |this, cx| run(this, window, cx));
+                }
+            }
+        };
+        let opacity_entries = OPACITY_PRESETS
+            .into_iter()
+            .map(|(label, value)| {
+                let entity = entity.clone();
+                MenuEntry::Item(
+                    MenuItem::new(label)
+                        .radio((opacity - value).abs() < 0.01)
+                        .on_select(move |_, cx| {
+                            if let Some(entity) = entity.upgrade() {
+                                entity.update(cx, |this, cx| this.set_opacity(value, cx));
+                            }
+                        }),
+                )
+            })
+            .collect();
+        MenuBuilder::new()
+            .item(
+                MenuItem::new("Copy Image")
+                    .icon("copy")
+                    .on_select(action(|this, _window, cx| this.copy_image(cx))),
+            )
+            .item(
+                MenuItem::new("Opacity")
+                    .icon("droplets")
+                    .submenu(opacity_entries),
+            )
+            .item(
+                MenuItem::new("Flip Horizontally")
+                    .icon("rotate-cw")
+                    .on_select(action(|this, window, cx| {
+                        this.flip_horizontally(window, cx)
+                    })),
+            )
+            .item(
+                MenuItem::new("Click-Through")
+                    .icon("mouse-pointer-click")
+                    .trailing_check(click_through)
+                    .on_select(action(|this, window, cx| {
+                        this.set_click_through(!this.click_through, window, cx)
+                    })),
+            )
+            .item_when(
+                opacity < MAX_OPACITY - 0.001,
+                MenuItem::new("Reset Opacity")
+                    .icon("rotate-ccw")
+                    .on_select(action(|this, _window, cx| {
+                        this.set_opacity(MAX_OPACITY, cx)
+                    })),
+            )
+            .separator()
+            .item(
+                MenuItem::new("Close")
+                    .icon("x")
+                    .danger()
+                    .on_select(action(|this, window, cx| this.close(window, cx))),
+            )
+            .build()
     }
 }
 
@@ -189,6 +407,7 @@ impl Render for PinWindow {
             .flex()
             .items_center()
             .justify_center()
+            .opacity(self.opacity)
             .child(
                 img(self.image.clone())
                     .size_full()
@@ -204,8 +423,10 @@ impl Render for PinWindow {
         });
         #[cfg(target_os = "linux")]
         let image = image.children(linux_resize_handles());
+        let viewport = window.viewport_size();
         let content = crate::ui::font::root()
-            .size_full()
+            .w(viewport.width)
+            .h(viewport.height)
             .relative()
             .p(px(chrome::PIN_PAD))
             .overflow_hidden()
@@ -219,11 +440,30 @@ impl Render for PinWindow {
         let content = content
             .id("pin-root")
             .on_hover(cx.listener(|this, hovered, _, cx| {
+                if this.click_through {
+                    return;
+                }
                 this.hovered = *hovered;
                 cx.notify();
             }))
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _window, cx| {
+                if this.click_through {
+                    return;
+                }
+                let delta_y = f32::from(event.delta.pixel_delta(px(20.0)).y);
+                if delta_y.abs() < f32::EPSILON {
+                    return;
+                }
+                let step = if delta_y > 0.0 {
+                    OPACITY_STEP
+                } else {
+                    -OPACITY_STEP
+                };
+                this.adjust_opacity(step, cx);
+                cx.stop_propagation();
+            }))
             .child(image)
-            .when(self.hovered, |root| {
+            .when(self.hovered && !self.click_through, |root| {
                 root.child(
                     div()
                         .id("pin-close")
@@ -249,7 +489,9 @@ impl Render for PinWindow {
                         .child(crate::ui::icon::icon_element("x", px(14.0))),
                 )
             });
-        crate::ui::window_root::focus_root(content, window, cx)
+        let menu_entries = self.menu_entries(cx.entity().downgrade());
+        let with_menu = crate::ui::menu::context_menu("pin-context-menu", content, &menu_entries);
+        crate::ui::window_root::focus_root(div().size_full().child(with_menu), window, cx)
     }
 }
 
@@ -761,5 +1003,159 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert!(cx.read(|cx| cx.windows().is_empty()));
+    }
+
+    #[herogpui::test]
+    fn pin_opacity_clamps_and_scroll_adjusts(cx: &mut gpui::TestAppContext) {
+        use herogpui::test::TestWindowExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = Arc::new(
+            crate::config::store::ConfigStore::load_at(directory.path().join("config.json"))
+                .unwrap(),
+        );
+        cx.update(|cx| crate::state::set_test_state(cx, config));
+        let path = directory.path().join("pin-opacity.png");
+        image::RgbaImage::from_pixel(160, 120, image::Rgba([64, 112, 192, 255]))
+            .save(&path)
+            .unwrap();
+        cx.update(|cx| PinWindow::open_file(cx, path));
+        cx.run_until_parked();
+        let pin = cx.read(|cx| {
+            cx.windows()
+                .into_iter()
+                .find_map(|window| window.downcast::<PinWindow>())
+                .unwrap()
+        });
+        let mut visual = gpui::VisualTestContext::from_window(pin.into(), cx);
+        assert_eq!(
+            pin.read_with(&visual, |view, _| view.opacity()).unwrap(),
+            1.0
+        );
+
+        pin.update(&mut visual, |view, _window, cx| view.set_opacity(0.05, cx))
+            .unwrap();
+        assert!(
+            (pin.read_with(&visual, |view, _| view.opacity()).unwrap() - MIN_OPACITY).abs() < 0.001
+        );
+
+        pin.update(&mut visual, |view, _window, cx| view.set_opacity(2.0, cx))
+            .unwrap();
+        assert_eq!(
+            pin.read_with(&visual, |view, _| view.opacity()).unwrap(),
+            1.0
+        );
+        visual.simulate_resize(gpui::size(px(160.0), px(120.0)));
+        visual.settle();
+
+        visual.simulate_event(gpui::ScrollEvent {
+            position: gpui::point(px(40.0), px(40.0)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-20.0))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        assert!((pin.read_with(&visual, |view, _| view.opacity()).unwrap() - 0.95).abs() < 0.001);
+    }
+
+    #[herogpui::test]
+    fn pin_click_through_and_unlock_all_intent_update_tray_state(cx: &mut gpui::TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let config = Arc::new(
+            crate::config::store::ConfigStore::load_at(directory.path().join("config.json"))
+                .unwrap(),
+        );
+        cx.update(|cx| crate::state::set_test_state(cx, config));
+        let path = directory.path().join("pin-lock.png");
+        image::RgbaImage::from_pixel(160, 120, image::Rgba([64, 112, 192, 255]))
+            .save(&path)
+            .unwrap();
+        cx.update(|cx| PinWindow::open_file(cx, path));
+        cx.run_until_parked();
+        let pin = cx.read(|cx| {
+            cx.windows()
+                .into_iter()
+                .find_map(|window| window.downcast::<PinWindow>())
+                .unwrap()
+        });
+
+        assert!(cx.read(|cx| !PinWindow::any_click_through(cx)));
+        pin.update(cx, |view, window, cx| {
+            view.set_click_through(true, window, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(pin
+            .read_with(cx, |view, _| view.is_click_through())
+            .unwrap());
+        assert!(cx.read(PinWindow::any_click_through));
+
+        cx.update(|cx| {
+            crate::intents::dispatch(crate::system::tray::Intent::UnlockAllPins, None, cx);
+        });
+        cx.run_until_parked();
+        assert!(pin
+            .read_with(cx, |view, _| !view.is_click_through())
+            .unwrap());
+        assert!(cx.read(|cx| !PinWindow::any_click_through(cx)));
+    }
+
+    #[herogpui::test]
+    fn pin_context_menu_controls_opacity_and_click_through(cx: &mut gpui::TestAppContext) {
+        use herogpui::test::TestWindowExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = Arc::new(
+            crate::config::store::ConfigStore::load_at(directory.path().join("config.json"))
+                .unwrap(),
+        );
+        cx.update(|cx| crate::state::set_test_state(cx, config));
+        let path = directory.path().join("pin-menu.png");
+        image::RgbaImage::from_pixel(160, 120, image::Rgba([64, 112, 192, 255]))
+            .save(&path)
+            .unwrap();
+        cx.update(|cx| PinWindow::open_file(cx, path));
+        cx.run_until_parked();
+        let pin = cx.read(|cx| {
+            cx.windows()
+                .into_iter()
+                .find_map(|window| window.downcast::<PinWindow>())
+                .unwrap()
+        });
+        let mut visual = gpui::VisualTestContext::from_window(pin.into(), cx);
+        visual.simulate_resize(gpui::size(px(160.0), px(120.0)));
+        visual.settle();
+
+        visual.simulate_mouse_down(
+            gpui::point(px(80.0), px(60.0)),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::none(),
+        );
+        visual.simulate_mouse_up(
+            gpui::point(px(80.0), px(60.0)),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::none(),
+        );
+        assert!(visual.debug_bounds("context-menu").is_some());
+        visual.press("home down right down down enter");
+        visual.settle();
+        assert!((pin.read_with(&visual, |view, _| view.opacity()).unwrap() - 0.5).abs() < 0.001);
+
+        visual.simulate_mouse_down(
+            gpui::point(px(80.0), px(60.0)),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::none(),
+        );
+        visual.simulate_mouse_up(
+            gpui::point(px(80.0), px(60.0)),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::none(),
+        );
+        assert!(visual.debug_bounds("context-menu").is_some());
+        visual.press("home down down down enter");
+        visual.settle();
+        assert!(pin
+            .read_with(&visual, |view, _| view.is_click_through())
+            .unwrap());
     }
 }

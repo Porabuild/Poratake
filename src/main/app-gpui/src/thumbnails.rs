@@ -8,10 +8,10 @@ use windows::Win32::Graphics::Imaging::IWICImagingFactory;
 use crate::config::store::config_dir;
 use crate::history_store::HistoryItemType;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 mod cover;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use cover::decode_cover_rgba;
 
 const THUMBNAIL_WIDTH: u32 = 300;
@@ -43,7 +43,14 @@ pub fn cached(original: &Path) -> Option<PathBuf> {
 
 pub fn ensure(original: &Path, kind: HistoryItemType) -> Option<PathBuf> {
     if kind == HistoryItemType::Video {
-        return cached(original);
+        if let Some(path) = cached(original) {
+            return Some(path);
+        }
+        let target = thumbnail_path(original);
+        if generate_video_thumbnail(original, &target) {
+            return Some(target);
+        }
+        return None;
     }
     let target = screenshot_thumbnail_path(original);
     if target.is_file() {
@@ -376,7 +383,7 @@ pub fn decode_cover_rgba(
     })
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn decode_cover_rgba(
     _path: &Path,
     _target_width: u32,
@@ -539,6 +546,59 @@ fn generate(original: &Path, target: &Path) -> bool {
             return false;
         }
     };
+    write_jpeg_thumbnail(decoded, target)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn generate_video_thumbnail(original: &Path, target: &Path) -> bool {
+    let source = resolve_video_source(original);
+    let Some(source) = source.filter(|path| path.is_file()) else {
+        return false;
+    };
+    let ffmpeg = crate::video::ffmpeg_path();
+    let Some(png_bytes) =
+        poratake_daemon_common::ffmpeg::extract_frame_png(&ffmpeg, &source, THUMBNAIL_WIDTH)
+    else {
+        return false;
+    };
+    let decoded = match image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png) {
+        Ok(image) => image,
+        Err(error) => {
+            eprintln!(
+                "[thumbnails] failed to decode video frame for {}: {error}",
+                source.display()
+            );
+            return false;
+        }
+    };
+    let Some(parent) = target.parent() else {
+        return false;
+    };
+    if let Err(error) = std::fs::create_dir_all(parent) {
+        eprintln!(
+            "[thumbnails] failed to create {}: {error}",
+            parent.display()
+        );
+        return false;
+    }
+    write_jpeg_thumbnail(decoded, target)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn generate_video_thumbnail(_original: &Path, _target: &Path) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn resolve_video_source(original: &Path) -> Option<PathBuf> {
+    let project_video = crate::video::project::recording_video_path(original);
+    if project_video.is_file() {
+        return Some(project_video);
+    }
+    original.is_file().then(|| original.to_path_buf())
+}
+
+fn write_jpeg_thumbnail(decoded: image::DynamicImage, target: &Path) -> bool {
     let resized = decoded
         .thumbnail(THUMBNAIL_WIDTH, THUMBNAIL_WIDTH)
         .to_rgb8();
@@ -631,5 +691,34 @@ mod tests {
         );
         assert_eq!(cover_crop_rect(200, 140, 200, 140), Some((0, 0, 200, 140)));
         assert_eq!(cover_crop_rect(0, 100, 200, 140), None);
+    }
+
+    #[test]
+    fn encodes_bounded_jpeg_thumbnail_from_video_frame_helper() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("video-thumb.jpg");
+        let frame = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            640,
+            360,
+            image::Rgba([40, 140, 220, 255]),
+        ));
+        assert!(write_jpeg_thumbnail(frame, &target));
+        let saved = image::open(&target).expect("open video jpeg");
+        assert!(saved.width() <= THUMBNAIL_WIDTH);
+        assert!(saved.height() <= THUMBNAIL_WIDTH);
+    }
+
+    #[test]
+    fn resolves_video_source_for_direct_file_or_project_bundle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let video = dir.path().join("capture.mov");
+        std::fs::write(&video, b"mov").expect("seed video");
+        assert_eq!(resolve_video_source(&video), Some(video.clone()));
+
+        let project = dir.path().join("Clip.poratake");
+        let project_video = crate::video::project::recording_video_path(&project);
+        std::fs::create_dir_all(project_video.parent().expect("parent")).expect("create bundle");
+        std::fs::write(&project_video, b"bundle mov").expect("seed bundle video");
+        assert_eq!(resolve_video_source(&project), Some(project_video));
     }
 }

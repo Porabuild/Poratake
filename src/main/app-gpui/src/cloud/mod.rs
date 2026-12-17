@@ -18,6 +18,14 @@ pub enum UploadState {
     Error,
 }
 
+pub(super) fn build_agent(timeout: std::time::Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build()
+        .new_agent()
+}
+
 pub fn content_type_for(path: &Path) -> &'static str {
     match path
         .extension()
@@ -101,6 +109,8 @@ mod tests {
     fn maps_extensions_to_content_types() {
         assert_eq!(content_type_for(Path::new("a.png")), "image/png");
         assert_eq!(content_type_for(Path::new("a.JPG")), "image/jpeg");
+        assert_eq!(content_type_for(Path::new("a.webp")), "image/webp");
+        assert_eq!(content_type_for(Path::new("a.WEBP")), "image/webp");
         assert_eq!(content_type_for(Path::new("a.mp4")), "video/mp4");
         assert_eq!(content_type_for(Path::new("a")), "image/png");
     }

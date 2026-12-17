@@ -4,10 +4,12 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $projectRoot = Split-Path -Parent $scriptDir
 $outputDir = Join-Path $projectRoot 'src\main\binaries\whisper'
 $outputPath = Join-Path $outputDir 'whisper.exe'
+$vulkanOutputPath = Join-Path $outputDir 'whisper-vulkan.exe'
 $tempRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
 $buildRoot = Join-Path $tempRoot ("poratake-whisper-" + [guid]::NewGuid().ToString('N'))
 $sourceDir = Join-Path $buildRoot 'whisper.cpp'
 $buildDir = Join-Path $sourceDir 'build'
+$vulkanBuildDir = Join-Path $sourceDir 'build-vulkan'
 $whisperCommit = '306c88f4d1286aec1bf96e544632897886af5501'
 $hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
 $arch = if ($env:PORATAKE_WIN_ARCH) { $env:PORATAKE_WIN_ARCH } else { $hostArch }
@@ -29,9 +31,17 @@ if ($arch -ne 'x64' -and $arch -ne 'arm64') {
     throw "Unsupported PORATAKE_WIN_ARCH: $arch"
 }
 
+$hasVulkanSdk = (-not $env:PORATAKE_SKIP_WHISPER_VULKAN) -and $env:VULKAN_SDK -and (Test-Path -LiteralPath (Join-Path $env:VULKAN_SDK 'Include\vulkan\vulkan.h')) -and (Get-Command glslc -ErrorAction SilentlyContinue)
+
+if ($env:PORATAKE_SKIP_WHISPER_VULKAN -and (Test-Path -LiteralPath $vulkanOutputPath)) {
+    Remove-Item -LiteralPath $vulkanOutputPath -Force
+}
+
 if ((Test-Path -LiteralPath $outputPath) -and (Test-Path -LiteralPath $stampPath) -and ((Get-Content -LiteralPath $stampPath -Raw).Trim() -eq $buildIdentity)) {
-    Write-Host 'whisper.exe already built, skipping.'
-    exit 0
+    if (-not $hasVulkanSdk -or (Test-Path -LiteralPath $vulkanOutputPath)) {
+        Write-Host 'whisper.exe already built, skipping.'
+        exit 0
+    }
 }
 
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
@@ -40,6 +50,67 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
 
 if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
     throw 'CMake with the Visual Studio 2022 C++ toolchain is required to build whisper.cpp'
+}
+
+function Assert-WhisperCliFlags {
+    param(
+        [Parameter(Mandatory = $true)][string]$BinaryPath,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    $helpProcessInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $helpProcessInfo.FileName = $BinaryPath
+    $helpProcessInfo.Arguments = '--help'
+    $helpProcessInfo.UseShellExecute = $false
+    $helpProcessInfo.RedirectStandardOutput = $true
+    $helpProcessInfo.RedirectStandardError = $true
+    $helpProcessInfo.CreateNoWindow = $true
+    $helpProcess = [System.Diagnostics.Process]::Start($helpProcessInfo)
+    $standardOutput = $helpProcess.StandardOutput.ReadToEndAsync()
+    $standardError = $helpProcess.StandardError.ReadToEndAsync()
+    $helpProcess.WaitForExit()
+    $helpOutput = $standardOutput.Result + $standardError.Result
+    if (-not $helpOutput.Contains('-dtw')) {
+        throw "$Label does not support DTW timestamps"
+    }
+    if (-not $helpOutput.Contains('-ojf')) {
+        throw "$Label does not support JSON full output"
+    }
+}
+
+function Build-WhisperVulkan {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$BuildDir,
+        [Parameter(Mandatory = $true)][string]$CmakeArch,
+        [string[]]$CmakeToolsetArgs = @(),
+        [Parameter(Mandatory = $true)][ref]$Cli
+    )
+    $Cli.Value = $null
+    cmake -S $SourceDir -B $BuildDir -A $CmakeArch @CmakeToolsetArgs -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_VULKAN=ON -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=ON
+    if ($LASTEXITCODE -ne 0) {
+        $exitCode = $LASTEXITCODE
+        $global:LASTEXITCODE = 0
+        Write-Warning "Failed to configure Vulkan whisper.cpp (exit code $exitCode); skipping whisper-vulkan.exe"
+        return
+    }
+
+    cmake --build $BuildDir --config Release --parallel
+    if ($LASTEXITCODE -ne 0) {
+        $exitCode = $LASTEXITCODE
+        $global:LASTEXITCODE = 0
+        Write-Warning "Failed to build Vulkan whisper.cpp (exit code $exitCode); skipping whisper-vulkan.exe"
+        return
+    }
+
+    $foundCli = Get-ChildItem -Path $BuildDir -Recurse -File -Filter whisper-cli.exe |
+        Where-Object { $_.FullName -match '[\\/]Release[\\/]' } |
+        Select-Object -First 1
+    if (-not $foundCli) {
+        Write-Warning 'Vulkan whisper-cli.exe was not produced; skipping whisper-vulkan.exe'
+        return
+    }
+
+    $Cli.Value = $foundCli
 }
 
 New-Item -ItemType Directory -Path $buildRoot | Out-Null
@@ -75,23 +146,14 @@ try {
     }
 
     if ($arch -eq $hostArch) {
-        $helpProcessInfo = [System.Diagnostics.ProcessStartInfo]::new()
-        $helpProcessInfo.FileName = $builtCli.FullName
-        $helpProcessInfo.Arguments = '--help'
-        $helpProcessInfo.UseShellExecute = $false
-        $helpProcessInfo.RedirectStandardOutput = $true
-        $helpProcessInfo.RedirectStandardError = $true
-        $helpProcessInfo.CreateNoWindow = $true
-        $helpProcess = [System.Diagnostics.Process]::Start($helpProcessInfo)
-        $standardOutput = $helpProcess.StandardOutput.ReadToEndAsync()
-        $standardError = $helpProcess.StandardError.ReadToEndAsync()
-        $helpProcess.WaitForExit()
-        $helpOutput = $standardOutput.Result + $standardError.Result
-        if (-not $helpOutput.Contains('-dtw')) {
-            throw 'whisper-cli.exe does not support DTW timestamps'
-        }
-        if (-not $helpOutput.Contains('-ojf')) {
-            throw 'whisper-cli.exe does not support JSON full output'
+        Assert-WhisperCliFlags -BinaryPath $builtCli.FullName -Label 'whisper-cli.exe'
+    }
+
+    $builtVulkanCli = $null
+    if ($hasVulkanSdk) {
+        Build-WhisperVulkan -SourceDir $sourceDir -BuildDir $vulkanBuildDir -CmakeArch $cmakeArch -CmakeToolsetArgs $cmakeToolsetArgs -Cli ([ref]$builtVulkanCli)
+        if ($builtVulkanCli -and ($arch -eq $hostArch)) {
+            Assert-WhisperCliFlags -BinaryPath $builtVulkanCli.FullName -Label 'whisper-vulkan.exe'
         }
     }
 
@@ -101,6 +163,11 @@ try {
     Copy-Item -LiteralPath $builtCli.FullName -Destination $nextOutput -Force
     [System.IO.File]::WriteAllText($nextStamp, "$buildIdentity`n")
     Move-Item -LiteralPath $nextOutput -Destination $outputPath -Force
+    if ($builtVulkanCli) {
+        $nextVulkanOutput = Join-Path $outputDir ".whisper-vulkan-next-$PID.exe"
+        Copy-Item -LiteralPath $builtVulkanCli.FullName -Destination $nextVulkanOutput -Force
+        Move-Item -LiteralPath $nextVulkanOutput -Destination $vulkanOutputPath -Force
+    }
     Move-Item -LiteralPath $nextStamp -Destination $stampPath -Force
     Write-Host "Built $outputPath"
 } finally {

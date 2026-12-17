@@ -46,6 +46,7 @@ pub fn bounds(style: &SubtitleStyle, video_height: f64) -> Bounds {
 pub struct ActiveSubtitle {
     pub words: Vec<String>,
     pub highlighted_count: usize,
+    line_word_counts: Vec<usize>,
 }
 
 /// `getActiveSubtitle`.
@@ -66,35 +67,37 @@ pub fn active_subtitle(
             continue;
         }
 
-        let (words, highlighted_count) = match segment.words.as_ref().filter(|w| !w.is_empty()) {
-            Some(timed) => {
-                let mut highlighted = 0;
-                for word in timed {
-                    if video_time >= word.start {
-                        highlighted += 1;
-                    } else {
-                        break;
+        let (words, highlighted_count, line_word_counts) =
+            match segment.words.as_ref().filter(|w| !w.is_empty()) {
+                Some(timed) => {
+                    let mut highlighted = 0;
+                    for word in timed {
+                        if video_time >= word.start {
+                            highlighted += 1;
+                        } else {
+                            break;
+                        }
                     }
+                    let words: Vec<String> = timed.iter().map(|word| word.text.clone()).collect();
+                    let counts = vec![words.len()];
+                    (words, highlighted, counts)
                 }
-                (
-                    timed
-                        .iter()
-                        .map(|word| word.text.clone())
-                        .collect::<Vec<_>>(),
-                    highlighted,
-                )
-            }
-            None => {
-                let words: Vec<String> = segment
-                    .text
-                    .split(' ')
-                    .filter(|word| !word.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                let count = words.len();
-                (words, count)
-            }
-        };
+                None => {
+                    let mut words = Vec::new();
+                    let mut counts = Vec::new();
+                    for line in segment.text.split('\n') {
+                        let line_words: Vec<String> =
+                            line.split_whitespace().map(str::to_string).collect();
+                        if line_words.is_empty() {
+                            continue;
+                        }
+                        counts.push(line_words.len());
+                        words.extend(line_words);
+                    }
+                    let count = words.len();
+                    (words, count, counts)
+                }
+            };
 
         if words.is_empty() {
             return None;
@@ -102,6 +105,7 @@ pub fn active_subtitle(
         return Some(ActiveSubtitle {
             words,
             highlighted_count,
+            line_word_counts,
         });
     }
     None
@@ -149,6 +153,19 @@ pub fn wrap_words(words: &[String], size: f64, max_width: f64) -> Vec<WrappedLin
     lines
 }
 
+pub fn wrap_active_lines(active: &ActiveSubtitle, size: f64, max_width: f64) -> Vec<WrappedLine> {
+    let mut lines = Vec::new();
+    let mut offset = 0usize;
+    for &count in &active.line_word_counts {
+        let end = (offset + count).min(active.words.len());
+        if end > offset {
+            lines.extend(wrap_words(&active.words[offset..end], size, max_width));
+        }
+        offset = end;
+    }
+    lines
+}
+
 pub struct RenderConfig<'a> {
     pub subtitle_data: &'a SubtitleData,
     pub subtitle_style: &'a SubtitleStyle,
@@ -167,7 +184,7 @@ pub fn render(canvas: &mut Canvas, timeline_time: f64, config: &RenderConfig<'_>
 
     let size = font_size(&config.subtitle_style.font_size);
     let max_text_width = config.video_width - MARGIN_EDGE * 2.0 - PADDING_HORIZONTAL * 2.0;
-    let lines = wrap_words(&active.words, size, max_text_width);
+    let lines = wrap_active_lines(&active, size, max_text_width);
     if lines.is_empty() {
         return;
     }
@@ -386,5 +403,27 @@ mod tests {
             .filter(|pixel| pixel[3] > 0)
             .count();
         assert!(covered > 1000, "{covered}");
+    }
+
+    #[test]
+    fn explicit_newlines_are_preserved_when_word_timings_are_absent() {
+        let mut data = data();
+        data.segments[0].words = None;
+        data.segments[0].text = "First line\nSecond line".into();
+        let active = active_subtitle(&data, &segments(), 1.0).expect("active");
+        let lines = wrap_active_lines(&active, 48.0, 2000.0);
+        assert_eq!(
+            lines,
+            vec![
+                WrappedLine {
+                    text: "First line".into(),
+                    words: vec!["First".into(), "line".into()],
+                },
+                WrappedLine {
+                    text: "Second line".into(),
+                    words: vec!["Second".into(), "line".into()],
+                },
+            ]
+        );
     }
 }

@@ -65,6 +65,20 @@ mkdirSync(path.join(stageDir, 'sounds'), { recursive: true });
 
 cpSync(gpuiExe, path.join(stageDir, 'poratake-gpui.exe'));
 cpSync(whisperExe, path.join(stageDir, 'binaries', 'whisper', 'whisper.exe'));
+const whisperVulkanExe = path.join(
+  ROOT_DIR,
+  'src',
+  'main',
+  'binaries',
+  'whisper',
+  'whisper-vulkan.exe'
+);
+if (existsSync(whisperVulkanExe)) {
+  cpSync(
+    whisperVulkanExe,
+    path.join(stageDir, 'binaries', 'whisper', 'whisper-vulkan.exe')
+  );
+}
 cpSync(path.join(ROOT_DIR, 'public', 'sounds'), path.join(stageDir, 'sounds'), {
   recursive: true,
 });

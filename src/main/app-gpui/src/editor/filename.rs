@@ -38,6 +38,12 @@ fn sanitize(filename: &str) -> String {
 }
 
 /// `generateScreenshotExportName` — the save dialog's default file name.
+pub fn generate_screenshot_export_name_for_format(
+    format: crate::render::images::ImageOutputFormat,
+) -> String {
+    generate_screenshot_export_name(format.extension())
+}
+
 pub fn generate_screenshot_export_name(extension: &str) -> String {
     generate_filename(
         "%type %Y-%m-%d at %H.%M.%S",
@@ -144,5 +150,17 @@ mod tests {
             generate_filename("%type %Y-%m-%d at %H.%M.%S", "Screenshot", "png", at),
             "Screenshot 2026-03-07 at 09.05.04.png"
         );
+        assert_eq!(
+            generate_filename("%type %Y-%m-%d at %H.%M.%S", "Screenshot", "webp", at),
+            "Screenshot 2026-03-07 at 09.05.04.webp"
+        );
+        assert_eq!(
+            generate_filename("%type %Y-%m-%d at %H.%M.%S", "Screenshot", "jpg", at),
+            "Screenshot 2026-03-07 at 09.05.04.jpg"
+        );
+        assert!(generate_screenshot_export_name_for_format(
+            crate::render::images::ImageOutputFormat::Webp
+        )
+        .ends_with(".webp"));
     }
 }

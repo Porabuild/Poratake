@@ -7,7 +7,9 @@ use std::process::{Command, Stdio};
 const FAKE_TESSERACT: &str = r#"#!/bin/sh
 printf '%s\n' "$@" > "$0.args"
 cat > "$0.stdin"
-printf 'Poratake\n\n  OCR on Linux \n\f'
+printf 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n'
+printf '5\t1\t1\t1\t1\t1\t0\t0\t1\t1\t95\tPoratake\n'
+printf '5\t1\t1\t1\t2\t1\t1\t0\t1\t1\t88\tOCR\n'
 "#;
 
 struct TestDirectory(std::path::PathBuf);
@@ -81,7 +83,15 @@ fn headless_daemon_recognizes_text_with_the_configured_engine() {
     );
     let response = read(&mut reader);
     assert_eq!(response["success"], true, "{response}");
-    assert_eq!(response["result"]["text"], "Poratake\n  OCR on Linux");
+    assert_eq!(response["result"]["text"], "Poratake\nOCR");
+    let boxes = response["result"]["boxes"].as_array().expect("ocr boxes");
+    assert_eq!(boxes.len(), 2);
+    assert_eq!(boxes[0]["text"], "Poratake");
+    assert_eq!(boxes[0]["x"], 0.0);
+    assert_eq!(boxes[0]["y"], 0.0);
+    assert_eq!(boxes[0]["width"], 0.5);
+    assert_eq!(boxes[0]["height"], 1.0);
+    assert_eq!(boxes[0]["confidence"], 0.95);
     assert_eq!(
         std::fs::read(directory.path("tesseract.stdin")).expect("engine input"),
         b"P5\n2 1\n255\n\x00\xff"
@@ -89,6 +99,7 @@ fn headless_daemon_recognizes_text_with_the_configured_engine() {
     let args = std::fs::read_to_string(directory.path("tesseract.args")).expect("engine args");
     assert!(args.contains("--psm\n11\n"), "{args}");
     assert!(args.contains("-l\neng\n"), "{args}");
+    assert!(args.contains("tessedit_create_tsv=1\n"), "{args}");
 
     send(
         &mut stdin,

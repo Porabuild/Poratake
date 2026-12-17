@@ -1,3 +1,5 @@
+use super::layout::sidebar_animation_visibility;
+use super::media::{format_export_duration, tween_progress};
 use super::*;
 use crate::ui::chrome;
 use herogpui::test::TestWindowExt;
@@ -109,6 +111,7 @@ fn the_audio_panel_mutes_and_restores_every_clip_in_the_group(cx: &mut gpui::Tes
     model::save_state(&project, &state);
     let (editor, cx) =
         cx.add_window_view(|_, cx| VideoEditorWindow::new_for_test(Some(project.clone()), cx));
+    cx.simulate_resize(size(px(1200.0), px(900.0)));
     cx.settle();
     assert!(cx.debug_bounds("timeline-clip-first").is_none());
     cx.expect("timeline-clip-second");
@@ -2359,8 +2362,7 @@ fn drawing_tool_ui_edit_survives_reopen_and_matches_export(cx: &mut gpui::TestAp
     let active_after_up = cx
         .update(|_, app| editor.update(app, |editor, _| editor.drawing_tools.active_tool.clone()));
     assert_eq!(
-        active_after_up,
-        "rectangle",
+        active_after_up, "rectangle",
         "rectangle press was not activated: viewport={viewport:?}, cell={cell_bounds:?}, sidebar={sidebar_state:?}"
     );
     let (start, end, composition) = cx.update(|_, app| {
@@ -3398,7 +3400,7 @@ fn sidebar_animation_runs_in_both_directions() {
 fn keyboard_demo_resolves_bundled_samples() {
     let path = crate::video::keyboard_audio::sample_path("cherry-blue", 1)
         .expect("bundled keyboard sample");
-    assert!(path.ends_with("press-1.mp3"));
+    assert!(path.ends_with("press-1.wav"));
     assert!(path.is_file());
 }
 
@@ -3537,4 +3539,320 @@ fn export_eta_matches_the_electron_estimator(cx: &mut gpui::TestAppContext) {
             assert!((smoothed - 9.33).abs() < 0.5, "smoothed eta {smoothed}");
         });
     });
+}
+
+#[herogpui::test]
+fn video_track_right_click_opens_context_menu_and_dispatches_actions(
+    cx: &mut gpui::TestAppContext,
+) {
+    use herogpui::test::TestWindowExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    test_state(cx, directory.path());
+    let project = directory.path().join("VideoMenu.poratake");
+    std::fs::create_dir(&project).unwrap();
+    let state = VideoEditorState {
+        source_duration: Some(6.0),
+        segments: vec![model::Segment::spanning(6.0)],
+        music_tracks: vec![model::MusicTrack {
+            id: "sys".into(),
+            group_id: "sys".into(),
+            name: "Audio".into(),
+            source: crate::video::audio_tracks::SYSTEM_SOURCE.into(),
+            enabled: true,
+            start_time: 0.0,
+            end_time: 6.0,
+            original_duration: 6.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    model::save_state(&project, &state);
+    let (editor, cx) =
+        cx.add_window_view(|_, cx| VideoEditorWindow::new_for_test(Some(project), cx));
+    cx.settle();
+
+    let segment_id = cx.read(|cx| editor.read(cx).state.segments[0].id.clone());
+    let selector = format!("timeline-clip-{segment_id}");
+
+    cx.update(|_, cx| {
+        editor.update(cx, |editor, cx| editor.set_playhead(3.0, cx));
+    });
+    cx.settle();
+
+    let clip_center = cx.expect(&selector).center();
+    cx.simulate_mouse_down(
+        clip_center,
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        clip_center,
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    cx.settle();
+
+    cx.read(|cx| {
+        let view = editor.read(cx);
+        assert!(view.menu.is_open(cx));
+        assert_eq!(view.selected_clip.as_deref(), Some(segment_id.as_str()));
+    });
+
+    cx.simulate_keystrokes("home enter");
+    cx.settle();
+    cx.read(|cx| {
+        let view = editor.read(cx);
+        assert!(!view.menu.is_open(cx));
+        assert_eq!(view.state.segments.len(), 2);
+    });
+
+    let first_id = cx.read(|cx| editor.read(cx).state.segments[0].id.clone());
+    let first_center = cx.expect(&format!("timeline-clip-{first_id}")).center();
+    cx.simulate_mouse_down(
+        first_center,
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        first_center,
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    cx.settle();
+
+    cx.read(|cx| {
+        let view = editor.read(cx);
+        assert!(view.menu.is_open(cx), "second right click should open menu");
+    });
+
+    cx.press("end enter");
+    cx.settle();
+    cx.read(|cx| {
+        let view = editor.read(cx);
+        assert_eq!(view.state.segments.len(), 1);
+        assert_eq!(view.state.segments[0].id, first_id);
+    });
+
+    let mute_center = cx.expect(&format!("timeline-clip-{first_id}")).center();
+    cx.simulate_mouse_down(
+        mute_center,
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        mute_center,
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    cx.settle();
+
+    cx.press("end enter");
+    cx.settle();
+    cx.read(|cx| {
+        let view = editor.read(cx);
+        assert!(!view.state.audio_style.system_audio_enabled);
+        assert!(!view.state.music_tracks[0].enabled);
+    });
+
+    cx.update(|_, cx| {
+        editor.update(cx, |editor, cx| {
+            let id = SharedString::from(editor.state.segments[0].id.clone());
+            editor.set_video_segment_speed(id, 2.0, cx);
+        });
+    });
+    cx.settle();
+    cx.read(|cx| {
+        assert_eq!(editor.read(cx).state.segments[0].speed, Some(2.0));
+    });
+
+    cx.update(|_, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.reset_video_cuts(cx);
+        });
+    });
+    cx.settle();
+    cx.read(|cx| {
+        let view = editor.read(cx);
+        assert_eq!(view.state.segments.len(), 1);
+        assert_eq!(view.state.segments[0].speed, None);
+    });
+}
+
+#[herogpui::test]
+fn subtitle_cue_editor_edits_seeks_splits_merges_persists_and_exports(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::video::sidecars::{
+        load_subtitle, save_subtitle, SubtitleData, SubtitleMeta, SubtitleSegment, SubtitleWord,
+    };
+    use crate::windows::video_editor::subtitle_editor::SubtitleExportFormat;
+    use herogpui::test::TestWindowExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    test_state(cx, directory.path());
+    let project = directory.path().join("Subtitles.poratake");
+    std::fs::create_dir(&project).unwrap();
+    let mut state = VideoEditorState {
+        source_duration: Some(10.0),
+        segments: vec![model::Segment {
+            id: "seg-0".into(),
+            original_start: 0.0,
+            original_end: 10.0,
+            trim_min_start: 0.0,
+            trim_max_end: 10.0,
+            speed: Some(2.0),
+        }],
+        ..Default::default()
+    };
+    state.ui.sidebar_open = true;
+    state.ui.sidebar_tab = SidebarTab::Subtitle.id().into();
+    model::save_state(&project, &state);
+    save_subtitle(
+        &project,
+        &SubtitleData {
+            segments: vec![
+                SubtitleSegment {
+                    start: 1.0,
+                    end: 4.0,
+                    text: "Hello brave world".into(),
+                    words: Some(vec![SubtitleWord {
+                        text: "Hello".into(),
+                        start: 1.0,
+                        end: 1.5,
+                    }]),
+                },
+                SubtitleSegment {
+                    start: 5.0,
+                    end: 8.0,
+                    text: "Second cue".into(),
+                    words: None,
+                },
+            ],
+            meta: SubtitleMeta {
+                generated_at: "2026-01-01T00:00:00Z".into(),
+                language: "en".into(),
+                model: "base".into(),
+                prompt: None,
+            },
+        },
+    )
+    .unwrap();
+
+    let (editor, cx) =
+        cx.add_window_view(|_, cx| VideoEditorWindow::new_for_test(Some(project.clone()), cx));
+    cx.simulate_resize(size(px(1200.0), px(900.0)));
+    cx.settle();
+
+    cx.expect("subtitle-add-cue");
+    cx.expect("subtitle-export-srt");
+    cx.expect("subtitle-export-vtt");
+    cx.expect("subtitle-export-txt");
+    cx.expect("subtitle-cue-start-0");
+    cx.expect("subtitle-cue-end-0");
+    cx.expect("subtitle-cue-text-0");
+    cx.expect("subtitle-cue-split-0");
+    cx.expect("subtitle-cue-merge-0");
+    cx.expect("subtitle-cue-delete-0");
+
+    let seek_btn = cx.expect("subtitle-cue-seek-1").center();
+    cx.simulate_click(seek_btn, gpui::Modifiers::none());
+    cx.settle();
+    cx.read(|cx| {
+        assert!((editor.read(cx).playhead - 2.5).abs() < 0.01);
+    });
+
+    cx.update(|_, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_subtitle_cue_start(0, "00:01.500", cx);
+            editor.set_subtitle_cue_end(0, "00:04.500", cx);
+            editor.set_subtitle_cue_text(0, "Edited line one\nLine two".into(), cx);
+        });
+    });
+    cx.settle();
+    cx.read(|cx| {
+        let sub = editor.read(cx).subtitles.as_ref().unwrap();
+        assert!((sub.segments[0].start - 1.5).abs() < 0.001);
+        assert!((sub.segments[0].end - 4.5).abs() < 0.001);
+        assert_eq!(sub.segments[0].text, "Edited line one\nLine two");
+        assert!(sub.segments[0].words.is_none());
+    });
+
+    cx.update(|_, cx| editor.update(cx, |editor, cx| editor.undo(cx)));
+    cx.settle();
+    cx.read(|cx| {
+        let sub = editor.read(cx).subtitles.as_ref().unwrap();
+        assert_eq!(sub.segments[0].text, "Hello brave world");
+    });
+
+    cx.update(|_, cx| editor.update(cx, |editor, cx| editor.redo(cx)));
+    cx.settle();
+    cx.read(|cx| {
+        let sub = editor.read(cx).subtitles.as_ref().unwrap();
+        assert_eq!(sub.segments[0].text, "Edited line one\nLine two");
+    });
+
+    let split_btn = cx.expect("subtitle-cue-split-0").center();
+    cx.simulate_click(split_btn, gpui::Modifiers::none());
+    cx.settle();
+    cx.read(|cx| {
+        let sub = editor.read(cx).subtitles.as_ref().unwrap();
+        assert_eq!(sub.segments.len(), 3);
+    });
+
+    let merge_btn = cx.expect("subtitle-cue-merge-0").center();
+    cx.simulate_click(merge_btn, gpui::Modifiers::none());
+    cx.settle();
+    cx.read(|cx| {
+        let sub = editor.read(cx).subtitles.as_ref().unwrap();
+        assert_eq!(sub.segments.len(), 2);
+        assert_eq!(sub.segments[0].text, "Edited line one Line two");
+    });
+
+    let add_btn = cx.expect("subtitle-add-cue").center();
+    cx.simulate_click(add_btn, gpui::Modifiers::none());
+    cx.settle();
+    cx.read(|cx| {
+        let sub = editor.read(cx).subtitles.as_ref().unwrap();
+        assert_eq!(sub.segments.len(), 3);
+    });
+
+    let delete_btn = cx.expect("subtitle-cue-delete-2").center();
+    cx.simulate_click(delete_btn, gpui::Modifiers::none());
+    cx.settle();
+    cx.read(|cx| {
+        let sub = editor.read(cx).subtitles.as_ref().unwrap();
+        assert_eq!(sub.segments.len(), 2);
+    });
+
+    cx.update(|_, cx| {
+        editor.update(cx, |editor, _| {
+            assert!(editor.flush_pending_state());
+            let srt_path = directory.path().join("out.srt");
+            let vtt_path = directory.path().join("out.vtt");
+            let txt_path = directory.path().join("out.txt");
+            editor
+                .export_subtitles_to_path(SubtitleExportFormat::Srt, &srt_path)
+                .unwrap();
+            editor
+                .export_subtitles_to_path(SubtitleExportFormat::Vtt, &vtt_path)
+                .unwrap();
+            editor
+                .export_subtitles_to_path(SubtitleExportFormat::Txt, &txt_path)
+                .unwrap();
+            assert!(std::fs::read_to_string(&srt_path)
+                .unwrap()
+                .contains("00:00:01,500 --> 00:00:04,500"));
+            assert!(std::fs::read_to_string(&vtt_path)
+                .unwrap()
+                .starts_with("WEBVTT\n\n00:00:01.500 --> 00:00:04.500"));
+            assert!(std::fs::read_to_string(&txt_path)
+                .unwrap()
+                .contains("[00:01] Edited line one Line two"));
+        });
+    });
+
+    let reloaded = load_subtitle(&project).unwrap();
+    assert_eq!(reloaded.segments.len(), 2);
+    assert_eq!(reloaded.segments[0].text, "Edited line one Line two");
 }

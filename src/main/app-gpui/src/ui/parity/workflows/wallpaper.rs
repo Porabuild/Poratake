@@ -30,6 +30,7 @@ pub(in crate::ui::parity) fn scaled_wallpaper_preview(cx: &mut HeadlessAppContex
             r#type: HistoryItemType::Screenshot,
             editor_state: None,
             duration: None,
+            pinned: false,
         },
         100,
         true,

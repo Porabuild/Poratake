@@ -91,11 +91,16 @@ pub const LINUX_WAYLAND_FEATURES: &[Feature] = &[
     Feature::ScreenshotArea,
     Feature::Ocr,
     Feature::QrCode,
+    Feature::TimerCapture,
     Feature::AllInOne,
+    Feature::Recording,
     Feature::VideoEditor,
+    Feature::FreezeScreen,
+    Feature::DisplaySelector,
     Feature::Print,
     Feature::Transcription,
     Feature::CaptureSound,
+    Feature::ColorPicker,
 ];
 
 #[cfg(target_os = "linux")]

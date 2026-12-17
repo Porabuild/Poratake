@@ -78,6 +78,7 @@ pub fn dispatch(intent: Intent, tray_rect: Option<TrayRect>, cx: &mut App) {
         Intent::OpenInEditor => open_picked_image(cx),
         Intent::OpenClipboardInEditor => crate::editor::open_clipboard(cx),
         Intent::Pin => pin_picked_image(cx),
+        Intent::UnlockAllPins => crate::windows::pin::PinWindow::unlock_all(cx),
         Intent::OpenInVideoEditor => open_picked_video(cx),
         Intent::OpenIssues => desktop::open_url(product::ISSUES_URL),
         Intent::HideTrayIcon => hide_tray_icon(cx),
@@ -338,6 +339,7 @@ pub fn refresh_shell(cx: &mut App) {
             &config,
             &crate::update::current_status(cx),
         )
+        .with_click_through_pin(crate::windows::pin::any_click_through(cx))
         .into(),
     ));
     bridge.send(crate::system::native::NativeCommand::SetHotkeys(

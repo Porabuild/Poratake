@@ -1,7 +1,9 @@
 use crate::com::retain_process_mta;
 use crate::protocol::{Request, params as parse_params, respond_error, respond_success};
 use crate::router::{Module, Reply, method_not_found};
-use poratake_daemon_common::contract::{OCR_MODULE, OcrMethod, OcrRecognizeRequest};
+use poratake_daemon_common::contract::{
+    OCR_MODULE, OcrBox, OcrMethod, OcrRecognizeRequest, OcrRecognizeResult, normalize_ocr_box,
+};
 use serde_json::json;
 use windows::Globalization::Language;
 use windows::Graphics::Imaging::{
@@ -48,7 +50,7 @@ impl OcrModule {
         let worker = std::thread::Builder::new()
             .name("ocr-recognition".to_string())
             .spawn(move || match recognize_text(&image_path) {
-                Ok(text) => respond_success(&request_id, json!({ "text": text })),
+                Ok(result) => respond_success(&request_id, json!(result)),
                 Err(error) => {
                     respond_error(&request_id, "OCR_FAILED", &format!("OCR failed: {error}"))
                 }
@@ -64,7 +66,7 @@ impl OcrModule {
     }
 }
 
-fn recognize_text(image_path: &str) -> windows::core::Result<String> {
+fn recognize_text(image_path: &str) -> windows::core::Result<OcrRecognizeResult> {
     let _apartment = OcrApartment::initialize()?;
     let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(image_path))?.join()?;
     let stream = file.OpenAsync(FileAccessMode::Read)?.join()?;
@@ -90,11 +92,37 @@ fn recognize_text(image_path: &str) -> windows::core::Result<String> {
     let result = engine.RecognizeAsync(&bitmap)?.join()?;
 
     let mut lines = Vec::new();
+    let mut raw_words = Vec::new();
     for line in result.Lines()? {
         lines.push(line.Text()?.to_string());
+        for word in line.Words()? {
+            let rect = word.BoundingRect()?;
+            raw_words.push((
+                f64::from(rect.X),
+                f64::from(rect.Y),
+                f64::from(rect.Width),
+                f64::from(rect.Height),
+                word.Text()?.to_string(),
+            ));
+        }
     }
 
-    Ok(lines.join("\n").trim().to_string())
+    Ok(OcrRecognizeResult {
+        text: lines.join("\n").trim().to_string(),
+        boxes: collect_normalized_word_boxes(raw_words, scaled_width, scaled_height),
+    })
+}
+
+fn collect_normalized_word_boxes<I>(words: I, image_width: u32, image_height: u32) -> Vec<OcrBox>
+where
+    I: IntoIterator<Item = (f64, f64, f64, f64, String)>,
+{
+    words
+        .into_iter()
+        .filter_map(|(x, y, width, height, text)| {
+            normalize_ocr_box(x, y, width, height, image_width, image_height, text, None)
+        })
+        .collect()
 }
 
 fn create_ocr_engine() -> windows::core::Result<OcrEngine> {
@@ -190,5 +218,31 @@ mod tests {
     #[test]
     fn constrains_portrait_images_without_changing_aspect_ratio() {
         assert_eq!(fit_ocr_dimensions(4320, 7680, 2600), (1462, 2600));
+    }
+
+    #[test]
+    fn normalizes_windows_word_bounding_boxes_against_scaled_dimensions() {
+        let boxes = collect_normalized_word_boxes(
+            [
+                (100.0, 50.0, 400.0, 100.0, " Poratake ".to_string()),
+                (0.0, 0.0, 10.0, 10.0, "   ".to_string()),
+                (900.0, 450.0, 200.0, 100.0, "Clip".to_string()),
+            ],
+            1000,
+            500,
+        );
+        assert_eq!(boxes.len(), 2);
+        assert_eq!(boxes[0].text, "Poratake");
+        assert!((boxes[0].x - 0.1).abs() < 1e-12);
+        assert!((boxes[0].y - 0.1).abs() < 1e-12);
+        assert!((boxes[0].width - 0.4).abs() < 1e-12);
+        assert!((boxes[0].height - 0.2).abs() < 1e-12);
+        assert_eq!(boxes[0].confidence, None);
+
+        assert_eq!(boxes[1].text, "Clip");
+        assert!((boxes[1].x - 0.9).abs() < 1e-12);
+        assert!((boxes[1].y - 0.9).abs() < 1e-12);
+        assert!((boxes[1].width - 0.1).abs() < 1e-12);
+        assert!((boxes[1].height - 0.1).abs() < 1e-12);
     }
 }

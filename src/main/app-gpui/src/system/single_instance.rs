@@ -1,9 +1,10 @@
-#[cfg(windows)]
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 #[cfg(not(windows))]
 use std::path::PathBuf;
+
+pub use poratake_daemon_common::file_url::decode_file_url;
 
 use serde::{Deserialize, Serialize};
 #[cfg(windows)]
@@ -18,74 +19,6 @@ pub enum InstanceCommand {
     Activate,
     OpenPaths(Vec<String>),
     Intent { id: String, extra: Option<String> },
-}
-
-pub fn decode_file_url(raw: &str) -> Option<String> {
-    let stripped = raw.strip_prefix("file://")?;
-    let decoded = percent_decode(stripped)?;
-    let (host, path) = split_file_authority(&decoded)?;
-    if path.split('/').any(|segment| segment == "..") {
-        return None;
-    }
-    if cfg!(windows) {
-        return windows_file_path(host, path);
-    }
-    if !host.is_empty() {
-        return None;
-    }
-    if path.starts_with('/') {
-        return Some(path.to_string());
-    }
-    (!path.is_empty()).then(|| format!("/{path}"))
-}
-
-fn percent_decode(value: &str) -> Option<String> {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[index + 1..index + 3]) {
-                if let Ok(decoded) = u8::from_str_radix(hex, 16) {
-                    out.push(decoded);
-                    index += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8(out).ok()
-}
-
-fn split_file_authority(decoded: &str) -> Option<(&str, &str)> {
-    if decoded.starts_with('/') {
-        return Some(("", decoded));
-    }
-    let (host, path) = decoded.split_once('/')?;
-    if is_windows_drive(host) {
-        return Some(("", decoded));
-    }
-    if host.eq_ignore_ascii_case("localhost") {
-        return Some(("", path));
-    }
-    remote_file_host(host).then_some((host, path))
-}
-
-fn is_windows_drive(host: &str) -> bool {
-    let bytes = host.as_bytes();
-    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-}
-
-fn remote_file_host(host: &str) -> bool {
-    !host.is_empty()
-        && !host.contains("..")
-        && !host.starts_with('.')
-        && !host.ends_with('.')
-        && host
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
 }
 
 const MAX_IPC_BYTES: u64 = 16 * 1024;
@@ -124,20 +57,6 @@ fn bind_private_socket(path: &Path) -> std::io::Result<std::os::unix::net::UnixL
         return Err(std::io::Error::other("ipc socket is not private"));
     }
     Ok(listener)
-}
-
-fn windows_file_path(host: &str, path: &str) -> Option<String> {
-    if !host.is_empty() {
-        return Some(format!("\\\\{host}\\{}", path.replace('/', "\\")));
-    }
-    let trimmed = path.strip_prefix('/').unwrap_or(path);
-    if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
-        return Some(trimmed.replace('/', "\\"));
-    }
-    if path.starts_with('/') {
-        return Some(path.to_string());
-    }
-    (!path.is_empty()).then(|| format!("/{path}"))
 }
 
 pub fn resolve_cli_path(arg: &str) -> Option<String> {
@@ -222,9 +141,24 @@ fn acquire_in(dir: &Path) -> Option<SingleInstanceGuard> {
 }
 
 #[cfg(not(windows))]
+fn socket_path_for(dir: &Path) -> PathBuf {
+    let direct = dir.join("poratake-gpui.sock");
+    if direct.as_os_str().as_encoded_bytes().len() <= 100 {
+        return direct;
+    }
+    let mut hasher = DefaultHasher::new();
+    dir.hash(&mut hasher);
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!(
+        "/tmp/poratake-gpui-{uid}-{:016x}.sock",
+        hasher.finish()
+    ))
+}
+
+#[cfg(not(windows))]
 fn acquire_in(dir: &Path) -> Option<SingleInstanceGuard> {
     let path = dir.join("poratake-gpui.lock");
-    let socket_path = dir.join("poratake-gpui.sock");
+    let socket_path = socket_path_for(dir);
     std::fs::create_dir_all(path.parent()?).ok()?;
     for _ in 0..2 {
         match std::fs::OpenOptions::new()
@@ -383,7 +317,7 @@ impl SingleInstanceGuard {
 
 #[cfg(not(windows))]
 fn notify_running_in(dir: &Path, command: &InstanceCommand) -> bool {
-    let socket_path = dir.join("poratake-gpui.sock");
+    let socket_path = socket_path_for(dir);
     let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket_path) else {
         return false;
     };
@@ -455,6 +389,18 @@ mod tests {
         assert!(acquire_in(second_dir.path()).is_some());
     }
 
+    fn recv_command_with_timeout(rx: smol::channel::Receiver<InstanceCommand>) -> InstanceCommand {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(rx.recv_blocking().ok());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .ok()
+            .flatten()
+            .expect("ipc command within 5s")
+    }
+
     #[test]
     fn forwards_open_paths_to_running_instance_over_ipc() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -465,23 +411,39 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(dir.path().join("poratake-gpui.sock"))
+            let mode = std::fs::metadata(socket_path_for(dir.path()))
                 .expect("ipc socket")
                 .permissions()
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = done_tx.send(rx.recv_blocking().ok());
-        });
-        let received = done_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .ok()
-            .flatten()
-            .expect("ipc command within 5s");
-        assert_eq!(received, command);
+        assert_eq!(recv_command_with_timeout(rx), command);
+    }
+
+    #[test]
+    fn delivers_ipc_commands_when_profile_directory_exceeds_unix_socket_limit() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let long_dir = dir.path().join("p".repeat(140));
+        #[cfg(not(windows))]
+        {
+            assert!(long_dir.as_os_str().as_encoded_bytes().len() > 140);
+            assert!(
+                socket_path_for(&long_dir)
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .len()
+                    <= 100
+            );
+        }
+        let guard = acquire_in(&long_dir).expect("guard");
+        let (_tx, rx) = guard.start_listener();
+        let command = InstanceCommand::Intent {
+            id: "quit".into(),
+            extra: None,
+        };
+        assert!(notify_running_in(&long_dir, &command));
+        assert_eq!(recv_command_with_timeout(rx), command);
     }
 
     #[test]
@@ -523,14 +485,6 @@ mod tests {
 
     #[test]
     fn decodes_file_urls_without_treating_the_host_as_a_relative_path() {
-        assert_eq!(
-            windows_file_path("", "/Users/test/My Captures/shot 1.png").as_deref(),
-            Some("/Users/test/My Captures/shot 1.png")
-        );
-        assert_eq!(
-            windows_file_path("", "tmp/test.poratake").as_deref(),
-            Some("/tmp/test.poratake")
-        );
         assert_eq!(decode_file_url("file://localhost../.ssh/id_rsa"), None);
         assert_eq!(decode_file_url("file:///tmp/../secret"), None);
         if cfg!(windows) {

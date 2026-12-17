@@ -19,7 +19,33 @@ export const SCENARIOS = {
     description:
       'Full-screen screenshot through the tray intent, saved to the scratch profile and recorded in its history',
     args: ['--intent', 'capture-screen'],
+    expectation: 'screenshot',
     timeoutMs: 30000,
+  },
+  'open-settings': {
+    description:
+      'Open the Settings window on a scratch profile and verify clean shutdown without panics',
+    args: ['--intent', 'open-settings'],
+    expectation: 'window',
+    settleMs: 1200,
+    timeoutMs: 20000,
+  },
+  'open-history': {
+    description:
+      'Open the History window with a seeded scratch profile and verify clean shutdown without panics',
+    args: ['--intent', 'history'],
+    expectation: 'window',
+    settleMs: 1200,
+    seedHistory: true,
+    timeoutMs: 20000,
+  },
+  'open-video-editor': {
+    description:
+      'Open the Video Editor window on a scratch profile and verify clean shutdown without panics',
+    args: ['--intent', 'open-in-video-editor'],
+    expectation: 'window',
+    settleMs: 1200,
+    timeoutMs: 20000,
   },
 };
 
@@ -36,12 +62,50 @@ export function scratchConfig() {
   };
 }
 
+export function seedScratchProfile(
+  profile,
+  scenario,
+  mediaDir = path.join(profile, 'media')
+) {
+  fs.mkdirSync(mediaDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(profile, 'config.json'),
+    JSON.stringify(scratchConfig(), null, 2)
+  );
+  if (!scenario.seedHistory) return;
+  const samplePath = path.join(mediaDir, 'seed-capture.png');
+  const samplePng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==',
+    'base64'
+  );
+  fs.writeFileSync(samplePath, samplePng);
+  const entry = {
+    id: 'seed-capture',
+    type: 'screenshot',
+    originalPath: samplePath,
+    timestamp: Date.now(),
+  };
+  fs.writeFileSync(
+    path.join(profile, 'history.json'),
+    `${JSON.stringify([entry], null, 2)}\n`
+  );
+}
+
 export function parseArgs(argv) {
   const options = { build: true, list: false, scenario: null };
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
     if (arg === '--no-build') options.build = false;
     else if (arg === '--list') options.list = true;
-    else if (arg.startsWith('--')) throw new Error(`unknown option ${arg}`);
+    else if (arg === '--timeout-ms' || arg.startsWith('--timeout-ms=')) {
+      const raw =
+        arg === '--timeout-ms' ? argv[++i] : arg.slice('--timeout-ms='.length);
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        throw new Error(`invalid --timeout-ms value: ${raw ?? 'missing'}`);
+      }
+      options.timeoutMs = parsed;
+    } else if (arg.startsWith('--')) throw new Error(`unknown option ${arg}`);
     else if (options.scenario) throw new Error(`unexpected argument ${arg}`);
     else options.scenario = arg;
   }
@@ -92,10 +156,13 @@ function watchUntil(dir, check, timeoutMs, timeoutMessage, child = null) {
     let settled = false;
     const onExit = code =>
       finish(new Error(`the app exited early with code ${code}`));
+    const onChildError = err =>
+      finish(new Error(`the app process failed: ${err.message}`));
     const watcher = fs.watch(dir, () => {
       const found = check();
       if (found) finish(null, found);
     });
+    watcher.on('error', err => finish(err));
     const timer = setTimeout(
       () => finish(new Error(timeoutMessage)),
       timeoutMs
@@ -106,6 +173,7 @@ function watchUntil(dir, check, timeoutMs, timeoutMessage, child = null) {
         return;
       }
       child.once('exit', onExit);
+      child.once('error', onChildError);
     }
     function finish(error, result) {
       if (settled) return;
@@ -113,6 +181,7 @@ function watchUntil(dir, check, timeoutMs, timeoutMessage, child = null) {
       watcher.close();
       clearTimeout(timer);
       child?.off('exit', onExit);
+      child?.off('error', onChildError);
       if (error) reject(error);
       else resolve(result);
     }
@@ -142,6 +211,35 @@ export function waitForHistory(profile, file, timeoutMs, child = null) {
     `history.json did not record ${file} within ${timeoutMs} ms`,
     child
   );
+}
+
+export function waitForWindowSettle(child, settleMs) {
+  return new Promise((resolve, reject) => {
+    if (child.exitCode !== null) {
+      reject(new Error(`the app exited early with code ${child.exitCode}`));
+      return;
+    }
+    let settled = false;
+    const onExit = code =>
+      finish(new Error(`the app exited early with code ${code}`));
+    const onError = err =>
+      finish(new Error(`the app process failed: ${err.message}`));
+    const timer = setTimeout(
+      () => finish(null, { windowOpened: true }),
+      settleMs
+    );
+    child.once('exit', onExit);
+    child.once('error', onError);
+    function finish(error, value) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.off('exit', onExit);
+      child.off('error', onError);
+      if (error) reject(error);
+      else resolve(value);
+    }
+  });
 }
 
 function canonical(file) {
@@ -184,6 +282,11 @@ function waitForExit(child, timeoutMs) {
   });
 }
 
+export function tailLines(text, maxLines = 40) {
+  const lines = text.trimEnd().split(/\r?\n/).filter(Boolean);
+  return lines.slice(-maxLines);
+}
+
 async function build() {
   await buildDaemon('drive', process.env);
   execFileSync(
@@ -218,8 +321,25 @@ function binaryPath() {
   return path.join(metadata.target_directory, 'debug', BINARY);
 }
 
+async function shutdownChild(binary, child, env) {
+  if (child.pid === undefined) return { exitCode: null, forcedKill: false };
+  if (child.exitCode === null) {
+    spawnSync(binary, ['--intent', 'quit'], {
+      env,
+      stdio: 'ignore',
+      timeout: QUIT_TIMEOUT_MS,
+    });
+  }
+  let exitCode = await waitForExit(child, QUIT_TIMEOUT_MS);
+  if (exitCode !== null) return { exitCode, forcedKill: false };
+  stopProcessTree(child.pid, 'SIGTERM');
+  exitCode = await waitForExit(child, QUIT_TIMEOUT_MS);
+  return { exitCode, forcedKill: true };
+}
+
 export async function drive(options) {
   const scenario = SCENARIOS[options.scenario];
+  const timeoutMs = options.timeoutMs ?? scenario.timeoutMs;
   if (options.build) await build();
   const binary = binaryPath();
   if (!fs.existsSync(binary))
@@ -229,13 +349,10 @@ export async function drive(options) {
     path.join(os.tmpdir(), `poratake-drive-${options.scenario}-`)
   );
   const profile = path.join(evidence, 'profile');
-  fs.mkdirSync(profile);
-  fs.writeFileSync(
-    path.join(profile, 'config.json'),
-    JSON.stringify(scratchConfig(), null, 2)
-  );
+  seedScratchProfile(profile, scenario);
   const env = { ...process.env, PORATAKE_CONFIG_DIR: profile };
-  const log = fs.openSync(path.join(evidence, 'app.log'), 'w');
+  const logPath = path.join(evidence, 'app.log');
+  const log = fs.openSync(logPath, 'w');
 
   const started = performance.now();
   const child = spawn(binary, scenario.args, {
@@ -245,35 +362,33 @@ export async function drive(options) {
   });
   let result = null;
   let failure = null;
+  let exitCode = null;
   try {
-    result = await waitForPng(
-      path.join(profile, 'media'),
-      scenario.timeoutMs,
-      child
-    );
-    result.launchToFileMs = Math.round(performance.now() - started);
-    const remaining = Math.max(
-      1000,
-      Math.round(scenario.timeoutMs - (performance.now() - started))
-    );
-    await waitForHistory(profile, result.file, remaining, child);
+    if (scenario.expectation === 'window') {
+      result = await waitForWindowSettle(
+        child,
+        Math.min(scenario.settleMs ?? 1200, timeoutMs)
+      );
+      result.launchToSettleMs = Math.round(performance.now() - started);
+    } else {
+      result = await waitForPng(path.join(profile, 'media'), timeoutMs, child);
+      result.launchToFileMs = Math.round(performance.now() - started);
+      const remaining = Math.max(
+        1000,
+        Math.round(timeoutMs - (performance.now() - started))
+      );
+      await waitForHistory(profile, result.file, remaining, child);
+    }
   } catch (error) {
     failure = error.message;
+  } finally {
+    const shutdown = await shutdownChild(binary, child, env);
+    exitCode = shutdown.exitCode;
+    if (shutdown.forcedKill) {
+      failure ??= 'the app did not exit after --intent quit';
+    }
+    fs.closeSync(log);
   }
-  if (child.exitCode === null) {
-    spawnSync(binary, ['--intent', 'quit'], {
-      env,
-      stdio: 'ignore',
-      timeout: QUIT_TIMEOUT_MS,
-    });
-  }
-  let exitCode = await waitForExit(child, QUIT_TIMEOUT_MS);
-  if (exitCode === null) {
-    stopProcessTree(child.pid, 'SIGTERM');
-    exitCode = await waitForExit(child, QUIT_TIMEOUT_MS);
-    failure ??= 'the app did not exit after --intent quit';
-  }
-  fs.closeSync(log);
   const logs = path.join(profile, 'logs');
   const panicReports = fs.existsSync(logs)
     ? fs
@@ -281,7 +396,7 @@ export async function drive(options) {
         .filter(name => name.startsWith('panic-'))
         .map(name => path.join(logs, name))
     : [];
-  if (result) {
+  if (result && scenario.expectation === 'screenshot') {
     const history = readHistory(profile);
     const entry = Array.isArray(history)
       ? historyEntry(history, result.file)
@@ -292,11 +407,12 @@ export async function drive(options) {
     if (!entry)
       failure ??= `history.json has no screenshot entry for ${result.file}`;
   }
-  const appLog = fs.readFileSync(path.join(evidence, 'app.log'), 'utf8');
+  const appLog = fs.readFileSync(logPath, 'utf8');
   if (/panicked at/.test(appLog)) failure ??= 'the app log records a panic';
   if (panicReports.length)
     failure ??= `the app panicked: ${panicReports.join(', ')}`;
 
+  const logTail = failure ? tailLines(appLog) : undefined;
   const manifest = {
     scenario: options.scenario,
     description: scenario.description,
@@ -307,6 +423,7 @@ export async function drive(options) {
     failure,
     exitCode,
     panicReports,
+    ...(logTail ? { logTail } : {}),
   };
   fs.writeFileSync(
     path.join(evidence, 'manifest.json'),
@@ -334,6 +451,13 @@ async function main() {
   console.log(
     JSON.stringify(manifest.result ?? { failure: manifest.failure }, null, 2)
   );
+  if (
+    manifest.failure &&
+    Array.isArray(manifest.logTail) &&
+    manifest.logTail.length
+  ) {
+    console.error(`[drive] app.log tail:\n${manifest.logTail.join('\n')}`);
+  }
   process.exit(manifest.failure ? 1 : 0);
 }
 

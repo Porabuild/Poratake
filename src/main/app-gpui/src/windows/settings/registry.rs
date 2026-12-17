@@ -208,7 +208,7 @@ const DISMISS_SECONDS: Options = &[
 
 const APPEARANCE_MODES: Options = &[("system", "System"), ("light", "Light"), ("dark", "Dark")];
 
-const SCREENSHOT_FORMATS: Options = &[("png", "PNG"), ("jpeg", "JPEG")];
+const SCREENSHOT_FORMATS: Options = &[("png", "PNG"), ("jpeg", "JPEG"), ("webp", "WebP")];
 
 const ATTACH_EDGES: Options = &[
     ("right", "Right (side-by-side)"),
@@ -231,6 +231,8 @@ const CLOUD_PROVIDERS: Options = &[
     ("rest", "Self-hosted cloud"),
     ("s3", "S3-compatible storage"),
 ];
+
+const S3_ACLS: Options = &[("private", "Private"), ("public-read", "Public read")];
 
 fn is_s3(config: &SettingsConfig) -> bool {
     config.cloud.active_provider == "s3"
@@ -452,6 +454,17 @@ fn general_items() -> Vec<Item> {
                 set: |config, value| config.history.max_items = value.round(),
             },
         },
+        switch!(
+            "general.historyDeleteFilesOnEvict",
+            Category::General,
+            "History",
+            "Delete files when evicted",
+            "Remove local screenshot files from disk when history items are evicted",
+            "history delete remove files disk evict cleanup",
+            |config| config.history.delete_files_on_evict,
+            |config, value| config.history.delete_files_on_evict = value,
+            visible = |config: &SettingsConfig| config.history.enabled
+        ),
     ]
 }
 
@@ -835,6 +848,22 @@ fn cloud_items() -> Vec<Item> {
             |config| config.cloud.s3.custom_domain.clone(),
             |config, value| config.cloud.s3.custom_domain = value.to_string(),
             hint = "Leave empty to use the default S3 URL",
+            visible = is_s3
+        ),
+        select!(
+            "cloud.s3.acl",
+            Category::Cloud,
+            "S3 Options",
+            "Object ACL",
+            "Access control list header sent with S3 uploads",
+            "cloud s3 acl public private permission access",
+            OptionSource::Static(S3_ACLS),
+            |config| if config.cloud.s3.acl.is_empty() {
+                "private".to_string()
+            } else {
+                config.cloud.s3.acl.clone()
+            },
+            |config, value| config.cloud.s3.acl = value.to_string(),
             visible = is_s3
         ),
         input!(

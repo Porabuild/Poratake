@@ -1,3 +1,5 @@
+use super::layout::{should_persist_video_editor_size, video_editor_window_geometry};
+use super::media::materialize_builtin_audio_tracks;
 use super::*;
 
 fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<gpui::Pixels> {

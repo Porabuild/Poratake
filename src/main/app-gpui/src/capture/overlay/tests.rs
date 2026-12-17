@@ -2075,6 +2075,85 @@ fn color_picker_card_click_copies_the_display_pixel(cx: &mut TestAppContext) {
 }
 
 #[herogpui::test]
+fn color_picker_cycles_formats_persists_selection_and_copies_formatted_value(
+    cx: &mut TestAppContext,
+) {
+    use herogpui::test::TestWindowExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.json");
+    let config = Arc::new(ConfigStore::load_at(config_path.clone()).unwrap());
+    config.update(|config| config.editor.color_picker_format = "rgb".into());
+    cx.update(|cx| {
+        crate::state::set_test_state(cx, config.clone());
+        super::init_bindings(cx);
+    });
+    let service = cx.read(crate::state::state);
+    let (overlay, visual) = herogpui::test::open_window(cx, |window, cx| {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        super::AreaOverlay::with_focus(
+            gpui::Bounds::new(gpui::point(px(0.), px(0.)), size(px(400.), px(300.))),
+            1.,
+            service,
+            crate::capture::intent::CaptureIntent::Screenshot,
+            focus,
+        )
+    });
+    visual.simulate_resize(size(px(400.), px(300.)));
+    visual.update(|_, cx| {
+        overlay.update(cx, |overlay, cx| {
+            overlay.picking_color = true;
+            overlay.pointer = Some(gpui::point(px(100.), px(100.)));
+            overlay.color_frame = Some(Arc::new(image::RgbaImage::from_pixel(
+                400,
+                300,
+                image::Rgba([255, 0, 0, 255]),
+            )));
+            cx.notify();
+        });
+    });
+    assert_eq!(
+        overlay.read_with(visual, |overlay, _| overlay.color_format),
+        crate::capture::color_picker::ColorFormat::Rgb
+    );
+
+    visual.simulate_keystrokes("tab");
+    visual.settle();
+    assert_eq!(
+        overlay.read_with(visual, |overlay, _| overlay.color_format),
+        crate::capture::color_picker::ColorFormat::Hsl
+    );
+    assert_eq!(config.get().editor.color_picker_format, "hsl");
+
+    visual.simulate_keystrokes("tab");
+    visual.settle();
+    assert_eq!(
+        overlay.read_with(visual, |overlay, _| overlay.color_format),
+        crate::capture::color_picker::ColorFormat::Oklch
+    );
+    assert_eq!(config.get().editor.color_picker_format, "oklch");
+
+    let card = visual.expect("color-picker-card");
+    visual.simulate_mouse_down(
+        card.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    let copied = cx
+        .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .expect("clipboard text");
+    assert_eq!(
+        copied,
+        crate::capture::color_picker::ColorFormat::Oklch.format_clipboard([255, 0, 0])
+    );
+
+    config.flush();
+    let reloaded = ConfigStore::load_at(config_path).unwrap();
+    assert_eq!(reloaded.get().editor.color_picker_format, "oklch");
+}
+
+#[herogpui::test]
 fn selection_uses_the_release_position_when_moving_and_resizing(cx: &mut TestAppContext) {
     use gpui::{point, Modifiers, MouseButton};
 

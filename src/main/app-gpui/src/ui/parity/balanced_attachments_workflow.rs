@@ -98,6 +98,7 @@ fn run_case(
                 }))
             }})),
             duration: None,
+            pinned: false,
         },
         100,
         true,

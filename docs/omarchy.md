@@ -47,9 +47,7 @@ without spaces; the default install path satisfies that.
 
 ## Keybindings
 
-Hyprland does not expose global shortcuts to Wayland clients, so Poratake's
-shortcut recorder stays disabled there. Add bindings to
-`~/.config/hypr/bindings.conf` instead, then run `hyprctl reload`:
+When the desktop's XDG Desktop Portal exposes `org.freedesktop.portal.GlobalShortcuts`, Poratake registers its shortcut bindings directly through the portal session on Wayland. On compositors where `GlobalShortcuts` is unavailable (such as Hyprland without a portal shortcuts frontend), Poratake's shortcut recorder stays disabled; add bindings to `~/.config/hypr/bindings.conf` instead, then run `hyprctl reload`:
 
 ```conf
 bindd = SUPER SHIFT, S, Poratake area capture, exec, /home/you/.local/opt/poratake/poratake-gpui --intent capture-area
@@ -65,14 +63,24 @@ Other intent ids include `capture-screen`, `capture-window`, `capture-text`,
 An intent that the current session does not support shows a "Not available"
 toast instead of failing silently.
 
-## Expected to work on Omarchy 4.5
+## Wayland Capabilities
 
 Screen and area screenshots were exercised on Omarchy 4.6.0-rc1 in a virtual
-machine with one 1920×1200 output at scales 1, 1.25, and 2. Other Wayland
-desktops still need runtime verification:
+machine with one 1920×1200 output at scales 1, 1.25, and 2. Multi-monitor and
+additional Wayland portal features are now wired cleanly and await final live
+desktop verification:
 
-- Screen and area screenshots through the ScreenCast portal
-- The screenshot editor, all-in-one panel, history, pin, print, and video editor
+- Screen and area screenshots through the ScreenCast portal across single or
+  multiple `xdg_output` monitors
+- Display selector, timer capture, freeze screen, and color picker (backed by
+  non-interactive `org.freedesktop.portal.Screenshot` with ScreenCast fallback)
+- Screen and area recording through PipeWire ScreenCast with `SPA_META_Cursor`
+  pointer tracking (`cursor.json` sidecar) and PipeWire/V4L2 microphone and
+  camera device discovery + level metering (`media-devices`)
+- The screenshot editor, all-in-one panel, history (with native FFmpeg video
+  thumbnails), pin, print, and video editor
+- Application-level global shortcuts when the desktop exposes
+  `org.freedesktop.portal.GlobalShortcuts` (or Hyprland bindings otherwise)
 - Single instance, file handoff, cloud upload, and theme following
 - aarch64 and x86_64 builds
 
@@ -80,34 +88,22 @@ The optional capture sound uses local audio playback on Wayland. The Linux
 package includes `sounds/capture.wav`.
 
 Local transcription runs in the video editor on files already on disk, so it
-does not need the ScreenCast portal. Releases bundle a CPU-only `whisper-cli`
-for x86_64 and aarch64; the speech models are downloaded on first use. OCR uses
-the bundled Tesseract engine with the English model and automatically adds the
-locale language when its tessdata file is installed. Both still need a pass on
-a real Linux session.
+does not need the ScreenCast portal. Releases bundle CPU `whisper` and optional
+GPU-accelerated `whisper-vulkan` (with automatic CPU fallback) for x86_64 and
+aarch64; speech models are downloaded on first use. OCR uses the bundled
+Tesseract engine with English included and downloads missing `tessdata_fast`
+4.1.0 language files on demand into `~/.config/poratake/tessdata/`.
 
-## Limitations on Wayland
+## Notes & X11-only Capabilities
 
-- **Display count.** Wayland screenshots require a single active display.
-- **Sharing prompt:** the first capture shows the desktop's sharing prompt.
-  Answer it within a minute; otherwise the capture fails and the prompt stays
-  open, so close it and capture again. Later captures reuse the saved choice.
-
-## Not available on Wayland yet
-
-- Screen, area, and window recording
-- Window screenshots, timer capture, scroll capture, freeze screen, display
-  selection, desktop wallpaper, and the color picker
-- Application-level global shortcuts (use Hyprland bindings above)
-
-The Wayland recorder is deliberately disabled. The daemon now reads the portal
-stream's source type, position, and logical size, negotiates the PipeWire frame
-size, and crops area recordings through the same mapping as screenshots, but
-that path has not been verified on a real Wayland session yet. The
-`linuxWayland` target in `src/types/platform-capabilities.json` omits recording,
-and `src/main/app-gpui/src/system/capabilities.rs` applies the runtime
-Wayland/ScreenCast feature gating. Re-enable recording only after source-aware
-stream selection and area mapping have been verified on a real Hyprland session.
+- **Sharing prompt:** the first ScreenCast capture shows the desktop's sharing
+  prompt. Answer it within a minute; otherwise the capture fails and the prompt
+  stays open, so close it and capture again. Later captures reuse the saved
+  restore token.
+- **Still X11-only:** window screenshots (`capture-window`), scroll capture,
+  desktop wallpaper (`desktop-wallpaper`), recording border outline overlay
+  (`recording-overlay` returns `visible: false` on Wayland), and the
+  desktop-icons toggle.
 
 The first Wayland capture shows the desktop's screen-sharing prompt. Poratake
 asks the portal to remember that choice and keeps the restore token in
@@ -115,8 +111,9 @@ asks the portal to remember that choice and keeps the restore token in
 prompt when the desktop's portal supports restoring the choice. Deleting the
 file brings the prompt back.
 
-X11 sessions keep the full Linux feature set, including recording and window
-capture.
+X11 sessions keep the full Linux feature set (minus the desktop-icons toggle),
+including window capture, scroll capture, click-through GTK recording border
+overlays, and desktop wallpaper.
 
 ## Uninstall
 

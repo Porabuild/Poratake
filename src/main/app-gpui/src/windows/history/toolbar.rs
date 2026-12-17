@@ -3,11 +3,12 @@ use herogpui::gpui;
 
 use crate::theme::vars::ThemeVars;
 use crate::ui::chrome;
+use crate::ui::icon::icon_element;
 use crate::ui::icon_button;
 use crate::ui::toolbar;
 use crate::windows::history::model::{HistoryFilter, HistoryLayout, HistorySortOrder};
 use crate::windows::history::HistoryWindow;
-use herogpui::components::Variant;
+use herogpui::components::{InputState, SearchField, Variant};
 
 const TAB_HEIGHT: f32 = 20.0;
 const TAB_PAD_X: f32 = 6.0;
@@ -81,6 +82,7 @@ pub fn toolbar(
     filter: HistoryFilter,
     order: HistorySortOrder,
     layout: HistoryLayout,
+    search: gpui::Entity<InputState>,
     theme: &ThemeVars,
     cx: &mut Context<HistoryWindow>,
 ) -> AnyElement {
@@ -150,16 +152,35 @@ pub fn toolbar(
     let actions = actions.on_children_prepainted(|bounds, _, _| {
         crate::ui::parity::record("history-actions", bounds);
     });
+    let search_field = SearchField::new(search)
+        .placeholder("Search captures…")
+        .search_icon(icon_element("search", px(14.0)))
+        .clear_icon(icon_element("x", px(12.0)))
+        .full_width()
+        .recipe("compact");
+
     div()
         .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
+        .flex_col()
         .gap(px(chrome::TITLE_BAR_GAP))
         .px(px(chrome::HISTORY_TOOLBAR_PX))
         .py(px(chrome::HISTORY_TOOLBAR_PY))
-        .child(filters)
-        .child(actions)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(chrome::TITLE_BAR_GAP))
+                .child(filters)
+                .child(actions),
+        )
+        .child(
+            div()
+                .debug_selector(|| "history-search".to_string())
+                .w_full()
+                .child(search_field),
+        )
         .into_any_element()
 }
 

@@ -2,8 +2,10 @@ use std::collections::BTreeSet;
 
 use poratake_daemon_common::tesseract::ENGLISH;
 
+#[cfg(target_os = "linux")]
 const LOCALE_VARIABLES: [&str; 3] = ["LC_ALL", "LC_MESSAGES", "LANG"];
 
+#[cfg(target_os = "linux")]
 pub fn system_locale() -> Option<String> {
     LOCALE_VARIABLES
         .iter()

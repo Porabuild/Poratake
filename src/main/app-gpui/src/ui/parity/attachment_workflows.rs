@@ -111,6 +111,7 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path) {
                 r#type: HistoryItemType::Screenshot,
                 editor_state: None,
                 duration: None,
+                pinned: false,
             },
             100,
             true,

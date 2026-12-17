@@ -85,11 +85,16 @@
       "screenshot-area",
       "ocr",
       "qrcode",
+      "timer-capture",
       "all-in-one",
+      "recording",
       "video-editor",
+      "freeze-screen",
+      "display-selector",
       "print",
       "transcription",
-      "capture-sound"
+      "capture-sound",
+      "color-picker"
     ],
     "headless": []
   }

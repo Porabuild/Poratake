@@ -1,6 +1,7 @@
 mod error;
 mod frames;
 mod geometry;
+mod outputs;
 mod pixels;
 mod recording;
 mod restore_token;
@@ -12,18 +13,29 @@ mod stream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use image::RgbaImage;
+use poratake_daemon_common::geometry::{DisplayInfo, DisplayOrigin};
+
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub use recording::RecordingSource;
-pub use still::capture_area;
+pub use still::{capture_area, capture_crop_on, capture_display_frames};
 
 use error::ScreencastError;
 use frames::{CapturedFrame, FrameWaitError};
-use geometry::SourceExtent;
+pub use geometry::SourceExtent;
 use restore_token::RestoreTokens;
-use session::PortalSession;
+use session::{PortalSession, SharedAllSources};
 use source::{SourceRequest, StreamInfo};
-use stream::PipeWireStream;
+use stream::{CursorSink, PipeWireStream};
+
+pub fn list_displays() -> anyhow::Result<Vec<DisplayInfo>> {
+    let displays = outputs::displays_from_outputs(&outputs::list_outputs());
+    if displays.is_empty() {
+        anyhow::bail!("Wayland did not expose a connected output");
+    }
+    Ok(displays)
+}
 
 pub struct ScreencastCapture {
     stream: PipeWireStream,
@@ -33,6 +45,13 @@ pub struct ScreencastCapture {
 
 impl ScreencastCapture {
     pub fn open(request: SourceRequest) -> Result<Self, ScreencastError> {
+        Self::open_with_cursor(request, None)
+    }
+
+    pub fn open_with_cursor(
+        request: SourceRequest,
+        cursor_sink: Option<CursorSink>,
+    ) -> Result<Self, ScreencastError> {
         let shared = PortalSession::share(request, &RestoreTokens::from_env())?;
         if let Some(source) = shared.info.source
             && source != request.kind
@@ -43,13 +62,50 @@ impl ScreencastCapture {
                 request.kind.id()
             )));
         }
-        let stream =
-            PipeWireStream::connect(shared.remote, shared.info.node_id, request.frame_rate)?;
+        let stream = PipeWireStream::connect_with_cursor(
+            shared.remote,
+            shared.info.node_id,
+            request.frame_rate,
+            cursor_sink,
+        )?;
         Ok(Self {
             stream,
             _session: shared.session,
             info: shared.info,
         })
+    }
+
+    pub fn capture_all_monitors(
+        frame_rate: u32,
+    ) -> Result<Vec<(RgbaImage, DisplayOrigin, (u32, u32))>, ScreencastError> {
+        let shared = PortalSession::share_all(
+            SourceRequest {
+                kind: source::SourceKind::Monitor,
+                cursor: source::CaptureCursor::Hidden,
+                frame_rate,
+                target: None,
+            },
+            &RestoreTokens::from_env(),
+        )?;
+        let SharedAllSources {
+            session: _session,
+            streams: shared_streams,
+            remote,
+        } = shared;
+        let deadline = Instant::now() + FRAME_TIMEOUT;
+        let captured = stream::capture_streams_once(remote, &shared_streams, frame_rate, deadline)?;
+        let frames = captured
+            .into_iter()
+            .map(|(info, frame)| {
+                let logical = info
+                    .logical_size
+                    .unwrap_or_else(|| frame.image.dimensions());
+                let origin = info.position.unwrap_or_default();
+                (frame.image, origin, logical)
+            })
+            .collect();
+        drop(_session);
+        Ok(frames)
     }
 
     pub fn info(&self) -> StreamInfo {

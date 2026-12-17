@@ -365,6 +365,15 @@ impl Coordinator {
     }
 }
 
+fn read_png_bytes_for_clipboard(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    let format = crate::render::images::ImageOutputFormat::from_path(path);
+    if format == crate::render::images::ImageOutputFormat::Png {
+        return Ok(std::fs::read(path)?);
+    }
+    let rgba = crate::render::images::open_rgba8(path)?;
+    crate::render::images::encode_srgb_png(&rgba)
+}
+
 async fn finalize_capture(path: std::path::PathBuf, silent: bool, cx: &mut gpui::AsyncApp) {
     let (history, play_sound, screenshot) = cx.update(|cx| {
         let service = &cx.global::<crate::state::AppState>().service;
@@ -421,7 +430,7 @@ async fn finalize_capture(path: std::path::PathBuf, silent: bool, cx: &mut gpui:
         let path = path.clone();
         let read = cx
             .background_executor()
-            .spawn(async move { std::fs::read(path) });
+            .spawn(async move { read_png_bytes_for_clipboard(&path) });
         (generation, read)
     });
 
@@ -450,6 +459,7 @@ async fn finalize_capture(path: std::path::PathBuf, silent: bool, cx: &mut gpui:
             r#type: crate::history_store::HistoryItemType::Screenshot,
             editor_state: None,
             duration: None,
+            pinned: false,
         };
         if let Some((title, message)) = write.persist(item, cx).await.warning("screenshot") {
             cx.update(|cx| {

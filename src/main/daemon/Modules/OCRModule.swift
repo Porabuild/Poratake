@@ -33,8 +33,11 @@ class OCRModule: Module {
             let result = Result { try self.recognizeText(from: imagePath) }
             DispatchQueue.main.async {
                 switch result {
-                case .success(let text):
-                    self.respond(id: requestId, result: ["text": text])
+                case .success(let recognition):
+                    self.respond(id: requestId, result: [
+                        "text": recognition.text,
+                        "boxes": recognition.boxes
+                    ])
                 case .failure(let error):
                     self.respondError(id: requestId, code: "OCR_FAILED", message: error.localizedDescription)
                 }
@@ -42,14 +45,14 @@ class OCRModule: Module {
         }
     }
     
-    private func recognizeText(from imagePath: String) throws -> String {
+    private func recognizeText(from imagePath: String) throws -> OCRRecognitionResult {
         let imageUrl = URL(fileURLWithPath: imagePath) as CFURL
         guard let source = CGImageSourceCreateWithURL(imageUrl, nil),
               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw OCRError.imageDecodeFailed
         }
 
-        let mixedLanguageText = try performRecognition(cgImage: cgImage) { request in
+        let mixedLanguage = try performRecognition(cgImage: cgImage) { request in
             request.recognitionLevel = .accurate
             request.usesLanguageCorrection = false
             request.revision = VNRecognizeTextRequestRevision3
@@ -58,8 +61,8 @@ class OCRModule: Module {
                 request.recognitionLanguages = languages
             }
         }
-        if !mixedLanguageText.isEmpty {
-            return mixedLanguageText
+        if !mixedLanguage.text.isEmpty {
+            return mixedLanguage
         }
 
         return try performRecognition(cgImage: cgImage) { request in
@@ -73,8 +76,9 @@ class OCRModule: Module {
     private func performRecognition(
         cgImage: CGImage,
         configure: (VNRecognizeTextRequest) -> Void
-    ) throws -> String {
+    ) throws -> OCRRecognitionResult {
         var recognizedText = ""
+        var recognizedBoxes: [[String: Any]] = []
         var recognitionError: Error?
         let semaphore = DispatchSemaphore(value: 0)
 
@@ -90,8 +94,23 @@ class OCRModule: Module {
                 return
             }
 
-            let texts = observations.compactMap { observation in
-                self.bestCandidateString(from: observation)
+            var texts: [String] = []
+            for observation in observations {
+                guard let candidate = self.bestCandidate(from: observation) else {
+                    continue
+                }
+                let trimmed = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    continue
+                }
+                texts.append(trimmed)
+                if let box = Self.normalizedOCRBox(
+                    boundingBox: observation.boundingBox,
+                    text: trimmed,
+                    confidence: candidate.confidence
+                ) {
+                    recognizedBoxes.append(box)
+                }
             }
 
             recognizedText = texts.joined(separator: "\n")
@@ -107,7 +126,45 @@ class OCRModule: Module {
             throw recognitionError
         }
 
-        return recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return OCRRecognitionResult(
+            text: recognizedText.trimmingCharacters(in: .whitespacesAndNewlines),
+            boxes: recognizedBoxes
+        )
+    }
+
+    static func normalizedOCRBox(boundingBox: CGRect, text: String, confidence: Float) -> [String: Any]? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              boundingBox.origin.x.isFinite,
+              boundingBox.origin.y.isFinite,
+              boundingBox.size.width.isFinite,
+              boundingBox.size.height.isFinite,
+              boundingBox.size.width > 0.0,
+              boundingBox.size.height > 0.0 else {
+            return nil
+        }
+        let left = min(max(Double(boundingBox.origin.x), 0.0), 1.0)
+        let flippedTop = 1.0 - Double(boundingBox.origin.y) - Double(boundingBox.size.height)
+        let flippedBottom = 1.0 - Double(boundingBox.origin.y)
+        let top = min(max(flippedTop, 0.0), 1.0)
+        let right = min(max(Double(boundingBox.origin.x) + Double(boundingBox.size.width), 0.0), 1.0)
+        let bottom = min(max(flippedBottom, 0.0), 1.0)
+        let width = right - left
+        let height = bottom - top
+        guard width > 0.0, height > 0.0 else {
+            return nil
+        }
+        var payload: [String: Any] = [
+            "x": left,
+            "y": top,
+            "width": width,
+            "height": height,
+            "text": trimmed
+        ]
+        if confidence.isFinite {
+            payload["confidence"] = min(max(Double(confidence), 0.0), 1.0)
+        }
+        return payload
     }
 
     private func recognitionLanguages(for request: VNRecognizeTextRequest) -> [String] {
@@ -127,13 +184,13 @@ class OCRModule: Module {
         return preferredLanguages.filter { supportedLanguages.contains($0) }
     }
 
-    private func bestCandidateString(from observation: VNRecognizedTextObservation) -> String? {
+    private func bestCandidate(from observation: VNRecognizedTextObservation) -> VNRecognizedText? {
         let candidates = observation.topCandidates(5)
         if let cjkCandidate = candidates.first(where: { containsCJK($0.string) }) {
-            return cjkCandidate.string
+            return cjkCandidate
         }
 
-        return candidates.first?.string
+        return candidates.first
     }
 
     private func containsCJK(_ text: String) -> Bool {
@@ -144,6 +201,11 @@ class OCRModule: Module {
                 (value >= 0xF900 && value <= 0xFAFF)
         }
     }
+}
+
+private struct OCRRecognitionResult {
+    let text: String
+    let boxes: [[String: Any]]
 }
 
 private enum OCRError: LocalizedError {

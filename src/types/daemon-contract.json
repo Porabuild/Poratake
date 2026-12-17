@@ -115,7 +115,7 @@
       "errors": ["CAPTURE_FAILED", "UI_ERROR"]
     },
     "media-devices": {
-      "platforms": ["macos", "windows"],
+      "platforms": ["macos", "windows", "linux"],
       "shared": ["list", "startMicTest", "stopMicTest"],
       "linux": [],
       "listRequest": {
@@ -148,9 +148,12 @@
         }
       },
       "result": {
-        "fields": ["text"],
+        "fields": ["text", "boxes"],
         "required": ["text"],
-        "types": { "text": "string" }
+        "types": {
+          "text": "string",
+          "boxes": "optional-ocr-box-array"
+        }
       },
       "errors": ["INVALID_PARAMS", "FILE_NOT_FOUND", "OCR_FAILED"]
     },
@@ -208,7 +211,7 @@
       }
     },
     "recording-overlay": {
-      "platforms": ["macos", "windows"],
+      "platforms": ["macos", "windows", "linux"],
       "shared": ["show", "showWindow", "hide"],
       "linux": [],
       "events": {

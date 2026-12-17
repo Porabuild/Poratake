@@ -12,6 +12,7 @@
 //! logging settings shared by the daemon's recorder, its side tracks, and the
 //! editor's export encoder.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command};
 use std::sync::{Arc, Mutex};
@@ -166,6 +167,45 @@ pub fn h264_available() -> bool {
     resolve_h264().is_some()
 }
 
+pub fn extract_frame_png_args(source: &Path, max_dimension: u32) -> Vec<OsString> {
+    let mut args: Vec<OsString> = quiet_args().into_iter().map(OsString::from).collect();
+    args.push("-i".into());
+    args.push(source.as_os_str().to_os_string());
+    args.push("-frames:v".into());
+    args.push("1".into());
+    if max_dimension > 0 {
+        args.push("-vf".into());
+        args.push(
+            format!(
+                "scale='min({max_dimension}\\,iw)':'min({max_dimension}\\,ih)':force_original_aspect_ratio=decrease"
+            )
+            .into(),
+        );
+    }
+    args.extend([
+        "-f".into(),
+        "image2pipe".into(),
+        "-c:v".into(),
+        "png".into(),
+        "pipe:1".into(),
+    ]);
+    args
+}
+
+pub fn extract_frame_png(binary: &Path, source: &Path, max_dimension: u32) -> Option<Vec<u8>> {
+    if !source.is_file() {
+        return None;
+    }
+    let output = Command::new(binary)
+        .args(extract_frame_png_args(source, max_dimension))
+        .output()
+        .ok()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    Some(output.stdout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +259,29 @@ mod tests {
             assert!(args.contains(&"yuv420p".to_string()));
             assert!(args.contains(&"+faststart".to_string()));
         }
+    }
+
+    #[test]
+    fn extract_frame_png_args_scale_and_pipe_single_frame() {
+        let source = Path::new("/tmp/sample.mp4");
+        let args = extract_frame_png_args(source, 300);
+        assert!(args.contains(&OsString::from("-frames:v")));
+        assert!(args.contains(&OsString::from("1")));
+        assert!(args.contains(&OsString::from("pipe:1")));
+        assert!(args.contains(&OsString::from(
+            "scale='min(300\\,iw)':'min(300\\,ih)':force_original_aspect_ratio=decrease"
+        )));
+    }
+
+    #[test]
+    fn extract_frame_png_returns_none_for_missing_source() {
+        assert_eq!(
+            extract_frame_png(
+                Path::new("ffmpeg"),
+                Path::new("/nonexistent/poratake-sample.mp4"),
+                300,
+            ),
+            None
+        );
     }
 }

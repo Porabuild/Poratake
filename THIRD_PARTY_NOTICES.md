@@ -14,7 +14,7 @@ On macOS, Poratake bundles an FFmpeg binary built from the unmodified FFmpeg 9.0
 
 ## whisper.cpp
 
-Poratake bundles a `whisper-cli` binary built from [whisper.cpp](https://github.com/ggml-org/whisper.cpp) v1.9.2 at commit `306c88f4d1286aec1bf96e544632897886af5501` using `scripts/build-whisper.sh` and `scripts/build-whisper-win.ps1`. On Linux, `scripts/build-whisper.sh` builds a CPU-only binary for the host architecture with OpenMP disabled, and statically links the GNU C++ runtime (`libstdc++` and `libgcc` from GCC), which is licensed under the GNU General Public License v3 with the GCC Runtime Library Exception 3.1; the exception permits distributing the compiled binary under the terms of its own license. Speech-recognition models are not distributed with Poratake; they are downloaded from Hugging Face at the user's request.
+Poratake bundles a `whisper-cli` binary built from [whisper.cpp](https://github.com/ggml-org/whisper.cpp) v1.9.2 at commit `306c88f4d1286aec1bf96e544632897886af5501` using `scripts/build-whisper.sh` and `scripts/build-whisper-win.ps1`. On Linux, `scripts/build-whisper.sh` builds a CPU-only binary for the host architecture with OpenMP disabled, and statically links the GNU C++ runtime (`libstdc++` and `libgcc` from GCC), which is licensed under the GNU General Public License v3 with the GCC Runtime Library Exception 3.1; the exception permits distributing the compiled binary under the terms of its own license. When Vulkan SDK/headers and `glslc` are available during the build, `scripts/build-whisper.sh` and `scripts/build-whisper-win.ps1` also build an optional `whisper-vulkan` sidecar binary (`-DGGML_VULKAN=ON`) from the same MIT-licensed `whisper.cpp` source, and the shell automatically falls back to the CPU `whisper` binary if GPU execution fails. Speech-recognition models are not distributed with Poratake; they are downloaded from Hugging Face at the user's request.
 
 MIT License
 
@@ -103,7 +103,7 @@ The GPUI image pipeline also uses `moxcms` 0.8.1 (BSD-3-Clause OR Apache-2.0) an
 | Crate                      |         Version | License                   |
 | -------------------------- | --------------: | ------------------------- |
 | `anyhow`                   |         1.0.104 | MIT OR Apache-2.0         |
-| `ashpd`                    |         0.13.13 | MIT                       |
+| `ashpd`                    |          0.14.3 | MIT                       |
 | `async-io`                 |           2.6.0 | Apache-2.0 OR MIT         |
 | `base64`                   |          0.23.1 | MIT OR Apache-2.0         |
 | `chrono`                   |          0.4.45 | MIT OR Apache-2.0         |
@@ -126,21 +126,23 @@ The GPUI image pipeline also uses `moxcms` 0.8.1 (BSD-3-Clause OR Apache-2.0) an
 | `objc2-foundation`         |           0.3.2 | MIT                       |
 | `objc2-user-notifications` |           0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | `parking_lot`              |          0.12.5 | MIT OR Apache-2.0         |
-| `pipewire`                 |           0.8.0 | MIT                       |
+| `pipewire`                 |           0.9.2 | MIT                       |
 | `raw-window-handle`        |           0.6.2 | MIT OR Apache-2.0 OR Zlib |
-| `resvg`                    |          0.45.1 | Apache-2.0 OR MIT         |
+| `resvg`                    |          0.49.0 | Apache-2.0 OR MIT         |
 | `rfd`                      |          0.15.4 | MIT                       |
 | `rodio`                    |          0.22.2 | MIT OR Apache-2.0         |
 | `rqrr`                     |          0.10.1 | MIT                       |
 | `sha2`                     |          0.11.0 | MIT OR Apache-2.0         |
 | `smallvec`                 |          1.15.2 | MIT OR Apache-2.0         |
 | `smol`                     |           2.0.2 | Apache-2.0 OR MIT         |
-| `tiny-skia`                |          0.11.4 | BSD-3-Clause              |
+| `tiny-skia`                |          0.12.0 | BSD-3-Clause              |
 | `tray-icon`                |          0.24.2 | MIT OR Apache-2.0         |
 | `ureq`                     |           3.4.0 | MIT OR Apache-2.0         |
-| `usvg`                     |          0.45.1 | Apache-2.0 OR MIT         |
+| `usvg`                     |          0.49.0 | Apache-2.0 OR MIT         |
 | `velopack`                 | 1.3.39-g8d2844f | MIT                       |
-| `windows`                  |          0.61.3 | MIT OR Apache-2.0         |
+| `wayland-client`           |         0.31.15 | MIT                       |
+| `wayland-protocols`        |         0.32.13 | MIT                       |
+| `windows`                  |          0.62.2 | MIT OR Apache-2.0         |
 | `xcb`                      |           1.7.1 | MIT                       |
 | `serde`                    |         1.0.229 | MIT OR Apache-2.0         |
 | `serde_json`               |         1.0.157 | MIT OR Apache-2.0         |
@@ -232,7 +234,7 @@ The GPUI migration also changes these transitive packages in the locked graph, i
 - Apache-2.0 — `borsh-derive` 1.9.0.
 - Apache-2.0 WITH LLVM-exception OR MIT OR Apache-2.0 — `rustix` 1.1.6.
 - BSD-3-Clause — `tiny-skia` 0.12.0, `tiny-skia-path` 0.12.0.
-- MIT — `ashpd` 0.14.3, `fontdb` 0.24.0, `harfrust` 0.12.0, `imagesize` 0.15.0, `mio` 1.2.4, `oo7` 0.7.3, `taffy` 0.16.1, `tokio` 1.54.2, `zbus` 6.3.0, `zbus_macros` 6.6.0, `zbus_utils` 6.2.0, `zed-scap` 0.3.0, `zed-xim` 0.3.0, `zed-xim-ctext` 0.3.0, `zed-xim-parser` 0.3.0, `zgvariant` 2.0.0, `zgvariant_derive` 2.0.0, `zruntime` 0.2.4.
+- MIT — `ashpd` 0.14.3, `fontdb` 0.24.0, `harfrust` 0.12.0, `imagesize` 0.15.0, `mio` 1.2.4, `oo7` 0.7.3, `taffy` 0.16.1, `tokio` 1.54.2, `wayland-client` 0.31.15, `wayland-protocols` 0.32.13, `zbus` 6.3.0, `zbus_macros` 6.6.0, `zbus_utils` 6.2.0, `zed-scap` 0.3.0, `zed-xim` 0.3.0, `zed-xim-ctext` 0.3.0, `zed-xim-parser` 0.3.0, `zgvariant` 2.0.0, `zgvariant_derive` 2.0.0, `zruntime` 0.2.4.
 - MIT OR Apache-2.0 — `aes` 0.9.4, `async-task` 4.8.0, `bit-set` 0.11.1, `bit-vec` 0.10.2, `bitflags` 2.13.2, `block-padding` 0.4.2, `borsh` 1.9.0, `cbc` 0.2.1, `cipher` 0.5.2, `core_detect` 1.0.0, `cpubits` 0.1.1, `hkdf` 0.13.0, `inout` 0.2.6, `naga` 31.0.1, `naga-types` 31.0.1, `pastey` 0.2.3, `pbkdf2` 0.13.0, `proptest` 1.12.0, `proptest-macro` 0.6.0, `rand_xorshift` 0.5.0, `resvg` 0.49.0, `socket2` 0.6.5, `unicode-properties` 0.1.3, `usvg` 0.49.0, `wgpu` 31.0.1, `wgpu-core` 31.0.1, `wgpu-core-deps-apple` 31.0.1, `wgpu-core-deps-emscripten` 31.0.1, `wgpu-core-deps-linux-android-bsd` 31.0.1, `wgpu-core-deps-wasm` 31.0.1, `wgpu-core-deps-windows` 31.0.1, `wgpu-hal` 31.0.1, `wgpu-naga-bridge` 31.0.1, `wgpu-sync` 31.0.1, `wgpu-types` 31.0.1, `zed-font-kit` 0.3.0.
 - MIT OR Apache-2.0 OR Zlib — `glow` 0.18.0, `macro_rules_attribute` 0.2.3, `macro_rules_attribute-proc_macro` 0.2.3.
 
@@ -244,13 +246,13 @@ HeroGPUI also introduces ICU4X calendar and date/time components and compiled lo
 
 On Linux, `tray-icon` uses its GTK/AppIndicator backend. The locked runtime closure adds `atk`/`atk-sys` 0.18.2, `cairo-rs` 0.18.5/`cairo-sys-rs` 0.18.2, `gdk`/`gdk-sys` 0.18.2, `gdk-pixbuf` 0.18.5/`gdk-pixbuf-sys` 0.18.0, `gio` 0.18.4/`gio-sys` 0.18.1, `glib` 0.18.5/`glib-sys` 0.18.1, `gobject-sys` 0.18.0, `gtk`/`gtk-sys` 0.18.2, and `pango` 0.18.3/`pango-sys` 0.18.0 (all MIT); `libappindicator`/`libappindicator-sys` 0.9.0 (Apache-2.0 OR MIT); and `libloading` 0.7.4 (ISC). Its build-only closure adds `cfg-expr` 0.15.8, `field-offset` 0.3.6, `proc-macro-crate` 1.3.1 and 2.0.0, `proc-macro-error`/`proc-macro-error-attr` 1.0.4, `system-deps` 6.2.2, and `toml_edit` 0.19.15 and 0.20.7 (MIT OR Apache-2.0); `gtk3-macros` 0.18.2 and `glib-macros` 0.18.5 (MIT); `target-lexicon` 0.12.16 (Apache-2.0 WITH LLVM-exception); and `version-compare` 0.2.1 and `winnow` 0.5.40 (MIT).
 
-On Linux, `poratake-daemon-linux` captures and presents exact physical X11 frames through `xcb`, captures Wayland through its own ScreenCast portal client and PipeWire stream, and uses an event-driven GTK runtime for timer control and printing. The portal client uses `ashpd` 0.13.13 with its `async-io` backend, the `zbus` 5.19.0 D-Bus stack. The Wayland runtime closure adds `pipewire`/`pipewire-sys`/`libspa`/`libspa-sys` 0.8.0 (MIT), `cookie-factory` 0.3.3 (MIT), and `nix` 0.27.1 (MIT). Its build closure adds `annotate-snippets` 0.9.2 (Apache-2.0 OR MIT), `bindgen` 0.69.5 (BSD-3-Clause), `convert_case` 0.6.0 (MIT), `itertools` 0.12.1 (MIT OR Apache-2.0), `lazycell` 1.3.0 (MIT OR Apache-2.0), `unicode-width` 0.1.14 (MIT OR Apache-2.0), and `yansi-term` 0.1.2 (MIT).
+On Linux, `poratake-daemon-linux` captures and presents exact physical X11 frames through `xcb`, captures Wayland through its own ScreenCast portal client and PipeWire stream, reads Wayland output geometry through `wayland-client` 0.31.15 and `wayland-protocols` 0.32.13, and uses an event-driven GTK runtime for timer control and printing. The portal client uses `ashpd` 0.14.3 with its `async-io` backend and the `zbus` 6.3.0 D-Bus stack. The Wayland runtime closure adds `pipewire`/`pipewire-sys`/`libspa`/`libspa-sys` 0.9.2 (MIT), `cookie-factory` 0.3.3 (MIT), and `nix` 0.30.1 (MIT). Its build closure adds `annotate-snippets` 0.11.5 (Apache-2.0 OR MIT), `bindgen` 0.72.1 (BSD-3-Clause), `cfg-expr` 0.20.11 (MIT OR Apache-2.0), `convert_case` 0.8.0 / 0.10.0 / 0.11.0 (MIT), `itertools` 0.13.0 / 0.14.0 (MIT OR Apache-2.0), `system-deps` 7.0.8 (MIT OR Apache-2.0), `target-lexicon` 0.13.5 (Apache-2.0 WITH LLVM-exception), and `unicode-width` 0.2.2 (MIT OR Apache-2.0).
 
-The application requests only the PNG, JPEG, and GIF codecs from `image`, but GPUI (`gpui` 0.3.0) also enables its BMP, DDS, OpenEXR, Farbfeld, Radiance HDR, ICO, PNM, QOI, TGA, TIFF, and WebP codecs. The locked closure therefore includes `exr` 1.74.2 (BSD-3-Clause), `image-webp` 0.2.4 (MIT OR Apache-2.0), `qoi` 0.4.1 (MIT OR Apache-2.0), and `tiff` 0.11.3 (MIT). The GIF codec pulls in `gif` 0.14.2 and `weezl` 0.1.12 (both MIT OR Apache-2.0) and `color_quant` 1.1.0 (MIT).
+The application requests PNG, JPEG, WebP, and GIF codecs from `image`, while GPUI (`gpui` 0.3.0) also enables its BMP, DDS, OpenEXR, Farbfeld, Radiance HDR, ICO, PNM, QOI, TGA, TIFF, and WebP codecs. The locked closure therefore includes `exr` 1.74.2 (BSD-3-Clause), `image-webp` 0.2.4 (MIT OR Apache-2.0), `qoi` 0.4.1 (MIT OR Apache-2.0), and `tiff` 0.11.3 (MIT). The GIF codec pulls in `gif` 0.14.2 and `weezl` 0.1.12 (both MIT OR Apache-2.0) and `color_quant` 1.1.0 (MIT).
 
 On Linux, the GPUI shell reads the compositor's logical output geometry through `wayland-client` 0.31.15 (MIT) with the `xdg-output` unstable protocol from `wayland-protocols` 0.32.13 (MIT).
 
-`tiny-skia` is the shell's software rasterizer. The image editor's export and the video editor's frame composition draw through it, which is what keeps a saved file identical to the on-screen preview. It pulls in `tiny-skia-path` 0.11.4 (BSD-3-Clause), `strict-num` 0.1.1 (MIT) and `arrayref` 0.3.9 (BSD-2-Clause). `usvg`/`resvg` render the recorded pointer, whose artwork is the same SVG markup the renderer draws; they pull in `svgtypes` 0.15.3, `simplecss` 0.2.2, `roxmltree` 0.20.0 and `kurbo` 0.11.3 (all Apache-2.0 OR MIT) plus `fontdb` 0.23.0, `rustybuzz` 0.20.1 and `imagesize` 0.13.0 (all MIT).
+`tiny-skia` is the shell's software rasterizer. The image editor's export and the video editor's frame composition draw through it, which is what keeps a saved file identical to the on-screen preview. It pulls in `tiny-skia-path` 0.12.0 (BSD-3-Clause), `strict-num` 0.1.1 (MIT) and `arrayref` 0.3.9 (BSD-2-Clause). `usvg`/`resvg` render the recorded pointer, whose artwork is the same SVG markup the renderer draws; they pull in `svgtypes` 0.16.1, `simplecss` 0.2.2, `roxmltree` 0.21.1 and `kurbo` 0.13.1 (all Apache-2.0 OR MIT) plus `fontdb` 0.24.0, `harfrust` 0.12.0 and `imagesize` 0.15.0 (all MIT).
 
 `ureq` performs the cloud uploads. It is built with `--no-default-features --features rustls`, which pulls in `ureq-proto` 0.6.1 (MIT OR Apache-2.0), `rustls` 0.23.46 (Apache-2.0 OR ISC OR MIT) with its `ring` 0.17.14 crypto provider (Apache-2.0 AND ISC) and `rustls-webpki` 0.103.16 (ISC), and the `webpki-roots` 1.0.11 trust store (CDLA-Permissive-2.0). `hmac` and `sha2` implement the AWS Signature Version 4 signing the S3-compatible provider requires; uploads go only to the user's own storage, never to Capty infrastructure.
 
@@ -262,6 +264,4 @@ Poratake embeds Lucide v1.32.0 icon paths in `src/main/app-gpui/src/ui/icons_dat
 
 ## Sounds
 
-Poratake synthesizes `public/sounds/capture.wav` (PCM mono, 44,100 Hz, 16-bit signed WAV, 240 ms) procedurally without external samples via `scripts/generate-capture-sound.py` using only the Python standard library. Both `scripts/generate-capture-sound.py` (maintained as the preferred source form) and `public/sounds/capture.wav` are first-party Poratake assets distributed under the repository license (GNU AGPL-3.0-only, `LICENSE`) and bundled in macOS, Windows, and Linux packages.
-
-The twelve keyboard switch MP3 recordings under `public/sounds/keyboard/` (`cherry-blue/press-1.mp3` through `press-4.mp3`, `cherry-brown/press-1.mp3` through `press-4.mp3`, and `cherry-red/press-1.mp3` through `press-4.mp3`) are unchanged from the upstream Capty source tree at local initial commit `17682580a65612b06da03e6722d814029556f6e5` (`17682580`). These inherited assets ship in the macOS, Windows and Linux packages; neither the upstream tree nor their embedded metadata (each file contains only an FFmpeg `Lavf` `TSSE` encoder tag) identifies per-recording authors, original sources, or standalone license terms.
+Poratake synthesizes all bundled sound effects procedurally without external samples using only the Python standard library: `public/sounds/capture.wav` (PCM mono, 44,100 Hz, 16-bit signed WAV, 240 ms) via `scripts/generate-capture-sound.py`, and the twelve mechanical keyboard switch WAV recordings under `public/sounds/keyboard/` (`cherry-blue/press-1.wav` through `press-4.wav`, `cherry-brown/press-1.wav` through `press-4.wav`, and `cherry-red/press-1.wav` through `press-4.wav`, PCM mono, 48,000 Hz, 16-bit signed WAV) via `scripts/generate-keyboard-sounds.py`. These generator scripts (maintained as the preferred source form) and generated WAV files are first-party Poratake assets distributed under the repository license (GNU AGPL-3.0-only, `LICENSE`) and bundled in macOS, Windows, and Linux packages.

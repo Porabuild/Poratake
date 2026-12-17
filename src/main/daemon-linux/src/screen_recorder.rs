@@ -39,8 +39,56 @@ use crate::capture::{
     X11WindowClosed, X11WindowSource, capture_x11_drawable, even_video_dimensions, pad_video_frame,
     x11_region_source,
 };
-use crate::recording_input::InputRecorder;
+use crate::recording_input::{CursorTimeline, InputRecorder};
 use crate::recording_tracks::{Track, TrackKind, TrackPrefs, spawn_tracks};
+
+enum RecorderInput {
+    X11(InputRecorder),
+    Wayland(Arc<CursorTimeline>),
+}
+
+impl RecorderInput {
+    fn sync_origin(&self) {
+        match self {
+            Self::X11(input) => input.sync_origin(),
+            Self::Wayland(timeline) => timeline.sync_origin(),
+        }
+    }
+
+    fn pause(&self) {
+        match self {
+            Self::X11(input) => input.pause(),
+            Self::Wayland(timeline) => timeline.pause(),
+        }
+    }
+
+    fn resume(&self) {
+        match self {
+            Self::X11(input) => input.resume(),
+            Self::Wayland(timeline) => timeline.resume(),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Self::X11(input) = self {
+            input.shutdown();
+        }
+    }
+
+    fn finish(
+        &mut self,
+        duration: f64,
+        output_directory: &std::path::Path,
+    ) -> anyhow::Result<(Option<std::path::PathBuf>, Option<std::path::PathBuf>)> {
+        match self {
+            Self::X11(input) => input.finish(duration, output_directory),
+            Self::Wayland(timeline) => Ok((
+                timeline.write_cursor_file(duration, output_directory)?,
+                None,
+            )),
+        }
+    }
+}
 
 const STATE_RECORDING: u8 = 1;
 const STATE_PAUSED: u8 = 2;
@@ -96,12 +144,8 @@ struct ActiveRecording {
     /// Signalled when the pump — which runs on the session-setup thread —
     /// exits, letting `stop` bound its wait.
     pump_done: Option<Receiver<()>>,
-    /// Audio tracks and camera picture-in-picture; the recording stays
-    /// video-only when none could be started.
     tracks: Vec<Track>,
-    /// Passive input capture (cursor + keyboard timelines), `None` when the
-    /// display cannot support it.
-    input: Option<InputRecorder>,
+    input: Option<RecorderInput>,
 }
 
 impl Drop for ActiveRecording {
@@ -277,6 +321,7 @@ impl ScreenRecorderModule {
             // why this whole setup runs off the router thread.
             let mut grab_frame: Box<dyn FnMut() -> anyhow::Result<RgbaImage>>;
             let mut window_bounds = None;
+            let mut wayland_cursor = None;
             let grab = match backend {
                 Backend::X11 => {
                     if let Some(window_id) = window_id {
@@ -346,6 +391,7 @@ impl ScreenRecorderModule {
                             }
                         };
                         let (width, height) = source.size();
+                        wayland_cursor = Some(source.cursor_timeline());
                         grab_frame = Box::new(move || source.next_frame());
                         CaptureRect {
                             x: 0,
@@ -412,13 +458,13 @@ impl ScreenRecorderModule {
                 frame_rate,
                 &output_directory,
             );
-            // Passive input capture mirrors the Windows tracker; XInput2 does
-            // not exist on native Wayland, so sessions there record without
-            // the cursor/keystroke timelines.
-            let input = if backend == Backend::X11 {
-                InputRecorder::start(grab, video_grab, keyboard_enabled, window_bounds)
-            } else {
-                None
+            let input = match backend {
+                Backend::X11 => {
+                    InputRecorder::start(grab, video_grab, keyboard_enabled, window_bounds)
+                        .map(RecorderInput::X11)
+                }
+                Backend::Wayland => wayland_cursor.map(RecorderInput::Wayland),
+                Backend::Headless => None,
             };
 
             if let Some(input) = input.as_ref() {

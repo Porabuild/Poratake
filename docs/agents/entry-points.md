@@ -33,6 +33,7 @@ installed app's profile and lock, so the installed app receives it.
 - `open-in-editor`
 - `open-clipboard-in-editor`
 - `pin`
+- `unlock-all-pins`
 - `record-screen`
 - `record-area`
 - `record-window`
@@ -135,7 +136,7 @@ installed app's profile and lock, so the installed app receives it.
 - `PORATAKE_NATIVE_SMOKE_START_DELAY`: `src/main/app-gpui/src/ui/native_smoke.rs`
 - `PORATAKE_NATIVE_SMOKE_SYSTEM_AUDIO`: `src/main/app-gpui/src/ui/native_smoke.rs`
 - `PORATAKE_NATIVE_SMOKE_TARGET`: `src/main/app-gpui/src/ui/native_smoke.rs`
-- `PORATAKE_NATIVE_SMOKE_VIDEO_PLAYBACK`: `src/main/app-gpui/src/video/decoder.rs`, `src/main/app-gpui/src/windows/video_editor/mod.rs`, `src/main/app-gpui/src/windows/video_editor/preview.rs`
+- `PORATAKE_NATIVE_SMOKE_VIDEO_PLAYBACK`: `src/main/app-gpui/src/video/decoder.rs`, `src/main/app-gpui/src/windows/video_editor/preview.rs`, `src/main/app-gpui/src/windows/video_editor/preview_controller.rs`
 - `PORATAKE_NATIVE_SMOKE_WINDOW`: `src/main/app-gpui/src/ui/native_smoke.rs`
 
 ### macOS native UI probe (`--native-ui-probe`)
@@ -159,7 +160,7 @@ installed app's profile and lock, so the installed app receives it.
 - `PORATAKE_NATIVE_SCROLL_FIXTURE_WIDTH`: `src/main/app-gpui/src/windows/scroll_capture.rs`
 - `PORATAKE_NATIVE_TOOLTIP_PARITY_PROOF`: `scripts/parity/windows-recording-tooltip-test.ps1`, `src/main/app-gpui/src/system/native_tooltip.rs`
 - `PORATAKE_NATIVE_TOOLTIP_PROOF`: `src/main/app-gpui/src/system/native_tooltip.rs`
-- `PORATAKE_NATIVE_TOOLTIP_VIDEO_PROOF`: `scripts/parity/windows-recording-tooltip-test.ps1`, `src/main/app-gpui/src/video/decoder.rs`, `src/main/app-gpui/src/video/export.rs`
+- `PORATAKE_NATIVE_TOOLTIP_VIDEO_PROOF`: `scripts/parity/windows-recording-tooltip-test.ps1`, `src/main/app-gpui/src/video/decoder.rs`, `src/main/app-gpui/src/video/export/tests_parity.rs`
 
 ### Test-only switches
 
@@ -191,7 +192,7 @@ installed app's profile and lock, so the installed app receives it.
 - `PORATAKE_TEST_PROXY_BIN`: `src/main/daemon-linux/tests/x11.rs`
 - `PORATAKE_TEST_PROXY_READY`: `src/main/daemon-linux/tests/x11.rs`
 - `PORATAKE_TEST_RAW_SINK`: `src/main/daemon-linux/tests/x11.rs`
-- `PORATAKE_TEST_RECORDING`: `src/main/app-gpui/src/video/export.rs`, `src/main/app-gpui/src/windows/video_editor/keyboard_demo_tests.rs`
+- `PORATAKE_TEST_RECORDING`: `src/main/app-gpui/src/video/export/tests_parity.rs`, `src/main/app-gpui/src/windows/video_editor/keyboard_demo_tests.rs`
 - `PORATAKE_TEST_RECOVERY_OUTPUT`: `tests/native/recording-timeline.swift`
 - `PORATAKE_TEST_SCROLL_SHUTDOWN`: `src/main/app-gpui/src/capture/coordinator.rs`
 - `PORATAKE_TEST_STATIC_AUDIO_OUTPUT`: `tests/native/recording-timeline.swift`
@@ -235,8 +236,9 @@ installed app's profile and lock, so the installed app receives it.
 - `PORATAKE_RELEASE_NOTES_PATH`: `scripts/package-gpui-win.mjs`
 - `PORATAKE_REPLACEFILE_SACL_PROOF`: `scripts/parity/windows-recording-tooltip-test.ps1`, `src/main/app-gpui/src/config/store.rs`
 - `PORATAKE_RUN_WINDOWS_SCROLL_CAPTURE_TEST`: `.github/workflows/checks.yml`, `scripts/parity/windows-scroll-capture-test.ps1`
-- `PORATAKE_SYSTEM_AUDIO_FIXTURE`: `scripts/parity/windows-recording-tooltip-test.ps1`, `src/main/app-gpui/src/video/export.rs`, `src/main/daemon-win/src/modules/recording_audio.rs`
-- `PORATAKE_SYSTEM_AUDIO_PROOF`: `scripts/parity/windows-recording-tooltip-test.ps1`, `src/main/app-gpui/src/video/export.rs`
+- `PORATAKE_SKIP_WHISPER_VULKAN`: `scripts/build-whisper-win.ps1`, `scripts/build-whisper.sh`
+- `PORATAKE_SYSTEM_AUDIO_FIXTURE`: `scripts/parity/windows-recording-tooltip-test.ps1`, `src/main/app-gpui/src/video/export/tests_parity.rs`, `src/main/daemon-win/src/modules/recording_audio.rs`
+- `PORATAKE_SYSTEM_AUDIO_PROOF`: `scripts/parity/windows-recording-tooltip-test.ps1`, `src/main/app-gpui/src/video/export/tests_parity.rs`
 - `PORATAKE_TESSDATA_DIRS`: `src/main/daemon-common/src/tesseract/mod.rs`, `src/main/daemon-linux/tests/ocr.rs`
 - `PORATAKE_TESSERACT_PATH`: `src/main/daemon-common/src/tesseract/mod.rs`, `src/main/daemon-linux/tests/ocr.rs`
 - `PORATAKE_TRACE_FILE`: `scripts/parity/windows-recording-tooltip-test.ps1`, `scripts/parity/windows-scroll-capture-test.ps1`, `src/main/daemon-win/src/trace.rs`

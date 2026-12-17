@@ -9,9 +9,10 @@ use gpui::{
     SharedString, Styled, Subscription, WeakEntity, Window,
 };
 use herogpui::gpui;
+#[cfg(any(target_os = "macos", windows))]
+use poratake_daemon_common::contract::{CameraPreviewRequest, CameraPreviewUpdateRequest};
 use poratake_daemon_common::contract::{
-    CameraPreviewRequest, CameraPreviewUpdateRequest, RECORDING_TARGET_CLOSED,
-    SCREEN_RECORDER_ERROR_EVENT, SYSTEM_EXIT_EVENT,
+    RECORDING_TARGET_CLOSED, SCREEN_RECORDER_ERROR_EVENT, SYSTEM_EXIT_EVENT,
 };
 
 use crate::capture::overlay::ScreenRect;
@@ -24,8 +25,10 @@ use crate::video::recorder::{self, RecordingConfig, RecordingTarget};
 use crate::windows::registry::{self, WindowKind as RegistryKind};
 
 mod geometry;
+#[cfg(any(target_os = "macos", windows, test))]
+use geometry::camera_preview_position;
 pub(crate) use geometry::display_for_rect;
-use geometry::{bar_bounds, camera_preview_position, recording_control_width};
+use geometry::{bar_bounds, recording_control_width};
 #[cfg(test)]
 use geometry::{capture_display_geometry, control_window_metrics, display_matching_rect};
 
@@ -374,7 +377,7 @@ impl RecordingControl {
                             cx,
                         );
                     }
-                    #[cfg(not(target_os = "macos"))]
+                    #[cfg(windows)]
                     if this.camera {
                         if let Err(error) = this.show_camera_preview(cx) {
                             this.camera = false;
@@ -1132,6 +1135,7 @@ impl RecordingControl {
             }
         };
         let started = matches!(&start, crate::daemon::ScreenRecordingStart::Started);
+        #[cfg(any(target_os = "macos", windows))]
         if started && self.camera && !self.camera_preview_visible {
             if let Err(error) = self.show_camera_preview(cx) {
                 eprintln!("[recorder] camera-preview show failed: {error}");
@@ -1482,7 +1486,7 @@ impl RecordingControl {
                 return true;
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         if enabled {
             if let Err(error) = self.show_camera_preview(cx) {
                 report_toggle_failure(cx, &error);
@@ -1675,6 +1679,7 @@ impl RecordingControl {
         true
     }
 
+    #[cfg(any(target_os = "macos", windows))]
     fn show_camera_preview(&mut self, cx: &mut App) -> anyhow::Result<()> {
         let daemon = crate::state::state(cx).daemon;
         let request = self.prepare_camera_preview(cx);
@@ -1688,6 +1693,7 @@ impl RecordingControl {
         Ok(())
     }
 
+    #[cfg(any(target_os = "macos", windows))]
     fn prepare_camera_preview(&mut self, cx: &App) -> CameraPreviewRequest {
         let service = crate::state::state(cx);
         let camera = service.config.get().recording.camera;
@@ -1765,33 +1771,42 @@ impl RecordingControl {
         true
     }
 
-    fn hide_camera_preview(&mut self, cx: &mut Context<Self>) {
-        if !self.detach_camera_preview() {
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        if self.mode == Mode::Recording {
-            let daemon = crate::state::state(cx).daemon;
-            if !daemon.is_running() {
-                self.camera_pending = false;
-                return;
+    fn hide_camera_preview(&mut self, _cx: &mut Context<Self>) {
+        if self.detach_camera_preview() {
+            #[cfg(target_os = "macos")]
+            self.hide_macos_camera_preview(_cx);
+            #[cfg(windows)]
+            if let Err(error) = crate::state::state(_cx).daemon.camera_preview().hide() {
+                eprintln!("[recorder] camera-preview hide failed: {error}");
             }
-            match daemon.camera_preview().begin_hide() {
-                Ok(wait) => {
-                    self.await_recording_setting(wait, |this, _, _| this.camera_pending = false, cx)
-                }
-                Err(error) => {
-                    self.camera_pending = false;
-                    eprintln!("[recorder] camera-preview hide failed: {error}");
-                }
-            }
-            return;
-        }
-        if let Err(error) = crate::state::state(cx).daemon.camera_preview().hide() {
-            eprintln!("[recorder] camera-preview hide failed: {error}");
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn hide_macos_camera_preview(&mut self, cx: &mut Context<Self>) {
+        if self.mode != Mode::Recording {
+            return;
+        }
+        let daemon = crate::state::state(cx).daemon;
+        if !daemon.is_running() {
+            self.camera_pending = false;
+            return;
+        }
+        match daemon.camera_preview().begin_hide() {
+            Ok(wait) => {
+                self.await_recording_setting(wait, |this, _, _| this.camera_pending = false, cx)
+            }
+            Err(error) => {
+                self.camera_pending = false;
+                eprintln!("[recorder] camera-preview hide failed: {error}");
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    fn reposition_camera_preview(&self, _cx: &mut App) {}
+
+    #[cfg(any(target_os = "macos", windows))]
     fn reposition_camera_preview(&self, cx: &mut App) {
         #[cfg(target_os = "macos")]
         if self.camera_pending {
@@ -1817,7 +1832,7 @@ impl RecordingControl {
             .detach(),
             Err(error) => eprintln!("[recorder] camera-preview update failed: {error}"),
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         match daemon.camera_preview().update(&request) {
             Ok(()) => {
                 *self.camera_preview_position.lock() = Some((x, y));
@@ -2737,6 +2752,7 @@ impl RecordingControl {
                 r#type: crate::history_store::HistoryItemType::Video,
                 editor_state: None,
                 duration: Some(duration),
+                pinned: false,
             };
             (write, item)
         });
@@ -2985,7 +3001,9 @@ fn report_toggle_failure(cx: &mut Context<RecordingControl>, error: &anyhow::Err
     crate::windows::toast::Toast::show(cx, "Recording control failed", error.to_string());
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
 const CAMERA_PREVIEW_SIZE: i32 = 270;
+#[cfg(any(target_os = "macos", windows, test))]
 const CAMERA_PREVIEW_MARGIN: i32 = 32;
 
 #[cfg(windows)]

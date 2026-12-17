@@ -51,7 +51,6 @@ impl InlineTextState {
         self.caret_epoch = self.caret_epoch.wrapping_add(1);
     }
 
-    #[cfg(test)]
     pub fn value(&self) -> &str {
         &self.value
     }

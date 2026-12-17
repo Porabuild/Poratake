@@ -422,22 +422,29 @@ fn main() {
             // Probe verdicts arrive from background threads, but the native
             // tray menu above was built once up front; refresh it when a
             // pending verdict flips so late-starting backends are picked up.
-            let session = system::linux_session::current();
             let snapshot = system::linux_session::capabilities();
-            let pending = match session {
-                system::linux_session::LinuxSession::Wayland if !snapshot.screen_cast => true,
-                system::linux_session::LinuxSession::X11 if !snapshot.ffmpeg_encoder => true,
-                _ => false,
-            };
+            let pending = !snapshot.screen_cast
+                || !snapshot.ffmpeg_encoder
+                || !snapshot.ocr_engine
+                || !snapshot.global_shortcuts;
             if pending {
+                let mut last = snapshot;
                 cx.spawn(async move |cx| {
                     for _ in 0..120 {
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(250))
                             .await;
-                        if system::linux_session::capabilities() != snapshot {
+                        let current = system::linux_session::capabilities();
+                        if current != last {
+                            last = current;
                             cx.update(crate::intents::refresh_shell);
-                            return;
+                            if current.screen_cast
+                                && current.ffmpeg_encoder
+                                && current.ocr_engine
+                                && current.global_shortcuts
+                            {
+                                return;
+                            }
                         }
                     }
                 })

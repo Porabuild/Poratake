@@ -9,6 +9,8 @@ mod gtk_runtime;
 #[cfg(target_os = "linux")]
 mod hotkeys;
 #[cfg(target_os = "linux")]
+mod media_devices;
+#[cfg(target_os = "linux")]
 mod ocr;
 #[cfg(target_os = "linux")]
 mod print;
@@ -16,6 +18,8 @@ mod print;
 mod qrcode;
 #[cfg(target_os = "linux")]
 mod recording_input;
+#[cfg(target_os = "linux")]
+mod recording_overlay;
 #[cfg(target_os = "linux")]
 mod recording_tracks;
 #[cfg(target_os = "linux")]
@@ -73,9 +77,14 @@ fn main() {
         backend,
         frozen.clone(),
     )));
+    router.register(Box::new(media_devices::MediaDevicesModule::new()));
     router.register(Box::new(ocr::OcrModule));
     router.register(Box::new(qrcode::QrCodeModule::new()));
     router.register(Box::new(print::PrintModule::new(gtk.clone())));
+    router.register(Box::new(recording_overlay::RecordingOverlayModule::new(
+        backend,
+        gtk.clone(),
+    )));
     router.register(Box::new(screenshot::ScreenshotModule::new(backend, frozen)));
     router.register(Box::new(screen_recorder::ScreenRecorderModule::new(
         backend,

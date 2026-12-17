@@ -36,9 +36,7 @@ fn recognize(request: &Request) -> Reply {
         .name("ocr-recognition".into())
         .spawn(move || {
             let response = match job.run() {
-                Ok(text) => {
-                    Response::success(&request_id, Some(json!(OcrRecognizeResult { text })))
-                }
+                Ok(result) => Response::success(&request_id, Some(json!(result))),
                 Err(error) => {
                     Response::error(&request_id, "OCR_FAILED", &format!("OCR failed: {error}"))
                 }
@@ -81,10 +79,10 @@ impl RecognitionJob {
         })
     }
 
-    fn run(self) -> Result<String, String> {
+    fn run(self) -> Result<OcrRecognizeResult, String> {
         let engine = Engine::from_env().ok_or("Tesseract is not installed")?;
-        let image = greymap(&self.image_path)?;
-        engine.recognize(&self.languages, &image)
+        let (image, width, height) = greymap(&self.image_path)?;
+        engine.recognize_with_boxes(&self.languages, &image, (width, height))
     }
 }
 
@@ -101,7 +99,7 @@ fn requested_languages(languages: Vec<String>) -> Vec<String> {
     unique
 }
 
-fn greymap(image_path: &Path) -> Result<Vec<u8>, String> {
+fn greymap(image_path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
     let mut reader = ImageReader::open(image_path)
         .map_err(|error| format!("Failed to open image data: {error}"))?
         .with_guessed_format()
@@ -115,7 +113,10 @@ fn greymap(image_path: &Path) -> Result<Vec<u8>, String> {
     let image = DynamicImage::from_decoder(decoder)
         .map_err(|error| format!("Failed to decode image data: {error}"))?
         .into_luma8();
-    encode_pgm(image.width(), image.height(), image.as_raw()).map_err(str::to_string)
+    let width = image.width();
+    let height = image.height();
+    let encoded = encode_pgm(width, height, image.as_raw()).map_err(str::to_string)?;
+    Ok((encoded, width, height))
 }
 
 #[cfg(test)]
@@ -198,10 +199,9 @@ mod tests {
         let path = png_path("greymap");
         let greymap = greymap(&path);
         let _ = std::fs::remove_file(path);
+        let (encoded, width, height) = greymap.expect("greymap");
 
-        assert_eq!(
-            greymap.expect("greymap"),
-            b"P5\n3 2\n255\n\xff\xff\xff\xff\xff\xff"
-        );
+        assert_eq!((width, height), (3, 2));
+        assert_eq!(encoded, b"P5\n3 2\n255\n\xff\xff\xff\xff\xff\xff");
     }
 }

@@ -3,16 +3,18 @@ use crate::history_store::{HistoryItem, HistoryItemType};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HistoryFilter {
     All,
+    Pinned,
     Screenshot,
     Video,
 }
 
 impl HistoryFilter {
-    pub const ALL: [HistoryFilter; 3] = [Self::All, Self::Screenshot, Self::Video];
+    pub const ALL: [HistoryFilter; 4] = [Self::All, Self::Pinned, Self::Screenshot, Self::Video];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
+            Self::Pinned => "Pinned",
             Self::Screenshot => "Screenshots",
             Self::Video => "Videos",
         }
@@ -21,6 +23,7 @@ impl HistoryFilter {
     pub fn icon(self) -> Option<&'static str> {
         match self {
             Self::All => None,
+            Self::Pinned => Some("pin"),
             Self::Screenshot => Some("camera"),
             Self::Video => Some("video"),
         }
@@ -28,6 +31,7 @@ impl HistoryFilter {
 
     pub fn empty_label(self) -> &'static str {
         match self {
+            Self::Pinned => "No pinned captures",
             Self::Screenshot => "No screenshots found",
             Self::Video => "No videos found",
             Self::All => "No captures found",
@@ -37,6 +41,7 @@ impl HistoryFilter {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::All => "all",
+            Self::Pinned => "pinned",
             Self::Screenshot => "screenshot",
             Self::Video => "video",
         }
@@ -44,17 +49,19 @@ impl HistoryFilter {
 
     pub fn parse(value: &str) -> Self {
         match value {
+            "pinned" => Self::Pinned,
             "screenshot" => Self::Screenshot,
             "video" => Self::Video,
             _ => Self::All,
         }
     }
 
-    fn matches(self, kind: HistoryItemType) -> bool {
+    fn matches(self, item: &HistoryItem) -> bool {
         match self {
             Self::All => true,
-            Self::Screenshot => kind == HistoryItemType::Screenshot,
-            Self::Video => kind == HistoryItemType::Video,
+            Self::Pinned => item.pinned,
+            Self::Screenshot => item.r#type == HistoryItemType::Screenshot,
+            Self::Video => item.r#type == HistoryItemType::Video,
         }
     }
 }
@@ -140,14 +147,29 @@ impl HistoryLayout {
     }
 }
 
-pub fn visible_items(
-    items: &[HistoryItem],
+pub fn matches_query(item: &HistoryItem, query: &str) -> bool {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let kind_label = match item.r#type {
+        HistoryItemType::Screenshot => "screenshot",
+        HistoryItemType::Video => "video",
+    };
+    item.original_path.to_ascii_lowercase().contains(&needle)
+        || item.id.to_ascii_lowercase().contains(&needle)
+        || kind_label.contains(&needle)
+}
+
+pub fn visible_items<'a>(
+    items: &'a [HistoryItem],
     filter: HistoryFilter,
     order: HistorySortOrder,
-) -> Vec<&HistoryItem> {
+    query: &str,
+) -> Vec<&'a HistoryItem> {
     let mut result: Vec<&HistoryItem> = items
         .iter()
-        .filter(|item| filter.matches(item.r#type))
+        .filter(|item| filter.matches(item) && matches_query(item, query))
         .collect();
     if order == HistorySortOrder::Oldest {
         result.reverse();
@@ -197,6 +219,7 @@ mod tests {
             r#type: kind,
             editor_state: None,
             duration: None,
+            pinned: false,
         }
     }
 
@@ -206,6 +229,7 @@ mod tests {
             HistoryFilter::ALL.map(|option| (option.as_str(), option.label(), option.icon())),
             [
                 ("all", "All", None),
+                ("pinned", "Pinned", Some("pin")),
                 ("screenshot", "Screenshots", Some("camera")),
                 ("video", "Videos", Some("video")),
             ]
@@ -214,21 +238,42 @@ mod tests {
 
     #[test]
     fn filters_and_reverses_like_the_renderer() {
+        let mut pinned = item("d", HistoryItemType::Screenshot);
+        pinned.pinned = true;
         let items = vec![
             item("a", HistoryItemType::Screenshot),
             item("b", HistoryItemType::Video),
             item("c", HistoryItemType::Screenshot),
+            pinned,
         ];
 
-        let all = visible_items(&items, HistoryFilter::All, HistorySortOrder::Newest);
-        assert_eq!(all.len(), 3);
+        let all = visible_items(&items, HistoryFilter::All, HistorySortOrder::Newest, "");
+        assert_eq!(all.len(), 4);
 
-        let videos = visible_items(&items, HistoryFilter::Video, HistorySortOrder::Newest);
+        let pinned_only =
+            visible_items(&items, HistoryFilter::Pinned, HistorySortOrder::Newest, "");
+        assert_eq!(pinned_only.len(), 1);
+        assert_eq!(pinned_only[0].id, "d");
+
+        let videos = visible_items(&items, HistoryFilter::Video, HistorySortOrder::Newest, "");
         assert_eq!(videos.len(), 1);
         assert_eq!(videos[0].id, "b");
 
-        let oldest = visible_items(&items, HistoryFilter::All, HistorySortOrder::Oldest);
-        assert_eq!(oldest[0].id, "c");
+        let oldest = visible_items(&items, HistoryFilter::All, HistorySortOrder::Oldest, "");
+        assert_eq!(oldest[0].id, "d");
+
+        let searched = visible_items(&items, HistoryFilter::All, HistorySortOrder::Newest, "B");
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].id, "b");
+
+        let combined = visible_items(
+            &items,
+            HistoryFilter::Pinned,
+            HistorySortOrder::Newest,
+            "/tmp/d",
+        );
+        assert_eq!(combined.len(), 1);
+        assert_eq!(combined[0].id, "d");
     }
 
     #[test]

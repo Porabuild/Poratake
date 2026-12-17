@@ -903,6 +903,7 @@ fn paint_for(shader: Shader<'_>, blend: BlendMode) -> Paint<'_> {
         blend_mode: blend,
         anti_alias: true,
         force_hq_pipeline: false,
+        ..Paint::default()
     }
 }
 

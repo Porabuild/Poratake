@@ -59,6 +59,7 @@ impl fmt::Display for CropError {
 
 impl std::error::Error for CropError {}
 
+#[cfg(test)]
 pub fn source_crop(region: SourceRegion, source: SourceExtent) -> Result<PixelFitRect, CropError> {
     source_crop_with_tolerance(region, source, 0.0)
 }

@@ -28,7 +28,138 @@ fn pixel_color(pixel: image::Rgba<u8>) -> gpui::Hsla {
     .to_hsla()
 }
 
-pub const HINT: &str = "Click to copy \u{b7} Esc to cancel";
+pub const HINT: &str = "Click copy \u{b7} Tab format \u{b7} Esc cancel";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ColorFormat {
+    #[default]
+    Hex,
+    Rgb,
+    Hsl,
+    Oklch,
+}
+
+impl ColorFormat {
+    pub fn from_config(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "rgb" => Self::Rgb,
+            "hsl" => Self::Hsl,
+            "oklch" => Self::Oklch,
+            _ => Self::Hex,
+        }
+    }
+
+    pub const fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Hex => "hex",
+            Self::Rgb => "rgb",
+            Self::Hsl => "hsl",
+            Self::Oklch => "oklch",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Hex => "HEX",
+            Self::Rgb => "RGB",
+            Self::Hsl => "HSL",
+            Self::Oklch => "OKLCH",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Hex => Self::Rgb,
+            Self::Rgb => Self::Hsl,
+            Self::Hsl => Self::Oklch,
+            Self::Oklch => Self::Hex,
+        }
+    }
+
+    pub fn format_display(self, rgb: [u8; 3]) -> String {
+        match self {
+            Self::Hex => format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
+            Self::Rgb => format!("rgb({}, {}, {})", rgb[0], rgb[1], rgb[2]),
+            Self::Hsl => {
+                let (h, s, l) = rgb_to_hsl(rgb);
+                format!("hsl({h}, {s}%, {l}%)")
+            }
+            Self::Oklch => {
+                let (l_pct, c, h) = rgb_to_oklch(rgb);
+                format!("oklch({l_pct:.1}% {c:.3} {h:.0})")
+            }
+        }
+    }
+
+    pub fn format_clipboard(self, rgb: [u8; 3]) -> String {
+        match self {
+            Self::Hex => format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]),
+            Self::Rgb | Self::Hsl | Self::Oklch => self.format_display(rgb),
+        }
+    }
+}
+
+pub fn rgb_to_hsl(rgb: [u8; 3]) -> (u16, u8, u8) {
+    let r = f64::from(rgb[0]) / 255.0;
+    let g = f64::from(rgb[1]) / 255.0;
+    let b = f64::from(rgb[2]) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let lightness = (max + min) / 2.0;
+    if delta <= 1e-6 || (rgb[0] == rgb[1] && rgb[1] == rgb[2]) {
+        return (0, 0, (lightness * 100.0).round().clamp(0.0, 100.0) as u8);
+    }
+    let saturation = delta / (1.0 - (2.0 * lightness - 1.0).abs());
+    let hue_raw = if (max - r).abs() <= f64::EPSILON {
+        (g - b) / delta + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() <= f64::EPSILON {
+        (b - r) / delta + 2.0
+    } else {
+        (r - g) / delta + 4.0
+    };
+    let hue = (hue_raw * 60.0).round().rem_euclid(360.0) as u16;
+    (
+        hue,
+        (saturation * 100.0).round().clamp(0.0, 100.0) as u8,
+        (lightness * 100.0).round().clamp(0.0, 100.0) as u8,
+    )
+}
+
+fn srgb_channel_to_linear(channel: u8) -> f64 {
+    let c = f64::from(channel) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub fn rgb_to_oklch(rgb: [u8; 3]) -> (f64, f64, f64) {
+    let r = srgb_channel_to_linear(rgb[0]);
+    let g = srgb_channel_to_linear(rgb[1]);
+    let b = srgb_channel_to_linear(rgb[2]);
+
+    let x = 0.412_456_4 * r + 0.357_576_1 * g + 0.180_437_5 * b;
+    let y = 0.212_672_9 * r + 0.715_152_2 * g + 0.072_175_0 * b;
+    let z = 0.019_333_9 * r + 0.119_192_0 * g + 0.950_304_1 * b;
+
+    let l = (0.818_933_010_1 * x + 0.361_866_742_4 * y - 0.128_859_713_7 * z).cbrt();
+    let m = (0.032_984_543_6 * x + 0.929_311_871_5 * y + 0.036_145_638_7 * z).cbrt();
+    let s = (0.048_200_301_8 * x + 0.264_366_269_1 * y + 0.633_851_707_0 * z).cbrt();
+
+    let ok_l = 0.210_454_255_3 * l + 0.793_617_785_0 * m - 0.004_072_046_8 * s;
+    let ok_a = 1.977_998_495_1 * l - 2.428_592_205_0 * m + 0.450_593_709_9 * s;
+    let ok_b = 0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766_0 * s;
+
+    let l_pct = (ok_l * 100.0).clamp(0.0, 100.0);
+    let chroma = ok_a.hypot(ok_b);
+    if (rgb[0] == rgb[1] && rgb[1] == rgb[2]) || chroma < 0.0005 {
+        return (l_pct, 0.0, 0.0);
+    }
+    let hue = ok_b.atan2(ok_a).to_degrees().rem_euclid(360.0);
+    (l_pct, chroma, hue)
+}
 
 struct PickerCard {
     pointer: Point<Pixels>,
@@ -80,7 +211,7 @@ impl Element for PickerCard {
             let before = pointer - offset - length;
             let after_overflow = (after + length - extent).max(px(0.0));
             let before_overflow = (px(0.0) - before).max(px(0.0));
-            let (preferred, overflow) = if after_overflow <= before_overflow {
+            let (preferred, overflow) = if after_overflow <= before_overflow + px(0.01) {
                 (after, after_overflow)
             } else {
                 (before, before_overflow)
@@ -123,9 +254,21 @@ impl Element for PickerCard {
     }
 }
 
+#[cfg(any(test, feature = "parity"))]
 pub fn render(
     frame: &image::RgbaImage,
     pointer: Point<Pixels>,
+    window: &gpui::Window,
+    theme: &crate::theme::vars::ThemeVars,
+) -> AnyElement {
+    render_interactive(frame, pointer, ColorFormat::Hex, None, window, theme)
+}
+
+pub fn render_interactive(
+    frame: &image::RgbaImage,
+    pointer: Point<Pixels>,
+    format: ColorFormat,
+    on_cycle: Option<std::rc::Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>>,
     window: &gpui::Window,
     theme: &crate::theme::vars::ThemeVars,
 ) -> AnyElement {
@@ -136,7 +279,7 @@ pub fn render(
     const PADDING: f32 = 6.0;
     const SWATCH_ROW: f32 = 14.0;
     const SWATCH_GAP: f32 = 6.0;
-    const HINT_SIZE: f32 = 12.0;
+    const HINT_SIZE: f32 = 10.5;
     const HINT_ROW: f32 = 16.0;
     const HINT_GAP: f32 = 4.0;
     const CARD_WIDTH: f32 = 196.0;
@@ -148,7 +291,7 @@ pub fn render(
     };
     let (sample_x, sample_y) = frame_point(frame, pointer, logical);
     let pixel = frame.get_pixel(sample_x, sample_y);
-    let hex = format!("#{:02X}{:02X}{:02X}", pixel[0], pixel[1], pixel[2]);
+    let formatted = format.format_display([pixel[0], pixel[1], pixel[2]]);
     let pixels: [_; (GRID * GRID) as usize] = std::array::from_fn(|index| {
         let column = index as i32 % GRID - HALF;
         let row = index as i32 / GRID - HALF;
@@ -223,24 +366,63 @@ pub fn render(
                 .mt(px(SWATCH_GAP))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .justify_between()
+                .gap(px(4.0))
                 .px(px(2.0))
                 .child(
                     div()
-                        .size(px(SWATCH_ROW))
-                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .size(px(SWATCH_ROW))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.border.opacity(0.6))
+                                .bg(pixel_color(*pixel)),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "color-picker-value".to_string())
+                                .min_w_0()
+                                .truncate()
+                                .font_family(crate::ui::colors::MONO_FONT)
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .child(formatted),
+                        ),
+                )
+                .child({
+                    let badge = div()
+                        .debug_selector(|| "color-picker-format".to_string())
+                        .flex_shrink_0()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(chrome::RADIUS_SM))
                         .border_1()
                         .border_color(theme.border.opacity(0.6))
-                        .bg(pixel_color(*pixel)),
-                )
-                .child(
-                    div()
-                        .font_family(crate::ui::colors::MONO_FONT)
-                        .text_size(px(12.0))
+                        .bg(theme.background.opacity(0.7))
+                        .text_size(px(9.5))
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
-                        .child(hex),
-                ),
+                        .text_color(theme.muted_foreground)
+                        .child(format.label());
+                    if let Some(on_cycle) = on_cycle {
+                        badge.cursor_pointer().on_mouse_down(
+                            gpui::MouseButton::Left,
+                            move |_, window, cx| {
+                                on_cycle(window, cx);
+                                cx.stop_propagation();
+                            },
+                        )
+                    } else {
+                        badge
+                    }
+                }),
         )
         .child(
             div()
@@ -413,5 +595,46 @@ mod tests {
             gpui::Modifiers::none(),
         );
         assert_eq!(clicks.get(), 1);
+    }
+
+    #[test]
+    fn color_format_conversions_match_expected_css_values() {
+        assert_eq!(ColorFormat::from_config("oklch"), ColorFormat::Oklch);
+        assert_eq!(ColorFormat::from_config("HSL"), ColorFormat::Hsl);
+        assert_eq!(ColorFormat::from_config("rgb"), ColorFormat::Rgb);
+        assert_eq!(ColorFormat::from_config("other"), ColorFormat::Hex);
+
+        assert_eq!(ColorFormat::Hex.next(), ColorFormat::Rgb);
+        assert_eq!(ColorFormat::Rgb.next(), ColorFormat::Hsl);
+        assert_eq!(ColorFormat::Hsl.next(), ColorFormat::Oklch);
+        assert_eq!(ColorFormat::Oklch.next(), ColorFormat::Hex);
+
+        let sample = [184, 96, 192];
+        assert_eq!(ColorFormat::Hex.format_display(sample), "#B860C0");
+        assert_eq!(ColorFormat::Hex.format_clipboard(sample), "#b860c0");
+        assert_eq!(ColorFormat::Rgb.format_display(sample), "rgb(184, 96, 192)");
+        assert_eq!(
+            ColorFormat::Hsl.format_display(sample),
+            "hsl(295, 43%, 56%)"
+        );
+
+        let (l_pct, c, h) = rgb_to_oklch([255, 0, 0]);
+        assert!((l_pct - 62.8).abs() < 0.2, "red L%={l_pct}");
+        assert!((c - 0.258).abs() < 0.005, "red C={c}");
+        assert!((h - 29.2).abs() < 0.5, "red H={h}");
+        let oklch_str = ColorFormat::Oklch.format_display([255, 0, 0]);
+        assert!(oklch_str.starts_with("oklch("));
+        let parsed = Srgba::parse(&oklch_str);
+        assert!((parsed.r * 255.0 - 255.0).abs() <= 3.0);
+        assert!(parsed.g * 255.0 <= 4.0);
+        assert!(parsed.b * 255.0 <= 4.0);
+
+        for gray in [[0, 0, 0], [128, 128, 128], [255, 255, 255]] {
+            assert_eq!(rgb_to_hsl(gray).0, 0);
+            assert_eq!(rgb_to_hsl(gray).1, 0);
+            let (_, chroma, hue) = rgb_to_oklch(gray);
+            assert_eq!(chroma, 0.0);
+            assert_eq!(hue, 0.0);
+        }
     }
 }

@@ -7,9 +7,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, Context, FocusHandle, KeyDownEvent, Pixels, Render,
-    ScrollHandle, Styled, Window,
+    div, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, KeyDownEvent, Pixels,
+    Render, ScrollHandle, Styled, Window,
 };
+use herogpui::components::InputState;
 use herogpui::gpui;
 
 use crate::config::store::ConfigStore;
@@ -63,6 +64,8 @@ pub struct HistoryWindow {
     filter: HistoryFilter,
     sort_order: HistorySortOrder,
     layout: HistoryLayout,
+    search: Entity<InputState>,
+    history_path: PathBuf,
     selected_index: usize,
     keyboard_navigation: bool,
     hovered_id: Option<String>,
@@ -84,6 +87,13 @@ pub struct HistoryWindow {
 impl HistoryWindow {
     pub fn new(store: Arc<ConfigStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let preferences = store.get().history;
+        let search = cx.new(|cx| InputState::new(cx));
+        cx.observe(&search, |this, _, cx| {
+            this.selected_index = 0;
+            this.scroll.scroll_to_item(0);
+            cx.notify();
+        })
+        .detach();
         let mut view = Self {
             items: Vec::new(),
             media: HashMap::new(),
@@ -91,6 +101,8 @@ impl HistoryWindow {
             filter: HistoryFilter::parse(&preferences.filter),
             sort_order: HistorySortOrder::parse(&preferences.sort_order),
             layout: HistoryLayout::parse(&preferences.layout),
+            search,
+            history_path: history_store::history_file_path(),
             selected_index: 0,
             keyboard_navigation: false,
             hovered_id: None,
@@ -330,8 +342,13 @@ impl HistoryWindow {
         .detach();
     }
 
-    fn visible(&self) -> Vec<&HistoryItem> {
-        visible_items(&self.items, self.filter, self.sort_order)
+    fn search_query(&self, cx: &App) -> String {
+        self.search.read(cx).value().to_string()
+    }
+
+    fn visible<'a>(&'a self, cx: &App) -> Vec<&'a HistoryItem> {
+        let query = self.search_query(cx);
+        visible_items(&self.items, self.filter, self.sort_order, &query)
     }
 
     fn persist_preferences(&self) {
@@ -366,7 +383,8 @@ impl HistoryWindow {
     #[cfg(test)]
     pub fn cycle_filter_for_test(&mut self, cx: &mut Context<Self>) {
         let next = match self.filter {
-            HistoryFilter::All => HistoryFilter::Screenshot,
+            HistoryFilter::All => HistoryFilter::Pinned,
+            HistoryFilter::Pinned => HistoryFilter::Screenshot,
             HistoryFilter::Screenshot => HistoryFilter::Video,
             HistoryFilter::Video => HistoryFilter::All,
         };
@@ -406,7 +424,7 @@ impl HistoryWindow {
         {
             return;
         }
-        let Some(item) = self.visible().get(index).map(|item| (*item).clone()) else {
+        let Some(item) = self.visible(cx).get(index).map(|item| (*item).clone()) else {
             return;
         };
         let path = item.original_path.clone();
@@ -435,6 +453,77 @@ impl HistoryWindow {
         });
     }
 
+    pub fn copy_image_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.copy_screenshot(index, None, window, cx);
+    }
+
+    pub fn copy_path_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(item) = self.visible(cx).get(index).map(|item| (*item).clone()) else {
+            return;
+        };
+        crate::system::clipboard::ClipboardService::write_text(cx, item.original_path);
+        crate::windows::toast::Toast::show(cx, "Path copied", "Capture path copied to clipboard");
+    }
+
+    pub fn toggle_pin_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(item) = self.visible(cx).get(index).map(|item| (*item).clone()) else {
+            return;
+        };
+        let next_pinned = !item.pinned;
+        self.mutation_status = Some(if next_pinned {
+            "Pinning capture…"
+        } else {
+            "Unpinning capture…"
+        });
+        cx.notify();
+        let id = item.id;
+        let history_path = self.history_path.clone();
+        cx.spawn(async move |entity, cx| {
+            let pin_id = id.clone();
+            let outcome =
+                cx.background_executor()
+                    .spawn(async move {
+                        history_store::set_pinned_at(&history_path, &pin_id, next_pinned)
+                    })
+                    .await;
+            let updated = cx.update(|cx| match outcome {
+                history_store::PinOutcome::Updated => true,
+                history_store::PinOutcome::UpdatedWithBackupWarning(path) => {
+                    crate::windows::toast::Toast::show(
+                        cx,
+                        "History recovery copy remains",
+                        format!("Could not remove the saved recovery copy at {path}"),
+                    );
+                    true
+                }
+                history_store::PinOutcome::NotFound
+                | history_store::PinOutcome::HistoryUnavailable(_)
+                | history_store::PinOutcome::PersistenceFailed(_) => {
+                    crate::windows::toast::Toast::show(
+                        cx,
+                        "Pin update failed",
+                        "Could not update pin state",
+                    );
+                    false
+                }
+            });
+            let _ = entity.update(cx, |this, cx| {
+                this.mutation_status = None;
+                if updated {
+                    if let Some(entry) = this.items.iter_mut().find(|candidate| candidate.id == id)
+                    {
+                        entry.pinned = next_pinned;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn polish_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing
             || self.opening_screenshot
@@ -443,18 +532,40 @@ impl HistoryWindow {
         {
             return;
         }
-        let Some(item) = self.visible().get(index).map(|item| (*item).clone()) else {
-            return;
-        };
-        if item.r#type != HistoryItemType::Screenshot {
-            return;
-        }
         let Some(preset) = self.store.read(|config| {
             crate::windows::capture_preview::starred_wallpaper_preset(&config.wallpaper).cloned()
         }) else {
             return;
         };
-        self.polishing = true;
+        self.copy_screenshot(index, Some(preset), window, cx);
+    }
+
+    fn copy_screenshot(
+        &mut self,
+        index: usize,
+        preset: Option<crate::config::schema::WallpaperPreset>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing
+            || self.opening_screenshot
+            || self.polishing
+            || self.mutation_status.is_some()
+        {
+            return;
+        }
+        let Some(item) = self.visible(cx).get(index).map(|item| (*item).clone()) else {
+            return;
+        };
+        if item.r#type != HistoryItemType::Screenshot {
+            return;
+        }
+        let close_on_success = preset.is_some();
+        if close_on_success {
+            self.polishing = true;
+        } else {
+            self.mutation_status = Some("Copying image…");
+        }
         cx.notify();
         let path = PathBuf::from(item.original_path);
         let scale = window.scale_factor();
@@ -464,20 +575,33 @@ impl HistoryWindow {
                 .spawn(async move {
                     crate::windows::capture_preview::prepare_screenshot_copy(
                         &path,
-                        Some(&preset),
+                        preset.as_ref(),
                         scale,
                     )
                 })
                 .await;
             let _ = entity.update_in(cx, |this, window, cx| {
-                this.polishing = false;
+                if close_on_success {
+                    this.polishing = false;
+                } else {
+                    this.mutation_status = None;
+                }
                 if this.closing {
                     return;
                 }
                 match result {
                     Ok(bytes) => {
                         crate::system::clipboard::ClipboardService::write_png(cx, bytes);
-                        this.close(window, cx);
+                        if close_on_success {
+                            this.close(window, cx);
+                        } else {
+                            crate::windows::toast::Toast::show(
+                                cx,
+                                "Image copied",
+                                "Screenshot copied to clipboard",
+                            );
+                            cx.notify();
+                        }
                     }
                     Err(error) => {
                         crate::windows::toast::Toast::show(cx, "Copy failed", error);
@@ -490,7 +614,7 @@ impl HistoryWindow {
     }
 
     pub fn reveal_index(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(item) = self.visible().get(index).map(|item| (*item).clone()) else {
+        let Some(item) = self.visible(cx).get(index).map(|item| (*item).clone()) else {
             return;
         };
         crate::system::desktop::show_capture_in_folder(
@@ -512,7 +636,7 @@ impl HistoryWindow {
         if !self.can_mutate() {
             return;
         }
-        let Some(item) = self.visible().get(index).map(|item| (*item).clone()) else {
+        let Some(item) = self.visible(cx).get(index).map(|item| (*item).clone()) else {
             return;
         };
         self.mutation_status = Some("Deleting capture…");
@@ -564,7 +688,7 @@ impl HistoryWindow {
                 this.media.remove(&id);
                 this.items.retain(|candidate| candidate.id != id);
 
-                let remaining = this.visible().len();
+                let remaining = this.visible(cx).len();
                 this.selected_index = match remaining {
                     0 => 0,
                     count if this.selected_index >= count => count - 1,
@@ -671,7 +795,7 @@ impl HistoryWindow {
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let count = self.visible().len();
+        let count = self.visible(cx).len();
         if count == 0 {
             return;
         }
@@ -791,7 +915,8 @@ impl Render for HistoryWindow {
         if self.viewport.replace(viewport) != Some(viewport) && self.selected_is_visible() {
             self.scroll.scroll_to_item(self.selected_index);
         }
-        let visible = self.visible();
+        let has_query = !self.search_query(cx).trim().is_empty();
+        let visible = self.visible(cx).into_iter().cloned().collect::<Vec<_>>();
         let polish_available = self.store.read(|config| {
             crate::windows::capture_preview::starred_wallpaper_preset(&config.wallpaper).is_some()
         });
@@ -846,7 +971,11 @@ impl Render for HistoryWindow {
         } else if visible.is_empty() {
             scroller = scroller.flex_col().child(toolbar::empty_state(
                 crate::ui::chrome::HISTORY_EMPTY_FILTER_ICON,
-                self.filter.empty_label(),
+                if has_query {
+                    "No matching captures"
+                } else {
+                    self.filter.empty_label()
+                },
                 None,
                 &theme,
             ));
@@ -935,6 +1064,7 @@ impl Render for HistoryWindow {
                     self.filter,
                     self.sort_order,
                     self.layout,
+                    self.search.clone(),
                     &theme,
                     cx,
                 ))
@@ -1005,6 +1135,7 @@ mod tests {
                 r#type: HistoryItemType::Screenshot,
                 editor_state: None,
                 duration: None,
+                pinned: false,
             }];
             history.filter = HistoryFilter::All;
             history.sort_order = HistorySortOrder::Newest;
@@ -1085,6 +1216,7 @@ mod tests {
                     r#type: HistoryItemType::Screenshot,
                     editor_state: None,
                     duration: None,
+                    pinned: false,
                 })
                 .collect();
             history.filter = HistoryFilter::All;
@@ -1158,6 +1290,7 @@ mod tests {
                 r#type: HistoryItemType::Screenshot,
                 editor_state: None,
                 duration: None,
+                pinned: false,
             }];
             history
         });
@@ -1215,6 +1348,7 @@ mod tests {
                 r#type: HistoryItemType::Screenshot,
                 editor_state: None,
                 duration: None,
+                pinned: false,
             }];
             history
         });
@@ -1280,6 +1414,7 @@ mod tests {
                 r#type: HistoryItemType::Screenshot,
                 editor_state: None,
                 duration: None,
+                pinned: false,
             }];
             history
         });
@@ -1327,6 +1462,7 @@ mod tests {
                         r#type: HistoryItemType::Screenshot,
                         editor_state: None,
                         duration: None,
+                        pinned: false,
                     },
                     HistoryItem {
                         id: "recording".into(),
@@ -1335,6 +1471,7 @@ mod tests {
                         r#type: HistoryItemType::Video,
                         editor_state: None,
                         duration: None,
+                        pinned: false,
                     },
                 ],
                 media: HashMap::new(),
@@ -1342,6 +1479,8 @@ mod tests {
                 filter: HistoryFilter::All,
                 sort_order: HistorySortOrder::Newest,
                 layout: HistoryLayout::Grid,
+                search: cx.new(|cx| InputState::new(cx)),
+                history_path: directory.path().join("history.json"),
                 selected_index: 0,
                 keyboard_navigation: true,
                 hovered_id: None,
@@ -1562,6 +1701,7 @@ mod tests {
                         r#type: HistoryItemType::Screenshot,
                         editor_state: None,
                         duration: None,
+                        pinned: false,
                     })
                     .collect(),
                 media: HashMap::new(),
@@ -1569,6 +1709,8 @@ mod tests {
                 filter: HistoryFilter::All,
                 sort_order: HistorySortOrder::Newest,
                 layout: HistoryLayout::Grid,
+                search: cx.new(|cx| InputState::new(cx)),
+                history_path: directory.path().join("history.json"),
                 selected_index: 0,
                 keyboard_navigation: false,
                 hovered_id: None,
@@ -2060,7 +2202,7 @@ mod tests {
             HistoryFilter::Video
         );
         assert_eq!(
-            history.read_with(visual, |history, _| history.visible().len()),
+            history.read_with(visual, |history, cx| history.visible(cx).len()),
             0
         );
         visual.click("history-filter-all");
@@ -2186,5 +2328,149 @@ mod tests {
         assert!(
             selected.origin.y + selected.size.height <= scroller.origin.y + scroller.size.height
         );
+    }
+
+    #[herogpui::test]
+    fn history_search_pinned_filter_and_context_menu_actions(cx: &mut gpui::TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(ConfigStore::load_at(directory.path().join("config.json")).unwrap());
+        let history_path = directory.path().join("history.json");
+        let first_path = directory.path().join("alpha-capture.png");
+        let second_path = directory.path().join("beta-recording.mp4");
+        let pixels = image::RgbaImage::from_pixel(12, 8, image::Rgba([32, 160, 220, 255]));
+        pixels.save(&first_path).unwrap();
+        std::fs::write(&second_path, b"video").unwrap();
+        let initial_items = vec![
+            HistoryItem {
+                id: "alpha".into(),
+                timestamp: 2,
+                original_path: first_path.to_string_lossy().into_owned(),
+                r#type: HistoryItemType::Screenshot,
+                editor_state: None,
+                duration: None,
+                pinned: false,
+            },
+            HistoryItem {
+                id: "beta".into(),
+                timestamp: 1,
+                original_path: second_path.to_string_lossy().into_owned(),
+                r#type: HistoryItemType::Video,
+                editor_state: None,
+                duration: None,
+                pinned: true,
+            },
+        ];
+        std::fs::write(&history_path, serde_json::to_vec(&initial_items).unwrap()).unwrap();
+        cx.update(|cx| crate::state::set_test_state(cx, store.clone()));
+
+        let (history, visual) = herogpui::test::open_window(cx, |window, cx| {
+            let mut history = HistoryWindow::new(store.clone(), window, cx);
+            history.loading = false;
+            history.history_path = history_path.clone();
+            history.items = initial_items;
+            history.filter = HistoryFilter::All;
+            history.sort_order = HistorySortOrder::Newest;
+            history
+        });
+        visual.simulate_resize(size(px(400.0), px(500.0)));
+        visual.settle();
+
+        assert!(visual.debug_bounds("history-search").is_some());
+        assert!(visual.debug_bounds("history-pinned-beta").is_some());
+        assert!(visual.debug_bounds("history-pinned-alpha").is_none());
+
+        visual.click("history-filter-pinned");
+        assert_eq!(
+            history.read_with(visual, |history, cx| {
+                history
+                    .visible(cx)
+                    .into_iter()
+                    .map(|item| item.id.clone())
+                    .collect::<Vec<_>>()
+            }),
+            vec!["beta"]
+        );
+
+        visual.click("history-filter-all");
+        visual.click("history-search");
+        visual.type_text("alpha");
+        visual.settle();
+        assert_eq!(
+            history.read_with(visual, |history, cx| {
+                history
+                    .visible(cx)
+                    .into_iter()
+                    .map(|item| item.id.clone())
+                    .collect::<Vec<_>>()
+            }),
+            vec!["alpha"]
+        );
+        visual.press("escape");
+        visual.settle();
+        assert_eq!(
+            history.read_with(visual, |history, cx| history.visible(cx).len()),
+            2
+        );
+
+        let card_bounds = visual.expect("history-card-alpha");
+        visual.simulate_mouse_down(
+            card_bounds.center(),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::none(),
+        );
+        visual.simulate_mouse_up(
+            card_bounds.center(),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::none(),
+        );
+        assert!(visual.debug_bounds("context-menu").is_some());
+        visual.press("home down enter");
+        visual.settle();
+        assert_eq!(
+            visual
+                .cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(first_path.to_string_lossy().as_ref())
+        );
+
+        visual.simulate_mouse_down(
+            card_bounds.center(),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::none(),
+        );
+        visual.simulate_mouse_up(
+            card_bounds.center(),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::none(),
+        );
+        assert!(visual.debug_bounds("context-menu").is_some());
+        visual.press("home enter");
+        visual.run_until_parked();
+        let copied = visual.update(|_, cx| {
+            crate::system::clipboard::ClipboardService::read_image(cx)
+                .map(|image| image::load_from_memory(&image.bytes).unwrap().to_rgba8())
+        });
+        assert_eq!(copied, Some(pixels));
+
+        visual.simulate_mouse_down(
+            card_bounds.center(),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::none(),
+        );
+        visual.simulate_mouse_up(
+            card_bounds.center(),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::none(),
+        );
+        assert!(visual.debug_bounds("context-menu").is_some());
+        visual.press("home down down down enter");
+        visual.run_until_parked();
+        assert!(history.read_with(visual, |history, _| history.items[0].pinned));
+        assert!(visual.debug_bounds("history-pinned-alpha").is_some());
+        let saved: Vec<HistoryItem> =
+            serde_json::from_slice(&std::fs::read(&history_path).unwrap()).unwrap();
+        assert!(saved[0].pinned);
     }
 }

@@ -48,6 +48,15 @@ fn headless_daemon_serves_the_shared_system_protocol() {
         })
         .to_string(),
         r#"{"id":"recorder-status","module":"screen-recorder","method":"status"}"#.to_string(),
+        r#"{"id":"media-list","module":"media-devices","method":"list"}"#.to_string(),
+        serde_json::json!({
+            "id": "overlay-show",
+            "module": "recording-overlay",
+            "method": "show",
+            "params": { "x": 10, "y": 20, "width": 200, "height": 150 }
+        })
+        .to_string(),
+        r#"{"id":"overlay-hide","module":"recording-overlay","method":"hide"}"#.to_string(),
         serde_json::json!({
             "id": "recorder-start",
             "module": "screen-recorder",
@@ -102,9 +111,11 @@ fn headless_daemon_serves_the_shared_system_protocol() {
         serde_json::json!([
             "desktop-wallpaper",
             "freeze-screen",
+            "media-devices",
             "ocr",
             "print",
             "qrcode",
+            "recording-overlay",
             "screen-recorder",
             "screenshot",
             "scroll-capture",
@@ -112,6 +123,10 @@ fn headless_daemon_serves_the_shared_system_protocol() {
             "window-selector"
         ])
     );
+    assert!(response("media-list")["result"]["microphones"].is_array());
+    assert!(response("media-list")["result"]["cameras"].is_array());
+    assert_eq!(response("overlay-show")["result"]["visible"], false);
+    assert_eq!(response("overlay-hide")["result"]["visible"], false);
     assert_eq!(response("freeze")["error"]["code"], "CAPTURE_FAILED");
     assert_eq!(response("timer")["error"]["code"], "UI_ERROR");
     assert_eq!(response("print")["error"]["code"], "UI_ERROR");

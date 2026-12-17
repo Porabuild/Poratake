@@ -7,7 +7,7 @@ use poratake_daemon_common::router::{Module, Reply, method_not_found};
 use serde_json::json;
 
 use crate::Backend;
-use crate::capture::{FrozenFrames, X11FreezeOverlay};
+use crate::capture::{FreezeOverlay, FrozenFrames};
 
 #[derive(Clone, Default)]
 struct FreezeEpoch(Arc<AtomicU64>);
@@ -64,7 +64,7 @@ pub struct FreezeScreenModule {
     backend: Backend,
     frozen: FrozenFrames,
     current: FreezeEpoch,
-    overlay: Arc<Mutex<Option<X11FreezeOverlay>>>,
+    overlay: Arc<Mutex<Option<FreezeOverlay>>>,
 }
 
 impl FreezeScreenModule {

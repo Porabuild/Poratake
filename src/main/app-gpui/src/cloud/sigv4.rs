@@ -39,6 +39,7 @@ pub struct SigningInput<'a> {
     pub method: &'a str,
     pub host: &'a str,
     pub canonical_uri: &'a str,
+    pub canonical_query: &'a str,
     pub region: &'a str,
     pub access_key_id: &'a str,
     pub secret_access_key: &'a str,
@@ -47,16 +48,76 @@ pub struct SigningInput<'a> {
     pub extra_headers: &'a [(String, String)],
 }
 
-/// Signs a request and returns every header the caller must send, including
-/// the `Authorization` header.
-pub fn sign(input: SigningInput<'_>) -> SignedRequest {
-    let date_stamp = &input.amz_date[..8];
-    let region = if input.region.is_empty() {
+pub struct PresignInput<'a> {
+    pub method: &'a str,
+    pub host: &'a str,
+    pub canonical_uri: &'a str,
+    pub region: &'a str,
+    pub access_key_id: &'a str,
+    pub secret_access_key: &'a str,
+    pub amz_date: &'a str,
+    pub expires_secs: u64,
+    pub extra_query: &'a [(&'a str, &'a str)],
+}
+
+fn normalized_region(region: &str) -> &str {
+    let trimmed = region.trim();
+    if trimmed.is_empty() {
         "auto"
     } else {
-        input.region
-    };
+        trimmed
+    }
+}
 
+pub fn encode_uri_component(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            other => {
+                let _ = write!(out, "%{other:02X}");
+            }
+        }
+    }
+    out
+}
+
+pub fn canonical_query_string(params: &[(&str, &str)]) -> String {
+    let mut encoded: Vec<(String, String)> = params
+        .iter()
+        .map(|(k, v)| (encode_uri_component(k), encode_uri_component(v)))
+        .collect();
+    encoded.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    encoded
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn compute_signature(
+    secret_access_key: &str,
+    amz_date: &str,
+    region: &str,
+    canonical_request: &str,
+) -> (String, String) {
+    let date_stamp = &amz_date[..8];
+    let region = normalized_region(region);
+    let credential_scope = format!("{date_stamp}/{region}/{SERVICE}/aws4_request");
+    let string_to_sign = format!(
+        "{ALGORITHM}\n{amz_date}\n{credential_scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+    let key = signing_key(secret_access_key, date_stamp, region);
+    let signature = hex(&hmac(&key, &string_to_sign));
+    (credential_scope, signature)
+}
+
+pub fn sign(input: SigningInput<'_>) -> SignedRequest {
     let mut headers: Vec<(String, String)> = vec![
         ("host".to_string(), input.host.to_string()),
         (
@@ -82,19 +143,21 @@ pub fn sign(input: SigningInput<'_>) -> SignedRequest {
         .collect::<String>();
 
     let canonical_request = format!(
-        "{}\n{}\n\n{}\n{}\n{}",
-        input.method, input.canonical_uri, canonical_headers, signed_headers, input.payload_hash
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        input.method,
+        input.canonical_uri,
+        input.canonical_query,
+        canonical_headers,
+        signed_headers,
+        input.payload_hash
     );
 
-    let credential_scope = format!("{date_stamp}/{region}/{SERVICE}/aws4_request");
-    let string_to_sign = format!(
-        "{ALGORITHM}\n{}\n{credential_scope}\n{}",
+    let (credential_scope, signature) = compute_signature(
+        input.secret_access_key,
         input.amz_date,
-        sha256_hex(canonical_request.as_bytes())
+        input.region,
+        &canonical_request,
     );
-
-    let key = signing_key(input.secret_access_key, date_stamp, region);
-    let signature = hex(&hmac(&key, &string_to_sign));
 
     let authorization = format!(
         "{ALGORITHM} Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
@@ -104,6 +167,39 @@ pub fn sign(input: SigningInput<'_>) -> SignedRequest {
     let mut result = headers;
     result.push(("authorization".to_string(), authorization));
     SignedRequest { headers: result }
+}
+
+pub fn presign_query(input: PresignInput<'_>) -> String {
+    let date_stamp = &input.amz_date[..8];
+    let region = normalized_region(input.region);
+    let credential = format!(
+        "{}/{date_stamp}/{region}/{SERVICE}/aws4_request",
+        input.access_key_id
+    );
+    let expires = input.expires_secs.clamp(1, 604_800).to_string();
+
+    let mut params: Vec<(&str, &str)> = vec![
+        ("X-Amz-Algorithm", ALGORITHM),
+        ("X-Amz-Credential", &credential),
+        ("X-Amz-Date", input.amz_date),
+        ("X-Amz-Expires", &expires),
+        ("X-Amz-SignedHeaders", "host"),
+    ];
+    params.extend_from_slice(input.extra_query);
+
+    let canonical_query = canonical_query_string(&params);
+    let canonical_headers = format!("host:{}\n", input.host.trim());
+    let canonical_request = format!(
+        "{}\n{}\n{}\n{}\nhost\n{}",
+        input.method, input.canonical_uri, canonical_query, canonical_headers, UNSIGNED_PAYLOAD
+    );
+    let (_, signature) = compute_signature(
+        input.secret_access_key,
+        input.amz_date,
+        region,
+        &canonical_request,
+    );
+    format!("{canonical_query}&X-Amz-Signature={signature}")
 }
 
 /// The `YYYYMMDDTHHMMSSZ` stamp SigV4 expects.
@@ -152,6 +248,7 @@ mod tests {
             method: "PUT",
             host: "s3.example.com",
             canonical_uri: "/bucket/shot.png",
+            canonical_query: "",
             region: "us-east-1",
             access_key_id: "AKIA",
             secret_access_key: "secret",
@@ -188,6 +285,7 @@ mod tests {
             method: "HEAD",
             host: "account.r2.cloudflarestorage.com",
             canonical_uri: "/bucket",
+            canonical_query: "",
             region: "",
             access_key_id: "AKIA",
             secret_access_key: "secret",
@@ -205,5 +303,39 @@ mod tests {
             authorization.contains("/auto/s3/aws4_request"),
             "{authorization}"
         );
+    }
+
+    #[test]
+    fn presign_query_matches_aws_sigv4_reference_vector() {
+        let query = presign_query(PresignInput {
+            method: "GET",
+            host: "examplebucket.s3.amazonaws.com",
+            canonical_uri: "/test.txt",
+            region: "us-east-1",
+            access_key_id: "AKIAIOSFODNN7EXAMPLE",
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            amz_date: "20130524T000000Z",
+            expires_secs: 86400,
+            extra_query: &[],
+        });
+        assert_eq!(
+            query,
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256\
+             &X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request\
+             &X-Amz-Date=20130524T000000Z\
+             &X-Amz-Expires=86400\
+             &X-Amz-SignedHeaders=host\
+             &X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
+        );
+    }
+
+    #[test]
+    fn canonical_query_string_sorts_and_encodes_params() {
+        let query = canonical_query_string(&[
+            ("z-param", "a/b"),
+            ("a-param", "hello world"),
+            ("a-param", "0"),
+        ]);
+        assert_eq!(query, "a-param=0&a-param=hello%20world&z-param=a%2Fb");
     }
 }

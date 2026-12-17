@@ -77,9 +77,11 @@ describe('native daemon contract', () => {
     ).toEqual([
       'desktop-wallpaper',
       'freeze-screen',
+      'media-devices',
       'ocr',
       'print',
       'qrcode',
+      'recording-overlay',
       'screen-recorder',
       'screenshot',
       'scroll-capture',

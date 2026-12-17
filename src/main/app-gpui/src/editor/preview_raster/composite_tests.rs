@@ -1,0 +1,542 @@
+use super::tests::{
+    aligned_image, base_pixmap, begin_frame, highlight, image, number, patch, pen, text,
+};
+use super::*;
+
+#[test]
+fn a_patch_never_exceeds_the_pixel_budget() {
+    let scale = fit_scale(8000.0, 8000.0, 4.0);
+    assert!(8000.0 * scale * 8000.0 * scale <= MAX_PATCH_PIXELS + 1.0);
+    assert_eq!(fit_scale(100.0, 100.0, 2.0), 2.0);
+}
+
+#[test]
+fn long_patch_dimensions_fit_the_gpu_without_shrinking_small_targets() {
+    for (width, height) in [(20000., 8.), (8., 20000.)] {
+        let surface = Surface {
+            image_id: None,
+            width: width as u32,
+            height: height as u32,
+            offset_x: 0.,
+            offset_y: 0.,
+            source_is_composed: true,
+            align_to_composition_grid: false,
+            native_scale: 1.,
+            rounded_clip: None,
+            pixels: None,
+            matte: None,
+            matte_image: None,
+            composite_backdrop: false,
+        };
+        let annotation = Annotation::Rectangle {
+            id: "long".into(),
+            x: 0.25,
+            y: 0.25,
+            width: width - 1.,
+            height: height - 1.,
+            stroke: "#ff00ff".into(),
+            stroke_width: 1.,
+            fill: None,
+        };
+        let image = patch(&annotation, &[], &surface, 1.).unwrap().pixmap;
+        assert!(image.width() <= 16384 && image.height() <= 16384);
+        assert!(image.width().max(image.height()) > 16000);
+    }
+    let surface = Surface {
+        image_id: None,
+        width: 20000,
+        height: 20,
+        offset_x: 0.,
+        offset_y: 0.,
+        source_is_composed: true,
+        align_to_composition_grid: false,
+        native_scale: 1.,
+        rounded_clip: None,
+        pixels: None,
+        matte: None,
+        matte_image: None,
+        composite_backdrop: false,
+    };
+    let preceding = Annotation::Redact {
+        id: "long-redaction".into(),
+        x: 0.,
+        y: 0.,
+        width: 20000.,
+        height: 20.,
+        style: "black".into(),
+        intensity: 1.,
+    };
+    let current = Annotation::Redact {
+        id: "small-redaction".into(),
+        x: 10.,
+        y: 4.,
+        width: 10.,
+        height: 10.,
+        style: "black".into(),
+        intensity: 1.,
+    };
+    let image = patch(&current, &[&preceding], &surface, 1.).unwrap().pixmap;
+    assert_eq!((image.width(), image.height()), (10, 10));
+}
+
+#[test]
+fn moving_disjoint_earlier_annotation_preserves_later_cache_entries() {
+    let base = base_pixmap(320, 200);
+    let source = render_image(&base);
+    let surface = Surface {
+        image_id: Some(source.id),
+        width: 320,
+        height: 200,
+        offset_x: 0.,
+        offset_y: 0.,
+        source_is_composed: true,
+        align_to_composition_grid: false,
+        native_scale: 1.,
+        rounded_clip: None,
+        pixels: source.as_bytes(0),
+        matte: None,
+        matte_image: None,
+        composite_backdrop: false,
+    };
+    let grid = SamplingGrid {
+        origin: (0., 0.),
+        stage_bounds: (0., 0., 480., 300.),
+        viewport: None,
+        stage_size: (320., 200.),
+        offset: (0., 0.),
+        zoom: 1.5,
+        dpi: 1.,
+    };
+    let mut first = Annotation::Rectangle {
+        id: "first".into(),
+        x: 10.,
+        y: 10.,
+        width: 40.,
+        height: 40.,
+        stroke: "#ff0000".into(),
+        stroke_width: 2.,
+        fill: Some("#ff0000".into()),
+    };
+    let second = Annotation::Rectangle {
+        id: "second".into(),
+        x: 200.,
+        y: 110.,
+        width: 60.,
+        height: 50.,
+        stroke: "#00ff00".into(),
+        stroke_width: 2.,
+        fill: None,
+    };
+    let keys = begin_frame(&[&first, &second]);
+    let direct_before = image(&keys, 1, &second, &[&first], &surface, 1.).unwrap();
+    let aligned_before = aligned_image(&keys, 1, &second, &[&first], &surface, grid).unwrap();
+
+    first.translate(30., 20.);
+    let keys = begin_frame(&[&first, &second]);
+    let direct_after = image(&keys, 1, &second, &[&first], &surface, 1.).unwrap();
+    let aligned_after = aligned_image(&keys, 1, &second, &[&first], &surface, grid).unwrap();
+    assert!(Arc::ptr_eq(&direct_before.image, &direct_after.image));
+    assert!(Arc::ptr_eq(&aligned_before.image, &aligned_after.image));
+
+    first.translate(170., 90.);
+    let keys = begin_frame(&[&first, &second]);
+    let direct_overlapped = image(&keys, 1, &second, &[&first], &surface, 1.).unwrap();
+    let aligned_overlapped = aligned_image(&keys, 1, &second, &[&first], &surface, grid).unwrap();
+    assert!(!Arc::ptr_eq(&direct_before.image, &direct_overlapped.image));
+    assert!(!Arc::ptr_eq(
+        &aligned_before.image,
+        &aligned_overlapped.image
+    ));
+}
+
+#[test]
+fn sprite_cache_reuses_same_texture_across_translations() {
+    let mut shapes = vec![
+        pen(5.0),
+        highlight(),
+        number(),
+        Annotation::Rectangle {
+            id: "rect".into(),
+            x: 20.,
+            y: 30.,
+            width: 60.,
+            height: 40.,
+            stroke: "#ff3b30".into(),
+            stroke_width: 3.,
+            fill: None,
+        },
+        Annotation::Circle {
+            id: "circle".into(),
+            x: 50.,
+            y: 50.,
+            radius: 24.,
+            stroke: "#34c759".into(),
+            stroke_width: 3.,
+            fill: None,
+        },
+        Annotation::Line {
+            id: "line".into(),
+            points: [10., 15., 90., 45.],
+            stroke: "#0a84ff".into(),
+            stroke_width: 4.,
+        },
+        Annotation::Arrow {
+            id: "arrow".into(),
+            points: [10., 15., 90., 65.],
+            stroke: "#ff9f0a".into(),
+            stroke_width: 4.,
+            arrow_style: Some("curved".into()),
+            bend_offset: Some(crate::editor::annotations::Offset { x: 8., y: -6. }),
+        },
+    ];
+    if crate::editor::text_render::is_available() {
+        shapes.push(text(Some(15.0)));
+    }
+
+    for shape in &mut shapes {
+        let before = sprite_image(shape, 1.5).expect("sprite before move");
+        shape.translate(42.375, -17.625);
+        let after = sprite_image(shape, 1.5).expect("sprite after move");
+        assert!(
+            Arc::ptr_eq(&before.image, &after.image),
+            "expected sprite cache hit for {}",
+            shape.kind()
+        );
+        assert!((after.x - before.x - 42.375).abs() < 1e-6);
+        assert!((after.y - before.y + 17.625).abs() < 1e-6);
+    }
+
+    for freehand in [&mut pen(5.0), &mut highlight()] {
+        let before = halo_sprite_image(freehand, 1.5, 2.0, [10, 132, 255, 204]).unwrap();
+        freehand.translate(18.25, 27.75);
+        let after = halo_sprite_image(freehand, 1.5, 2.0, [10, 132, 255, 204]).unwrap();
+        assert!(Arc::ptr_eq(&before.image, &after.image));
+        assert!((after.x - before.x - 18.25).abs() < 1e-6);
+        assert!((after.y - before.y - 27.75).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn interactive_redact_caps_large_blur_and_tracks_position() {
+    let base = base_pixmap(640, 480);
+    let source = render_image(&base);
+    let surface = Surface {
+        image_id: Some(source.id),
+        width: 640,
+        height: 480,
+        offset_x: 0.,
+        offset_y: 0.,
+        source_is_composed: true,
+        align_to_composition_grid: false,
+        native_scale: 1.,
+        rounded_clip: None,
+        pixels: source.as_bytes(0),
+        matte: None,
+        matte_image: None,
+        composite_backdrop: false,
+    };
+    let mut blur = Annotation::Redact {
+        id: "blur-drag".into(),
+        x: 20.,
+        y: 20.,
+        width: 500.,
+        height: 400.,
+        style: "blur".into(),
+        intensity: 5.,
+    };
+    let keys = begin_frame(&[&blur]);
+    let first = interactive_redact_image(
+        &keys,
+        0,
+        ScreenshotPaint::Annotation(&blur),
+        &[],
+        &surface,
+        2.0,
+    )
+    .unwrap();
+    let size = first.image.size(0);
+    assert!(
+        f64::from(u32::from(size.width)) * f64::from(u32::from(size.height))
+            <= MAX_INTERACTIVE_BLUR_PIXELS * 1.25
+    );
+    blur.translate(40., 25.);
+    let keys = begin_frame(&[&blur]);
+    let moved = interactive_redact_image(
+        &keys,
+        0,
+        ScreenshotPaint::Annotation(&blur),
+        &[],
+        &surface,
+        2.0,
+    )
+    .unwrap();
+    assert!(!Arc::ptr_eq(&first.image, &moved.image));
+    assert!((moved.x - first.x - 40.).abs() <= 2.);
+    assert!((moved.y - first.y - 25.).abs() <= 2.);
+}
+
+#[test]
+fn composite_layer_appends_incrementally_and_matches_export() {
+    let base = base_pixmap(240, 180);
+    let source = render_image(&base);
+    let surface = Surface {
+        image_id: Some(source.id),
+        width: 240,
+        height: 180,
+        offset_x: 0.,
+        offset_y: 0.,
+        source_is_composed: true,
+        align_to_composition_grid: false,
+        native_scale: 1.,
+        rounded_clip: None,
+        pixels: source.as_bytes(0),
+        matte: None,
+        matte_image: None,
+        composite_backdrop: false,
+    };
+    let clip = (0., 0., 240., 180.);
+    let first = pen(4.0);
+    let second = number();
+    let third = Annotation::Redact {
+        id: "pix".into(),
+        x: 16.,
+        y: 18.,
+        width: 60.,
+        height: 44.,
+        style: "pixelate".into(),
+        intensity: 3.,
+    };
+    let mut fourth = Annotation::Rectangle {
+        id: "grown".into(),
+        x: 150.,
+        y: 110.,
+        width: 60.,
+        height: 50.,
+        stroke: "#0a84ff".into(),
+        stroke_width: 3.,
+        fill: None,
+    };
+
+    let _ = super::begin_frame(&[]);
+    let p1 = renderer::screenshot_paints([&first].into_iter());
+    let layer1 = composite_layer(
+        Some(source.id),
+        LayerSlot::Committed,
+        &p1,
+        &surface,
+        clip,
+        false,
+    )
+    .unwrap();
+    let layer1_hit = composite_layer(
+        Some(source.id),
+        LayerSlot::Committed,
+        &p1,
+        &surface,
+        clip,
+        false,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&layer1.image, &layer1_hit.image));
+
+    let p2 = renderer::screenshot_paints([&first, &second, &third].into_iter());
+    let layer2 = composite_layer(
+        Some(source.id),
+        LayerSlot::Committed,
+        &p2,
+        &surface,
+        clip,
+        false,
+    )
+    .unwrap();
+    assert!(!Arc::ptr_eq(&layer1.image, &layer2.image));
+
+    let p3 = renderer::screenshot_paints([&first, &second, &third, &fourth].into_iter());
+    let layer3 = composite_layer(
+        Some(source.id),
+        LayerSlot::Committed,
+        &p3,
+        &surface,
+        clip,
+        false,
+    )
+    .unwrap();
+    assert!(layer3.width > layer2.width || layer3.height > layer2.height);
+
+    let mut expected = Canvas::from_pixmap(base.clone());
+    renderer::draw_all_screenshot(
+        &mut expected,
+        &[first.clone(), second.clone(), third.clone(), fourth.clone()],
+        1.0,
+    );
+    let expected_rgba = crate::editor::export::to_rgba(expected.pixmap());
+    let mut actual = Canvas::from_pixmap(base);
+    let layer_bgra = layer3.image.as_bytes(0).unwrap();
+    let size = layer3.image.size(0);
+    let mut layer_rgba = image::RgbaImage::new(u32::from(size.width), u32::from(size.height));
+    for (src, dst) in layer_bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(layer_rgba.as_chunks_mut::<4>().0.iter_mut())
+    {
+        *dst = [src[2], src[1], src[0], src[3]];
+    }
+    let layer_pixmap = crate::editor::export::from_rgba(&layer_rgba).unwrap();
+    actual.draw_pixmap(
+        layer_pixmap.as_ref(),
+        layer3.x as f32,
+        layer3.y as f32,
+        layer3.width as f32,
+        layer3.height as f32,
+    );
+    let actual_rgba = crate::editor::export::to_rgba(actual.pixmap());
+    for (index, (a, e)) in actual_rgba
+        .as_raw()
+        .iter()
+        .zip(expected_rgba.as_raw())
+        .enumerate()
+    {
+        assert!(
+            a.abs_diff(*e) <= 2,
+            "composite incremental append mismatch at channel {index}: {a} vs {e}"
+        );
+    }
+
+    fourth.translate(-5., -5.);
+    let _ = fourth;
+}
+
+#[test]
+fn composite_layer_skips_rebuild_when_wallpaper_changes_for_strokes() {
+    let first_bg = render_image(&base_pixmap(240, 180));
+    let mut second_pix = base_pixmap(240, 180);
+    second_pix.fill(tiny_skia::Color::from_rgba8(10, 20, 30, 255));
+    let second_bg = render_image(&second_pix);
+    let stroke = pen(4.0);
+    let paints = renderer::screenshot_paints([&stroke].into_iter());
+    let surface_a = Surface {
+        image_id: Some(first_bg.id),
+        width: 240,
+        height: 180,
+        offset_x: 0.,
+        offset_y: 0.,
+        source_is_composed: true,
+        align_to_composition_grid: false,
+        native_scale: 1.,
+        rounded_clip: None,
+        pixels: first_bg.as_bytes(0),
+        matte: None,
+        matte_image: None,
+        composite_backdrop: false,
+    };
+    let surface_b = Surface {
+        image_id: Some(second_bg.id),
+        pixels: second_bg.as_bytes(0),
+        ..surface_a
+    };
+    let clip = (0., 0., 240., 180.);
+    let _ = super::begin_frame(&[]);
+    let a = composite_layer(
+        Some(first_bg.id),
+        LayerSlot::Committed,
+        &paints,
+        &surface_a,
+        clip,
+        false,
+    )
+    .unwrap();
+    let b = composite_layer(
+        Some(first_bg.id),
+        LayerSlot::Committed,
+        &paints,
+        &surface_b,
+        clip,
+        false,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&a.image, &b.image));
+    let aligned = |offset_y| {
+        composite_layer(
+            Some(first_bg.id),
+            LayerSlot::Committed,
+            &paints,
+            &Surface {
+                align_to_composition_grid: true,
+                offset_y,
+                ..surface_b
+            },
+            clip,
+            false,
+        )
+        .unwrap()
+    };
+    let framed = aligned(0.);
+    assert!(!Arc::ptr_eq(&b.image, &framed.image));
+    assert!(!Arc::ptr_eq(&framed.image, &aligned(159.).image));
+    let shifted = aligned(159.5);
+    assert_eq!((shifted.y + 159.5).fract(), 0.);
+}
+
+#[test]
+fn effect_over_layer_samples_flattened_below_strokes() {
+    let base = base_pixmap(200, 160);
+    let source = render_image(&base);
+    let surface = Surface {
+        image_id: Some(source.id),
+        width: 200,
+        height: 160,
+        offset_x: 0.,
+        offset_y: 0.,
+        source_is_composed: true,
+        align_to_composition_grid: false,
+        native_scale: 1.,
+        rounded_clip: None,
+        pixels: source.as_bytes(0),
+        matte: None,
+        matte_image: None,
+        composite_backdrop: false,
+    };
+    let stroke = Annotation::Rectangle {
+        id: "bright".into(),
+        x: 20.,
+        y: 20.,
+        width: 100.,
+        height: 80.,
+        stroke: "#ff0000".into(),
+        stroke_width: 4.,
+        fill: Some("#ff0000".into()),
+    };
+    let redact = Annotation::Redact {
+        id: "pixelate-over".into(),
+        x: 30.,
+        y: 30.,
+        width: 50.,
+        height: 40.,
+        style: "pixelate".into(),
+        intensity: 4.,
+    };
+    let _ = super::begin_frame(&[]);
+    let below = renderer::screenshot_paints([&stroke].into_iter());
+    let _ = composite_layer(
+        Some(source.id),
+        LayerSlot::Below,
+        &below,
+        &surface,
+        (0., 0., 200., 160.),
+        false,
+    )
+    .unwrap();
+    let over_below = effect_over_layer(
+        Some(source.id),
+        Some(LayerSlot::Below),
+        ScreenshotPaint::Annotation(&redact),
+        &surface,
+        1.0,
+        true,
+    )
+    .unwrap();
+    let pixels = over_below.image.as_bytes(0).unwrap().as_chunks::<4>().0;
+    let center = pixels[pixels.len() / 2];
+    assert!(center[2] > 200 && center[1] < 20 && center[0] < 20);
+}

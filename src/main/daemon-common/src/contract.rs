@@ -183,10 +183,72 @@ pub struct OcrRecognizeRequest {
     pub languages: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrBox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq)]
 pub struct OcrRecognizeResult {
     #[serde(default)]
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boxes: Vec<OcrBox>,
+}
+
+pub fn normalize_ocr_box(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    image_width: u32,
+    image_height: u32,
+    text: String,
+    confidence: Option<f64>,
+) -> Option<OcrBox> {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || image_width == 0
+        || image_height == 0
+        || !x.is_finite()
+        || !y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return None;
+    }
+    let width_f = f64::from(image_width);
+    let height_f = f64::from(image_height);
+    let left = (x / width_f).clamp(0.0, 1.0);
+    let top = (y / height_f).clamp(0.0, 1.0);
+    let right = ((x + width) / width_f).clamp(0.0, 1.0);
+    let bottom = ((y + height) / height_f).clamp(0.0, 1.0);
+    let norm_width = right - left;
+    let norm_height = bottom - top;
+    if norm_width <= 0.0 || norm_height <= 0.0 {
+        return None;
+    }
+    let clamped_confidence = confidence
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.0, 1.0));
+    Some(OcrBox {
+        x: left,
+        y: top,
+        width: norm_width,
+        height: norm_height,
+        text: trimmed.to_string(),
+        confidence: clamped_confidence,
+    })
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -931,5 +993,36 @@ mod tests {
         for color in ["red", "rgb(1,2,3)", "#12345", "##1234567"] {
             assert!(request(color, "#ffffff").normalized_theme_colors().is_err());
         }
+    }
+
+    #[test]
+    fn normalize_ocr_box_clamps_edges_and_rejects_empty_or_zero_inputs() {
+        let centered =
+            normalize_ocr_box(25.0, 50.0, 50.0, 25.0, 100, 100, " Hi ".into(), Some(0.95))
+                .expect("centered box");
+        assert_eq!(centered.text, "Hi");
+        assert!((centered.x - 0.25).abs() < 1e-12);
+        assert!((centered.y - 0.5).abs() < 1e-12);
+        assert!((centered.width - 0.5).abs() < 1e-12);
+        assert!((centered.height - 0.25).abs() < 1e-12);
+        assert_eq!(centered.confidence, Some(0.95));
+
+        let clipped =
+            normalize_ocr_box(-10.0, 90.0, 150.0, 30.0, 100, 100, "Edge".into(), Some(1.4))
+                .expect("clipped box");
+        assert_eq!(clipped.text, "Edge");
+        assert!((clipped.x - 0.0).abs() < 1e-12);
+        assert!((clipped.y - 0.9).abs() < 1e-12);
+        assert!((clipped.width - 1.0).abs() < 1e-12);
+        assert!((clipped.height - 0.1).abs() < 1e-12);
+        assert_eq!(clipped.confidence, Some(1.0));
+        assert_eq!(
+            normalize_ocr_box(0.0, 0.0, 10.0, 10.0, 0, 100, "Zero".into(), None),
+            None
+        );
+        assert_eq!(
+            normalize_ocr_box(0.0, 0.0, 10.0, 10.0, 100, 100, "   ".into(), None),
+            None
+        );
     }
 }

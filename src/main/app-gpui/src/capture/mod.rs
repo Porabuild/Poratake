@@ -85,6 +85,18 @@ fn publish_captured_screenshot(
 ) -> Result<PathBuf> {
     match std::fs::symlink_metadata(temporary) {
         Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {
+            let format = crate::render::images::ImageOutputFormat::from_path(output);
+            if format != crate::render::images::ImageOutputFormat::Png {
+                let image = crate::render::images::open_rgba8(temporary).with_context(|| {
+                    format!("Capture data is available at {}", temporary.display())
+                })?;
+                let encoded = format.encode(&image).with_context(|| {
+                    format!("Capture data is available at {}", temporary.display())
+                })?;
+                std::fs::write(temporary, encoded).with_context(|| {
+                    format!("Capture data is available at {}", temporary.display())
+                })?;
+            }
             return publish_screenshot(temporary, output)
                 .with_context(|| format!("Capture data is available at {}", temporary.display()));
         }
@@ -286,10 +298,13 @@ impl CaptureService {
         } else {
             &config.storage.naming_pattern
         };
+        let extension =
+            crate::render::images::ImageOutputFormat::from_config(&config.screenshot.format)
+                .extension();
         let filename = crate::editor::filename::generate_filename(
             pattern,
             "Screenshot",
-            "png",
+            extension,
             chrono::Local::now(),
         );
         let custom = PathBuf::from(config.storage.screenshots_path);
@@ -3177,5 +3192,49 @@ mod tests {
         service
             .finish_freeze(second, Ok(()))
             .expect("finish second");
+    }
+
+    #[test]
+    fn screenshot_destination_and_publish_honor_configured_webp_and_jpeg_formats() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config =
+            Arc::new(ConfigStore::load_at(dir.path().join("config.json")).expect("load config"));
+        config.update(|config| {
+            config.storage.screenshots_path = dir.path().to_string_lossy().into_owned();
+            config.screenshot.format = "webp".into();
+        });
+        let service = CaptureService::new(DaemonHandle::new(), config.clone());
+        let webp_dest = service.screenshot_destination()();
+        assert_eq!(webp_dest.extension().and_then(|e| e.to_str()), Some("webp"));
+
+        let source = image::RgbaImage::from_fn(4, 3, |x, y| {
+            image::Rgba([(x * 55) as u8, (y * 65) as u8, 180, 255])
+        });
+        let published_webp = super::capture_screenshot_to_file(&webp_dest, |stage| {
+            source.save_with_format(stage, image::ImageFormat::Png)?;
+            Ok(())
+        })
+        .expect("publish webp screenshot");
+        assert_eq!(published_webp, webp_dest);
+        assert_eq!(
+            crate::render::images::open_rgba8(&published_webp).expect("decode published webp"),
+            source
+        );
+
+        config.update(|config| config.screenshot.format = "jpeg".into());
+        let jpeg_dest = service.screenshot_destination()();
+        assert_eq!(jpeg_dest.extension().and_then(|e| e.to_str()), Some("jpg"));
+        let published_jpeg = super::capture_screenshot_to_file(&jpeg_dest, |stage| {
+            source.save_with_format(stage, image::ImageFormat::Png)?;
+            Ok(())
+        })
+        .expect("publish jpeg screenshot");
+        assert_eq!(published_jpeg, jpeg_dest);
+        assert_eq!(
+            crate::render::images::open_rgba8(&published_jpeg)
+                .expect("decode published jpeg")
+                .dimensions(),
+            source.dimensions()
+        );
     }
 }

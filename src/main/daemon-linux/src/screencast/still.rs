@@ -2,9 +2,12 @@ use std::time::Instant;
 
 use anyhow::Result;
 use image::RgbaImage;
+use poratake_daemon_common::file_url::decode_file_url;
 use poratake_daemon_common::geometry::{DisplayCaptureContext, DisplayOrigin, PixelFitRect};
 
-use super::geometry::{CropError, SourceExtent, SourceRegion, source_crop_with_tolerance};
+pub use super::geometry::SourceExtent;
+use super::geometry::{CropError, SourceRegion, source_crop_with_tolerance};
+use super::outputs::{list_outputs, split_composite_frame};
 use super::source::{CaptureCursor, SourceKind, SourceRequest};
 use super::{FRAME_TIMEOUT, ScreencastCapture};
 
@@ -17,9 +20,18 @@ fn logical_origin(origin: DisplayOrigin, scale: f64) -> DisplayOrigin {
     }
 }
 
+#[cfg(test)]
 pub fn capture_crop(
     capture: &DisplayCaptureContext,
     extent: SourceExtent,
+) -> Result<PixelFitRect, CropError> {
+    capture_crop_on(capture, extent, None)
+}
+
+pub fn capture_crop_on(
+    capture: &DisplayCaptureContext,
+    extent: SourceExtent,
+    stream_position: Option<DisplayOrigin>,
 ) -> Result<PixelFitRect, CropError> {
     if capture.full_display {
         if extent.pixel_size.0 == 0 || extent.pixel_size.1 == 0 {
@@ -28,10 +40,11 @@ pub fn capture_crop(
         return Ok(extent.full());
     }
     let scale = capture.scale_factor;
+    let origin = stream_position.unwrap_or_else(|| logical_origin(capture.display_origin(), scale));
     source_crop_with_tolerance(
         SourceRegion {
             rect: capture.rect,
-            origin: logical_origin(capture.display_origin(), scale),
+            origin,
             scale,
         },
         extent,
@@ -40,14 +53,50 @@ pub fn capture_crop(
 }
 
 pub fn capture_area(capture: &DisplayCaptureContext) -> Result<RgbaImage> {
+    let scale = capture.scale_factor.max(0.1);
+    let target = (!capture.full_display).then_some(poratake_daemon_common::geometry::CaptureRect {
+        x: (f64::from(capture.rect.x) / scale).round() as i32,
+        y: (f64::from(capture.rect.y) / scale).round() as i32,
+        width: (f64::from(capture.rect.width) / scale).round().max(1.0) as i32,
+        height: (f64::from(capture.rect.height) / scale).round().max(1.0) as i32,
+    });
     let screencast = ScreencastCapture::open(SourceRequest {
         kind: SourceKind::Monitor,
         cursor: CaptureCursor::Hidden,
         frame_rate: STILL_FRAME_RATE,
+        target,
     })?;
     let frame = screencast.latest_frame(Instant::now() + FRAME_TIMEOUT)?;
-    let crop = capture_crop(capture, screencast.extent(&frame))?;
+    let crop = capture_crop_on(
+        capture,
+        screencast.extent(&frame),
+        screencast.info().position,
+    )?;
     Ok(frame.crop(crop))
+}
+
+pub fn capture_display_frames() -> Result<Vec<(RgbaImage, DisplayOrigin, (u32, u32))>> {
+    if let Ok(image) = portal_screenshot_image() {
+        let outputs = list_outputs();
+        return Ok(split_composite_frame(&image, &outputs));
+    }
+    Ok(ScreencastCapture::capture_all_monitors(STILL_FRAME_RATE)?)
+}
+
+fn portal_screenshot_image() -> Result<RgbaImage> {
+    let response = async_io::block_on(async {
+        let request = ashpd::desktop::screenshot::Screenshot::request()
+            .interactive(false)
+            .modal(false)
+            .send()
+            .await?;
+        request.response()
+    })?;
+    let path = decode_file_url(response.uri().as_str())
+        .ok_or_else(|| anyhow::anyhow!("portal screenshot returned a non-file URI"))?;
+    let decoded = image::open(&path).map(|image| image.into_rgba8());
+    let _ = std::fs::remove_file(&path);
+    Ok(decoded?)
 }
 
 #[cfg(test)]
@@ -164,6 +213,39 @@ mod tests {
         assert_eq!(
             capture_crop(&capture, extent((1920, 100), (960, 50))),
             Err(CropError::OutsideSource)
+        );
+    }
+
+    #[test]
+    fn decodes_portal_file_uris_for_screenshots() {
+        assert_eq!(
+            decode_file_url("file:///tmp/Poratake%20Shot.png").as_deref(),
+            Some("/tmp/Poratake Shot.png")
+        );
+        assert_eq!(
+            decode_file_url("file://localhost/var/tmp/cap.png").as_deref(),
+            Some("/var/tmp/cap.png")
+        );
+        assert_eq!(decode_file_url("https://example.com/a.png"), None);
+    }
+
+    #[test]
+    fn multi_monitor_capture_uses_stream_position_when_display_origin_is_zero() {
+        let capture = display_capture(2120, 160, 400, 300, 1.0);
+        let crop = capture_crop_on(
+            &capture,
+            extent((2560, 1440), (2560, 1440)),
+            Some(DisplayOrigin { x: 1920, y: 0 }),
+        )
+        .expect("stream position crop");
+        assert_eq!(
+            crop,
+            PixelFitRect {
+                x: 200,
+                y: 160,
+                width: 400,
+                height: 300,
+            }
         );
     }
 }

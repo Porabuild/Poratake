@@ -775,6 +775,7 @@ pub fn native_ui_probe() {
                                         r#type: crate::history_store::HistoryItemType::Screenshot,
                                         editor_state: None,
                                         duration: None,
+                                        pinned: false,
                                     },
                                     10,
                                     true,

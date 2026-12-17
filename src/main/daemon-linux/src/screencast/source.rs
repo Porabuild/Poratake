@@ -1,4 +1,4 @@
-use poratake_daemon_common::geometry::DisplayOrigin;
+use poratake_daemon_common::geometry::{CaptureRect, DisplayOrigin};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceKind {
@@ -20,23 +20,26 @@ impl SourceKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureCursor {
     Hidden,
+    Metadata,
     Embedded,
 }
 
 impl CaptureCursor {
-    const fn alternative(self) -> Self {
+    const fn fallbacks(self) -> [Self; 3] {
         match self {
-            Self::Hidden => Self::Embedded,
-            Self::Embedded => Self::Hidden,
+            Self::Hidden => [Self::Hidden, Self::Embedded, Self::Metadata],
+            Self::Metadata => [Self::Metadata, Self::Hidden, Self::Embedded],
+            Self::Embedded => [Self::Embedded, Self::Hidden, Self::Metadata],
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SourceRequest {
     pub kind: SourceKind,
     pub cursor: CaptureCursor,
     pub frame_rate: u32,
+    pub target: Option<CaptureRect>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,7 +54,8 @@ pub fn resolve_cursor(
     preferred: CaptureCursor,
     supports: impl Fn(CaptureCursor) -> bool,
 ) -> Option<CaptureCursor> {
-    [preferred, preferred.alternative()]
+    preferred
+        .fallbacks()
         .into_iter()
         .find(|cursor| supports(*cursor))
 }
