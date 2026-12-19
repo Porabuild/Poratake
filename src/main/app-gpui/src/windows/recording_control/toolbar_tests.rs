@@ -282,10 +282,17 @@ fn windows_toolbar_stays_above_overlay_while_preserving_owned_tooltip_order() {
 
 #[test]
 fn the_bar_signals_state_by_icon_and_not_by_a_filled_background() {
-    let source = include_str!("../recording_control.rs")
-        .rsplit_once("\n#[cfg(test)]\nmod tests")
-        .unwrap()
-        .0;
+    let source = [
+        include_str!("../recording_control.rs")
+            .rsplit_once("\n#[cfg(test)]\nmod tests")
+            .unwrap()
+            .0,
+        include_str!("camera.rs"),
+        include_str!("devices.rs"),
+        include_str!("platform.rs"),
+        include_str!("view.rs"),
+    ]
+    .join("\n");
     assert!(source.contains("\"volume-2\"") && source.contains("\"volume-x\""));
     let call = source
         .lines()

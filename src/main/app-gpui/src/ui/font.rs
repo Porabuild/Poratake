@@ -71,7 +71,10 @@ mod tests {
     #[test]
     fn every_window_root_names_the_family() {
         let roots = [
-            ("capture/overlay.rs", include_str!("../capture/overlay.rs")),
+            (
+                "capture/overlay/render.rs",
+                include_str!("../capture/overlay/render.rs"),
+            ),
             ("editor/window.rs", include_str!("../editor/window.rs")),
             ("ui/color_picker.rs", include_str!("color_picker.rs")),
             ("ui/menu/mod.rs", include_str!("menu/mod.rs")),
@@ -93,8 +96,8 @@ mod tests {
             ),
             ("windows/pin.rs", include_str!("../windows/pin.rs")),
             (
-                "windows/recording_control.rs",
-                include_str!("../windows/recording_control.rs"),
+                "windows/recording_control/view.rs",
+                include_str!("../windows/recording_control/view.rs"),
             ),
             (
                 "windows/scroll_capture.rs",

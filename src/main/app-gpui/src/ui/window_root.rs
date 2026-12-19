@@ -47,7 +47,10 @@ mod tests {
     #[test]
     fn every_interactive_window_root_is_a_focus_root() {
         let roots = [
-            ("capture/overlay.rs", include_str!("../capture/overlay.rs")),
+            (
+                "capture/overlay/render.rs",
+                include_str!("../capture/overlay/render.rs"),
+            ),
             ("editor/window.rs", include_str!("../editor/window.rs")),
             (
                 "windows/capture_preview.rs",
@@ -63,8 +66,8 @@ mod tests {
             ),
             ("windows/pin.rs", include_str!("../windows/pin.rs")),
             (
-                "windows/recording_control.rs",
-                include_str!("../windows/recording_control.rs"),
+                "windows/recording_control/view.rs",
+                include_str!("../windows/recording_control/view.rs"),
             ),
             (
                 "windows/scroll_capture.rs",
