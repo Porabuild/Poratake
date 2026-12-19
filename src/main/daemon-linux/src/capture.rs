@@ -1,4 +1,6 @@
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context as _, Result, anyhow};
 use image::{DynamicImage, Rgba, RgbaImage};
@@ -10,7 +12,7 @@ use poratake_daemon_common::geometry::{
 use xcb::{
     Xid, XidNew, composite,
     randr::{GetCrtcInfo, GetOutputInfo, GetOutputPrimary, GetScreenResources},
-    x,
+    shm, x,
 };
 
 use crate::Backend;
@@ -23,6 +25,10 @@ pub struct FrozenFrame {
     pub height: u32,
     pub pixels: SharedPixels,
     pub origin: DisplayOrigin,
+    #[cfg_attr(
+        not(feature = "wayland"),
+        expect(dead_code, reason = "only read when wayland capture is enabled")
+    )]
     pub logical_size: Option<(u32, u32)>,
 }
 
@@ -94,7 +100,7 @@ pub(crate) fn x11_connection() -> Result<(xcb::Connection, usize)> {
     let (connection, screen_number) = xcb::Connection::connect_with_extensions(
         None,
         &[xcb::Extension::RandR],
-        &[xcb::Extension::Composite],
+        &[xcb::Extension::Composite, xcb::Extension::Shm],
     )
     .context("could not connect to the X11 display")?;
     Ok((connection, screen_number as usize))
@@ -441,7 +447,7 @@ fn capture_x11_frame(rect: CaptureRect) -> Result<(RgbaImage, DisplayOrigin)> {
 /// connection, the screen it belongs to, and the output geometry the region
 /// sits on. The recorder holds one of these for its frame pump.
 pub(crate) struct X11RegionSource {
-    pub(crate) connection: xcb::Connection,
+    pub(crate) connection: Arc<xcb::Connection>,
     pub(crate) screen_number: usize,
     /// The full output (CRTC) rectangle the capture region sits on.
     pub(crate) crtc_x: i16,
@@ -449,6 +455,7 @@ pub(crate) struct X11RegionSource {
     pub(crate) crtc_width: u16,
     pub(crate) crtc_height: u16,
     pub(crate) origin: DisplayOrigin,
+    shm: Arc<Mutex<X11ShmGrabber>>,
 }
 
 impl X11RegionSource {
@@ -457,10 +464,21 @@ impl X11RegionSource {
     }
 }
 
+impl Drop for X11RegionSource {
+    fn drop(&mut self) {
+        unregister_x11_shm_session(&self.connection);
+        self.shm
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+}
+
 /// Resolves the X11 output whose display contains `rect`, keeping the
 /// connection open so callers can grab the region per frame.
 pub(crate) fn x11_region_source(rect: CaptureRect) -> Result<X11RegionSource> {
     let (connection, screen_number) = x11_connection()?;
+    let connection = Arc::new(connection);
     let screen = x11_screen(&connection, screen_number)?;
     let resources = connection
         .wait_for_reply(connection.send_request(&GetScreenResources {
@@ -501,6 +519,8 @@ pub(crate) fn x11_region_source(rect: CaptureRect) -> Result<X11RegionSource> {
             continue;
         }
 
+        let shm = Arc::new(Mutex::new(X11ShmGrabber::new(connection.clone())));
+        register_x11_shm_session(&connection, shm.clone());
         return Ok(X11RegionSource {
             connection,
             screen_number,
@@ -509,10 +529,362 @@ pub(crate) fn x11_region_source(rect: CaptureRect) -> Result<X11RegionSource> {
             crtc_width: crtc_info.width(),
             crtc_height: crtc_info.height(),
             origin,
+            shm,
         });
     }
 
     Err(anyhow!("capture area did not fit an X11 display"))
+}
+
+static X11_SHM_SESSIONS: OnceLock<Mutex<HashMap<usize, Arc<Mutex<X11ShmGrabber>>>>> =
+    OnceLock::new();
+
+fn x11_shm_sessions() -> &'static Mutex<HashMap<usize, Arc<Mutex<X11ShmGrabber>>>> {
+    X11_SHM_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_x11_shm_session(connection: &xcb::Connection, grabber: Arc<Mutex<X11ShmGrabber>>) {
+    let key = connection.get_raw_conn() as usize;
+    x11_shm_sessions()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, grabber);
+}
+
+fn unregister_x11_shm_session(connection: &xcb::Connection) {
+    let key = connection.get_raw_conn() as usize;
+    if let Some(sessions) = X11_SHM_SESSIONS.get() {
+        sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&key);
+    }
+}
+
+fn lookup_x11_shm_session(connection: &xcb::Connection) -> Option<Arc<Mutex<X11ShmGrabber>>> {
+    let key = connection.get_raw_conn() as usize;
+    X11_SHM_SESSIONS
+        .get()?
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .cloned()
+}
+
+struct X11ShmAttachment {
+    connection: Arc<xcb::Connection>,
+    shmseg: shm::Seg,
+}
+
+struct X11ShmBuffer {
+    shmid: libc::c_int,
+    ptr: NonNull<u8>,
+    capacity: usize,
+    attachment: Option<X11ShmAttachment>,
+}
+
+unsafe impl Send for X11ShmBuffer {}
+
+impl X11ShmBuffer {
+    fn allocate(capacity: usize) -> Result<Self> {
+        if capacity == 0 {
+            return Err(anyhow!("X11 shared memory size must be positive"));
+        }
+        let shmid = unsafe { libc::shmget(libc::IPC_PRIVATE, capacity, libc::IPC_CREAT | 0o600) };
+        if shmid < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("could not allocate SysV shared memory segment");
+        }
+        let raw = unsafe { libc::shmat(shmid, std::ptr::null(), 0) };
+        if raw.is_null() || raw.addr() == usize::MAX {
+            let error = std::io::Error::last_os_error();
+            unsafe {
+                libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+            }
+            return Err(error).context("could not attach SysV shared memory segment");
+        }
+        let removed = unsafe { libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut()) };
+        if removed < 0 {
+            let error = std::io::Error::last_os_error();
+            unsafe {
+                libc::shmdt(raw);
+            }
+            return Err(error).context("could not mark SysV shared memory segment for removal");
+        }
+        let Some(ptr) = NonNull::new(raw.cast::<u8>()) else {
+            unsafe {
+                libc::shmdt(raw);
+            }
+            return Err(anyhow!("SysV shared memory attachment returned null"));
+        };
+        Ok(Self {
+            shmid,
+            ptr,
+            capacity,
+            attachment: None,
+        })
+    }
+
+    fn attach_to_x11(connection: Arc<xcb::Connection>, capacity: usize) -> Result<Self> {
+        let mut buffer = Self::allocate(capacity)?;
+        let shmid = u32::try_from(buffer.shmid).context("SysV shared memory id was invalid")?;
+        let shmseg: shm::Seg = connection.generate_id();
+        let attach = connection.send_request_checked(&shm::Attach {
+            shmseg,
+            shmid,
+            read_only: false,
+        });
+        connection
+            .check_request(attach)
+            .map_err(|error| anyhow!("could not attach X11 MIT-SHM segment: {error:?}"))?;
+        buffer.attachment = Some(X11ShmAttachment { connection, shmseg });
+        Ok(buffer)
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn needs_resize(&self, required_bytes: usize) -> bool {
+        required_bytes > self.capacity
+    }
+
+    fn shmseg(&self) -> Option<shm::Seg> {
+        self.attachment.as_ref().map(|attachment| attachment.shmseg)
+    }
+
+    fn as_slice(&self, len: usize) -> Result<&[u8]> {
+        if len > self.capacity {
+            return Err(anyhow!(
+                "X11 MIT-SHM frame required {len} bytes, buffer capacity is {}",
+                self.capacity
+            ));
+        }
+        Ok(unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) })
+    }
+
+    #[cfg(test)]
+    fn as_mut_slice(&mut self, len: usize) -> Result<&mut [u8]> {
+        if len > self.capacity {
+            return Err(anyhow!(
+                "X11 MIT-SHM write required {len} bytes, buffer capacity is {}",
+                self.capacity
+            ));
+        }
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), len) })
+    }
+
+    #[cfg(test)]
+    fn shmid(&self) -> libc::c_int {
+        self.shmid
+    }
+}
+
+impl Drop for X11ShmBuffer {
+    fn drop(&mut self) {
+        if let Some(attachment) = self.attachment.take() {
+            attachment.connection.send_request(&shm::Detach {
+                shmseg: attachment.shmseg,
+            });
+            let _ = attachment.connection.flush();
+        }
+        unsafe {
+            libc::shmdt(self.ptr.as_ptr().cast());
+        }
+    }
+}
+
+fn x11_row_bytes(width: u32, bits_per_pixel: u8, scanline_pad: u8) -> Option<usize> {
+    if bits_per_pixel == 0 || scanline_pad == 0 {
+        return None;
+    }
+    let width = usize::try_from(width).ok()?;
+    let row_bits = width.checked_mul(usize::from(bits_per_pixel))?;
+    let pad = usize::from(scanline_pad);
+    Some(row_bits.div_ceil(pad).checked_mul(pad)? / 8)
+}
+
+fn x11_image_byte_size(
+    width: u32,
+    height: u32,
+    bits_per_pixel: u8,
+    scanline_pad: u8,
+) -> Option<usize> {
+    let row_bytes = x11_row_bytes(width, bits_per_pixel, scanline_pad)?;
+    let height = usize::try_from(height).ok()?;
+    row_bytes.checked_mul(height)
+}
+
+fn max_x11_shm_byte_size(connection: &xcb::Connection, width: u16, height: u16) -> Option<usize> {
+    connection
+        .get_setup()
+        .pixmap_formats()
+        .iter()
+        .filter_map(|format| {
+            x11_image_byte_size(
+                u32::from(width),
+                u32::from(height),
+                format.bits_per_pixel(),
+                format.scanline_pad(),
+            )
+        })
+        .max()
+}
+
+fn next_shm_capacity(current_capacity: usize, required_bytes: usize) -> usize {
+    if required_bytes <= current_capacity {
+        return current_capacity;
+    }
+    if current_capacity == 0 {
+        return required_bytes;
+    }
+    required_bytes.max(current_capacity.saturating_add(current_capacity / 2))
+}
+
+fn probe_x11_shm(connection: &xcb::Connection) -> bool {
+    if !connection
+        .active_extensions()
+        .any(|extension| extension == xcb::Extension::Shm)
+    {
+        return false;
+    }
+    connection
+        .wait_for_reply(connection.send_request(&shm::QueryVersion {}))
+        .is_ok()
+}
+
+fn is_x11_drawable_error(error: &xcb::Error) -> bool {
+    matches!(
+        error,
+        xcb::Error::Protocol(xcb::ProtocolError::X(
+            x::Error::Drawable(_) | x::Error::Window(_) | x::Error::Match(_),
+            _
+        ))
+    )
+}
+
+struct X11ShmGrabber {
+    connection: Arc<xcb::Connection>,
+    available: bool,
+    buffer: Option<X11ShmBuffer>,
+}
+
+impl X11ShmGrabber {
+    fn new(connection: Arc<xcb::Connection>) -> Self {
+        let available = probe_x11_shm(&connection);
+        Self {
+            connection,
+            available,
+            buffer: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buffer = None;
+    }
+
+    fn disable(&mut self) {
+        self.available = false;
+        self.buffer = None;
+    }
+
+    fn ensure_shmseg(&mut self, required_bytes: usize) -> Option<shm::Seg> {
+        if !self.available || required_bytes == 0 {
+            return None;
+        }
+        let needs_alloc = self
+            .buffer
+            .as_ref()
+            .is_none_or(|buffer| buffer.needs_resize(required_bytes));
+        if needs_alloc {
+            let current_capacity = self.buffer.as_ref().map_or(0, X11ShmBuffer::capacity);
+            let target_capacity = next_shm_capacity(current_capacity, required_bytes);
+            self.buffer = None;
+            match X11ShmBuffer::attach_to_x11(self.connection.clone(), target_capacity) {
+                Ok(buffer) => self.buffer = Some(buffer),
+                Err(_) => {
+                    self.disable();
+                    return None;
+                }
+            }
+        }
+        self.buffer.as_ref().and_then(X11ShmBuffer::shmseg)
+    }
+
+    fn capture_drawable(
+        &mut self,
+        screen: &x::Screen,
+        drawable: x::Drawable,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+    ) -> Result<RgbaImage> {
+        if let Some(image) = self.try_capture_shm(screen, drawable, x, y, width, height)? {
+            return Ok(image);
+        }
+        capture_x11_drawable_get_image(&self.connection, screen, drawable, x, y, width, height)
+    }
+
+    fn try_capture_shm(
+        &mut self,
+        screen: &x::Screen,
+        drawable: x::Drawable,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+    ) -> Result<Option<RgbaImage>> {
+        let Some(required_bytes) =
+            max_x11_shm_byte_size(&self.connection, width, height).filter(|size| *size > 0)
+        else {
+            return Ok(None);
+        };
+        let Some(shmseg) = self.ensure_shmseg(required_bytes) else {
+            return Ok(None);
+        };
+        let reply =
+            match self
+                .connection
+                .wait_for_reply(self.connection.send_request(&shm::GetImage {
+                    drawable,
+                    x,
+                    y,
+                    width,
+                    height,
+                    plane_mask: u32::MAX,
+                    format: x::ImageFormat::ZPixmap as u8,
+                    shmseg,
+                    offset: 0,
+                })) {
+                Ok(reply) => reply,
+                Err(error) if is_x11_drawable_error(&error) => {
+                    return Err(error).context("could not read X11 pixels");
+                }
+                Err(_) => {
+                    self.disable();
+                    return Ok(None);
+                }
+            };
+        let byte_len = reply.size() as usize;
+        let data = match self.buffer.as_ref().map(|buffer| buffer.as_slice(byte_len)) {
+            Some(Ok(data)) => data,
+            _ => {
+                self.disable();
+                return Ok(None);
+            }
+        };
+        decode_x11_frame(
+            &self.connection,
+            screen,
+            u32::from(width),
+            u32::from(height),
+            reply.depth(),
+            reply.visual(),
+            data,
+        )
+        .map(Some)
+    }
 }
 
 pub fn desktop_wallpaper(backend: Backend) -> Result<RgbaImage> {
@@ -574,6 +946,24 @@ pub(crate) fn capture_x11_drawable(
     width: u16,
     height: u16,
 ) -> Result<RgbaImage> {
+    if let Some(grabber) = lookup_x11_shm_session(connection) {
+        return grabber
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .capture_drawable(screen, drawable, x, y, width, height);
+    }
+    capture_x11_drawable_get_image(connection, screen, drawable, x, y, width, height)
+}
+
+fn capture_x11_drawable_get_image(
+    connection: &xcb::Connection,
+    screen: &x::Screen,
+    drawable: x::Drawable,
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+) -> Result<RgbaImage> {
     let frame = connection
         .wait_for_reply(connection.send_request(&x::GetImage {
             format: x::ImageFormat::ZPixmap,
@@ -584,17 +974,37 @@ pub(crate) fn capture_x11_drawable(
             height,
             plane_mask: u32::MAX,
         }))
-        .map_err(|error| anyhow!("could not read X11 pixels: {error:?}"))?;
-    let visual_id = if frame.visual() == 0 {
-        screen.root_visual()
-    } else {
-        frame.visual()
-    };
-    x11_to_rgba(
+        .context("could not read X11 pixels")?;
+    decode_x11_frame(
+        connection,
+        screen,
         u32::from(width),
         u32::from(height),
+        frame.depth(),
+        frame.visual(),
         frame.data(),
-        x11_pixel_format(connection, screen, frame.depth(), visual_id)?,
+    )
+}
+
+fn decode_x11_frame(
+    connection: &xcb::Connection,
+    screen: &x::Screen,
+    width: u32,
+    height: u32,
+    depth: u8,
+    visual: x::Visualid,
+    data: &[u8],
+) -> Result<RgbaImage> {
+    let visual_id = if visual == 0 {
+        screen.root_visual()
+    } else {
+        visual
+    };
+    x11_to_rgba(
+        width,
+        height,
+        data,
+        x11_pixel_format(connection, screen, depth, visual_id)?,
     )
 }
 
@@ -816,19 +1226,19 @@ fn x11_frame_bounds(
     root: x::Window,
     frame_window: x::Window,
 ) -> Result<CaptureRect> {
-    let geometry = connection
-        .wait_for_reply(connection.send_request(&x::GetGeometry {
-            drawable: x::Drawable::Window(frame_window),
-        }))
-        .context("could not read X11 window geometry")?;
-    let position = connection
-        .wait_for_reply(connection.send_request(&x::TranslateCoordinates {
-            src_window: frame_window,
-            dst_window: root,
-            src_x: 0,
-            src_y: 0,
-        }))
-        .context("could not translate X11 window coordinates")?;
+    let geometry_cookie = connection.send_request(&x::GetGeometry {
+        drawable: x::Drawable::Window(frame_window),
+    });
+    let position_cookie = connection.send_request(&x::TranslateCoordinates {
+        src_window: frame_window,
+        dst_window: root,
+        src_x: 0,
+        src_y: 0,
+    });
+    let geometry = connection.wait_for_reply(geometry_cookie);
+    let position = connection.wait_for_reply(position_cookie);
+    let geometry = geometry.context("could not read X11 window geometry")?;
+    let position = position.context("could not translate X11 window coordinates")?;
     Ok(CaptureRect {
         x: i32::from(position.dst_x()),
         y: i32::from(position.dst_y()),
@@ -919,7 +1329,7 @@ impl std::fmt::Display for X11WindowClosed {
 impl std::error::Error for X11WindowClosed {}
 
 pub(crate) struct X11WindowSource {
-    connection: xcb::Connection,
+    connection: Arc<xcb::Connection>,
     screen_number: usize,
     root: x::Window,
     client: x::Window,
@@ -927,10 +1337,12 @@ pub(crate) struct X11WindowSource {
     pixmap: Option<x::Pixmap>,
     redirected: bool,
     refresh_pixmap: bool,
+    bounds_dirty: bool,
     width: u16,
     height: u16,
     bounds: Arc<Mutex<CaptureRect>>,
     resolve_frame: bool,
+    shm: X11ShmGrabber,
 }
 
 impl X11WindowSource {
@@ -938,6 +1350,7 @@ impl X11WindowSource {
         let window_id = u32::try_from(window_id).context("X11 window id was invalid")?;
         let client = x::Window::new(window_id);
         let (connection, screen_number) = x11_connection()?;
+        let connection = Arc::new(connection);
         ensure_x11_composite(&connection)?;
         let screen = x11_screen(&connection, screen_number)?;
         let root = screen.root();
@@ -960,6 +1373,7 @@ impl X11WindowSource {
                 .context("could not observe X11 window changes")?;
         }
         let pixmap = name_x11_window_pixmap(&connection, frame)?;
+        let shm = X11ShmGrabber::new(connection.clone());
         Ok(Self {
             connection,
             screen_number,
@@ -969,10 +1383,12 @@ impl X11WindowSource {
             pixmap: Some(pixmap),
             redirected: true,
             refresh_pixmap: false,
+            bounds_dirty: false,
             width: bounds.width as u16,
             height: bounds.height as u16,
             bounds: Arc::new(Mutex::new(bounds)),
             resolve_frame: false,
+            shm,
         })
     }
 
@@ -986,6 +1402,40 @@ impl X11WindowSource {
 
     pub(crate) fn capture_frame(&mut self, target: (u32, u32)) -> Result<RgbaImage> {
         self.poll_events()?;
+        self.sync_geometry_and_pixmap()?;
+        let image = match self.grab_pixmap_image() {
+            Ok(image) => image,
+            Err(error)
+                if has_bad_drawable(&error) || has_bad_window(&error) || has_bad_match(&error) =>
+            {
+                self.poll_events()?;
+                self.resolve_frame = true;
+                self.bounds_dirty = true;
+                self.refresh_pixmap = true;
+                self.sync_geometry_and_pixmap()?;
+                let retried = self.grab_pixmap_image()?;
+                self.poll_events()?;
+                return Ok(fit_window_frame(retried, target));
+            }
+            Err(error) => return Err(error),
+        };
+        self.poll_events()?;
+        if self.needs_resync() {
+            let pixmap_changed = self.sync_geometry_and_pixmap()?;
+            if pixmap_changed {
+                let refreshed = self.grab_pixmap_image()?;
+                self.poll_events()?;
+                return Ok(fit_window_frame(refreshed, target));
+            }
+        }
+        Ok(fit_window_frame(image, target))
+    }
+
+    fn needs_resync(&self) -> bool {
+        self.resolve_frame || self.bounds_dirty || self.refresh_pixmap || self.pixmap.is_none()
+    }
+
+    fn query_geometry(&mut self) -> Result<(CaptureRect, x::Window)> {
         let mut geometry = if self.resolve_frame {
             x11_window_geometry(&self.connection, self.root, self.client)
                 .map_err(|error| map_window_geometry_error(&self.connection, self.client, error))?
@@ -1013,73 +1463,76 @@ impl X11WindowSource {
             geometry = x11_window_geometry(&self.connection, self.root, self.client)
                 .map_err(|error| map_window_geometry_error(&self.connection, self.client, error))?;
         }
-        self.resolve_frame = false;
-        let (bounds, frame) = geometry;
-        if bounds.width <= 0 || bounds.height <= 0 {
-            return Err(anyhow!("X11 window has no drawable area"));
+        Ok(geometry)
+    }
+
+    fn sync_geometry_and_pixmap(&mut self) -> Result<bool> {
+        if !self.needs_resync() {
+            return Ok(false);
         }
-        let width = bounds.width as u16;
-        let height = bounds.height as u16;
-        if frame != self.frame {
-            self.release_pixmap();
-            self.frame = frame;
-            self.connection
-                .send_and_check_request(&x::ChangeWindowAttributes {
-                    window: frame,
-                    value_list: &[x::Cw::EventMask(x::EventMask::STRUCTURE_NOTIFY)],
-                })
-                .context("could not observe the X11 window frame")?;
-            self.width = width;
-            self.height = height;
-            self.pixmap = Some(name_x11_window_pixmap(&self.connection, frame)?);
+        let mut pixmap_changed = false;
+        if self.resolve_frame || self.bounds_dirty {
+            let (bounds, frame) = self.query_geometry()?;
+            self.resolve_frame = false;
+            self.bounds_dirty = false;
+            if bounds.width <= 0 || bounds.height <= 0 {
+                return Err(anyhow!("X11 window has no drawable area"));
+            }
+            let width = bounds.width as u16;
+            let height = bounds.height as u16;
+            if frame != self.frame {
+                self.release_pixmap();
+                self.frame = frame;
+                self.connection
+                    .send_and_check_request(&x::ChangeWindowAttributes {
+                        window: frame,
+                        value_list: &[x::Cw::EventMask(x::EventMask::STRUCTURE_NOTIFY)],
+                    })
+                    .context("could not observe the X11 window frame")?;
+                self.width = width;
+                self.height = height;
+                self.refresh_pixmap = true;
+            } else if width != self.width || height != self.height {
+                self.width = width;
+                self.height = height;
+                self.refresh_pixmap = true;
+            }
+            *self.bounds.lock().unwrap() = bounds;
+        }
+        if self.refresh_pixmap || self.pixmap.is_none() {
+            self.ensure_pixmap()?;
+            pixmap_changed = true;
+        }
+        Ok(pixmap_changed)
+    }
+
+    fn ensure_pixmap(&mut self) -> Result<()> {
+        self.free_pixmap();
+        let pixmap = if self.redirected {
+            name_redirected_x11_window_pixmap(&self.connection, self.frame)?
+        } else {
+            let pixmap = name_x11_window_pixmap(&self.connection, self.frame)?;
             self.redirected = true;
-            self.refresh_pixmap = false;
-        } else if width != self.width || height != self.height {
-            self.free_pixmap();
-            self.width = width;
-            self.height = height;
-            self.pixmap = Some(if self.redirected {
-                name_redirected_x11_window_pixmap(&self.connection, frame)?
-            } else {
-                let pixmap = name_x11_window_pixmap(&self.connection, frame)?;
-                self.redirected = true;
-                pixmap
-            });
-            self.refresh_pixmap = false;
-        } else if self.refresh_pixmap {
-            self.free_pixmap();
-            self.pixmap = Some(if self.redirected {
-                name_redirected_x11_window_pixmap(&self.connection, frame)?
-            } else {
-                let pixmap = name_x11_window_pixmap(&self.connection, frame)?;
-                self.redirected = true;
-                pixmap
-            });
-            self.refresh_pixmap = false;
-        } else if self.pixmap.is_none() {
-            self.pixmap = Some(if self.redirected {
-                name_redirected_x11_window_pixmap(&self.connection, frame)?
-            } else {
-                let pixmap = name_x11_window_pixmap(&self.connection, frame)?;
-                self.redirected = true;
-                pixmap
-            });
-        }
-        *self.bounds.lock().unwrap() = bounds;
-        let screen = x11_screen(&self.connection, self.screen_number)?;
+            pixmap
+        };
+        self.pixmap = Some(pixmap);
+        self.refresh_pixmap = false;
+        Ok(())
+    }
+
+    fn grab_pixmap_image(&mut self) -> Result<RgbaImage> {
         let Some(pixmap) = self.pixmap else {
             return Err(anyhow!("X11 window pixmap is unavailable"));
         };
-        let image = capture_x11_drawable(
-            &self.connection,
+        let screen = x11_screen(&self.connection, self.screen_number)?;
+        self.shm.capture_drawable(
             screen,
             x::Drawable::Pixmap(pixmap),
             0,
             0,
             self.width,
             self.height,
-        )?;
-        Ok(fit_window_frame(image, target))
+        )
     }
 
     fn poll_events(&mut self) -> Result<()> {
@@ -1088,8 +1541,15 @@ impl X11WindowSource {
                 xcb::Event::X(x::Event::DestroyNotify(event)) if event.window() == self.client => {
                     return Err(anyhow::Error::new(X11WindowClosed));
                 }
-                xcb::Event::X(x::Event::ReparentNotify(event)) if event.window() == self.client => {
+                xcb::Event::X(x::Event::ReparentNotify(event))
+                    if event.window() == self.client || event.window() == self.frame =>
+                {
                     self.resolve_frame = true;
+                }
+                xcb::Event::X(x::Event::ConfigureNotify(event))
+                    if event.window() == self.client || event.window() == self.frame =>
+                {
+                    self.bounds_dirty = true;
                 }
                 xcb::Event::X(x::Event::MapNotify(event))
                     if event.window() == self.client || event.window() == self.frame =>
@@ -1124,6 +1584,7 @@ impl X11WindowSource {
 
 impl Drop for X11WindowSource {
     fn drop(&mut self) {
+        self.shm.clear();
         self.release_pixmap();
     }
 }
@@ -1179,6 +1640,10 @@ fn is_bad_drawable(error: &xcb::ProtocolError) -> bool {
     matches!(error, xcb::ProtocolError::X(x::Error::Drawable(_), _))
 }
 
+fn is_bad_match(error: &xcb::ProtocolError) -> bool {
+    matches!(error, xcb::ProtocolError::X(x::Error::Match(_), _))
+}
+
 fn has_bad_drawable(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -1192,6 +1657,14 @@ fn has_bad_window(error: &anyhow::Error) -> bool {
         cause
             .downcast_ref::<xcb::ProtocolError>()
             .is_some_and(is_bad_window)
+    })
+}
+
+fn has_bad_match(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<xcb::ProtocolError>()
+            .is_some_and(is_bad_match)
     })
 }
 
@@ -1231,7 +1704,7 @@ fn fit_window_frame(image: RgbaImage, target: (u32, u32)) -> RgbaImage {
         &image,
         fit.width,
         fit.height,
-        image::imageops::FilterType::Lanczos3,
+        image::imageops::FilterType::Triangle,
     );
     image::imageops::overlay(&mut frame, &resized, i64::from(fit.x), i64::from(fit.y));
     frame
@@ -1424,10 +1897,11 @@ fn x11_to_rgba(width: u32, height: u32, data: &[u8], format: X11PixelFormat) -> 
     if bytes_per_pixel == 0 || bytes_per_pixel > 4 || format.scanline_pad == 0 {
         return Err(anyhow!("X11 returned an unsupported pixel format"));
     }
-    let row_bits = width as usize * usize::from(format.bits_per_pixel);
-    let pad = usize::from(format.scanline_pad);
-    let row_bytes = row_bits.div_ceil(pad) * pad / 8;
-    let expected = row_bytes * height as usize;
+    let row_bytes = x11_row_bytes(width, format.bits_per_pixel, format.scanline_pad)
+        .ok_or_else(|| anyhow!("X11 returned an unsupported pixel format"))?;
+    let expected = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| anyhow!("X11 frame dimensions overflowed"))?;
     if data.len() < expected {
         return Err(anyhow!(
             "X11 frame contained {} bytes, expected at least {expected}",
@@ -1583,9 +2057,8 @@ fn rgba_to_x11(
             rgba.len()
         ));
     }
-    let row_bits = width as usize * usize::from(format.bits_per_pixel);
-    let pad = usize::from(format.scanline_pad);
-    let row_bytes = row_bits.div_ceil(pad) * pad / 8;
+    let row_bytes = x11_row_bytes(width, format.bits_per_pixel, format.scanline_pad)
+        .ok_or_else(|| anyhow!("X11 returned an unsupported pixel format"))?;
     let mut native = vec![0; row_bytes * height as usize];
     for (row, pixels) in rgba.chunks_exact(width as usize * 4).enumerate() {
         let output = &mut native[row * row_bytes..][..row_bytes];
@@ -2472,5 +2945,152 @@ mod tests {
         assert_eq!(padded.dimensions(), (4, 4));
         assert_eq!(padded.get_pixel(2, 2).0, [5, 6, 7, 255]);
         assert_eq!(padded.get_pixel(3, 3).0, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn x11_shm_byte_size_handles_padding_formats_and_zero_dimensions() {
+        assert_eq!(x11_image_byte_size(1920, 1080, 32, 32), Some(8_294_400));
+        assert_eq!(x11_image_byte_size(17, 16, 24, 32), Some(832));
+        assert_eq!(x11_image_byte_size(3, 2, 16, 16), Some(12));
+        assert_eq!(x11_image_byte_size(3, 2, 32, 64), Some(32));
+        assert_eq!(x11_image_byte_size(0, 1080, 32, 32), Some(0));
+        assert_eq!(x11_image_byte_size(1920, 0, 32, 32), Some(0));
+        assert_eq!(x11_image_byte_size(100, 100, 0, 32), None);
+        assert_eq!(x11_image_byte_size(100, 100, 32, 0), None);
+    }
+
+    #[test]
+    fn x11_shm_buffer_resize_and_reuse_triggers_only_when_frame_grows() {
+        assert_eq!(next_shm_capacity(0, 4096), 4096);
+        assert_eq!(next_shm_capacity(4096, 2048), 4096);
+        assert_eq!(next_shm_capacity(4096, 4096), 4096);
+        assert_eq!(next_shm_capacity(4096, 4097), 6144);
+        assert_eq!(next_shm_capacity(4096, 16_384), 16_384);
+
+        assert!(X11ShmBuffer::allocate(0).is_err());
+
+        let buffer = X11ShmBuffer::allocate(4096).expect("allocate SysV SHM buffer");
+        assert_eq!(buffer.capacity(), 4096);
+        assert!(!buffer.needs_resize(1024));
+        assert!(!buffer.needs_resize(4096));
+        assert!(buffer.needs_resize(4097));
+    }
+
+    #[test]
+    fn x11_shm_buffer_allocates_round_trips_bytes_and_reclaims_on_drop() {
+        let mut buffer = X11ShmBuffer::allocate(4096).expect("allocate SysV SHM buffer");
+        let shmid = buffer.shmid();
+        let pattern: Vec<u8> = (0..256).map(|index| (index * 7 + 3) as u8).collect();
+        buffer
+            .as_mut_slice(pattern.len())
+            .expect("mutable SHM slice")
+            .copy_from_slice(&pattern);
+        assert_eq!(
+            buffer.as_slice(pattern.len()).expect("read SHM slice"),
+            pattern.as_slice()
+        );
+        assert!(buffer.as_slice(4097).is_err());
+
+        let mut stat: libc::shmid_ds = unsafe { std::mem::zeroed() };
+        let live_status = unsafe { libc::shmctl(shmid, libc::IPC_STAT, &mut stat) };
+        assert_eq!(live_status, 0);
+        assert!(stat.shm_nattch >= 1);
+        assert!(stat.shm_segsz >= 4096);
+
+        drop(buffer);
+
+        let mut after_drop: libc::shmid_ds = unsafe { std::mem::zeroed() };
+        let reclaimed_status = unsafe { libc::shmctl(shmid, libc::IPC_STAT, &mut after_drop) };
+        assert_eq!(reclaimed_status, -1);
+    }
+
+    #[test]
+    fn fit_window_frame_scales_with_bilinear_filter_and_centers_letterboxing() {
+        let wide = RgbaImage::from_pixel(160, 80, Rgba([12, 180, 240, 255]));
+        let wide_fitted = fit_window_frame(wide, (80, 80));
+        assert_eq!(wide_fitted.dimensions(), (80, 80));
+        assert_eq!(wide_fitted.get_pixel(40, 0).0, [0, 0, 0, 255]);
+        assert_eq!(wide_fitted.get_pixel(40, 19).0, [0, 0, 0, 255]);
+        assert_eq!(wide_fitted.get_pixel(0, 20).0, [12, 180, 240, 255]);
+        assert_eq!(wide_fitted.get_pixel(40, 40).0, [12, 180, 240, 255]);
+        assert_eq!(wide_fitted.get_pixel(79, 59).0, [12, 180, 240, 255]);
+        assert_eq!(wide_fitted.get_pixel(40, 60).0, [0, 0, 0, 255]);
+        assert_eq!(wide_fitted.get_pixel(40, 79).0, [0, 0, 0, 255]);
+
+        let tall = RgbaImage::from_pixel(60, 120, Rgba([220, 40, 90, 255]));
+        let tall_fitted = fit_window_frame(tall, (100, 60));
+        assert_eq!(tall_fitted.dimensions(), (100, 60));
+        assert_eq!(tall_fitted.get_pixel(0, 30).0, [0, 0, 0, 255]);
+        assert_eq!(tall_fitted.get_pixel(34, 30).0, [0, 0, 0, 255]);
+        assert_eq!(tall_fitted.get_pixel(35, 0).0, [220, 40, 90, 255]);
+        assert_eq!(tall_fitted.get_pixel(50, 30).0, [220, 40, 90, 255]);
+        assert_eq!(tall_fitted.get_pixel(64, 59).0, [220, 40, 90, 255]);
+        assert_eq!(tall_fitted.get_pixel(65, 30).0, [0, 0, 0, 255]);
+        assert_eq!(tall_fitted.get_pixel(99, 30).0, [0, 0, 0, 255]);
+
+        let mut split = RgbaImage::new(4, 2);
+        for y in 0..2 {
+            for x in 0..4 {
+                let value = if x < 2 { 0 } else { 255 };
+                split.put_pixel(x, y, Rgba([value, value, value, 255]));
+            }
+        }
+        let upscaled = fit_window_frame(split, (16, 16));
+        assert_eq!(upscaled.dimensions(), (16, 16));
+        assert_eq!(upscaled.get_pixel(8, 3).0, [0, 0, 0, 255]);
+        assert_eq!(upscaled.get_pixel(8, 12).0, [0, 0, 0, 255]);
+        assert_eq!(upscaled.get_pixel(0, 8).0, [0, 0, 0, 255]);
+        assert_eq!(upscaled.get_pixel(15, 8).0, [255, 255, 255, 255]);
+        assert!(upscaled.get_pixel(7, 8).0[0] > 0 && upscaled.get_pixel(7, 8).0[0] < 255);
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn x11_shm_capture_matches_get_image_and_reuses_buffer_across_frames() {
+        let region = x11_region_source(rect(0, 0, 64, 48)).expect("open X11 region source");
+        let screen = region.screen().expect("X11 screen");
+        let root = x::Drawable::Window(screen.root());
+
+        let first = capture_x11_drawable(&region.connection, screen, root, 0, 0, 64, 48)
+            .expect("first MIT-SHM capture");
+        let fallback =
+            capture_x11_drawable_get_image(&region.connection, screen, root, 0, 0, 64, 48)
+                .expect("GetImage reference capture");
+        assert_eq!(first.dimensions(), (64, 48));
+        assert_eq!(first.as_raw(), fallback.as_raw());
+
+        let first_shmid = region
+            .shm
+            .lock()
+            .unwrap()
+            .buffer
+            .as_ref()
+            .map(X11ShmBuffer::shmid);
+
+        let smaller = capture_x11_drawable(&region.connection, screen, root, 0, 0, 32, 32)
+            .expect("smaller reused MIT-SHM capture");
+        assert_eq!(smaller.dimensions(), (32, 32));
+        let reused_shmid = region
+            .shm
+            .lock()
+            .unwrap()
+            .buffer
+            .as_ref()
+            .map(X11ShmBuffer::shmid);
+        assert_eq!(first_shmid, reused_shmid);
+
+        let larger = capture_x11_drawable(&region.connection, screen, root, 0, 0, 128, 96)
+            .expect("larger resized MIT-SHM capture");
+        assert_eq!(larger.dimensions(), (128, 96));
+        let grown_shmid = region
+            .shm
+            .lock()
+            .unwrap()
+            .buffer
+            .as_ref()
+            .map(X11ShmBuffer::shmid);
+        if first_shmid.is_some() {
+            assert_ne!(first_shmid, grown_shmid);
+        }
     }
 }

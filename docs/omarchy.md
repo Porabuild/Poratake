@@ -76,12 +76,28 @@ desktop verification:
   window discovery with ScreenCast fallback
 - Display selector, timer capture, freeze screen, and color picker (backed by
   non-interactive `org.freedesktop.portal.Screenshot` with ScreenCast fallback)
-- Screen and area recording through PipeWire ScreenCast with `SPA_META_Cursor`
-  pointer tracking (`cursor.json` sidecar), live circular V4L2 camera preview
-  (`camera-preview`) sharing the camera stream with `camera.mov` recording,
-  click-through `wlr-layer-shell` recording outline overlay
-  (`recording-overlay`), and PipeWire/V4L2 microphone and camera device
-  discovery + level metering (`media-devices`)
+- Screen, area, and window recording (`record-screen`, `record-area`,
+  `record-window`) through PipeWire ScreenCast:
+  - PipeWire DMA-BUF capture with DRM format modifier negotiation (direct linear
+    `mmap` plus runtime-loaded EGL/GLES2 import for tiled and compressed GPU
+    modifiers, falling back automatically to `MemFd` / `MemPtr` buffers)
+  - Wayland window recording via the ScreenCast portal (`SourceKind::Window`,
+    with compositor IPC window picking on Hyprland and Sway)
+  - `SPA_META_Cursor` pointer tracking (`cursor.json` sidecar), live circular
+    V4L2 camera preview (`camera-preview`) sharing the camera stream with
+    `camera.mov` recording, click-through `wlr-layer-shell` recording outline
+    overlay (`recording-overlay`), and PipeWire/V4L2 microphone and camera
+    device discovery + level metering (`media-devices`)
+- Native in-process PipeWire audio capture (48 kHz stereo PCM, with automatic
+  FFmpeg PulseAudio fallback) supporting glitch-free pause/resume, muxed audio
+  in Direct mode, separate `system.m4a` / `mic.m4a` / `camera.mov` tracks in
+  Studio mode, and live mid-recording system-audio, microphone, and camera
+  toggles
+- Multi-codec hardware recording (`AV1`, `HEVC`, and `H.264` via `NVENC`,
+  `VA-API`, `Vulkan`, or `QSV`, with automatic `libx264` software fallback) and
+  both **Direct** (ready-to-share `MP4` or `MKV` with muxed audio) and
+  **Studio** (multi-track `.poratake` project bundle) recording modes from the
+  recording toolbar's Video settings modal
 - The screenshot editor, all-in-one panel, history (with native FFmpeg video
   thumbnails), pin, print, and video editor
 - Application-level global shortcuts when the desktop exposes
@@ -99,26 +115,30 @@ aarch64; speech models are downloaded on first use. OCR uses the bundled
 Tesseract engine with English included and downloads missing `tessdata_fast`
 4.1.0 language files on demand into `~/.config/poratake/tessdata/`.
 
-## Notes & X11-only Capabilities
+## Notes & X11 Capabilities
 
-- **Sharing prompt:** the first ScreenCast capture shows the desktop's sharing
-  prompt. Answer it within a minute; otherwise the capture fails and the prompt
-  stays open, so close it and capture again. Later captures reuse the saved
-  restore token.
+- **Sharing prompt:** the first ScreenCast capture or window recording shows the
+  desktop's sharing prompt. Answer it within a minute; otherwise the capture
+  fails and the prompt stays open, so close it and capture again. Poratake asks
+  the portal to remember the choice and stores restore tokens in
+  `screencast-monitor.token` and `screencast-window.token` in its config
+  directory, so later captures skip the prompt when the desktop's portal
+  supports restoring it. Deleting those files brings the prompt back.
 - **Still X11-only:** scroll capture, desktop wallpaper (`desktop-wallpaper`),
   and the desktop-icons toggle. On Wayland compositors without
   `zwlr_layer_shell_v1` (such as GNOME), `recording-overlay` falls back to
-  `visible: false`; window discovery requires Hyprland or Sway.
-
-The first Wayland capture shows the desktop's screen-sharing prompt. Poratake
-asks the portal to remember that choice and keeps the restore token in
-`screencast-monitor.token` in its config directory, so later captures skip the
-prompt when the desktop's portal supports restoring the choice. Deleting the
-file brings the prompt back.
+  `visible: false`; interactive window discovery (`capture-window` and
+  `record-window`) currently requires Hyprland or Sway IPC.
 
 X11 sessions keep the full Linux feature set (minus the desktop-icons toggle),
-including window capture, scroll capture, click-through GTK recording border
-overlays, and desktop wallpaper.
+including window capture and recording, scroll capture, click-through GTK
+recording border overlays, and desktop wallpaper. X11 recording uses MIT-SHM
+shared-memory capture (`xcb::shm::GetImage` with automatic `GetImage` fallback)
+to avoid per-frame UNIX-socket payload copies, fast bilinear window scaling with
+centered letterboxing, native PipeWire audio capture with live mid-recording
+system-audio/mic/camera toggles, multi-codec hardware recording (`AV1`, `HEVC`,
+`H.264` via `NVENC`/`VA-API`/`Vulkan`/`QSV` with `libx264` fallback), and
+Direct/Studio recording modes.
 
 ## Uninstall
 

@@ -20,10 +20,11 @@ use std::time::Duration;
 use poratake_daemon_common::ffmpeg;
 
 use crate::camera_source::{CameraHub, CameraTrackHandle};
+use crate::pipewire_audio::{
+    AUDIO_BIT_RATE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioCaptureTarget, PipeWireAudioTrack,
+    normalized_target_device,
+};
 
-const SAMPLE_RATE: u32 = 48_000;
-const CHANNELS: u32 = 2;
-const BIT_RATE: u32 = 192_000;
 const SYSTEM_AUDIO_FILE: &str = "system.m4a";
 const MICROPHONE_AUDIO_FILE: &str = "mic.m4a";
 const CAMERA_FILE: &str = "camera.mov";
@@ -54,6 +55,7 @@ impl TrackKind {
 }
 
 enum TrackBackend {
+    PipeWire(PipeWireAudioTrack),
     Process(Child),
     Camera(CameraTrackHandle),
 }
@@ -61,6 +63,9 @@ enum TrackBackend {
 pub(super) struct Track {
     pub kind: TrackKind,
     pub path: PathBuf,
+    paused: bool,
+    muted: bool,
+    device: Option<String>,
     backend: TrackBackend,
 }
 
@@ -70,26 +75,122 @@ impl Track {
         Self {
             kind,
             path,
+            paused: false,
+            muted: false,
+            device: None,
             backend: TrackBackend::Process(child),
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn for_test_pipewire(
+        kind: TrackKind,
+        path: PathBuf,
+        track: PipeWireAudioTrack,
+        device: Option<String>,
+    ) -> Self {
+        Self {
+            kind,
+            path,
+            paused: false,
+            muted: false,
+            device,
+            backend: TrackBackend::PipeWire(track),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    #[cfg(test)]
+    pub(super) fn device(&self) -> Option<&str> {
+        self.device.as_deref()
+    }
+
     pub fn pause(&mut self) {
+        self.paused = true;
         match &mut self.backend {
+            TrackBackend::PipeWire(track) => track.set_paused(true),
             TrackBackend::Process(child) => signal_child(child, libc::SIGSTOP),
             TrackBackend::Camera(handle) => handle.pause(),
         }
     }
 
     pub fn resume(&mut self) {
+        self.paused = false;
         match &mut self.backend {
-            TrackBackend::Process(child) => signal_child(child, libc::SIGCONT),
-            TrackBackend::Camera(handle) => handle.resume(),
+            TrackBackend::PipeWire(track) => track.set_paused(false),
+            TrackBackend::Process(child) => {
+                if !self.muted {
+                    signal_child(child, libc::SIGCONT);
+                }
+            }
+            TrackBackend::Camera(handle) => {
+                if !self.muted {
+                    handle.resume();
+                }
+            }
+        }
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        match &mut self.backend {
+            TrackBackend::PipeWire(track) => track.set_muted(muted),
+            TrackBackend::Process(child) => {
+                let sig = if muted || self.paused {
+                    libc::SIGSTOP
+                } else {
+                    libc::SIGCONT
+                };
+                signal_child(child, sig);
+            }
+            TrackBackend::Camera(handle) => {
+                if muted || self.paused {
+                    handle.pause();
+                } else {
+                    handle.resume();
+                }
+            }
+        }
+    }
+
+    pub fn replace_device(&mut self, device: Option<&str>) -> bool {
+        if self.kind != TrackKind::Microphone {
+            return true;
+        }
+        let desired = normalized_target_device(device);
+        if self.device == desired {
+            return true;
+        }
+        match &mut self.backend {
+            TrackBackend::PipeWire(track) => match track.replace_device(desired.as_deref()) {
+                Ok(()) => {
+                    self.device = desired;
+                    true
+                }
+                Err(error) => {
+                    eprintln!("[recorder] could not switch PipeWire microphone device: {error}");
+                    false
+                }
+            },
+            TrackBackend::Process(_) | TrackBackend::Camera(_) => {
+                self.device = desired;
+                false
+            }
         }
     }
 
     pub fn request_finalize(&mut self) {
         match &mut self.backend {
+            TrackBackend::PipeWire(track) => track.request_finalize(),
             TrackBackend::Process(child) => {
                 signal_child(child, libc::SIGCONT);
                 signal_child(child, libc::SIGTERM);
@@ -100,6 +201,7 @@ impl Track {
 
     pub fn wait_finalized(&mut self) {
         match &mut self.backend {
+            TrackBackend::PipeWire(track) => track.wait_finalized(),
             TrackBackend::Process(child) => {
                 ffmpeg::wait_for_exit(child, Duration::from_secs(2));
             }
@@ -109,6 +211,7 @@ impl Track {
 
     pub fn kill(&mut self) {
         match &mut self.backend {
+            TrackBackend::PipeWire(track) => track.kill(),
             TrackBackend::Process(child) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -130,6 +233,7 @@ pub(super) fn signal_child(child: &mut Child, sig: i32) {
 impl Drop for Track {
     fn drop(&mut self) {
         match &mut self.backend {
+            TrackBackend::PipeWire(track) => track.kill(),
             TrackBackend::Process(child) => {
                 if matches!(child.try_wait(), Ok(Some(_))) {
                     return;
@@ -203,6 +307,166 @@ impl TrackPrefs {
 /// source cannot be resolved, or whose encoder dies immediately (no
 /// Pulse/PipeWire server, missing camera), is dropped with a log line so the
 /// recording continues without it.
+pub(super) fn spawn_track(
+    ffmpeg_binary: &Path,
+    camera_hub: &CameraHub,
+    kind: TrackKind,
+    microphone_device: Option<&str>,
+    camera_device: Option<&str>,
+    frame_rate: u32,
+    output_directory: &Path,
+    initially_paused: bool,
+    leading_silence_frames: u64,
+) -> Option<Track> {
+    let path = output_directory.join(kind.file_name());
+    match kind {
+        TrackKind::Camera => {
+            let mut handle = camera_hub.attach_recorder(
+                ffmpeg_binary,
+                camera_device,
+                frame_rate,
+                path.clone(),
+            )?;
+            if initially_paused {
+                handle.pause();
+            }
+            Some(Track {
+                kind,
+                path,
+                paused: initially_paused,
+                muted: false,
+                device: camera_device.map(str::to_string),
+                backend: TrackBackend::Camera(handle),
+            })
+        }
+        TrackKind::System => {
+            match PipeWireAudioTrack::spawn(
+                ffmpeg_binary,
+                AudioCaptureTarget::SystemLoopback,
+                &path,
+                initially_paused,
+                false,
+                leading_silence_frames,
+            ) {
+                Ok(track) => Some(Track {
+                    kind,
+                    path,
+                    paused: initially_paused,
+                    muted: false,
+                    device: None,
+                    backend: TrackBackend::PipeWire(track),
+                }),
+                Err(error) => {
+                    eprintln!(
+                        "[recorder] PipeWire system audio unavailable ({error}); falling back to Pulse"
+                    );
+                    spawn_pulse_track(ffmpeg_binary, kind, path, None, initially_paused)
+                }
+            }
+        }
+        TrackKind::Microphone => {
+            let normalized = normalized_target_device(microphone_device);
+            match PipeWireAudioTrack::spawn(
+                ffmpeg_binary,
+                AudioCaptureTarget::Microphone {
+                    device: normalized.clone(),
+                },
+                &path,
+                initially_paused,
+                false,
+                leading_silence_frames,
+            ) {
+                Ok(track) => Some(Track {
+                    kind,
+                    path,
+                    paused: initially_paused,
+                    muted: false,
+                    device: normalized,
+                    backend: TrackBackend::PipeWire(track),
+                }),
+                Err(error) => {
+                    eprintln!(
+                        "[recorder] PipeWire microphone unavailable ({error}); falling back to Pulse"
+                    );
+                    spawn_pulse_track(
+                        ffmpeg_binary,
+                        kind,
+                        path,
+                        microphone_device,
+                        initially_paused,
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn spawn_pulse_track(
+    ffmpeg_binary: &Path,
+    kind: TrackKind,
+    path: PathBuf,
+    microphone_device: Option<&str>,
+    initially_paused: bool,
+) -> Option<Track> {
+    let mut command = Command::new(ffmpeg_binary);
+    command.args(ffmpeg::quiet_args());
+    let device = match kind {
+        TrackKind::System => {
+            let Some(monitor) = default_sink_monitor() else {
+                eprintln!("[recorder] could not resolve a Pulse monitor for system audio");
+                return None;
+            };
+            command
+                .args(["-f", "pulse", "-i", &monitor])
+                .args(aac_args());
+            None
+        }
+        TrackKind::Microphone => {
+            let source = resolve_microphone_source(microphone_device);
+            command
+                .args(["-f", "pulse", "-i", &source])
+                .args(aac_args());
+            normalized_target_device(microphone_device)
+        }
+        TrackKind::Camera => return None,
+    };
+    let mut child = match command
+        .arg("-y")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!(
+                "[recorder] could not spawn the {} track encoder: {error}",
+                kind.label()
+            );
+            return None;
+        }
+    };
+    if let Ok(Some(_)) = child.try_wait() {
+        eprintln!(
+            "[recorder] the {} track encoder exited immediately; recording without it",
+            kind.label()
+        );
+        return None;
+    }
+    if initially_paused {
+        signal_child(&mut child, libc::SIGSTOP);
+    }
+    Some(Track {
+        kind,
+        path,
+        paused: initially_paused,
+        muted: false,
+        device,
+        backend: TrackBackend::Process(child),
+    })
+}
+
 pub(super) fn spawn_tracks(
     ffmpeg_binary: &Path,
     camera_hub: &CameraHub,
@@ -212,81 +476,22 @@ pub(super) fn spawn_tracks(
     frame_rate: u32,
     output_directory: &Path,
 ) -> Vec<Track> {
-    let mut spawned = Vec::new();
-    let mut camera_tracks = Vec::new();
+    let mut ready = Vec::new();
     for kind in kinds {
-        let path = output_directory.join(kind.file_name());
-        if *kind == TrackKind::Camera {
-            if let Some(handle) =
-                camera_hub.attach_recorder(ffmpeg_binary, camera_device, frame_rate, path.clone())
-            {
-                camera_tracks.push(Track {
-                    kind: TrackKind::Camera,
-                    path,
-                    backend: TrackBackend::Camera(handle),
-                });
-            }
-            continue;
-        }
-        let mut command = Command::new(ffmpeg_binary);
-        command.args(ffmpeg::quiet_args());
-        match kind {
-            TrackKind::System => {
-                let Some(monitor) = default_sink_monitor() else {
-                    eprintln!("[recorder] could not resolve a Pulse monitor for system audio");
-                    continue;
-                };
-                command
-                    .args(["-f", "pulse", "-i", &monitor])
-                    .args(aac_args());
-            }
-            TrackKind::Microphone => {
-                let source = resolve_microphone_source(microphone_device);
-                command
-                    .args(["-f", "pulse", "-i", &source])
-                    .args(aac_args());
-            }
-            TrackKind::Camera => unreachable!(),
-        }
-        let child = command
-            .arg("-y")
-            .arg(&path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        match child {
-            Ok(child) => spawned.push(Track {
-                kind: *kind,
-                path,
-                backend: TrackBackend::Process(child),
-            }),
-            Err(error) => eprintln!(
-                "[recorder] could not spawn the {} track encoder: {error}",
-                kind.label()
-            ),
+        if let Some(track) = spawn_track(
+            ffmpeg_binary,
+            camera_hub,
+            *kind,
+            microphone_device,
+            camera_device,
+            frame_rate,
+            output_directory,
+            false,
+            0,
+        ) {
+            ready.push(track);
         }
     }
-    if spawned.is_empty() {
-        return camera_tracks;
-    }
-    let mut ready: Vec<Track> = spawned
-        .into_iter()
-        .filter_map(|mut track| {
-            let TrackBackend::Process(child) = &mut track.backend else {
-                return Some(track);
-            };
-            if let Ok(Some(_)) = child.try_wait() {
-                eprintln!(
-                    "[recorder] the {} track encoder exited immediately; recording without it",
-                    track.kind.label()
-                );
-                return None;
-            }
-            Some(track)
-        })
-        .collect();
-    ready.extend(camera_tracks);
     ready
 }
 
@@ -296,11 +501,11 @@ fn aac_args() -> [String; 8] {
         "-c:a".into(),
         "aac".into(),
         "-b:a".into(),
-        format!("{BIT_RATE}"),
+        format!("{AUDIO_BIT_RATE}"),
         "-ar".into(),
-        format!("{SAMPLE_RATE}"),
+        format!("{AUDIO_SAMPLE_RATE}"),
         "-ac".into(),
-        format!("{CHANNELS}"),
+        format!("{AUDIO_CHANNELS}"),
     ]
 }
 
@@ -444,11 +649,8 @@ mod tests {
                 .spawn()
                 .expect("spawn sleep child");
             let pid = child.id() as libc::pid_t;
-            let mut track = Track {
-                kind: TrackKind::Microphone,
-                path: PathBuf::from("/tmp/mic.m4a"),
-                backend: TrackBackend::Process(child),
-            };
+            let mut track =
+                Track::for_test(TrackKind::Microphone, PathBuf::from("/tmp/mic.m4a"), child);
             if pause {
                 track.pause();
             }
@@ -459,6 +661,92 @@ mod tests {
                 "child process {pid} survived Track::drop (pause={pause})"
             );
         }
+    }
+
+    #[test]
+    fn pipewire_track_toggles_mute_and_pause_live_and_finalizes_cleanly() {
+        use std::io::Read;
+
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cat");
+        let mut stdout = child.stdout.take().expect("cat stdout");
+        let (pw_track, queue) = PipeWireAudioTrack::for_test_writer(
+            AudioCaptureTarget::Microphone {
+                device: Some("usb-mic".into()),
+            },
+            child,
+            false,
+            false,
+            0,
+        );
+        let mut track = Track::for_test_pipewire(
+            TrackKind::Microphone,
+            PathBuf::from("/tmp/mic.m4a"),
+            pw_track,
+            Some("usb-mic".into()),
+        );
+
+        assert!(!track.is_muted());
+        assert!(!track.is_paused());
+        assert_eq!(track.device(), Some("usb-mic"));
+        assert!(track.replace_device(Some(" usb-mic ")));
+
+        track.set_muted(true);
+        assert!(track.is_muted());
+        queue.push_s16(&[1_200, -1_200]);
+
+        track.pause();
+        assert!(track.is_paused());
+        queue.push_s16(&[4_500, -4_500]);
+
+        track.resume();
+        assert!(!track.is_paused());
+        assert!(track.is_muted());
+
+        track.set_muted(false);
+        assert!(!track.is_muted());
+        queue.push_s16(&[800, -800]);
+
+        track.request_finalize();
+        let mut output = Vec::new();
+        stdout.read_to_end(&mut output).expect("read audio bytes");
+        track.wait_finalized();
+
+        let samples: Vec<i16> = output
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| i16::from_le_bytes(pair))
+            .collect();
+        assert!(samples.windows(2).any(|pair| pair == [800, -800]));
+        assert!(!samples.windows(2).any(|pair| pair == [4_500, -4_500]));
+    }
+
+    #[test]
+    fn process_track_preserves_mute_across_pause_and_resume() {
+        let child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let mut track = Track::for_test(TrackKind::System, PathBuf::from("/tmp/system.m4a"), child);
+
+        track.set_muted(true);
+        assert!(track.is_muted());
+        track.pause();
+        assert!(track.is_paused());
+        track.resume();
+        assert!(!track.is_paused());
+        assert!(track.is_muted());
+        track.set_muted(false);
+        assert!(!track.is_muted());
+        track.kill();
     }
 
     #[test]

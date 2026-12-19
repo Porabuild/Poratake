@@ -17,6 +17,8 @@ mod media_devices;
 #[cfg(target_os = "linux")]
 mod ocr;
 #[cfg(target_os = "linux")]
+mod pipewire_audio;
+#[cfg(target_os = "linux")]
 mod print;
 #[cfg(target_os = "linux")]
 mod qrcode;

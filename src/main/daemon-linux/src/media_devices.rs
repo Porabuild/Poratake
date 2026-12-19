@@ -1,21 +1,29 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
+#[cfg(feature = "wayland")]
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
+#[cfg(feature = "wayland")]
 use std::time::{Duration, Instant};
 
 use poratake_daemon_common::contract::{
     MEDIA_DEVICES_MODULE, MediaDevice, MediaDeviceKind, MediaDeviceListRequest, MediaDevicesMethod,
     MicrophoneTestRequest,
 };
-use poratake_daemon_common::protocol::{Request, params, send_event};
+#[cfg(feature = "wayland")]
+use poratake_daemon_common::protocol::send_event;
+use poratake_daemon_common::protocol::{Request, params};
 use poratake_daemon_common::router::{Module, Reply, method_not_found};
 use serde_json::{Value, json};
 
+#[cfg(feature = "wayland")]
 const MIC_LEVEL_EVENT: &str = "media-devices:mic-level";
+#[cfg(feature = "wayland")]
 const MIC_LEVEL_INTERVAL: Duration = Duration::from_millis(50);
+#[cfg(any(feature = "wayland", test))]
 const MIC_LEVEL_FLOOR_DB: f32 = 60.0;
+#[cfg(feature = "wayland")]
 const MIC_START_TIMEOUT: Duration = Duration::from_secs(3);
 const VIDEO4LINUX_SYSFS: &str = "/sys/class/video4linux";
 const DEV_DIR: &str = "/dev";
@@ -300,6 +308,7 @@ fn parse_pactl_default_source(info: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+#[cfg(any(feature = "wayland", test))]
 fn parse_default_source_json(raw: &str) -> Option<String> {
     let value: Value = serde_json::from_str(raw).ok()?;
     value
@@ -310,6 +319,7 @@ fn parse_default_source_json(raw: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+#[cfg(any(feature = "wayland", test))]
 fn normalized_rms_level(sum: f64, count: u64) -> f32 {
     if count == 0 {
         return 0.0;
@@ -332,12 +342,14 @@ fn rms_level_from_f32_samples(samples: &[f32]) -> f32 {
     normalized_rms_level(sum, count)
 }
 
+#[cfg(feature = "wayland")]
 struct LevelWindow {
     sum: f64,
     count: u64,
     last_emit: Instant,
 }
 
+#[cfg(feature = "wayland")]
 impl LevelWindow {
     fn new() -> Self {
         Self {

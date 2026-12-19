@@ -8,6 +8,14 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
+    pub const fn for_recording(window_mode: bool) -> Self {
+        if window_mode {
+            Self::Window
+        } else {
+            Self::Monitor
+        }
+    }
+
     pub const fn id(self) -> &'static str {
         match self {
             Self::Monitor => "monitor",
@@ -119,5 +127,11 @@ mod tests {
         assert_eq!(SourceKind::Monitor.id(), "monitor");
         assert_eq!(SourceKind::Window.id(), "window");
         assert_eq!(SourceKind::Virtual.id(), "virtual");
+    }
+
+    #[test]
+    fn maps_window_mode_to_window_or_monitor_source_kind() {
+        assert_eq!(SourceKind::for_recording(true), SourceKind::Window);
+        assert_eq!(SourceKind::for_recording(false), SourceKind::Monitor);
     }
 }

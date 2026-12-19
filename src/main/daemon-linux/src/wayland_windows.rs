@@ -3,7 +3,9 @@ use std::ffi::OsStr;
 use std::process::Command;
 
 use anyhow::{Context as _, Result, anyhow};
-use poratake_daemon_common::geometry::{CaptureRect, WindowBounds, WindowInfo};
+#[cfg(feature = "wayland")]
+use poratake_daemon_common::geometry::CaptureRect;
+use poratake_daemon_common::geometry::{WindowBounds, WindowInfo};
 use serde::Deserialize;
 
 const MIN_WINDOW_SIZE: f64 = 50.0;
@@ -82,6 +84,7 @@ pub fn list_windows() -> Result<Vec<WindowInfo>> {
     Err(anyhow!("Wayland window listing requires Hyprland or Sway"))
 }
 
+#[cfg(feature = "wayland")]
 pub fn window_bounds(window_id: i64) -> Option<CaptureRect> {
     let windows = list_windows().ok()?;
     let info = windows
