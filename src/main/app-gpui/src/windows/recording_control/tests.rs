@@ -1958,3 +1958,91 @@ fn direct_mode_finish_stopped_skips_state_json_and_honors_post_stop_action(
         .iter()
         .any(|title| title == "Recording saved"));
 }
+
+#[herogpui::test]
+fn video_settings_modal_switches_between_video_and_instant_replay_tabs(
+    cx: &mut gpui::TestAppContext,
+) {
+    use herogpui::test::TestWindowExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Arc::new(
+        crate::config::store::ConfigStore::load_at(dir.path().join("config.json")).unwrap(),
+    );
+    cx.update(|cx| {
+        herogpui::init(cx);
+        crate::state::set_test_state(cx, config.clone());
+        video_settings::set_active_modal_tab("video", cx);
+        RecordingControl::open(
+            cx,
+            RecordingTarget::Area,
+            ScreenRect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 360,
+            },
+            None,
+            None,
+            None,
+            PreferenceScope::Global,
+        );
+    });
+    let control = cx
+        .update(|cx| registry::handle(RegistryKind::RecordingControl, cx))
+        .unwrap()
+        .downcast::<RecordingControl>()
+        .unwrap();
+    let mut visual = gpui::VisualTestContext::from_window(control.into(), cx);
+    visual.settle();
+
+    control
+        .update(&mut visual, |this, window, cx| {
+            this.toggle_video_settings(window, cx);
+        })
+        .unwrap();
+    visual.settle();
+    assert!(visual.debug_bounds("video-settings-modal").is_some());
+    assert!(visual
+        .debug_bounds("video-settings-bitrate-readout")
+        .is_some());
+    assert!(visual.debug_bounds("video-settings-replay-panel").is_none());
+
+    visual.update(|_, cx| {
+        video_settings::set_active_modal_tab("replay", cx);
+        video_settings::notify_recording_views_only(cx);
+    });
+    visual.settle();
+
+    let supported = crate::system::capabilities::is_supported(
+        crate::system::capabilities::Feature::InstantReplay,
+    );
+    assert_eq!(
+        visual.debug_bounds("video-settings-replay-panel").is_some(),
+        supported
+    );
+    if supported {
+        assert!(visual
+            .debug_bounds("video-settings-replay-status")
+            .is_some());
+        assert!(visual
+            .debug_bounds("video-settings-replay-storage")
+            .is_some());
+    }
+
+    visual.update(|_, cx| {
+        video_settings::set_active_modal_tab("video", cx);
+        video_settings::notify_recording_views_only(cx);
+    });
+    visual.settle();
+    assert!(visual
+        .debug_bounds("video-settings-bitrate-readout")
+        .is_some());
+    visual.press("escape");
+    visual.settle();
+    assert!(visual.debug_bounds("video-settings-modal").is_none());
+    drop(visual);
+    cx.update(|cx| {
+        assert!(RecordingControl::cancel_pre_recording(cx));
+    });
+}

@@ -151,11 +151,15 @@ pub fn start(
     if is_recording() {
         anyhow::bail!("a recording is already active");
     }
+    let paused_replay = crate::video::instant_replay::pause_for_recording(daemon);
     let request = start_request(config);
     #[cfg(windows)]
     if let Err(error) = set_camera_content_protection(daemon, true) {
         if let Err(rollback_error) = set_camera_content_protection(daemon, false) {
             eprintln!("[recorder] camera content protection rollback failed: {rollback_error}");
+        }
+        if paused_replay {
+            crate::video::instant_replay::resume_after_recording_with_daemon(daemon);
         }
         return Err(error.context("camera preview protection failed"));
     }
@@ -167,6 +171,9 @@ pub fn start(
             #[cfg(windows)]
             if let Err(error) = set_camera_content_protection(daemon, false) {
                 eprintln!("[recorder] camera content protection rollback failed: {error}");
+            }
+            if paused_replay {
+                crate::video::instant_replay::resume_after_recording_with_daemon(daemon);
             }
             let context = format!("screen-recorder start failed: {error}");
             return Err(error.context(context));
@@ -318,6 +325,7 @@ pub fn complete_stop(daemon: &DaemonHandle) {
         eprintln!("[recorder] camera content protection failed: {error}");
     }
     apply(Transition::Stopped);
+    crate::video::instant_replay::resume_after_recording_with_daemon(daemon);
 }
 
 #[cfg(target_os = "macos")]
@@ -340,6 +348,7 @@ pub fn restore_after_failed_stop(previous: RecorderState) {
 
 pub fn force_idle() {
     apply(Transition::Stopped);
+    crate::video::instant_replay::resume_after_recording_idle();
 }
 
 #[cfg(not(target_os = "macos"))]

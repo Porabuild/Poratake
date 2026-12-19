@@ -39,6 +39,19 @@ enum DaemonContract {
         }
     }
 
+    enum InstantReplay {
+        static let module = "instant-replay"
+
+        enum Method: String {
+            case start = "start"
+            case stop = "stop"
+            case save = "save"
+            case status = "status"
+            case configure = "configure"
+            case setHud = "setHud"
+        }
+    }
+
     enum MediaDevices {
         static let module = "media-devices"
 
@@ -151,6 +164,7 @@ enum DaemonContract {
         DesktopHelper.module,
         DesktopWallpaper.module,
         FreezeScreen.module,
+        InstantReplay.module,
         MediaDevices.module,
         OCR.module,
         Print.module,

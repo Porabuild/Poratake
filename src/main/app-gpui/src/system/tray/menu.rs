@@ -32,6 +32,7 @@ pub struct TrayMenuState {
     pub desktop_icons_hidden: bool,
     pub update: UpdateStatus,
     pub is_recording: bool,
+    pub instant_replay_active: bool,
     pub dark_mode: bool,
     pub any_click_through_pin: bool,
 }
@@ -47,6 +48,7 @@ impl TrayMenuState {
             desktop_icons_hidden: crate::capture::desktop_icons::are_hidden(),
             update: UpdateStatus::from_status(update),
             is_recording: crate::video::recorder::is_recording(),
+            instant_replay_active: crate::video::instant_replay::is_active(),
             dark_mode: matches!(
                 crate::theme::presets::resolve_theme_mode(appearance_mode),
                 crate::theme::presets::ThemeMode::Dark
@@ -272,6 +274,30 @@ fn specs(state: &TrayMenuState) -> Vec<Spec> {
     }
     push_gated(
         &mut specs,
+        Feature::InstantReplay,
+        item(
+            Intent::ToggleInstantReplay,
+            if state.instant_replay_active {
+                "Stop Instant Replay"
+            } else {
+                "Start Instant Replay"
+            },
+            "rotate-ccw",
+        )
+        .accelerator(&recording.toggle_instant_replay)
+        .enabled(!state.is_recording),
+    );
+    if state.instant_replay_active {
+        push_gated(
+            &mut specs,
+            Feature::InstantReplay,
+            item(Intent::SaveInstantReplay, "Save Instant Replay", "save")
+                .accelerator(&recording.save_instant_replay)
+                .enabled(!state.is_recording),
+        );
+    }
+    push_gated(
+        &mut specs,
         Feature::VideoEditor,
         item(Intent::OpenInVideoEditor, "Open in Video Editor", "film"),
     );
@@ -409,6 +435,7 @@ mod tests {
             desktop_icons_hidden: false,
             update: UpdateStatus::Idle,
             is_recording: crate::video::recorder::is_recording(),
+            instant_replay_active: false,
             dark_mode: true,
             any_click_through_pin: false,
         }
@@ -574,6 +601,45 @@ mod tests {
             spec,
             Spec::Item { intent, label, .. }
             if *intent == Intent::UnlockAllPins && label == "Unlock Pinned Windows"
+        )));
+    }
+
+    #[test]
+    fn instant_replay_items_follow_armed_state() {
+        let mut current = state();
+        let idle = specs(&current);
+        if !is_supported(Feature::InstantReplay) {
+            assert!(!idle.iter().any(|spec| matches!(
+                spec,
+                Spec::Item { intent, .. }
+                if matches!(
+                    intent,
+                    Intent::ToggleInstantReplay | Intent::SaveInstantReplay
+                )
+            )));
+            return;
+        }
+        assert!(idle.iter().any(|spec| matches!(
+            spec,
+            Spec::Item { intent, label, .. }
+            if *intent == Intent::ToggleInstantReplay && label == "Start Instant Replay"
+        )));
+        assert!(!idle.iter().any(|spec| matches!(
+            spec,
+            Spec::Item { intent, .. } if *intent == Intent::SaveInstantReplay
+        )));
+
+        current.instant_replay_active = true;
+        let armed = specs(&current);
+        assert!(armed.iter().any(|spec| matches!(
+            spec,
+            Spec::Item { intent, label, .. }
+            if *intent == Intent::ToggleInstantReplay && label == "Stop Instant Replay"
+        )));
+        assert!(armed.iter().any(|spec| matches!(
+            spec,
+            Spec::Item { intent, label, .. }
+            if *intent == Intent::SaveInstantReplay && label == "Save Instant Replay"
         )));
     }
 }

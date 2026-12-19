@@ -82,6 +82,9 @@ fn headless_daemon_serves_the_shared_system_protocol() {
         r#"{"id":"camera-update","module":"camera-preview","method":"update","params":{"flipped":true}}"#.to_string(),
         r#"{"id":"camera-hide","module":"camera-preview","method":"hide"}"#.to_string(),
         r#"{"id":"camera-protect","module":"camera-preview","method":"setContentProtection","params":{"enabled":true}}"#.to_string(),
+        r#"{"id":"replay-status","module":"instant-replay","method":"status"}"#.to_string(),
+        r#"{"id":"replay-hud","module":"instant-replay","method":"setHud","params":{"visible":true,"hudMode":"pill-and-toast","hudCorner":"top-right"}}"#.to_string(),
+        r#"{"id":"replay-start","module":"instant-replay","method":"start","params":{}}"#.to_string(),
     ];
     for request in &requests {
         writeln!(stdin, "{request}").expect("write request");
@@ -116,6 +119,7 @@ fn headless_daemon_serves_the_shared_system_protocol() {
             "camera-preview",
             "desktop-wallpaper",
             "freeze-screen",
+            "instant-replay",
             "media-devices",
             "ocr",
             "print",
@@ -134,6 +138,12 @@ fn headless_daemon_serves_the_shared_system_protocol() {
     assert_eq!(response("camera-update")["result"]["visible"], false);
     assert_eq!(response("camera-hide")["result"]["visible"], false);
     assert_eq!(response("camera-protect")["result"]["enabled"], true);
+    assert_eq!(response("replay-status")["result"]["active"], false);
+    assert_eq!(response("replay-hud")["result"]["visible"], false);
+    assert_eq!(
+        response("replay-start")["error"]["code"],
+        "CONFIGURATION_ERROR"
+    );
     assert_eq!(response("overlay-show")["result"]["visible"], false);
     assert_eq!(response("overlay-hide")["result"]["visible"], false);
     assert_eq!(response("freeze")["error"]["code"], "CAPTURE_FAILED");

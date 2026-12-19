@@ -15,6 +15,8 @@ pub enum Intent {
     RecordScreen,
     RecordArea,
     RecordWindow,
+    ToggleInstantReplay,
+    SaveInstantReplay,
     OpenInVideoEditor,
     History,
     ToggleDesktopIcons,
@@ -42,6 +44,8 @@ const INTENT_IDS: &[(Intent, &str)] = &[
     (Intent::RecordScreen, "record-screen"),
     (Intent::RecordArea, "record-area"),
     (Intent::RecordWindow, "record-window"),
+    (Intent::ToggleInstantReplay, "toggle-instant-replay"),
+    (Intent::SaveInstantReplay, "save-instant-replay"),
     (Intent::OpenInVideoEditor, "open-in-video-editor"),
     (Intent::History, "history"),
     (Intent::ToggleDesktopIcons, "toggle-desktop-icons"),
@@ -100,6 +104,7 @@ impl Intent {
             Self::ScanQrCode => Some(Feature::QrCode),
             Self::TimerCapture => Some(Feature::TimerCapture),
             Self::RecordScreen | Self::RecordArea | Self::RecordWindow => Some(Feature::Recording),
+            Self::ToggleInstantReplay | Self::SaveInstantReplay => Some(Feature::InstantReplay),
             Self::StopRecording => Some(Feature::Recording),
             Self::OpenInVideoEditor => Some(Feature::VideoEditor),
             Self::ToggleDesktopIcons => Some(Feature::DesktopIcons),
@@ -159,6 +164,19 @@ mod tests {
         assert!(!Intent::RecordWindow.is_supported_with(|_| false));
         assert!(Intent::RecordScreen.is_supported_with(|feature| feature == Feature::Recording));
         assert!(Intent::RecordArea.is_supported_with(|feature| feature == Feature::Recording));
+        assert_eq!(
+            Intent::ToggleInstantReplay.feature(),
+            Some(Feature::InstantReplay)
+        );
+        assert_eq!(
+            Intent::SaveInstantReplay.feature(),
+            Some(Feature::InstantReplay)
+        );
+        assert!(Intent::ToggleInstantReplay
+            .is_supported_with(|feature| feature == Feature::InstantReplay));
+        assert!(Intent::SaveInstantReplay
+            .is_supported_with(|feature| feature == Feature::InstantReplay));
+        assert!(!Intent::ToggleInstantReplay.is_supported_with(|_| false));
     }
 
     #[test]
@@ -167,6 +185,8 @@ mod tests {
         assert!(Intent::AllInOne.starts_capture());
         assert!(Intent::CaptureWindow.starts_capture());
         assert!(Intent::CaptureScreen.starts_capture());
+        assert!(!Intent::ToggleInstantReplay.starts_capture());
+        assert!(!Intent::SaveInstantReplay.starts_capture());
         assert!(!Intent::History.starts_capture());
         assert!(!Intent::OpenSettings.starts_capture());
         assert!(!Intent::OpenInEditor.starts_capture());

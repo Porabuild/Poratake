@@ -15,19 +15,21 @@ use poratake_daemon_common::contract::CameraPreviewUpdateRequest;
 use poratake_daemon_common::contract::ScreenshotLinuxMethod;
 use poratake_daemon_common::contract::{
     CameraPreviewMethod, CameraPreviewRequest, ContentProtectionRequest, DesktopHelperMethod,
-    DesktopWallpaperMethod, DesktopWallpaperResult, FreezeScreenMethod, IosDeviceList, MediaDevice,
-    MediaDeviceKind, MediaDeviceListRequest, MediaDeviceLists, MediaDevicesMethod,
-    MicrophoneTestRequest, OcrMethod, OcrRecognizeRequest, OcrRecognizeResult, PrintImageRequest,
-    PrintMethod, QrCodeMethod, RecordingControlMethod, RecordingOverlayMethod,
-    RecordingOverlayShowWindowRequest, RecordingOverlayVisibilityResult,
+    DesktopWallpaperMethod, DesktopWallpaperResult, FreezeScreenMethod,
+    InstantReplayConfigureRequest, InstantReplayHudRequest, InstantReplayMethod,
+    InstantReplaySaveRequest, InstantReplaySaveResult, InstantReplayStartRequest,
+    InstantReplayStatus, IosDeviceList, MediaDevice, MediaDeviceKind, MediaDeviceListRequest,
+    MediaDeviceLists, MediaDevicesMethod, MicrophoneTestRequest, OcrMethod, OcrRecognizeRequest,
+    OcrRecognizeResult, PrintImageRequest, PrintMethod, QrCodeMethod, RecordingControlMethod,
+    RecordingOverlayMethod, RecordingOverlayShowWindowRequest, RecordingOverlayVisibilityResult,
     ScreenRecorderCapabilities, ScreenRecorderMethod, ScreenRecorderMicrophoneRequest,
     ScreenRecorderStartRequest, ScreenRecorderToggleRequest, ScreenshotMethod,
     ScrollCaptureFinishRequest, ScrollCaptureFinishResult, ScrollCaptureMethod,
     ScrollCaptureStartRequest, TimerControlMethod, TimerShowRequest, WindowSelectorMethod,
     CAMERA_PREVIEW_MODULE, DESKTOP_HELPER_MODULE, DESKTOP_WALLPAPER_MODULE, FREEZE_SCREEN_MODULE,
-    MEDIA_DEVICES_MODULE, OCR_MODULE, PRINT_MODULE, QRCODE_MODULE, RECORDING_CONTROL_MODULE,
-    RECORDING_OVERLAY_MODULE, SCREENSHOT_MODULE, SCREEN_RECORDER_MODULE, SCROLL_CAPTURE_MODULE,
-    TIMER_CONTROL_MODULE, WINDOW_SELECTOR_MODULE,
+    INSTANT_REPLAY_MODULE, MEDIA_DEVICES_MODULE, OCR_MODULE, PRINT_MODULE, QRCODE_MODULE,
+    RECORDING_CONTROL_MODULE, RECORDING_OVERLAY_MODULE, SCREENSHOT_MODULE, SCREEN_RECORDER_MODULE,
+    SCROLL_CAPTURE_MODULE, TIMER_CONTROL_MODULE, WINDOW_SELECTOR_MODULE,
 };
 #[cfg(target_os = "macos")]
 use poratake_daemon_common::geometry::CaptureRect;
@@ -572,6 +574,10 @@ impl DaemonHandle {
 
     pub fn screen_recorder(&self) -> ScreenRecorderClient<'_> {
         ScreenRecorderClient { daemon: self }
+    }
+
+    pub fn instant_replay(&self) -> InstantReplayClient<'_> {
+        InstantReplayClient { daemon: self }
     }
 
     pub fn screen_recorder_capabilities(
@@ -1235,6 +1241,91 @@ impl ScreenRecorderClient<'_> {
     fn call(&self, method: ScreenRecorderMethod, params: Option<Value>) -> Result<()> {
         self.daemon
             .call(SCREEN_RECORDER_MODULE, method.id(), params)
+            .map(|_| ())
+    }
+}
+
+pub struct InstantReplayClient<'a> {
+    daemon: &'a DaemonHandle,
+}
+
+impl InstantReplayClient<'_> {
+    pub fn start(&self, request: &InstantReplayStartRequest) -> Result<InstantReplayStatus> {
+        request.validate().map_err(anyhow::Error::msg)?;
+        self.daemon.ensure_running()?;
+        let response = self.daemon.call_with_timeout(
+            INSTANT_REPLAY_MODULE,
+            InstantReplayMethod::Start.id(),
+            Some(serde_json::to_value(request)?),
+            Duration::from_secs(60),
+        )?;
+        let mut status: InstantReplayStatus = serde_json::from_value(response.clone())?;
+        if response.get("active").is_none() {
+            status.active = true;
+        }
+        Ok(status)
+    }
+
+    pub fn stop(&self) -> Result<()> {
+        if !self.daemon.is_running() {
+            return Ok(());
+        }
+        self.daemon
+            .call(INSTANT_REPLAY_MODULE, InstantReplayMethod::Stop.id(), None)
+            .map(|_| ())
+    }
+
+    pub fn save(&self, request: &InstantReplaySaveRequest) -> Result<InstantReplaySaveResult> {
+        request.validate().map_err(anyhow::Error::msg)?;
+        self.daemon.ensure_running()?;
+        let response = self.daemon.call_with_timeout(
+            INSTANT_REPLAY_MODULE,
+            InstantReplayMethod::Save.id(),
+            Some(serde_json::to_value(request)?),
+            Duration::from_secs(60),
+        )?;
+        serde_json::from_value(response).map_err(Into::into)
+    }
+
+    pub fn status(&self) -> Result<InstantReplayStatus> {
+        if !self.daemon.is_running() {
+            return Ok(InstantReplayStatus::default());
+        }
+        let response = self.daemon.call(
+            INSTANT_REPLAY_MODULE,
+            InstantReplayMethod::Status.id(),
+            None,
+        )?;
+        serde_json::from_value(response).map_err(Into::into)
+    }
+
+    pub fn configure(
+        &self,
+        request: &InstantReplayConfigureRequest,
+    ) -> Result<InstantReplayStatus> {
+        request.validate().map_err(anyhow::Error::msg)?;
+        if !self.daemon.is_running() {
+            return Ok(InstantReplayStatus::default());
+        }
+        let response = self.daemon.call(
+            INSTANT_REPLAY_MODULE,
+            InstantReplayMethod::Configure.id(),
+            Some(serde_json::to_value(request)?),
+        )?;
+        serde_json::from_value(response).map_err(Into::into)
+    }
+
+    pub fn set_hud(&self, request: &InstantReplayHudRequest) -> Result<()> {
+        request.validate().map_err(anyhow::Error::msg)?;
+        if !self.daemon.is_running() {
+            return Ok(());
+        }
+        self.daemon
+            .call(
+                INSTANT_REPLAY_MODULE,
+                InstantReplayMethod::SetHud.id(),
+                Some(serde_json::to_value(request)?),
+            )
             .map(|_| ())
     }
 }

@@ -93,6 +93,28 @@ fn specs() -> Vec<Spec> {
             set: |config, value| config.shortcuts.recording.screen = value.to_string(),
         },
         Spec {
+            id: "shortcuts.recording.toggleInstantReplay",
+            section: RECORDING,
+            label: "Toggle Instant Replay",
+            description: "Keyboard shortcut to start or stop Instant Replay buffering",
+            keywords: "shortcut hotkey instant replay toggle buffer record",
+            feature: Some(Feature::InstantReplay),
+            get: |config| config.shortcuts.recording.toggle_instant_replay.clone(),
+            set: |config, value| {
+                config.shortcuts.recording.toggle_instant_replay = value.to_string()
+            },
+        },
+        Spec {
+            id: "shortcuts.recording.saveInstantReplay",
+            section: RECORDING,
+            label: "Save Instant Replay",
+            description: "Keyboard shortcut to save the recent Instant Replay clip",
+            keywords: "shortcut hotkey instant replay save clip highlight",
+            feature: Some(Feature::InstantReplay),
+            get: |config| config.shortcuts.recording.save_instant_replay.clone(),
+            set: |config, value| config.shortcuts.recording.save_instant_replay = value.to_string(),
+        },
+        Spec {
             id: "shortcuts.captureText",
             section: OTHER,
             label: "Capture Text (OCR)",
@@ -437,7 +459,7 @@ mod tests {
     #[test]
     fn exposes_all_supported_shortcuts() {
         let ids: Vec<&str> = items().iter().map(|item| item.id).collect();
-        assert_eq!(ids.len(), 36);
+        assert_eq!(ids.len(), 38);
         for id in [
             "shortcuts.screenshot.area",
             "shortcuts.screenshot.window",
@@ -452,6 +474,8 @@ mod tests {
             "shortcuts.recording.area",
             "shortcuts.recording.window",
             "shortcuts.recording.screen",
+            "shortcuts.recording.toggleInstantReplay",
+            "shortcuts.recording.saveInstantReplay",
             "shortcuts.editor.pen",
             "shortcuts.editor.highlight",
             "shortcuts.editor.rectangle",

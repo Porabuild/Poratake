@@ -85,6 +85,8 @@ pub fn dispatch(intent: Intent, tray_rect: Option<TrayRect>, cx: &mut App) {
         Intent::RecordScreen => start_recording(Recording::Screen, cx),
         Intent::RecordArea => start_recording(Recording::Area, cx),
         Intent::RecordWindow => start_recording(Recording::Window, cx),
+        Intent::ToggleInstantReplay => crate::video::instant_replay::toggle(cx),
+        Intent::SaveInstantReplay => crate::video::instant_replay::save_clip(cx),
         Intent::StopRecording => stop_recording_from_tray(cx),
         Intent::ToggleDesktopIcons => toggle_desktop_icons(cx),
         Intent::Quit => quit(cx),
@@ -319,6 +321,7 @@ fn quit(cx: &mut App) {
     cx.spawn(async move |cx| {
         cx.background_executor()
             .spawn(async move {
+                crate::video::instant_replay::shutdown(&service.daemon);
                 desktop_icons::show(&service.daemon, HideSource::System);
                 service.config.flush();
                 crate::config::window_state::flush();

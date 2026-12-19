@@ -69,13 +69,13 @@ use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUnini
 use windows::Win32::UI::WindowsAndMessaging::{IsWindow, MONITORINFOF_PRIMARY};
 use windows::core::{BOOL, IInspectable, Interface, PCWSTR, factory, implement};
 
-const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const DEVICE_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
-const FRAME_WAIT: Duration = Duration::from_millis(20);
-const ENCODER_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(30);
-const ENCODER_TEXTURE_COUNT: usize = 6;
-const MAX_SOURCE_VIEWS: usize = 8;
+pub(super) const FRAME_WAIT: Duration = Duration::from_millis(20);
+pub(super) const ENCODER_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const ENCODER_TEXTURE_COUNT: usize = 6;
+pub(super) const MAX_SOURCE_VIEWS: usize = 8;
 const HNS_PER_SECOND: f64 = 10_000_000.0;
 const HNS_PER_SECOND_I64: i64 = 10_000_000;
 const MIN_VIDEO_BITRATE: u64 = 4_000_000;
@@ -692,10 +692,10 @@ fn fail_worker(
     report_worker_failure(error, start_sender, failure_sender);
 }
 
-struct RecordingApartment;
+pub(super) struct RecordingApartment;
 
 impl RecordingApartment {
-    fn initialize() -> Result<Self, windows::core::Error> {
+    pub(super) fn initialize() -> Result<Self, windows::core::Error> {
         retain_process_mta()?;
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
         Ok(Self)
@@ -849,7 +849,7 @@ fn set_idle(shared: &Arc<Mutex<ControllerState>>, generation: u64) {
     }
 }
 
-enum FrameMessage {
+pub(super) enum FrameMessage {
     Frame(Direct3D11CaptureFrame),
     Closed(bool),
     Error(RecorderError),
@@ -870,7 +870,7 @@ struct LatestFrameSender<T> {
     slot: Arc<LatestFrameSlot<T>>,
 }
 
-struct LatestFrameReceiver<T> {
+pub(super) struct LatestFrameReceiver<T> {
     slot: Arc<LatestFrameSlot<T>>,
 }
 
@@ -925,7 +925,7 @@ impl<T> Drop for LatestFrameSender<T> {
 }
 
 impl<T> LatestFrameReceiver<T> {
-    fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
+    pub(super) fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
         let mut state = self
             .slot
             .state
@@ -1496,7 +1496,7 @@ fn transaction_backup_path(output_path: &Path) -> Result<PathBuf, RecorderError>
     Ok(output_path.with_file_name(format!(".{name}.poratake-backup")))
 }
 
-struct VideoTimeline {
+pub(super) struct VideoTimeline {
     frame_rate: i64,
     frame_duration: i64,
     step_rem: i64,
@@ -1511,7 +1511,7 @@ struct VideoTimeline {
 }
 
 impl VideoTimeline {
-    fn new(frame_rate: u32) -> Self {
+    pub(super) fn new(frame_rate: u32) -> Self {
         let frame_rate = i64::from(frame_rate.max(1));
         let frame_duration = (HNS_PER_SECOND_I64 / frame_rate).max(1);
         let step_rem = if HNS_PER_SECOND_I64 >= frame_rate {
@@ -1534,7 +1534,7 @@ impl VideoTimeline {
         }
     }
 
-    fn observe(&mut self, source_time: i64) {
+    pub(super) fn observe(&mut self, source_time: i64) {
         self.last_source = self.last_source.max(source_time);
     }
 
@@ -1542,7 +1542,7 @@ impl VideoTimeline {
         self.pause_start = Some(self.last_source);
     }
 
-    fn timestamp_for(&mut self, source_time: i64) -> Option<i64> {
+    pub(super) fn timestamp_for(&mut self, source_time: i64) -> Option<i64> {
         self.resume(source_time);
         let first = *self.first_source.get_or_insert(source_time);
 
@@ -1560,7 +1560,7 @@ impl VideoTimeline {
         Some(timestamp)
     }
 
-    fn commit(&mut self, timestamp: i64) {
+    pub(super) fn commit(&mut self, timestamp: i64) {
         let is_first = self.last_written.is_none();
         self.last_written = Some(timestamp);
         if is_first {
@@ -1581,7 +1581,7 @@ impl VideoTimeline {
         }
     }
 
-    fn frame_duration(&self) -> i64 {
+    pub(super) fn frame_duration(&self) -> i64 {
         self.frame_duration
     }
 
@@ -1609,7 +1609,7 @@ impl VideoTimeline {
         self.end_timestamp() as f64 / HNS_PER_SECOND
     }
 
-    fn end_timestamp(&self) -> i64 {
+    pub(super) fn end_timestamp(&self) -> i64 {
         let elapsed = self
             .first_source
             .map(|first| {
@@ -1626,7 +1626,7 @@ impl VideoTimeline {
     }
 }
 
-fn frame_time(frame: &Direct3D11CaptureFrame) -> Result<i64, RecorderError> {
+pub(super) fn frame_time(frame: &Direct3D11CaptureFrame) -> Result<i64, RecorderError> {
     system_relative_time(frame.SystemRelativeTime())
 }
 
@@ -1639,19 +1639,19 @@ fn system_relative_time(
 }
 
 #[derive(Clone)]
-struct MonitorTarget {
-    handle: isize,
-    rect: RECT,
+pub(super) struct MonitorTarget {
+    pub(super) handle: isize,
+    pub(super) rect: RECT,
     device: String,
-    device_number: i32,
-    primary: bool,
-    refresh_rate: u32,
+    pub(super) device_number: i32,
+    pub(super) primary: bool,
+    pub(super) refresh_rate: u32,
 }
 
-struct CaptureTarget {
-    monitor: MonitorTarget,
-    requested_area: Option<CaptureRect>,
-    window: Option<isize>,
+pub(super) struct CaptureTarget {
+    pub(super) monitor: MonitorTarget,
+    pub(super) requested_area: Option<CaptureRect>,
+    pub(super) window: Option<isize>,
 }
 
 impl CaptureTarget {
@@ -1858,14 +1858,14 @@ impl CaptureTarget {
     }
 }
 
-struct CaptureLayout {
-    width: u32,
-    height: u32,
-    crop: D3D11_BOX,
+pub(super) struct CaptureLayout {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) crop: D3D11_BOX,
     tracker_bounds: CaptureRect,
-    transfer: Option<Arc<DisplayTransfer>>,
+    pub(super) transfer: Option<Arc<DisplayTransfer>>,
     follows_target: bool,
-    scaled_crop: bool,
+    pub(super) scaled_crop: bool,
 }
 
 fn monitor_contains(rect: RECT, area: CaptureRect) -> bool {
@@ -1875,7 +1875,7 @@ fn monitor_contains(rect: RECT, area: CaptureRect) -> bool {
         && area.bottom().is_some_and(|bottom| bottom <= rect.bottom)
 }
 
-fn enumerate_monitors() -> Result<Vec<MonitorTarget>, RecorderError> {
+pub(super) fn enumerate_monitors() -> Result<Vec<MonitorTarget>, RecorderError> {
     let mut monitors = Vec::new();
     unsafe extern "system" fn callback(
         monitor: HMONITOR,
@@ -1942,11 +1942,11 @@ fn display_refresh_rate(device: &[u16]) -> u32 {
     }
 }
 
-fn effective_frame_rate(requested: u32, refresh_rate: u32) -> u32 {
+pub(super) fn effective_frame_rate(requested: u32, refresh_rate: u32) -> u32 {
     requested.min(refresh_rate.max(1))
 }
 
-struct WindowsCapture {
+pub(super) struct WindowsCapture {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     item: GraphicsCaptureItem,
@@ -1961,7 +1961,7 @@ struct WindowsCapture {
 }
 
 impl WindowsCapture {
-    fn prepare(
+    pub(super) fn prepare(
         device: IDirect3DDevice,
         target: CaptureTarget,
         output_width: Option<u32>,
@@ -2077,7 +2077,7 @@ impl WindowsCapture {
         ))
     }
 
-    fn start(&self) -> Result<(), RecorderError> {
+    pub(super) fn start(&self) -> Result<(), RecorderError> {
         self.session.StartCapture().map_err(|error| {
             RecorderError::capture(format!("Failed to start display capture: {error}"))
         })
@@ -2139,7 +2139,7 @@ impl WindowsCapture {
         })
     }
 
-    fn close(self) {
+    pub(super) fn close(self) {
         let _ = self.pool.RemoveFrameArrived(self.frame_token);
         let _ = self.item.RemoveClosed(self.closed_token);
         let _ = self.session.Close();
@@ -2177,7 +2177,7 @@ fn pool_needs_recreation(
         || current_format != next_format
 }
 
-fn create_d3d_device(
+pub(super) fn create_d3d_device(
     target_monitor: Option<HMONITOR>,
 ) -> Result<(ID3D11Device, ID3D11DeviceContext, IDirect3DDevice), RecorderError> {
     let matched_adapter = target_monitor.and_then(adapter_for_monitor);
@@ -2279,13 +2279,13 @@ fn create_d3d_device_with_levels(
     Ok((device, context))
 }
 
-struct BoundedViewCache<K, V> {
+pub(super) struct BoundedViewCache<K, V> {
     capacity: usize,
     entries: Vec<(K, V)>,
 }
 
 impl<K: Clone + Eq, V: Clone> BoundedViewCache<K, V> {
-    fn new(capacity: usize) -> Self {
+    pub(super) fn new(capacity: usize) -> Self {
         let capacity = capacity.max(1);
         Self {
             capacity,
@@ -2297,7 +2297,7 @@ impl<K: Clone + Eq, V: Clone> BoundedViewCache<K, V> {
         self.entries.clear();
     }
 
-    fn get_or_insert_with<E>(
+    pub(super) fn get_or_insert_with<E>(
         &mut self,
         key: &K,
         build: impl FnOnce() -> Result<V, E>,
@@ -2357,26 +2357,26 @@ struct MediaFoundationEncoder {
     committed: bool,
 }
 
-struct TextureSlotPool {
+pub(super) struct TextureSlotPool {
     available: std::collections::VecDeque<usize>,
     in_flight: Vec<bool>,
 }
 
 impl TextureSlotPool {
-    fn new(count: usize) -> Self {
+    pub(super) fn new(count: usize) -> Self {
         Self {
             available: (0..count).collect(),
             in_flight: vec![false; count],
         }
     }
 
-    fn acquire(&mut self) -> Option<usize> {
+    pub(super) fn acquire(&mut self) -> Option<usize> {
         let slot = self.available.pop_front()?;
         self.in_flight[slot] = true;
         Some(slot)
     }
 
-    fn release(&mut self, slot: usize) -> bool {
+    pub(super) fn release(&mut self, slot: usize) -> bool {
         let Some(in_flight) = self.in_flight.get_mut(slot) else {
             return false;
         };
@@ -2390,9 +2390,9 @@ impl TextureSlotPool {
 }
 
 #[implement(IMFAsyncCallback)]
-struct TextureReleaseCallback {
-    slot: usize,
-    releases: Sender<usize>,
+pub(super) struct TextureReleaseCallback {
+    pub(super) slot: usize,
+    pub(super) releases: Sender<usize>,
 }
 
 impl IMFAsyncCallback_Impl for TextureReleaseCallback_Impl {
@@ -3105,13 +3105,13 @@ fn build_encoding_parameters(
     Ok(Some(attributes))
 }
 
-fn mf_attribute_error(error: windows::core::Error) -> RecorderError {
+pub(super) fn mf_attribute_error(error: windows::core::Error) -> RecorderError {
     RecorderError::capture(format!(
         "Failed to configure Media Foundation media type: {error}"
     ))
 }
 
-fn effective_video_bitrate(
+pub(super) fn effective_video_bitrate(
     width: u32,
     height: u32,
     frame_rate: u32,
@@ -3181,7 +3181,7 @@ fn fits_h264_level(
         && bitrate <= limits.max_bitrate
 }
 
-fn h264_level_override(
+pub(super) fn h264_level_override(
     width: u32,
     height: u32,
     frame_rate: u32,

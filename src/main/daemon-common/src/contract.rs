@@ -1,5 +1,8 @@
 include!("generated_methods.rs");
 
+pub const INSTANT_REPLAY_SAVED_EVENT: &str = "instant-replay:saved";
+pub const INSTANT_REPLAY_ERROR_EVENT: &str = "instant-replay:error";
+pub const INSTANT_REPLAY_STATE_EVENT: &str = "instant-replay:state";
 pub const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 pub const RECORDING_TARGET_CLOSED: &str = "TARGET_CLOSED";
 pub const SCREEN_RECORDER_ERROR_EVENT: &str = "screen-recorder:error";
@@ -652,6 +655,370 @@ impl TimerShowRequest {
             _ => Err("show requires theme colors".into()),
         }
     }
+}
+
+pub const INSTANT_REPLAY_MIN_DURATION_SECS: u32 = 15;
+pub const INSTANT_REPLAY_MAX_DURATION_SECS: u32 = 1200;
+pub const INSTANT_REPLAY_DEFAULT_DURATION_SECS: u32 = 30;
+pub const INSTANT_REPLAY_MIN_RAM_MB: u32 = 128;
+pub const INSTANT_REPLAY_MAX_RAM_MB: u32 = 8192;
+pub const INSTANT_REPLAY_DEFAULT_RAM_MB: u32 = 1024;
+const INSTANT_REPLAY_GOP_MARGIN_SECS: u64 = 2;
+
+pub fn normalize_replay_duration_seconds(seconds: u32) -> u32 {
+    seconds.clamp(
+        INSTANT_REPLAY_MIN_DURATION_SECS,
+        INSTANT_REPLAY_MAX_DURATION_SECS,
+    )
+}
+
+pub fn normalize_replay_max_ram_mb(max_ram_mb: u32) -> u32 {
+    max_ram_mb.clamp(INSTANT_REPLAY_MIN_RAM_MB, INSTANT_REPLAY_MAX_RAM_MB)
+}
+
+pub fn normalize_replay_hud_mode(mode: &str) -> &'static str {
+    match mode {
+        "pill-and-toast" => "pill-and-toast",
+        "toast-only" => "toast-only",
+        "sound-only" => "sound-only",
+        "off" => "off",
+        _ => "pill-and-toast",
+    }
+}
+
+pub fn normalize_replay_hud_corner(corner: &str) -> &'static str {
+    match corner {
+        "top-left" => "top-left",
+        "top-right" => "top-right",
+        "bottom-left" => "bottom-left",
+        "bottom-right" => "bottom-right",
+        _ => "top-right",
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayStorageEstimate {
+    pub total_bytes: u64,
+    pub ram_bytes: u64,
+    pub disk_spill_bytes: u64,
+    pub clipped_by_ram_cap: bool,
+}
+
+pub fn estimate_replay_storage(
+    duration_seconds: u32,
+    video_bitrate_kbps: u32,
+    audio_bitrate_kbps: u32,
+    max_ram_mb: u32,
+    disk_spill_enabled: bool,
+) -> ReplayStorageEstimate {
+    let effective_seconds = u64::from(normalize_replay_duration_seconds(duration_seconds))
+        .saturating_add(INSTANT_REPLAY_GOP_MARGIN_SECS);
+    let combined_kbps = u64::from(video_bitrate_kbps).saturating_add(u64::from(audio_bitrate_kbps));
+    let raw_bytes = combined_kbps
+        .saturating_mul(125)
+        .saturating_mul(effective_seconds);
+    let total_bytes = raw_bytes.saturating_mul(11) / 10;
+    let ram_cap_bytes = u64::from(normalize_replay_max_ram_mb(max_ram_mb))
+        .saturating_mul(1024)
+        .saturating_mul(1024);
+    let ram_bytes = total_bytes.min(ram_cap_bytes);
+    let excess_bytes = total_bytes.saturating_sub(ram_cap_bytes);
+    let disk_spill_bytes = if disk_spill_enabled { excess_bytes } else { 0 };
+    let clipped_by_ram_cap = !disk_spill_enabled && excess_bytes > 0;
+    ReplayStorageEstimate {
+        total_bytes,
+        ram_bytes,
+        disk_spill_bytes,
+        clipped_by_ram_cap,
+    }
+}
+
+fn is_valid_six_digit_hex(value: &str) -> bool {
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn validate_replay_buffer_and_hud(
+    buffer_duration_seconds: Option<u32>,
+    max_ram_mb: Option<u32>,
+    hud_mode: Option<&str>,
+    hud_corner: Option<&str>,
+    accent_color: Option<&str>,
+) -> Result<(), &'static str> {
+    if let Some(seconds) = buffer_duration_seconds
+        && !(INSTANT_REPLAY_MIN_DURATION_SECS..=INSTANT_REPLAY_MAX_DURATION_SECS).contains(&seconds)
+    {
+        return Err("bufferDurationSeconds must be between 15 and 1200");
+    }
+    if let Some(mb) = max_ram_mb
+        && !(INSTANT_REPLAY_MIN_RAM_MB..=INSTANT_REPLAY_MAX_RAM_MB).contains(&mb)
+    {
+        return Err("maxRamMb must be between 128 and 8192");
+    }
+    if let Some(mode) = hud_mode
+        && !matches!(mode, "pill-and-toast" | "toast-only" | "sound-only" | "off")
+    {
+        return Err("hudMode must be pill-and-toast, toast-only, sound-only, or off");
+    }
+    if let Some(corner) = hud_corner
+        && !matches!(
+            corner,
+            "top-left" | "top-right" | "bottom-left" | "bottom-right"
+        )
+    {
+        return Err("hudCorner must be top-left, top-right, bottom-left, or bottom-right");
+    }
+    if let Some(color) = accent_color
+        && !is_valid_six_digit_hex(color)
+    {
+        return Err("accentColor must be a six-digit hex color");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstantReplayStartRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_level: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_cursor: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_duration_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ram_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_spill_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hud_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hud_corner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
+}
+
+impl InstantReplayStartRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(frame_rate) = self.frame_rate
+            && !(1..=240).contains(&frame_rate)
+        {
+            return Err("frameRate must be between 1 and 240");
+        }
+        if let Some(codec) = self.codec.as_deref()
+            && !matches!(codec, "auto" | "h264" | "hevc" | "av1")
+        {
+            return Err("codec must be auto, h264, hevc, or av1");
+        }
+        if let Some(container) = self.container.as_deref()
+            && !matches!(container, "mp4" | "mkv" | "mov")
+        {
+            return Err("container must be mp4, mkv, or mov");
+        }
+        if let Some(bitrate_kbps) = self.bitrate_kbps
+            && !(500..=200_000).contains(&bitrate_kbps)
+        {
+            return Err("bitrateKbps must be between 500 and 200000");
+        }
+        if let Some(quality_level) = self.quality_level
+            && quality_level > 51
+        {
+            return Err("qualityLevel must be between 0 and 51");
+        }
+        match (self.output_width, self.output_height) {
+            (Some(_), None) | (None, Some(_)) => {
+                return Err("outputWidth and outputHeight must be provided together");
+            }
+            (Some(0), _) | (_, Some(0)) => {
+                return Err("outputWidth and outputHeight must be positive");
+            }
+            (Some(_), Some(_)) | (None, None) => {}
+        }
+        validate_replay_buffer_and_hud(
+            self.buffer_duration_seconds,
+            self.max_ram_mb,
+            self.hud_mode.as_deref(),
+            self.hud_corner.as_deref(),
+            self.accent_color.as_deref(),
+        )
+    }
+
+    pub fn resolved_buffer_duration_seconds(&self) -> u32 {
+        normalize_replay_duration_seconds(
+            self.buffer_duration_seconds
+                .unwrap_or(INSTANT_REPLAY_DEFAULT_DURATION_SECS),
+        )
+    }
+
+    pub fn resolved_max_ram_mb(&self) -> u32 {
+        normalize_replay_max_ram_mb(self.max_ram_mb.unwrap_or(INSTANT_REPLAY_DEFAULT_RAM_MB))
+    }
+
+    pub fn resolved_hud_mode(&self) -> &'static str {
+        self.hud_mode
+            .as_deref()
+            .map_or("pill-and-toast", normalize_replay_hud_mode)
+    }
+
+    pub fn resolved_hud_corner(&self) -> &'static str {
+        self.hud_corner
+            .as_deref()
+            .map_or("top-right", normalize_replay_hud_corner)
+    }
+
+    pub fn resolved_frame_rate(&self) -> u32 {
+        self.frame_rate
+            .unwrap_or(default_frame_rate())
+            .clamp(1, 240)
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstantReplaySaveRequest {
+    pub output_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<u32>,
+}
+
+impl InstantReplaySaveRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.output_path.trim().is_empty() {
+            return Err("outputPath must not be empty");
+        }
+        if let Some(seconds) = self.duration_seconds
+            && !(1..=INSTANT_REPLAY_MAX_DURATION_SECS).contains(&seconds)
+        {
+            return Err("durationSeconds must be between 1 and 1200");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstantReplayConfigureRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_duration_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ram_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_spill_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hud_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hud_corner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_device_name: Option<String>,
+}
+
+impl InstantReplayConfigureRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        validate_replay_buffer_and_hud(
+            self.buffer_duration_seconds,
+            self.max_ram_mb,
+            self.hud_mode.as_deref(),
+            self.hud_corner.as_deref(),
+            self.accent_color.as_deref(),
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstantReplayHudRequest {
+    pub visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hud_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hud_corner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_flash: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
+}
+
+impl InstantReplayHudRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        validate_replay_buffer_and_hud(
+            None,
+            None,
+            self.hud_mode.as_deref(),
+            self.hud_corner.as_deref(),
+            self.accent_color.as_deref(),
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstantReplayStatus {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub buffered_seconds: f64,
+    #[serde(default)]
+    pub target_duration_seconds: u32,
+    #[serde(default)]
+    pub ram_bytes: u64,
+    #[serde(default)]
+    pub disk_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(default)]
+    pub hardware: bool,
+    #[serde(default)]
+    pub saving: bool,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstantReplaySaveResult {
+    pub output_path: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub bytes_written: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
 }
 
 #[cfg(test)]
@@ -1478,5 +1845,275 @@ mod tests {
             recording_bitrate_kbps(7680, 4320, 120, "high", "h264"),
             100_000
         );
+    }
+
+    #[test]
+    fn instant_replay_methods_and_events_match_the_neutral_contract() {
+        assert_eq!(
+            InstantReplayMethod::ALL
+                .map(InstantReplayMethod::id)
+                .as_slice(),
+            shared_methods(INSTANT_REPLAY_MODULE)
+        );
+        for method in InstantReplayMethod::ALL {
+            assert_eq!(InstantReplayMethod::parse(method.id()), Some(method));
+        }
+
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../types/daemon-contract.json"))
+                .expect("daemon contract");
+        let events: Vec<&str> = contract["modules"][INSTANT_REPLAY_MODULE]["events"]["shared"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                INSTANT_REPLAY_SAVED_EVENT,
+                INSTANT_REPLAY_ERROR_EVENT,
+                INSTANT_REPLAY_STATE_EVENT,
+            ]
+        );
+    }
+
+    #[test]
+    fn instant_replay_records_validate_and_round_trip_camel_case() {
+        let defaults: InstantReplayStartRequest =
+            serde_json::from_value(serde_json::json!({})).expect("empty start request");
+        assert_eq!(defaults.validate(), Ok(()));
+        assert_eq!(defaults.resolved_buffer_duration_seconds(), 30);
+        assert_eq!(defaults.resolved_max_ram_mb(), 1024);
+        assert_eq!(defaults.resolved_hud_mode(), "pill-and-toast");
+        assert_eq!(defaults.resolved_hud_corner(), "top-right");
+        assert_eq!(defaults.resolved_frame_rate(), 60);
+
+        let full = InstantReplayStartRequest {
+            display_id: Some(2),
+            frame_rate: Some(120),
+            codec: Some("hevc".into()),
+            container: Some("mp4".into()),
+            bitrate_kbps: Some(18_000),
+            quality_level: Some(20),
+            output_width: Some(1920),
+            output_height: Some(1080),
+            include_audio: Some(true),
+            mic_enabled: Some(true),
+            mic_device_id: Some("mic-1".into()),
+            mic_device_name: Some("USB Mic".into()),
+            capture_cursor: Some(true),
+            buffer_duration_seconds: Some(120),
+            max_ram_mb: Some(2048),
+            disk_spill_enabled: Some(true),
+            hud_mode: Some("toast-only".into()),
+            hud_corner: Some("bottom-left".into()),
+            dark: Some(true),
+            accent_color: Some("#8892ef".into()),
+        };
+        assert_eq!(full.validate(), Ok(()));
+        assert_eq!(full.resolved_buffer_duration_seconds(), 120);
+        assert_eq!(full.resolved_max_ram_mb(), 2048);
+        assert_eq!(full.resolved_hud_mode(), "toast-only");
+        assert_eq!(full.resolved_hud_corner(), "bottom-left");
+        assert_eq!(full.resolved_frame_rate(), 120);
+
+        let encoded = serde_json::to_value(&full).expect("serialize replay start");
+        assert_eq!(encoded["displayId"], 2);
+        assert_eq!(encoded["bufferDurationSeconds"], 120);
+        assert_eq!(encoded["maxRamMb"], 2048);
+        assert_eq!(encoded["diskSpillEnabled"], true);
+        assert_eq!(encoded["hudMode"], "toast-only");
+        assert_eq!(encoded["hudCorner"], "bottom-left");
+        assert_eq!(encoded["accentColor"], "#8892ef");
+        assert_eq!(
+            serde_json::from_value::<InstantReplayStartRequest>(encoded)
+                .expect("deserialize replay start"),
+            full
+        );
+
+        let mut bad_width_only = full.clone();
+        bad_width_only.output_height = None;
+        assert_eq!(
+            bad_width_only.validate(),
+            Err("outputWidth and outputHeight must be provided together")
+        );
+
+        let mut bad_zero_height = full.clone();
+        bad_zero_height.output_height = Some(0);
+        assert_eq!(
+            bad_zero_height.validate(),
+            Err("outputWidth and outputHeight must be positive")
+        );
+
+        let mut bad_duration = full.clone();
+        bad_duration.buffer_duration_seconds = Some(14);
+        assert_eq!(
+            bad_duration.validate(),
+            Err("bufferDurationSeconds must be between 15 and 1200")
+        );
+        assert_eq!(bad_duration.resolved_buffer_duration_seconds(), 15);
+
+        let mut bad_ram = full.clone();
+        bad_ram.max_ram_mb = Some(9000);
+        assert_eq!(
+            bad_ram.validate(),
+            Err("maxRamMb must be between 128 and 8192")
+        );
+        assert_eq!(bad_ram.resolved_max_ram_mb(), 8192);
+
+        let mut bad_hud = full.clone();
+        bad_hud.hud_mode = Some("banner".into());
+        assert_eq!(
+            bad_hud.validate(),
+            Err("hudMode must be pill-and-toast, toast-only, sound-only, or off")
+        );
+        assert_eq!(bad_hud.resolved_hud_mode(), "pill-and-toast");
+
+        let mut bad_corner = full.clone();
+        bad_corner.hud_corner = Some("center".into());
+        assert_eq!(
+            bad_corner.validate(),
+            Err("hudCorner must be top-left, top-right, bottom-left, or bottom-right")
+        );
+        assert_eq!(bad_corner.resolved_hud_corner(), "top-right");
+
+        let mut bad_color = full;
+        bad_color.accent_color = Some("##112233".into());
+        assert_eq!(
+            bad_color.validate(),
+            Err("accentColor must be a six-digit hex color")
+        );
+
+        let save = InstantReplaySaveRequest {
+            output_path: "/tmp/clip.mp4".into(),
+            duration_seconds: Some(30),
+        };
+        assert_eq!(save.validate(), Ok(()));
+        assert_eq!(
+            serde_json::to_value(&save).expect("serialize save"),
+            serde_json::json!({ "outputPath": "/tmp/clip.mp4", "durationSeconds": 30 })
+        );
+        assert_eq!(
+            InstantReplaySaveRequest {
+                output_path: "   ".into(),
+                duration_seconds: None,
+            }
+            .validate(),
+            Err("outputPath must not be empty")
+        );
+        assert_eq!(
+            InstantReplaySaveRequest {
+                output_path: "/tmp/clip.mp4".into(),
+                duration_seconds: Some(0),
+            }
+            .validate(),
+            Err("durationSeconds must be between 1 and 1200")
+        );
+
+        let configure = InstantReplayConfigureRequest {
+            buffer_duration_seconds: Some(60),
+            max_ram_mb: Some(512),
+            disk_spill_enabled: Some(true),
+            hud_mode: Some("sound-only".into()),
+            hud_corner: Some("bottom-right".into()),
+            dark: Some(false),
+            accent_color: Some("aabbcc".into()),
+            include_audio: Some(true),
+            mic_enabled: Some(false),
+            mic_device_id: Some("mic-2".into()),
+            mic_device_name: Some("Desk Mic".into()),
+        };
+        assert_eq!(configure.validate(), Ok(()));
+        let configure_wire = serde_json::to_value(&configure).expect("serialize configure");
+        assert_eq!(
+            serde_json::from_value::<InstantReplayConfigureRequest>(configure_wire)
+                .expect("deserialize configure"),
+            configure
+        );
+
+        let hud = InstantReplayHudRequest {
+            visible: true,
+            hud_mode: Some("off".into()),
+            hud_corner: Some("top-left".into()),
+            label: Some("Saved 30s".into()),
+            saved_flash: Some(true),
+            dark: Some(true),
+            accent_color: Some("#00ffaa".into()),
+        };
+        assert_eq!(hud.validate(), Ok(()));
+        let hud_wire = serde_json::to_value(&hud).expect("serialize hud");
+        assert_eq!(hud_wire["savedFlash"], true);
+        assert_eq!(
+            serde_json::from_value::<InstantReplayHudRequest>(hud_wire).expect("deserialize hud"),
+            hud
+        );
+
+        let status = InstantReplayStatus {
+            active: true,
+            buffered_seconds: 28.5,
+            target_duration_seconds: 30,
+            ram_bytes: 12_000_000,
+            disk_bytes: 4_000_000,
+            codec: Some("h264".into()),
+            hardware: true,
+            saving: false,
+        };
+        let status_wire = serde_json::to_value(&status).expect("serialize status");
+        assert_eq!(status_wire["bufferedSeconds"], 28.5);
+        assert_eq!(status_wire["targetDurationSeconds"], 30);
+        assert_eq!(
+            serde_json::from_value::<InstantReplayStatus>(status_wire).expect("deserialize status"),
+            status
+        );
+
+        let result = InstantReplaySaveResult {
+            output_path: "/tmp/clip.mp4".into(),
+            duration_ms: 30_000,
+            bytes_written: 15_000_000,
+            codec: Some("hevc".into()),
+        };
+        let result_wire = serde_json::to_value(&result).expect("serialize save result");
+        assert_eq!(result_wire["durationMs"], 30_000);
+        assert_eq!(result_wire["bytesWritten"], 15_000_000);
+        assert_eq!(
+            serde_json::from_value::<InstantReplaySaveResult>(result_wire)
+                .expect("deserialize save result"),
+            result
+        );
+    }
+
+    #[test]
+    fn instant_replay_normalization_and_storage_estimate_handle_caps_and_spill() {
+        assert_eq!(normalize_replay_duration_seconds(1), 15);
+        assert_eq!(normalize_replay_duration_seconds(90), 90);
+        assert_eq!(normalize_replay_duration_seconds(5000), 1200);
+        assert_eq!(normalize_replay_max_ram_mb(32), 128);
+        assert_eq!(normalize_replay_max_ram_mb(1024), 1024);
+        assert_eq!(normalize_replay_max_ram_mb(16_384), 8192);
+        assert_eq!(normalize_replay_hud_mode("off"), "off");
+        assert_eq!(normalize_replay_hud_mode("invalid"), "pill-and-toast");
+        assert_eq!(normalize_replay_hud_corner("bottom-left"), "bottom-left");
+        assert_eq!(normalize_replay_hud_corner("invalid"), "top-right");
+
+        let in_ram = estimate_replay_storage(30, 15_000, 192, 1024, false);
+        let expected_30s = (15_192_u64 * 125 * 32) * 11 / 10;
+        assert_eq!(in_ram.total_bytes, expected_30s);
+        assert_eq!(in_ram.ram_bytes, expected_30s);
+        assert_eq!(in_ram.disk_spill_bytes, 0);
+        assert!(!in_ram.clipped_by_ram_cap);
+
+        let clipped = estimate_replay_storage(600, 20_000, 192, 256, false);
+        let ram_256_mb = 256_u64 * 1024 * 1024;
+        assert!(clipped.total_bytes > ram_256_mb);
+        assert_eq!(clipped.ram_bytes, ram_256_mb);
+        assert_eq!(clipped.disk_spill_bytes, 0);
+        assert!(clipped.clipped_by_ram_cap);
+
+        let spilled = estimate_replay_storage(600, 20_000, 192, 256, true);
+        assert_eq!(spilled.total_bytes, clipped.total_bytes);
+        assert_eq!(spilled.ram_bytes, ram_256_mb);
+        assert_eq!(spilled.disk_spill_bytes, spilled.total_bytes - ram_256_mb);
+        assert!(!spilled.clipped_by_ram_cap);
     }
 }

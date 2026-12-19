@@ -13,6 +13,8 @@ mod gtk_runtime;
 #[cfg(target_os = "linux")]
 mod hotkeys;
 #[cfg(target_os = "linux")]
+mod instant_replay;
+#[cfg(target_os = "linux")]
 mod media_devices;
 #[cfg(target_os = "linux")]
 mod ocr;
@@ -28,6 +30,8 @@ mod recording_input;
 mod recording_overlay;
 #[cfg(target_os = "linux")]
 mod recording_tracks;
+#[cfg(target_os = "linux")]
+mod replay_hud;
 #[cfg(target_os = "linux")]
 mod screen_recorder;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -94,6 +98,10 @@ fn main() {
     router.register(Box::new(freeze_screen::FreezeScreenModule::new(
         backend,
         frozen.clone(),
+    )));
+    router.register(Box::new(instant_replay::InstantReplayModule::new(
+        backend,
+        gtk.clone(),
     )));
     router.register(Box::new(media_devices::MediaDevicesModule::new()));
     router.register(Box::new(ocr::OcrModule));

@@ -1,0 +1,1588 @@
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const MAX_BOX_SIZE: usize = 256 * 1024 * 1024;
+const DEFAULT_FRAGMENT_DURATION_MS: u64 = 2_000;
+const RETENTION_HEADROOM_MS: u64 = 2_000;
+
+static NEXT_RING_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayRingConfig {
+    pub max_duration_ms: u64,
+    pub max_ram_bytes: usize,
+    pub spill_dir: Option<PathBuf>,
+}
+
+impl Default for ReplayRingConfig {
+    fn default() -> Self {
+        Self {
+            max_duration_ms: 30_000,
+            max_ram_bytes: 1024 * 1024 * 1024,
+            spill_dir: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplayRingStats {
+    pub buffered_ms: u64,
+    pub ram_bytes: u64,
+    pub disk_bytes: u64,
+    pub fragment_count: usize,
+    pub has_init: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SavedReplayFile {
+    pub duration_ms: u64,
+    pub bytes_written: u64,
+    pub fragment_count: usize,
+}
+
+#[derive(Debug)]
+struct SpillDirGuard {
+    path: PathBuf,
+}
+
+impl Drop for SpillDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.path);
+    }
+}
+
+#[derive(Debug)]
+struct SpilledFile {
+    path: PathBuf,
+    len: usize,
+    _dir: Option<Arc<SpillDirGuard>>,
+}
+
+impl Drop for SpilledFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[derive(Clone, Debug)]
+enum FragmentStorage {
+    Ram(Arc<Vec<u8>>),
+    Spilled(Arc<SpilledFile>),
+}
+
+impl FragmentStorage {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Ram(bytes) => bytes.len(),
+            Self::Spilled(file) => file.len,
+        }
+    }
+
+    fn read_bytes(&self) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Ram(bytes) => Ok(bytes.as_ref().clone()),
+            Self::Spilled(file) => std::fs::read(&file.path).map_err(|error| {
+                format!(
+                    "failed to read spilled replay fragment {}: {error}",
+                    file.path.display()
+                )
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ReplayFragment {
+    seq: u64,
+    storage: FragmentStorage,
+    duration_ms: u64,
+    track_tfdts: HashMap<u32, u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TrackMetadata {
+    timescales: HashMap<u32, u32>,
+    default_sample_durations: HashMap<u32, u32>,
+}
+
+#[derive(Clone, Debug)]
+struct SnapshotFragment {
+    storage: FragmentStorage,
+    track_tfdts: HashMap<u32, u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReplaySaveSnapshot {
+    init_segment: Arc<Vec<u8>>,
+    fragments: Vec<SnapshotFragment>,
+    total_duration_ms: u64,
+}
+
+impl ReplaySaveSnapshot {
+    pub fn duration_ms(&self) -> u64 {
+        self.total_duration_ms
+    }
+
+    pub fn fragment_count(&self) -> usize {
+        self.fragments.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fragments.is_empty()
+    }
+
+    pub fn write_to_path(&self, output_path: &Path) -> Result<SavedReplayFile, String> {
+        if self.fragments.is_empty() {
+            return Err("replay snapshot contains no fragments".into());
+        }
+        let file_name = output_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| "output path must include a file name".to_string())?;
+        let parent = output_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create replay output directory: {error}"))?;
+
+        let temp_id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!(
+            ".{file_name}.poratake-tmp-{}-{temp_id}",
+            std::process::id()
+        ));
+
+        let result = self.write_temp_and_rename(&temp_path, output_path);
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp_path);
+        }
+        result
+    }
+
+    fn write_temp_and_rename(
+        &self,
+        temp_path: &Path,
+        output_path: &Path,
+    ) -> Result<SavedReplayFile, String> {
+        let file = File::create(temp_path)
+            .map_err(|error| format!("failed to create temporary replay file: {error}"))?;
+        let mut writer = BufWriter::new(file);
+        writer
+            .write_all(&self.init_segment)
+            .map_err(|error| format!("failed to write replay init segment: {error}"))?;
+        let mut bytes_written = self.init_segment.len() as u64;
+
+        let mut base_tfdt = self.fragments[0].track_tfdts.clone();
+        for (index, fragment) in self.fragments.iter().enumerate() {
+            let sequence_number = u32::try_from(index + 1)
+                .map_err(|_| "replay fragment count exceeded u32::MAX".to_string())?;
+            let mut raw = fragment.storage.read_bytes()?;
+            patch_fragment_moof(&mut raw, sequence_number, &mut base_tfdt);
+            writer
+                .write_all(&raw)
+                .map_err(|error| format!("failed to write replay fragment: {error}"))?;
+            bytes_written = bytes_written.saturating_add(raw.len() as u64);
+        }
+
+        writer
+            .flush()
+            .map_err(|error| format!("failed to flush replay file: {error}"))?;
+        drop(writer);
+
+        std::fs::rename(temp_path, output_path)
+            .map_err(|error| format!("failed to finalize replay file: {error}"))?;
+
+        Ok(SavedReplayFile {
+            duration_ms: self.total_duration_ms,
+            bytes_written,
+            fragment_count: self.fragments.len(),
+        })
+    }
+}
+
+pub struct Fmp4ReplayRing {
+    ring_id: u64,
+    next_seq: u64,
+    config: ReplayRingConfig,
+    init_segment: Option<Arc<Vec<u8>>>,
+    metadata: TrackMetadata,
+    pending: Vec<u8>,
+    pending_ftyp: Option<Vec<u8>>,
+    pending_moof: Option<Vec<u8>>,
+    fragments: VecDeque<ReplayFragment>,
+    buffered_ms: u64,
+    ram_bytes: u64,
+    disk_bytes: u64,
+    spill_dir_guard: Option<Arc<SpillDirGuard>>,
+}
+
+impl Fmp4ReplayRing {
+    pub fn new(config: ReplayRingConfig) -> Self {
+        Self {
+            ring_id: NEXT_RING_ID.fetch_add(1, Ordering::Relaxed),
+            next_seq: 1,
+            config,
+            init_segment: None,
+            metadata: TrackMetadata::default(),
+            pending: Vec::new(),
+            pending_ftyp: None,
+            pending_moof: None,
+            fragments: VecDeque::new(),
+            buffered_ms: 0,
+            ram_bytes: 0,
+            disk_bytes: 0,
+            spill_dir_guard: None,
+        }
+    }
+
+    pub fn config(&self) -> &ReplayRingConfig {
+        &self.config
+    }
+
+    pub fn stats(&self) -> ReplayRingStats {
+        ReplayRingStats {
+            buffered_ms: self.buffered_ms,
+            ram_bytes: self.ram_bytes,
+            disk_bytes: self.disk_bytes,
+            fragment_count: self.fragments.len(),
+            has_init: self.init_segment.is_some(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.pending.clear();
+        self.pending_ftyp = None;
+        self.pending_moof = None;
+        self.fragments.clear();
+        self.buffered_ms = 0;
+        self.ram_bytes = 0;
+        self.disk_bytes = 0;
+    }
+
+    pub fn set_init_segment(&mut self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut metadata = TrackMetadata::default();
+        let mut offset = 0_usize;
+        while let Some((span, next_offset)) = next_child_box(&bytes, offset) {
+            if span.box_type == *b"moov" {
+                parse_moov_metadata(&bytes[offset + span.header_len..next_offset], &mut metadata);
+            }
+            offset = next_offset;
+        }
+        self.metadata = metadata;
+        self.init_segment = Some(Arc::new(bytes));
+        self.pending_ftyp = None;
+    }
+
+    pub fn push_bytes(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.pending.extend_from_slice(data);
+        loop {
+            match parse_box_header(&self.pending) {
+                BoxHeaderStatus::Incomplete => break,
+                BoxHeaderStatus::Valid(span) => {
+                    if self.pending.len() < span.total_len {
+                        break;
+                    }
+                    let box_bytes = if span.total_len == self.pending.len() {
+                        std::mem::take(&mut self.pending)
+                    } else {
+                        self.pending.drain(..span.total_len).collect()
+                    };
+                    self.handle_top_level_box(span.box_type, box_bytes);
+                }
+                BoxHeaderStatus::Invalid => {
+                    if let Some(pos) = find_next_known_top_level_box(&self.pending, 1) {
+                        self.pending.drain(..pos);
+                        continue;
+                    }
+                    let drop_len = self.pending.len().saturating_sub(7);
+                    self.pending.drain(..drop_len);
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn push_fragment_bytes(&mut self, bytes: Vec<u8>, duration_ms_hint: Option<u64>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut local_moof: Option<Vec<u8>> = None;
+        let mut offset = 0_usize;
+        while let Some((span, next_offset)) = next_child_box(&bytes, offset) {
+            match &span.box_type {
+                b"moof" => {
+                    local_moof = Some(bytes[offset..next_offset].to_vec());
+                }
+                b"mdat" => {
+                    if let Some(mut moof) = local_moof.take() {
+                        moof.extend_from_slice(&bytes[offset..next_offset]);
+                        self.append_fragment(moof, duration_ms_hint);
+                    }
+                }
+                _ => {}
+            }
+            offset = next_offset;
+        }
+    }
+
+    pub fn reconfigure(&mut self, config: ReplayRingConfig) {
+        let spill_dir_changed = self.config.spill_dir != config.spill_dir;
+        self.config = config;
+        if spill_dir_changed {
+            if self.config.spill_dir.is_none() {
+                self.drop_spilled_fragments();
+            }
+            self.spill_dir_guard = None;
+        }
+        self.enforce_limits();
+    }
+
+    pub fn snapshot_for_save(
+        &self,
+        duration_override_ms: Option<u64>,
+    ) -> Result<ReplaySaveSnapshot, String> {
+        let Some(init_segment) = self.init_segment.clone() else {
+            return Err("instant replay buffer has no init segment yet".into());
+        };
+        if self.fragments.is_empty() {
+            return Err("instant replay buffer has no buffered fragments yet".into());
+        }
+        let target_ms = duration_override_ms
+            .filter(|&ms| ms > 0)
+            .unwrap_or(self.config.max_duration_ms);
+        let mut selected_count = 0_usize;
+        let mut accumulated_ms = 0_u64;
+        for fragment in self.fragments.iter().rev() {
+            selected_count += 1;
+            accumulated_ms = accumulated_ms.saturating_add(fragment.duration_ms);
+            if target_ms > 0 && accumulated_ms >= target_ms {
+                break;
+            }
+        }
+        let start_index = self.fragments.len() - selected_count;
+        let fragments = self
+            .fragments
+            .iter()
+            .skip(start_index)
+            .map(|fragment| SnapshotFragment {
+                storage: fragment.storage.clone(),
+                track_tfdts: fragment.track_tfdts.clone(),
+            })
+            .collect();
+        Ok(ReplaySaveSnapshot {
+            init_segment,
+            fragments,
+            total_duration_ms: accumulated_ms,
+        })
+    }
+
+    fn handle_top_level_box(&mut self, box_type: [u8; 4], box_bytes: Vec<u8>) {
+        match &box_type {
+            b"ftyp" => {
+                self.pending_ftyp = Some(box_bytes);
+            }
+            b"moov" => {
+                let mut init = self.pending_ftyp.take().unwrap_or_default();
+                init.extend_from_slice(&box_bytes);
+                self.set_init_segment(init);
+            }
+            b"moof" => {
+                self.pending_moof = Some(box_bytes);
+            }
+            b"mdat" => {
+                if let Some(mut moof) = self.pending_moof.take() {
+                    moof.extend_from_slice(&box_bytes);
+                    self.append_fragment(moof, None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn append_fragment(&mut self, fragment_bytes: Vec<u8>, duration_ms_hint: Option<u64>) {
+        let parsed = parse_fragment_moof(&fragment_bytes, &self.metadata);
+        let duration_ms = self.resolve_fragment_duration(&parsed, duration_ms_hint);
+        let len = fragment_bytes.len() as u64;
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.fragments.push_back(ReplayFragment {
+            seq,
+            storage: FragmentStorage::Ram(Arc::new(fragment_bytes)),
+            duration_ms,
+            track_tfdts: parsed.track_tfdts,
+        });
+        self.buffered_ms = self.buffered_ms.saturating_add(duration_ms);
+        self.ram_bytes = self.ram_bytes.saturating_add(len);
+        self.enforce_limits();
+    }
+
+    fn resolve_fragment_duration(&self, parsed: &ParsedMoof, duration_ms_hint: Option<u64>) -> u64 {
+        if parsed.duration_ms > 0 {
+            return parsed.duration_ms;
+        }
+        if let Some(previous) = self.fragments.back() {
+            let mut delta_ms = 0_u64;
+            for (&track_id, &curr_tfdt) in &parsed.track_tfdts {
+                let Some(&prev_tfdt) = previous.track_tfdts.get(&track_id) else {
+                    continue;
+                };
+                if curr_tfdt <= prev_tfdt {
+                    continue;
+                }
+                let Some(&timescale) = self.metadata.timescales.get(&track_id) else {
+                    continue;
+                };
+                delta_ms = delta_ms.max(ticks_to_ms(curr_tfdt - prev_tfdt, timescale));
+            }
+            if delta_ms > 0 {
+                return delta_ms;
+            }
+        }
+        if let Some(hint) = duration_ms_hint.filter(|&ms| ms > 0) {
+            return hint;
+        }
+        DEFAULT_FRAGMENT_DURATION_MS
+    }
+
+    fn enforce_limits(&mut self) {
+        let retention_ms = self
+            .config
+            .max_duration_ms
+            .saturating_add(RETENTION_HEADROOM_MS);
+        while self.fragments.len() > 1 {
+            let front_duration = self.fragments.front().map_or(0, |f| f.duration_ms);
+            if self.buffered_ms.saturating_sub(front_duration) >= retention_ms {
+                self.pop_front_fragment();
+            } else {
+                break;
+            }
+        }
+
+        let max_ram = self.config.max_ram_bytes as u64;
+        let mut spill_failed = false;
+        while self.ram_bytes > max_ram {
+            if !spill_failed && self.config.spill_dir.is_some() {
+                match self.try_spill_oldest_ram_fragment() {
+                    SpillAttempt::Spilled => continue,
+                    SpillAttempt::Failed => spill_failed = true,
+                    SpillAttempt::NoneInRam => break,
+                }
+            }
+            if !self.pop_front_fragment() {
+                break;
+            }
+        }
+    }
+
+    fn try_spill_oldest_ram_fragment(&mut self) -> SpillAttempt {
+        let Some(dir) = self.config.spill_dir.clone() else {
+            return SpillAttempt::Failed;
+        };
+        let Some(index) = self
+            .fragments
+            .iter()
+            .position(|fragment| matches!(fragment.storage, FragmentStorage::Ram(_)))
+        else {
+            return SpillAttempt::NoneInRam;
+        };
+        let guard = match self.ensure_spill_dir(&dir) {
+            Ok(guard) => guard,
+            Err(()) => return SpillAttempt::Failed,
+        };
+        let seq = self.fragments[index].seq;
+        let spill_path = dir.join(format!(
+            "poratake-replay-{}-{}-{seq:06}.m4s",
+            std::process::id(),
+            self.ring_id
+        ));
+        let bytes = match &self.fragments[index].storage {
+            FragmentStorage::Ram(bytes) => Arc::clone(bytes),
+            FragmentStorage::Spilled(_) => return SpillAttempt::NoneInRam,
+        };
+        if std::fs::write(&spill_path, bytes.as_slice()).is_err() {
+            let _ = std::fs::remove_file(&spill_path);
+            return SpillAttempt::Failed;
+        }
+        let len = bytes.len();
+        self.fragments[index].storage = FragmentStorage::Spilled(Arc::new(SpilledFile {
+            path: spill_path,
+            len,
+            _dir: guard,
+        }));
+        self.ram_bytes = self.ram_bytes.saturating_sub(len as u64);
+        self.disk_bytes = self.disk_bytes.saturating_add(len as u64);
+        SpillAttempt::Spilled
+    }
+
+    fn ensure_spill_dir(&mut self, dir: &Path) -> Result<Option<Arc<SpillDirGuard>>, ()> {
+        if let Some(guard) = self.spill_dir_guard.as_ref()
+            && guard.path == dir
+        {
+            return Ok(Some(Arc::clone(guard)));
+        }
+        if dir.is_dir() {
+            return Ok(None);
+        }
+        if dir.exists() {
+            return Err(());
+        }
+        std::fs::create_dir_all(dir).map_err(|_| ())?;
+        let guard = Arc::new(SpillDirGuard {
+            path: dir.to_path_buf(),
+        });
+        self.spill_dir_guard = Some(Arc::clone(&guard));
+        Ok(Some(guard))
+    }
+
+    fn pop_front_fragment(&mut self) -> bool {
+        let Some(fragment) = self.fragments.pop_front() else {
+            return false;
+        };
+        self.buffered_ms = self.buffered_ms.saturating_sub(fragment.duration_ms);
+        let len = fragment.storage.byte_len() as u64;
+        match fragment.storage {
+            FragmentStorage::Ram(_) => self.ram_bytes = self.ram_bytes.saturating_sub(len),
+            FragmentStorage::Spilled(_) => self.disk_bytes = self.disk_bytes.saturating_sub(len),
+        }
+        true
+    }
+
+    fn drop_spilled_fragments(&mut self) {
+        let mut retained = VecDeque::with_capacity(self.fragments.len());
+        while let Some(fragment) = self.fragments.pop_front() {
+            match fragment.storage {
+                FragmentStorage::Ram(_) => retained.push_back(fragment),
+                FragmentStorage::Spilled(file) => {
+                    self.buffered_ms = self.buffered_ms.saturating_sub(fragment.duration_ms);
+                    self.disk_bytes = self.disk_bytes.saturating_sub(file.len as u64);
+                }
+            }
+        }
+        self.fragments = retained;
+    }
+}
+
+impl Drop for Fmp4ReplayRing {
+    fn drop(&mut self) {
+        self.fragments.clear();
+        self.spill_dir_guard = None;
+    }
+}
+
+enum SpillAttempt {
+    Spilled,
+    Failed,
+    NoneInRam,
+}
+
+#[derive(Clone, Copy)]
+struct BoxSpan {
+    box_type: [u8; 4],
+    header_len: usize,
+    total_len: usize,
+}
+
+enum BoxHeaderStatus {
+    Incomplete,
+    Invalid,
+    Valid(BoxSpan),
+}
+
+fn parse_box_header(data: &[u8]) -> BoxHeaderStatus {
+    if data.len() < 8 {
+        return BoxHeaderStatus::Incomplete;
+    }
+    let size32 = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    let box_type = [data[4], data[5], data[6], data[7]];
+    if !box_type.iter().all(|&byte| (0x20..=0x7E).contains(&byte)) {
+        return BoxHeaderStatus::Invalid;
+    }
+    let (header_len, total_u64) = match size32 {
+        0 => return BoxHeaderStatus::Invalid,
+        1 => {
+            if data.len() < 16 {
+                return BoxHeaderStatus::Incomplete;
+            }
+            let size64 = u64::from_be_bytes([
+                data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+            ]);
+            if size64 < 16 {
+                return BoxHeaderStatus::Invalid;
+            }
+            (16_usize, size64)
+        }
+        2..=7 => return BoxHeaderStatus::Invalid,
+        other => (8_usize, u64::from(other)),
+    };
+    let Ok(total_len) = usize::try_from(total_u64) else {
+        return BoxHeaderStatus::Invalid;
+    };
+    if total_len > MAX_BOX_SIZE {
+        return BoxHeaderStatus::Invalid;
+    }
+    BoxHeaderStatus::Valid(BoxSpan {
+        box_type,
+        header_len,
+        total_len,
+    })
+}
+
+fn is_known_top_level_box(box_type: &[u8; 4]) -> bool {
+    matches!(
+        box_type,
+        b"ftyp" | b"moov" | b"moof" | b"mdat" | b"styp" | b"sidx" | b"free" | b"skip" | b"mfra"
+    )
+}
+
+fn find_next_known_top_level_box(data: &[u8], start: usize) -> Option<usize> {
+    if data.len() < start.saturating_add(8) {
+        return None;
+    }
+    (start..=data.len() - 8).find(|&index| {
+        matches!(
+            parse_box_header(&data[index..]),
+            BoxHeaderStatus::Valid(span) if is_known_top_level_box(&span.box_type)
+        )
+    })
+}
+
+fn next_child_box(data: &[u8], offset: usize) -> Option<(BoxSpan, usize)> {
+    let slice = data.get(offset..)?;
+    let BoxHeaderStatus::Valid(span) = parse_box_header(slice) else {
+        return None;
+    };
+    let next_offset = offset.checked_add(span.total_len)?;
+    if next_offset > data.len() {
+        return None;
+    }
+    Some((span, next_offset))
+}
+
+fn read_u32_be(data: &[u8], offset: usize) -> Option<u32> {
+    let bytes: [u8; 4] = data.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
+fn read_u64_be(data: &[u8], offset: usize) -> Option<u64> {
+    let bytes: [u8; 8] = data.get(offset..offset.checked_add(8)?)?.try_into().ok()?;
+    Some(u64::from_be_bytes(bytes))
+}
+
+fn read_u24_be(data: &[u8], offset: usize) -> Option<u32> {
+    let bytes = data.get(offset..offset.checked_add(3)?)?;
+    Some(u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]))
+}
+
+fn ticks_to_ms(ticks: u64, timescale: u32) -> u64 {
+    if ticks == 0 || timescale == 0 {
+        return 0;
+    }
+    let scale = u128::from(timescale);
+    ((u128::from(ticks) * 1_000 + scale / 2) / scale) as u64
+}
+
+fn parse_moov_metadata(moov_payload: &[u8], metadata: &mut TrackMetadata) {
+    let mut offset = 0_usize;
+    while let Some((span, next_offset)) = next_child_box(moov_payload, offset) {
+        let payload = &moov_payload[offset + span.header_len..next_offset];
+        match &span.box_type {
+            b"trak" => parse_trak_metadata(payload, metadata),
+            b"mvex" => parse_mvex_metadata(payload, metadata),
+            _ => {}
+        }
+        offset = next_offset;
+    }
+}
+
+fn parse_trak_metadata(trak_payload: &[u8], metadata: &mut TrackMetadata) {
+    let mut track_id: Option<u32> = None;
+    let mut timescale: Option<u32> = None;
+    let mut offset = 0_usize;
+    while let Some((span, next_offset)) = next_child_box(trak_payload, offset) {
+        let payload = &trak_payload[offset + span.header_len..next_offset];
+        match &span.box_type {
+            b"tkhd" => track_id = parse_tkhd_track_id(payload),
+            b"mdia" => timescale = parse_mdia_timescale(payload),
+            _ => {}
+        }
+        offset = next_offset;
+    }
+    if let (Some(id), Some(scale)) = (track_id, timescale.filter(|&scale| scale > 0)) {
+        metadata.timescales.insert(id, scale);
+    }
+}
+
+fn parse_tkhd_track_id(payload: &[u8]) -> Option<u32> {
+    match *payload.first()? {
+        0 => read_u32_be(payload, 12),
+        1 => read_u32_be(payload, 20),
+        _ => None,
+    }
+}
+
+fn parse_mdia_timescale(mdia_payload: &[u8]) -> Option<u32> {
+    let mut offset = 0_usize;
+    while let Some((span, next_offset)) = next_child_box(mdia_payload, offset) {
+        if span.box_type == *b"mdhd" {
+            let payload = &mdia_payload[offset + span.header_len..next_offset];
+            return match *payload.first()? {
+                0 => read_u32_be(payload, 12),
+                1 => read_u32_be(payload, 20),
+                _ => None,
+            };
+        }
+        offset = next_offset;
+    }
+    None
+}
+
+fn parse_mvex_metadata(mvex_payload: &[u8], metadata: &mut TrackMetadata) {
+    let mut offset = 0_usize;
+    while let Some((span, next_offset)) = next_child_box(mvex_payload, offset) {
+        if span.box_type == *b"trex" {
+            let payload = &mvex_payload[offset + span.header_len..next_offset];
+            if let (Some(track_id), Some(default_duration)) =
+                (read_u32_be(payload, 4), read_u32_be(payload, 12))
+            {
+                metadata
+                    .default_sample_durations
+                    .insert(track_id, default_duration);
+            }
+        }
+        offset = next_offset;
+    }
+}
+
+#[derive(Default)]
+struct ParsedMoof {
+    duration_ms: u64,
+    track_tfdts: HashMap<u32, u64>,
+}
+
+fn parse_fragment_moof(fragment_bytes: &[u8], metadata: &TrackMetadata) -> ParsedMoof {
+    let mut parsed = ParsedMoof::default();
+    let mut offset = 0_usize;
+    while let Some((span, next_offset)) = next_child_box(fragment_bytes, offset) {
+        if span.box_type == *b"moof" {
+            let moof_payload = &fragment_bytes[offset + span.header_len..next_offset];
+            parse_moof_box(moof_payload, metadata, &mut parsed);
+        }
+        offset = next_offset;
+    }
+    parsed
+}
+
+fn parse_moof_box(moof_payload: &[u8], metadata: &TrackMetadata, parsed: &mut ParsedMoof) {
+    let mut offset = 0_usize;
+    while let Some((span, next_offset)) = next_child_box(moof_payload, offset) {
+        if span.box_type == *b"traf" {
+            let traf_payload = &moof_payload[offset + span.header_len..next_offset];
+            parse_traf_box(traf_payload, metadata, parsed);
+        }
+        offset = next_offset;
+    }
+}
+
+fn parse_traf_box(traf_payload: &[u8], metadata: &TrackMetadata, parsed: &mut ParsedMoof) {
+    let mut track_id: Option<u32> = None;
+    let mut tfhd_default_duration: Option<u32> = None;
+    let mut tfdt: Option<u64> = None;
+    let mut trun_payloads: Vec<&[u8]> = Vec::new();
+
+    let mut offset = 0_usize;
+    while let Some((span, next_offset)) = next_child_box(traf_payload, offset) {
+        let payload = &traf_payload[offset + span.header_len..next_offset];
+        match &span.box_type {
+            b"tfhd" => {
+                if let Some((id, default_duration)) = parse_tfhd(payload) {
+                    track_id = Some(id);
+                    tfhd_default_duration = default_duration;
+                }
+            }
+            b"tfdt" => tfdt = parse_tfdt(payload),
+            b"trun" => trun_payloads.push(payload),
+            _ => {}
+        }
+        offset = next_offset;
+    }
+
+    let Some(track_id) = track_id else {
+        return;
+    };
+    if let Some(decode_time) = tfdt {
+        parsed.track_tfdts.insert(track_id, decode_time);
+    }
+
+    let default_sample_duration = tfhd_default_duration
+        .or_else(|| metadata.default_sample_durations.get(&track_id).copied())
+        .filter(|&duration| duration > 0);
+    let mut total_ticks = 0_u64;
+    for trun in trun_payloads {
+        total_ticks =
+            total_ticks.saturating_add(parse_trun_duration_ticks(trun, default_sample_duration));
+    }
+    if total_ticks > 0
+        && let Some(&timescale) = metadata.timescales.get(&track_id)
+    {
+        parsed.duration_ms = parsed.duration_ms.max(ticks_to_ms(total_ticks, timescale));
+    }
+}
+
+fn parse_tfhd(payload: &[u8]) -> Option<(u32, Option<u32>)> {
+    let flags = read_u24_be(payload, 1)?;
+    let track_id = read_u32_be(payload, 4)?;
+    let mut cursor = 8_usize;
+    if flags & 0x00_0001 != 0 {
+        cursor = cursor.checked_add(8)?;
+    }
+    if flags & 0x00_0002 != 0 {
+        cursor = cursor.checked_add(4)?;
+    }
+    let default_duration = if flags & 0x00_0008 != 0 {
+        read_u32_be(payload, cursor)
+    } else {
+        None
+    };
+    Some((track_id, default_duration))
+}
+
+fn parse_tfdt(payload: &[u8]) -> Option<u64> {
+    match *payload.first()? {
+        0 => read_u32_be(payload, 4).map(u64::from),
+        1 => read_u64_be(payload, 4),
+        _ => None,
+    }
+}
+
+fn parse_trun_duration_ticks(payload: &[u8], default_sample_duration: Option<u32>) -> u64 {
+    let Some(flags) = read_u24_be(payload, 1) else {
+        return 0;
+    };
+    let Some(sample_count) = read_u32_be(payload, 4) else {
+        return 0;
+    };
+    let has_duration = flags & 0x00_0100 != 0;
+    if !has_duration {
+        return default_sample_duration
+            .map_or(0, |duration| u64::from(sample_count) * u64::from(duration));
+    }
+    let mut cursor = 8_usize;
+    if flags & 0x00_0001 != 0 {
+        cursor += 4;
+    }
+    if flags & 0x00_0004 != 0 {
+        cursor += 4;
+    }
+    let entry_fields = usize::from(has_duration)
+        + usize::from(flags & 0x00_0200 != 0)
+        + usize::from(flags & 0x00_0400 != 0)
+        + usize::from(flags & 0x00_0800 != 0);
+    let entry_size = entry_fields * 4;
+    let count = sample_count as usize;
+    let Some(total_entry_bytes) = count.checked_mul(entry_size) else {
+        return 0;
+    };
+    let Some(end) = cursor.checked_add(total_entry_bytes) else {
+        return 0;
+    };
+    if end > payload.len() {
+        return 0;
+    }
+    let mut total_ticks = 0_u64;
+    for index in 0..count {
+        let entry_offset = cursor + index * entry_size;
+        if let Some(duration) = read_u32_be(payload, entry_offset) {
+            total_ticks = total_ticks.saturating_add(u64::from(duration));
+        }
+    }
+    total_ticks
+}
+
+fn patch_fragment_moof(
+    fragment_bytes: &mut [u8],
+    sequence_number: u32,
+    base_tfdt: &mut HashMap<u32, u64>,
+) {
+    let mut offset = 0_usize;
+    while let Some((span, next_offset)) = next_child_box(fragment_bytes, offset) {
+        if span.box_type == *b"moof" {
+            let moof_payload = &mut fragment_bytes[offset + span.header_len..next_offset];
+            patch_moof_children(moof_payload, sequence_number, base_tfdt);
+        }
+        offset = next_offset;
+    }
+}
+
+fn patch_moof_children(
+    moof_payload: &mut [u8],
+    sequence_number: u32,
+    base_tfdt: &mut HashMap<u32, u64>,
+) {
+    let mut offset = 0_usize;
+    while let Some((span, next_offset)) = next_child_box(moof_payload, offset) {
+        let payload = &mut moof_payload[offset + span.header_len..next_offset];
+        match &span.box_type {
+            b"mfhd" => {
+                if payload.len() >= 8 {
+                    payload[4..8].copy_from_slice(&sequence_number.to_be_bytes());
+                }
+            }
+            b"traf" => patch_traf_tfdt(payload, base_tfdt),
+            _ => {}
+        }
+        offset = next_offset;
+    }
+}
+
+fn patch_traf_tfdt(traf_payload: &mut [u8], base_tfdt: &mut HashMap<u32, u64>) {
+    let Some(track_id) = find_traf_track_id(traf_payload) else {
+        return;
+    };
+    let mut offset = 0_usize;
+    while let Some((span, next_offset)) = next_child_box(traf_payload, offset) {
+        if span.box_type == *b"tfdt" {
+            let payload = &mut traf_payload[offset + span.header_len..next_offset];
+            match payload.first().copied() {
+                Some(0) if payload.len() >= 8 => {
+                    let orig = u64::from(u32::from_be_bytes([
+                        payload[4], payload[5], payload[6], payload[7],
+                    ]));
+                    let base = *base_tfdt.entry(track_id).or_insert(orig);
+                    let rebased = orig.saturating_sub(base) as u32;
+                    payload[4..8].copy_from_slice(&rebased.to_be_bytes());
+                }
+                Some(1) if payload.len() >= 12 => {
+                    let orig = u64::from_be_bytes([
+                        payload[4],
+                        payload[5],
+                        payload[6],
+                        payload[7],
+                        payload[8],
+                        payload[9],
+                        payload[10],
+                        payload[11],
+                    ]);
+                    let base = *base_tfdt.entry(track_id).or_insert(orig);
+                    let rebased = orig.saturating_sub(base);
+                    payload[4..12].copy_from_slice(&rebased.to_be_bytes());
+                }
+                _ => {}
+            }
+        }
+        offset = next_offset;
+    }
+}
+
+fn find_traf_track_id(traf_payload: &[u8]) -> Option<u32> {
+    let mut offset = 0_usize;
+    while let Some((span, next_offset)) = next_child_box(traf_payload, offset) {
+        if span.box_type == *b"tfhd" {
+            return read_u32_be(&traf_payload[offset + span.header_len..next_offset], 4);
+        }
+        offset = next_offset;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn box_u32(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let total = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(&total.to_be_bytes());
+        out.extend_from_slice(box_type);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn box_u64(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let total = (16 + payload.len()) as u64;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(&1_u32.to_be_bytes());
+        out.extend_from_slice(box_type);
+        out.extend_from_slice(&total.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn build_ftyp() -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"iso5");
+        payload.extend_from_slice(&0x0000_0200_u32.to_be_bytes());
+        payload.extend_from_slice(b"iso5mp41");
+        box_u32(b"ftyp", &payload)
+    }
+
+    fn build_tkhd(version: u8, track_id: u32) -> Vec<u8> {
+        let mut payload = vec![version, 0, 0, 3];
+        match version {
+            0 => {
+                payload.extend_from_slice(&0_u32.to_be_bytes());
+                payload.extend_from_slice(&0_u32.to_be_bytes());
+                payload.extend_from_slice(&track_id.to_be_bytes());
+            }
+            _ => {
+                payload.extend_from_slice(&0_u64.to_be_bytes());
+                payload.extend_from_slice(&0_u64.to_be_bytes());
+                payload.extend_from_slice(&track_id.to_be_bytes());
+            }
+        }
+        box_u32(b"tkhd", &payload)
+    }
+
+    fn build_mdhd(version: u8, timescale: u32) -> Vec<u8> {
+        let mut payload = vec![version, 0, 0, 0];
+        match version {
+            0 => {
+                payload.extend_from_slice(&0_u32.to_be_bytes());
+                payload.extend_from_slice(&0_u32.to_be_bytes());
+                payload.extend_from_slice(&timescale.to_be_bytes());
+            }
+            _ => {
+                payload.extend_from_slice(&0_u64.to_be_bytes());
+                payload.extend_from_slice(&0_u64.to_be_bytes());
+                payload.extend_from_slice(&timescale.to_be_bytes());
+            }
+        }
+        box_u32(b"mdhd", &payload)
+    }
+
+    fn build_trex(track_id: u32, default_sample_duration: u32) -> Vec<u8> {
+        let mut payload = vec![0, 0, 0, 0];
+        payload.extend_from_slice(&track_id.to_be_bytes());
+        payload.extend_from_slice(&1_u32.to_be_bytes());
+        payload.extend_from_slice(&default_sample_duration.to_be_bytes());
+        payload.extend_from_slice(&0_u32.to_be_bytes());
+        payload.extend_from_slice(&0_u32.to_be_bytes());
+        box_u32(b"trex", &payload)
+    }
+
+    fn build_init_segment(tracks: &[(u8, u32, u32, Option<u32>)]) -> Vec<u8> {
+        let mut moov_children = Vec::new();
+        let mut mvex_children = Vec::new();
+        for &(version, track_id, timescale, default_dur) in tracks {
+            let mdia = box_u32(b"mdia", &build_mdhd(version, timescale));
+            let mut trak_children = build_tkhd(version, track_id);
+            trak_children.extend_from_slice(&mdia);
+            moov_children.extend_from_slice(&box_u32(b"trak", &trak_children));
+            if let Some(duration) = default_dur {
+                mvex_children.extend_from_slice(&build_trex(track_id, duration));
+            }
+        }
+        if !mvex_children.is_empty() {
+            moov_children.extend_from_slice(&box_u32(b"mvex", &mvex_children));
+        }
+        let mut init = build_ftyp();
+        init.extend_from_slice(&box_u32(b"moov", &moov_children));
+        init
+    }
+
+    fn build_mfhd(sequence_number: u32) -> Vec<u8> {
+        let mut payload = vec![0, 0, 0, 0];
+        payload.extend_from_slice(&sequence_number.to_be_bytes());
+        box_u32(b"mfhd", &payload)
+    }
+
+    fn build_tfhd(track_id: u32, default_duration: Option<u32>) -> Vec<u8> {
+        let flags: u32 = if default_duration.is_some() {
+            0x02_0008
+        } else {
+            0x02_0000
+        };
+        let mut payload = vec![
+            0,
+            ((flags >> 16) & 0xFF) as u8,
+            ((flags >> 8) & 0xFF) as u8,
+            (flags & 0xFF) as u8,
+        ];
+        payload.extend_from_slice(&track_id.to_be_bytes());
+        if let Some(duration) = default_duration {
+            payload.extend_from_slice(&duration.to_be_bytes());
+        }
+        box_u32(b"tfhd", &payload)
+    }
+
+    fn build_tfdt(version: u8, decode_time: u64) -> Vec<u8> {
+        let mut payload = vec![version, 0, 0, 0];
+        match version {
+            0 => payload.extend_from_slice(&(decode_time as u32).to_be_bytes()),
+            _ => payload.extend_from_slice(&decode_time.to_be_bytes()),
+        }
+        box_u32(b"tfdt", &payload)
+    }
+
+    fn build_trun(
+        sample_durations: Option<&[u32]>,
+        sample_count_without_durations: u32,
+    ) -> Vec<u8> {
+        match sample_durations {
+            Some(durations) => {
+                let mut payload = vec![0, 0x00, 0x03, 0x01];
+                payload.extend_from_slice(&(durations.len() as u32).to_be_bytes());
+                payload.extend_from_slice(&0_i32.to_be_bytes());
+                for &dur in durations {
+                    payload.extend_from_slice(&dur.to_be_bytes());
+                    payload.extend_from_slice(&16_u32.to_be_bytes());
+                }
+                box_u32(b"trun", &payload)
+            }
+            None => {
+                let mut payload = vec![0, 0x00, 0x02, 0x01];
+                payload.extend_from_slice(&sample_count_without_durations.to_be_bytes());
+                payload.extend_from_slice(&0_i32.to_be_bytes());
+                for _ in 0..sample_count_without_durations {
+                    payload.extend_from_slice(&16_u32.to_be_bytes());
+                }
+                box_u32(b"trun", &payload)
+            }
+        }
+    }
+
+    struct TrackFragSpec<'a> {
+        track_id: u32,
+        tfdt_version: u8,
+        tfdt: u64,
+        tfhd_default_duration: Option<u32>,
+        trun_durations: Option<&'a [u32]>,
+        sample_count: u32,
+    }
+
+    fn build_fragment(
+        sequence_number: u32,
+        tracks: &[TrackFragSpec<'_>],
+        mdat_payload_len: usize,
+        extended_mdat: bool,
+    ) -> Vec<u8> {
+        let mut moof_children = build_mfhd(sequence_number);
+        for spec in tracks {
+            let mut traf_children = build_tfhd(spec.track_id, spec.tfhd_default_duration);
+            traf_children.extend_from_slice(&build_tfdt(spec.tfdt_version, spec.tfdt));
+            traf_children.extend_from_slice(&build_trun(spec.trun_durations, spec.sample_count));
+            moof_children.extend_from_slice(&box_u32(b"traf", &traf_children));
+        }
+        let mut fragment = box_u32(b"moof", &moof_children);
+        let payload = vec![0xAB_u8; mdat_payload_len];
+        if extended_mdat {
+            fragment.extend_from_slice(&box_u64(b"mdat", &payload));
+        } else {
+            fragment.extend_from_slice(&box_u32(b"mdat", &payload));
+        }
+        fragment
+    }
+
+    fn inspect_saved_fragments(file_bytes: &[u8]) -> (bool, Vec<(u32, HashMap<u32, u64>)>) {
+        let mut saw_moov = false;
+        let mut fragments = Vec::new();
+        let mut offset = 0_usize;
+        while let Some((span, next_offset)) = next_child_box(file_bytes, offset) {
+            let payload = &file_bytes[offset + span.header_len..next_offset];
+            if span.box_type == *b"moov" {
+                saw_moov = true;
+            }
+            if span.box_type == *b"moof" {
+                let mut seq = 0_u32;
+                let mut tfdts = HashMap::new();
+                let mut moof_offset = 0_usize;
+                while let Some((child, child_next)) = next_child_box(payload, moof_offset) {
+                    let child_payload = &payload[moof_offset + child.header_len..child_next];
+                    if child.box_type == *b"mfhd" {
+                        seq = read_u32_be(child_payload, 4).unwrap_or(0);
+                    }
+                    if child.box_type == *b"traf" {
+                        let id = find_traf_track_id(child_payload).unwrap_or(0);
+                        let mut traf_offset = 0_usize;
+                        while let Some((tbox, tbox_next)) =
+                            next_child_box(child_payload, traf_offset)
+                        {
+                            if tbox.box_type == *b"tfdt"
+                                && let Some(time) = parse_tfdt(
+                                    &child_payload[traf_offset + tbox.header_len..tbox_next],
+                                )
+                            {
+                                tfdts.insert(id, time);
+                            }
+                            traf_offset = tbox_next;
+                        }
+                    }
+                    moof_offset = child_next;
+                }
+                fragments.push((seq, tfdts));
+            }
+            offset = next_offset;
+        }
+        (saw_moov, fragments)
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "poratake-replay-{label}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn streams_split_chunks_extended_boxes_and_resyncs_after_garbage() {
+        let init = build_init_segment(&[(0, 1, 90_000, Some(1_500)), (1, 2, 48_000, None)]);
+        let frag1 = build_fragment(
+            1,
+            &[
+                TrackFragSpec {
+                    track_id: 1,
+                    tfdt_version: 0,
+                    tfdt: 0,
+                    tfhd_default_duration: None,
+                    trun_durations: None,
+                    sample_count: 120,
+                },
+                TrackFragSpec {
+                    track_id: 2,
+                    tfdt_version: 1,
+                    tfdt: 0,
+                    tfhd_default_duration: Some(1_024),
+                    trun_durations: None,
+                    sample_count: 94,
+                },
+            ],
+            64,
+            true,
+        );
+        let frag2 = build_fragment(
+            2,
+            &[
+                TrackFragSpec {
+                    track_id: 1,
+                    tfdt_version: 0,
+                    tfdt: 180_000,
+                    tfhd_default_duration: None,
+                    trun_durations: Some(&[90_000, 90_000]),
+                    sample_count: 2,
+                },
+                TrackFragSpec {
+                    track_id: 2,
+                    tfdt_version: 1,
+                    tfdt: 96_000,
+                    tfhd_default_duration: None,
+                    trun_durations: Some(&[48_000, 48_000]),
+                    sample_count: 2,
+                },
+            ],
+            64,
+            false,
+        );
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&init);
+        stream.extend_from_slice(&box_u32(b"styp", b"msdh"));
+        stream.extend_from_slice(&box_u32(b"free", &[0; 12]));
+        stream.extend_from_slice(&frag1);
+        stream.extend_from_slice(&[0x00, 0x00, 0x00, 0x03, 0xFF, 0x01, 0x02, 0x03, 0xDE, 0xAD]);
+        stream.extend_from_slice(&frag2);
+        stream.extend_from_slice(&box_u32(b"mfra", &[0; 8]));
+
+        for chunk_size in [1_usize, 7, stream.len()] {
+            let mut ring = Fmp4ReplayRing::new(ReplayRingConfig {
+                max_duration_ms: 30_000,
+                max_ram_bytes: 1024 * 1024,
+                spill_dir: None,
+            });
+            for chunk in stream.chunks(chunk_size) {
+                ring.push_bytes(chunk);
+            }
+            let stats = ring.stats();
+            assert!(stats.has_init, "chunk_size={chunk_size}");
+            assert_eq!(stats.fragment_count, 2, "chunk_size={chunk_size}");
+            assert_eq!(stats.buffered_ms, 4_005, "chunk_size={chunk_size}");
+            assert_eq!(stats.disk_bytes, 0);
+            assert!(stats.ram_bytes > 0);
+        }
+    }
+
+    #[test]
+    fn rebases_v0_and_v1_tfdts_across_two_tracks_and_renumbers_mfhd() {
+        let init =
+            build_init_segment(&[(0, 1, 90_000, Some(90_000)), (1, 2, 48_000, Some(48_000))]);
+        let mut ring = Fmp4ReplayRing::new(ReplayRingConfig {
+            max_duration_ms: 6_000,
+            max_ram_bytes: 1024 * 1024,
+            spill_dir: None,
+        });
+        ring.set_init_segment(init);
+
+        let base_v1 = 5_000_000_000_u64;
+        for index in 0..6_u64 {
+            let mut raw = box_u32(b"styp", b"msdh");
+            raw.extend_from_slice(&box_u32(b"sidx", &[0; 16]));
+            raw.extend_from_slice(&build_fragment(
+                (index + 10) as u32,
+                &[
+                    TrackFragSpec {
+                        track_id: 1,
+                        tfdt_version: 0,
+                        tfdt: (index + 5) * 180_000,
+                        tfhd_default_duration: None,
+                        trun_durations: None,
+                        sample_count: 2,
+                    },
+                    TrackFragSpec {
+                        track_id: 2,
+                        tfdt_version: 1,
+                        tfdt: base_v1 + index * 96_000,
+                        tfhd_default_duration: None,
+                        trun_durations: None,
+                        sample_count: 2,
+                    },
+                ],
+                48,
+                false,
+            ));
+            ring.push_fragment_bytes(raw, None);
+        }
+
+        assert_eq!(ring.stats().fragment_count, 4);
+        assert_eq!(ring.stats().buffered_ms, 8_000);
+
+        let snapshot = ring.snapshot_for_save(Some(6_000)).expect("snapshot 6s");
+        assert_eq!(snapshot.fragment_count(), 3);
+        assert_eq!(snapshot.duration_ms(), 6_000);
+
+        let dir = unique_temp_dir("save");
+        let output = dir.join("nested").join("clip.mp4");
+        let saved = snapshot.write_to_path(&output).expect("write replay");
+        assert_eq!(saved.fragment_count, 3);
+        assert_eq!(saved.duration_ms, 6_000);
+
+        let file_bytes = std::fs::read(&output).expect("read saved mp4");
+        assert_eq!(saved.bytes_written, file_bytes.len() as u64);
+        let (saw_moov, parsed) = inspect_saved_fragments(&file_bytes);
+        assert!(saw_moov);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].0, 1);
+        assert_eq!(parsed[1].0, 2);
+        assert_eq!(parsed[2].0, 3);
+        assert_eq!(parsed[0].1.get(&1), Some(&0));
+        assert_eq!(parsed[1].1.get(&1), Some(&180_000));
+        assert_eq!(parsed[2].1.get(&1), Some(&360_000));
+        assert_eq!(parsed[0].1.get(&2), Some(&0));
+        assert_eq!(parsed[1].1.get(&2), Some(&96_000));
+        assert_eq!(parsed[2].1.get(&2), Some(&192_000));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_duration_from_tfdt_delta_hint_and_default_fallback() {
+        let init = build_init_segment(&[(0, 1, 1_000, None)]);
+        let mut ring = Fmp4ReplayRing::new(ReplayRingConfig {
+            max_duration_ms: 30_000,
+            max_ram_bytes: 1024 * 1024,
+            spill_dir: None,
+        });
+        ring.set_init_segment(init);
+
+        let f1 = build_fragment(
+            1,
+            &[TrackFragSpec {
+                track_id: 1,
+                tfdt_version: 0,
+                tfdt: 1_000,
+                tfhd_default_duration: None,
+                trun_durations: None,
+                sample_count: 30,
+            }],
+            32,
+            false,
+        );
+        ring.push_fragment_bytes(f1, Some(1_500));
+        assert_eq!(ring.stats().buffered_ms, 1_500);
+
+        let f2 = build_fragment(
+            2,
+            &[TrackFragSpec {
+                track_id: 1,
+                tfdt_version: 0,
+                tfdt: 3_500,
+                tfhd_default_duration: None,
+                trun_durations: None,
+                sample_count: 30,
+            }],
+            32,
+            false,
+        );
+        ring.push_fragment_bytes(f2, Some(999));
+        assert_eq!(ring.stats().buffered_ms, 4_000);
+
+        let f3 = build_fragment(
+            3,
+            &[TrackFragSpec {
+                track_id: 1,
+                tfdt_version: 0,
+                tfdt: 3_500,
+                tfhd_default_duration: None,
+                trun_durations: None,
+                sample_count: 30,
+            }],
+            32,
+            false,
+        );
+        ring.push_fragment_bytes(f3, None);
+        assert_eq!(ring.stats().buffered_ms, 6_000);
+    }
+
+    #[test]
+    fn enforces_ram_cap_in_ram_only_and_disk_spill_modes_with_cleanup() {
+        let init = build_init_segment(&[(0, 1, 90_000, Some(90_000))]);
+        let make_frag = |seq: u32| {
+            build_fragment(
+                seq,
+                &[TrackFragSpec {
+                    track_id: 1,
+                    tfdt_version: 0,
+                    tfdt: u64::from(seq) * 180_000,
+                    tfhd_default_duration: None,
+                    trun_durations: None,
+                    sample_count: 2,
+                }],
+                1_024,
+                false,
+            )
+        };
+        let frag_size = make_frag(1).len();
+
+        let mut ram_only = Fmp4ReplayRing::new(ReplayRingConfig {
+            max_duration_ms: 60_000,
+            max_ram_bytes: frag_size * 2,
+            spill_dir: None,
+        });
+        ram_only.set_init_segment(init.clone());
+        for seq in 1..=5_u32 {
+            ram_only.push_fragment_bytes(make_frag(seq), None);
+        }
+        let ram_stats = ram_only.stats();
+        assert_eq!(ram_stats.fragment_count, 2);
+        assert_eq!(ram_stats.ram_bytes, (frag_size * 2) as u64);
+        assert_eq!(ram_stats.disk_bytes, 0);
+
+        let spill_dir = unique_temp_dir("spill");
+        assert!(!spill_dir.exists());
+        let output_dir = unique_temp_dir("spill-out");
+        {
+            let mut spilled = Fmp4ReplayRing::new(ReplayRingConfig {
+                max_duration_ms: 6_000,
+                max_ram_bytes: frag_size * 2,
+                spill_dir: Some(spill_dir.clone()),
+            });
+            spilled.set_init_segment(init);
+            for seq in 1..=4_u32 {
+                spilled.push_fragment_bytes(make_frag(seq), None);
+            }
+            let stats = spilled.stats();
+            assert_eq!(stats.fragment_count, 4);
+            assert_eq!(stats.ram_bytes, (frag_size * 2) as u64);
+            assert_eq!(stats.disk_bytes, (frag_size * 2) as u64);
+
+            let m4s_count = std::fs::read_dir(&spill_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "m4s"))
+                .count();
+            assert_eq!(m4s_count, 2);
+
+            let snapshot = spilled
+                .snapshot_for_save(None)
+                .expect("snapshot with spill");
+            spilled.push_fragment_bytes(make_frag(5), None);
+            assert_eq!(spilled.stats().fragment_count, 4);
+
+            let output = output_dir.join("spilled.mp4");
+            let saved = snapshot.write_to_path(&output).expect("save spilled");
+            assert_eq!(saved.fragment_count, 3);
+            let bytes = std::fs::read(&output).expect("read spilled output");
+            let (_, parsed) = inspect_saved_fragments(&bytes);
+            assert_eq!(parsed.len(), 3);
+            assert_eq!(parsed[0].1.get(&1), Some(&0));
+            assert_eq!(parsed[1].1.get(&1), Some(&180_000));
+            assert_eq!(parsed[2].1.get(&1), Some(&360_000));
+            drop(snapshot);
+
+            let remaining_m4s = std::fs::read_dir(&spill_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .count();
+            assert_eq!(remaining_m4s, 2);
+        }
+        assert!(!spill_dir.exists());
+        let _ = std::fs::remove_dir_all(&output_dir);
+    }
+
+    #[test]
+    fn reconfigure_shrinks_duration_ram_and_clears_disabled_spill() {
+        let init = build_init_segment(&[(0, 1, 90_000, Some(90_000))]);
+        let spill_dir = unique_temp_dir("reconfigure");
+        let make_frag = |seq: u32| {
+            build_fragment(
+                seq,
+                &[TrackFragSpec {
+                    track_id: 1,
+                    tfdt_version: 0,
+                    tfdt: u64::from(seq) * 180_000,
+                    tfhd_default_duration: None,
+                    trun_durations: None,
+                    sample_count: 2,
+                }],
+                512,
+                false,
+            )
+        };
+        let frag_size = make_frag(1).len();
+
+        let mut ring = Fmp4ReplayRing::new(ReplayRingConfig {
+            max_duration_ms: 20_000,
+            max_ram_bytes: frag_size * 2,
+            spill_dir: Some(spill_dir.clone()),
+        });
+        ring.set_init_segment(init);
+        for seq in 1..=6_u32 {
+            ring.push_fragment_bytes(make_frag(seq), None);
+        }
+        assert_eq!(ring.stats().fragment_count, 6);
+        assert_eq!(ring.stats().ram_bytes, (frag_size * 2) as u64);
+        assert_eq!(ring.stats().disk_bytes, (frag_size * 4) as u64);
+
+        ring.reconfigure(ReplayRingConfig {
+            max_duration_ms: 4_000,
+            max_ram_bytes: frag_size * 2,
+            spill_dir: Some(spill_dir.clone()),
+        });
+        assert_eq!(ring.stats().fragment_count, 3);
+        assert_eq!(ring.stats().buffered_ms, 6_000);
+        assert_eq!(ring.stats().disk_bytes, frag_size as u64);
+
+        ring.reconfigure(ReplayRingConfig {
+            max_duration_ms: 4_000,
+            max_ram_bytes: frag_size,
+            spill_dir: None,
+        });
+        assert_eq!(ring.stats().fragment_count, 1);
+        assert_eq!(ring.stats().ram_bytes, frag_size as u64);
+        assert_eq!(ring.stats().disk_bytes, 0);
+        assert!(!spill_dir.exists());
+    }
+}

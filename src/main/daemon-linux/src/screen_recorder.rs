@@ -1385,7 +1385,7 @@ fn swap_to_software_encoder(fallback: SoftwareFallback) -> Option<ChildStdin> {
     new_stdin.lock().unwrap().take()
 }
 
-const MAX_CATCHUP_REPEATS: u64 = 5;
+pub(crate) const MAX_CATCHUP_REPEATS: u64 = 5;
 
 enum RepeatOutcome {
     Continue,
@@ -1394,7 +1394,7 @@ enum RepeatOutcome {
     WriteFailed,
 }
 
-fn missed_frame_slots(behind: Duration, frame_interval: Duration) -> u64 {
+pub(crate) fn missed_frame_slots(behind: Duration, frame_interval: Duration) -> u64 {
     let interval_nanos = frame_interval.as_nanos();
     if interval_nanos == 0 {
         return 0;
@@ -1717,7 +1717,7 @@ fn resolve_container(requested: Option<&str>, output_path: &std::path::Path) -> 
     }
 }
 
-fn resolve_video_rate(
+pub(crate) fn resolve_video_rate(
     rate_control: Option<&str>,
     bitrate_kbps: Option<u32>,
     quality_level: Option<u32>,
@@ -1729,14 +1729,14 @@ fn resolve_video_rate(
     }
 }
 
-fn x264_encoder() -> ffmpeg::LinuxVideoEncoder {
+pub(crate) fn x264_encoder() -> ffmpeg::LinuxVideoEncoder {
     ffmpeg::LinuxVideoEncoder {
         codec: ffmpeg::LinuxVideoCodec::H264,
         backend: ffmpeg::LinuxVideoBackend::X264,
     }
 }
 
-fn should_fallback_video_to_software(
+pub(crate) fn should_fallback_video_to_software(
     encoder: &ffmpeg::LinuxVideoEncoder,
     frames_written: u64,
     x264_available: bool,
@@ -1744,7 +1744,7 @@ fn should_fallback_video_to_software(
     x264_available && frames_written == 0 && encoder.is_hardware()
 }
 
-fn resolve_recording_encoder(
+pub(crate) fn resolve_recording_encoder(
     binary: &std::path::Path,
     requested_codec: &str,
 ) -> Option<ffmpeg::LinuxVideoEncoder> {
@@ -1890,7 +1890,7 @@ fn toggle_reply(enabled: bool) -> Reply {
     Reply::Now(Ok(Some(json!({ "success": true, "enabled": enabled }))))
 }
 
-fn reply_error(code: &str, message: &str) -> Reply {
+pub(crate) fn reply_error(code: &str, message: &str) -> Reply {
     Reply::Now(Err((code.to_string(), message.to_string())))
 }
 

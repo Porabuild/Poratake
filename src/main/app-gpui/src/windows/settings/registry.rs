@@ -612,6 +612,13 @@ fn is_studio_recording(config: &SettingsConfig) -> bool {
     config.recording.mode == "studio"
 }
 
+fn is_replay_hud_corner_visible(config: &SettingsConfig) -> bool {
+    !matches!(
+        config.recording.instant_replay.hud_mode.as_str(),
+        "sound-only" | "off"
+    )
+}
+
 fn recording_items() -> Vec<Item> {
     use crate::windows::recording_control::video_settings;
 
@@ -783,6 +790,131 @@ fn recording_items() -> Vec<Item> {
             |config| config.recording.auto_zoom,
             |config, value| config.recording.auto_zoom = value,
             visible = is_studio_recording
+        ),
+        switch!(
+            "recording.instantReplay.enabled",
+            Category::Recording,
+            "Instant Replay",
+            "Enable Instant Replay",
+            "Continuously buffer the last moments of your screen so you can save clips anytime",
+            "instant replay buffer shadowplay clip highlight background record",
+            |config| config.recording.instant_replay.enabled,
+            |config, value| {
+                config.recording.instant_replay.enabled = value;
+                config.recording.normalize();
+            },
+            feature = Feature::InstantReplay
+        ),
+        Item {
+            id: "recording.instantReplay.durationSeconds",
+            category: Category::Recording,
+            section: "Instant Replay",
+            label: "Replay length (seconds)",
+            description: "Duration of recent video kept ready in the Instant Replay buffer",
+            keywords: "instant replay length duration seconds buffer clip",
+            feature: Some(Feature::InstantReplay),
+            visible_when: None,
+            control: Control::Slider {
+                min: f64::from(poratake_daemon_common::contract::INSTANT_REPLAY_MIN_DURATION_SECS),
+                max: f64::from(poratake_daemon_common::contract::INSTANT_REPLAY_MAX_DURATION_SECS),
+                step: 15.0,
+                get: |config| f64::from(config.recording.instant_replay.duration_seconds),
+                set: |config, value| {
+                    config.recording.instant_replay.duration_seconds = value.round() as u32;
+                    config.recording.normalize();
+                },
+            },
+        },
+        select!(
+            "recording.instantReplay.maxRamMb",
+            Category::Recording,
+            "Instant Replay",
+            "RAM cap",
+            "Maximum memory used by the replay buffer before spilling to disk or trimming",
+            "instant replay ram memory cap budget buffer",
+            OptionSource::Static(video_settings::REPLAY_RAM_CAPS),
+            |config| config.recording.instant_replay.max_ram_mb.to_string(),
+            |config, value| {
+                if let Ok(mb) = value.parse::<u32>() {
+                    config.recording.instant_replay.max_ram_mb = mb;
+                    config.recording.normalize();
+                }
+            },
+            feature = Feature::InstantReplay
+        ),
+        switch!(
+            "recording.instantReplay.diskSpillEnabled",
+            Category::Recording,
+            "Instant Replay",
+            "Spill overflow to disk",
+            "Write older replay chunks to temporary disk storage when the RAM cap is reached",
+            "instant replay disk spill overflow temporary storage memory",
+            |config| config.recording.instant_replay.disk_spill_enabled,
+            |config, value| {
+                config.recording.instant_replay.disk_spill_enabled = value;
+                config.recording.normalize();
+            },
+            feature = Feature::InstantReplay
+        ),
+        select!(
+            "recording.instantReplay.hudMode",
+            Category::Recording,
+            "Instant Replay",
+            "In-game indicator",
+            "Choose how Instant Replay status and save confirmations appear on screen",
+            "instant replay hud indicator pill toast sound overlay",
+            OptionSource::Static(video_settings::REPLAY_HUD_MODES),
+            |config| config.recording.instant_replay.hud_mode.clone(),
+            |config, value| {
+                config.recording.instant_replay.hud_mode = value.to_string();
+                config.recording.normalize();
+            },
+            feature = Feature::InstantReplay
+        ),
+        select!(
+            "recording.instantReplay.hudCorner",
+            Category::Recording,
+            "Instant Replay",
+            "Indicator corner",
+            "Screen corner where the Instant Replay indicator appears",
+            "instant replay hud corner position top bottom left right",
+            OptionSource::Static(video_settings::REPLAY_HUD_CORNERS),
+            |config| config.recording.instant_replay.hud_corner.clone(),
+            |config, value| {
+                config.recording.instant_replay.hud_corner = value.to_string();
+                config.recording.normalize();
+            },
+            visible = is_replay_hud_corner_visible,
+            feature = Feature::InstantReplay
+        ),
+        switch!(
+            "recording.instantReplay.playSaveSound",
+            Category::Recording,
+            "Instant Replay",
+            "Play save sound",
+            "Play a sound effect when an Instant Replay clip is saved",
+            "instant replay sound chime audio save notification",
+            |config| config.recording.instant_replay.play_save_sound,
+            |config, value| {
+                config.recording.instant_replay.play_save_sound = value;
+                config.recording.normalize();
+            },
+            feature = Feature::InstantReplay
+        ),
+        select!(
+            "recording.instantReplay.postSaveAction",
+            Category::Recording,
+            "Instant Replay",
+            "After saving clip",
+            "What to do immediately after an Instant Replay clip is saved",
+            "instant replay after save toast preview copy clipboard editor reveal quiet",
+            OptionSource::Static(video_settings::REPLAY_POST_SAVE_ACTIONS),
+            |config| config.recording.instant_replay.post_save_action.clone(),
+            |config, value| {
+                config.recording.instant_replay.post_save_action = value.to_string();
+                config.recording.normalize();
+            },
+            feature = Feature::InstantReplay
         ),
     ]
 }
@@ -1196,5 +1328,55 @@ mod tests {
         assert!(!config.recording.show_preview);
         set(&mut config, "preview");
         assert!(config.recording.show_preview);
+    }
+
+    #[test]
+    fn instant_replay_settings_items_sync_and_gate_hud_corner() {
+        let mut config = SettingsConfig::default();
+        let all = recording_items();
+        let find = |id: &str| all.iter().find(|item| item.id == id).expect(id);
+
+        for id in [
+            "recording.instantReplay.enabled",
+            "recording.instantReplay.durationSeconds",
+            "recording.instantReplay.maxRamMb",
+            "recording.instantReplay.diskSpillEnabled",
+            "recording.instantReplay.hudMode",
+            "recording.instantReplay.hudCorner",
+            "recording.instantReplay.playSaveSound",
+            "recording.instantReplay.postSaveAction",
+        ] {
+            let item = find(id);
+            assert_eq!(item.section, "Instant Replay");
+            assert_eq!(item.feature, Some(Feature::InstantReplay));
+        }
+
+        let Control::Slider { set: set_len, .. } =
+            &find("recording.instantReplay.durationSeconds").control
+        else {
+            panic!("expected slider for durationSeconds");
+        };
+        set_len(&mut config, 120.0);
+        assert_eq!(config.recording.instant_replay.duration_seconds, 120);
+
+        let Control::Select { set: set_ram, .. } =
+            &find("recording.instantReplay.maxRamMb").control
+        else {
+            panic!("expected select for maxRamMb");
+        };
+        set_ram(&mut config, "2048");
+        assert_eq!(config.recording.instant_replay.max_ram_mb, 2048);
+
+        let Control::Select { set: set_hud, .. } = &find("recording.instantReplay.hudMode").control
+        else {
+            panic!("expected select for hudMode");
+        };
+        assert!(is_replay_hud_corner_visible(&config));
+        set_hud(&mut config, "off");
+        assert!(!is_replay_hud_corner_visible(&config));
+        set_hud(&mut config, "sound-only");
+        assert!(!is_replay_hud_corner_visible(&config));
+        set_hud(&mut config, "toast-only");
+        assert!(is_replay_hud_corner_visible(&config));
     }
 }

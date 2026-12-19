@@ -18,6 +18,7 @@ pub mod native;
 pub mod native_tooltip;
 pub mod notification;
 pub mod permissions;
+pub mod raw_input_hotkeys;
 pub mod reduced_transparency;
 pub mod single_instance;
 pub mod sound;

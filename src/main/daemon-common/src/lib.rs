@@ -7,6 +7,7 @@ pub mod platform;
 pub mod process;
 pub mod protocol;
 pub mod qrcode;
+pub mod replay_ring;
 pub mod router;
 pub mod scroll;
 #[cfg(unix)]

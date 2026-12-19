@@ -280,6 +280,12 @@ jobs:
             -o "$RUNNER_TEMP/display-coordinates-test" &
           pids+=($!)
 
+          swiftc -target "$arch-apple-macosx13.0" \
+            src/main/daemon/ScreenRecorder/Recorders/InstantReplayRingBuffer.swift \
+            tests/native/instant-replay-ring.swift \
+            -o "$RUNNER_TEMP/instant-replay-ring-test" &
+          pids+=($!)
+
           swiftc -target "$arch-apple-macosx13.0" -D OCR_BOUNDING_BOXES_TEST \
             src/main/daemon/Core/Protocol.swift \
             src/main/daemon/Core/ModuleProtocol.swift \
@@ -373,6 +379,7 @@ jobs:
             "$RUNNER_TEMP/recording-timeline-test"
           "$RUNNER_TEMP/screenshot-capture-geometry-test"
           "$RUNNER_TEMP/display-coordinates-test"
+          "$RUNNER_TEMP/instant-replay-ring-test"
           "$RUNNER_TEMP/ocr-bounding-boxes-test"
           "$RUNNER_TEMP/recording-display-selection-test"
           "$RUNNER_TEMP/recording-empty-video-test"

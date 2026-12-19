@@ -21,6 +21,7 @@ router.register(PrintModule())
 router.register(ScrollCaptureModule())
 if #available(macOS 12.3, *) {
     router.register(ScreenRecorderModule())
+    router.register(InstantReplayModule())
 }
 if !router.matchesModules(DaemonContract.macOSModules) {
     fatalError("daemon modules do not match the generated contract")

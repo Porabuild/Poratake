@@ -39,7 +39,15 @@ use crate::ui::chrome;
 
 fn dispatch_native_event(event: NativeEvent, cx: &mut App) {
     match event {
-        NativeEvent::Intent { intent, tray_rect } => intents::dispatch(intent, tray_rect, cx),
+        NativeEvent::Intent { intent, tray_rect } => {
+            #[cfg(windows)]
+            if system::raw_input_hotkeys::is_replay_intent(intent)
+                && !system::raw_input_hotkeys::should_dispatch(intent)
+            {
+                return;
+            }
+            intents::dispatch(intent, tray_rect, cx);
+        }
         #[cfg(target_os = "macos")]
         NativeEvent::Hotkey { id } => {
             if let Some(event) = state::native(cx).resolve_hotkey(id) {
@@ -376,13 +384,17 @@ fn main() {
             let system_theme = watcher::spawn();
             cx.spawn(async move |cx| {
                 while let Ok(event) = system_theme.recv().await {
-                    cx.update(|cx| watcher::apply_system_event(event, cx));
+                    cx.update(|cx| {
+                        watcher::apply_system_event(event, cx);
+                        video::instant_replay::sync_config(cx);
+                    });
                 }
             })
             .detach();
         }
         editor::actions::init_bindings(cx);
         capture::overlay::init_bindings(cx);
+        video::instant_replay::install_event_watcher(cx);
         // `capture/index.ts` prewarms the freeze pipeline at startup so the
         // first capture does not pay for initialising it.
         if !defer_daemon && !cfg!(windows) {
@@ -397,9 +409,22 @@ fn main() {
             system::startup::reconcile_open_at_login(settings.general.start_on_login);
         }
 
+        let hotkey_bindings = system::hotkeys::bindings(&settings);
+        #[cfg(windows)]
+        {
+            let raw_input_events = system::raw_input_hotkeys::start(&hotkey_bindings);
+            cx.spawn(async move |cx| {
+                while let Ok(intent) = raw_input_events.recv().await {
+                    if system::raw_input_hotkeys::should_dispatch(intent) {
+                        cx.update(|cx| intents::dispatch(intent, None, cx));
+                    }
+                }
+            })
+            .detach();
+        }
         let bridge = native::spawn(
             TrayMenuState::from_config(&settings, &crate::update::current_status(cx)),
-            system::hotkeys::bindings(&settings),
+            hotkey_bindings,
         );
         if settings.general.hide_menu_bar_icon {
             bridge.send(NativeCommand::SetTrayVisible(false));
@@ -558,7 +583,9 @@ fn main() {
                 }
             }
             Some(path) => open_path(cx, path.to_owned(), true),
-            None => {}
+            None => {
+                video::instant_replay::auto_start_if_enabled(cx);
+            }
         }
         system::memory::schedule_idle_reclaim(cx);
     });
