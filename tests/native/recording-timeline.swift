@@ -1162,6 +1162,148 @@ struct RecordingTimelineTests {
         overflowQueue.cancel()
         overflowWriter.cancelWriting()
         print("Microphone queue overflow reported failure")
+        await verifyRecordingEncodingDefaults()
+        verifyCursorTrackerBufferingAndCache()
         print("Recording timeline startup and static-screen resume passed")
+    }
+
+    static func verifyRecordingEncodingDefaults() async {
+        let bitrate1080p30 = ScreenCaptureRecorder.videoBitrate(width: 1920, height: 1080, frameRate: 30)
+        let bitrate1080p60 = ScreenCaptureRecorder.videoBitrate(width: 1920, height: 1080, frameRate: 60)
+        let bitrate4k60 = ScreenCaptureRecorder.videoBitrate(width: 3840, height: 2160, frameRate: 60)
+        let bitrateTiny = ScreenCaptureRecorder.videoBitrate(width: 64, height: 64, frameRate: 30)
+        let bitrateHuge = ScreenCaptureRecorder.videoBitrate(width: 7680, height: 4320, frameRate: 120)
+        precondition((8_000_000...16_000_000).contains(bitrate1080p30), "Unexpected 1080p30 bitrate: \(bitrate1080p30)")
+        precondition((8_000_000...16_000_000).contains(bitrate1080p60), "Unexpected 1080p60 bitrate: \(bitrate1080p60)")
+        precondition(bitrate1080p60 > bitrate1080p30)
+        precondition((35_000_000...50_000_000).contains(bitrate4k60), "Unexpected 4K60 bitrate: \(bitrate4k60)")
+        precondition(bitrateTiny == 4_000_000)
+        precondition(bitrateHuge == 50_000_000)
+        precondition(ScreenCaptureRecorder.capturePixelFormat(isWindow: false) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        precondition(ScreenCaptureRecorder.capturePixelFormat(isWindow: true) == kCVPixelFormatType_32BGRA)
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("poratake-encoding-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let videoURL = tempDir.appendingPathComponent("recording.mov")
+        let writerRecorder = ScreenCaptureRecorder()
+        try! await writerRecorder.testConfigureScreenWriter(outputURL: videoURL, size: 64)
+        let expectedFragment = CMTime(seconds: 2, preferredTimescale: 600)
+        precondition(CMTimeCompare(writerRecorder.testVideoWriterFragmentInterval ?? .invalid, expectedFragment) == 0)
+        await writerRecorder.testCancelScreenWriter()
+
+        let lazyDir = tempDir.appendingPathComponent("lazy-system")
+        try! FileManager.default.createDirectory(at: lazyDir, withIntermediateDirectories: true)
+        let lazyRecorder = ScreenCaptureRecorder()
+        lazyRecorder.testConfigureLazySystemAudio(outputDirectory: lazyDir)
+        lazyRecorder.testProcessSample(sample(at: 100), type: .screen)
+        lazyRecorder.testProcessSample(audioSample(at: 101), type: .audio)
+        precondition(!lazyRecorder.testHasSystemAudioWriter)
+        let lazySystemURL = lazyDir.appendingPathComponent("system.m4a")
+        precondition(!FileManager.default.fileExists(atPath: lazySystemURL.path))
+
+        try! lazyRecorder.setSystemAudio(enabled: true)
+        precondition(lazyRecorder.testHasSystemAudioWriter)
+        precondition(CMTimeCompare(lazyRecorder.testSystemAudioFragmentInterval ?? .invalid, expectedFragment) == 0)
+        lazyRecorder.testProcessSample(audioSample(at: 102), type: .audio)
+        try! lazyRecorder.setSystemAudio(enabled: false)
+        lazyRecorder.testProcessSample(audioSample(at: 103), type: .audio)
+        try! lazyRecorder.setSystemAudio(enabled: true)
+        lazyRecorder.testProcessSample(audioSample(at: 104), type: .audio)
+        try! await lazyRecorder.testFinalizeSystemAudioWriter()
+
+        let decoded = decodedAudio(lazySystemURL)
+        for (time, audible) in [(1.0, false), (2.0, true), (3.0, false), (4.0, true)] {
+            let mean = meanLevel(decoded, at: time, samples: 480)
+            precondition(audible ? mean > 0.2 : mean < 0.05, "Unexpected lazy system audio at \(time): \(mean)")
+        }
+        print("Bitrate, 420v pixel format, fragmented writers, and lazy system audio toggle passed")
+    }
+
+    static func verifyCursorTrackerBufferingAndCache() {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("poratake-cursor-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let videoPath = tempDir.appendingPathComponent("recording.mov").path
+        let initialBounds = CGRect(x: 100, y: 200, width: 800, height: 600)
+        let tracker = CursorTracker()
+        tracker.testStartBuffered(bounds: initialBounds, videoPath: videoPath, windowID: 42, now: 10.0)
+
+        var lookups = 0
+        let movedBounds = CGRect(x: 300, y: 400, width: 640, height: 480)
+        for step in 0..<10 {
+            let area = tracker.testTrackedArea(now: 10.0 + Double(step) * 0.015) { _ in
+                lookups += 1
+                return movedBounds
+            }
+            precondition(area == initialBounds)
+        }
+        precondition(lookups == 0)
+
+        let refreshed = tracker.testTrackedArea(now: 10.25) { _ in
+            lookups += 1
+            return movedBounds
+        }
+        precondition(refreshed == movedBounds && lookups == 1)
+
+        let cachedAgain = tracker.testTrackedArea(now: 10.35) { _ in
+            lookups += 1
+            return initialBounds
+        }
+        precondition(cachedAgain == movedBounds && lookups == 1)
+
+        for index in 0..<10 {
+            tracker.testRecordEvent(
+                timestamp: Double(index) * 0.01,
+                x: 0.1,
+                y: 0.2,
+                type: "move",
+                cursor: index == 0 ? "arrow" : nil,
+                now: 10.05
+            )
+        }
+        precondition(tracker.testBufferedEventCount == 10)
+
+        tracker.testRecordEvent(timestamp: 0.30, x: 0.2, y: 0.3, type: "down", button: "left", now: 10.30)
+        precondition(tracker.testBufferedEventCount == 0)
+
+        for index in 0..<63 {
+            tracker.testRecordEvent(
+                timestamp: 0.31 + Double(index) * 0.001,
+                x: 0.3,
+                y: 0.4,
+                type: "move",
+                now: 10.35
+            )
+        }
+        precondition(tracker.testBufferedEventCount == 63)
+
+        tracker.testRecordEvent(timestamp: 0.40, x: 0.4, y: 0.5, type: "up", button: "left", now: 10.36)
+        precondition(tracker.testBufferedEventCount == 0)
+
+        for index in 0..<3 {
+            tracker.testRecordEvent(
+                timestamp: 0.41 + Double(index) * 0.01,
+                x: 0.5,
+                y: 0.6,
+                type: "move",
+                now: 10.40
+            )
+        }
+        precondition(tracker.testBufferedEventCount == 3)
+
+        guard let cursorPath = tracker.stop() else {
+            fatalError("CursorTracker.stop() did not return cursor path")
+        }
+        let data = try! Data(contentsOf: URL(fileURLWithPath: cursorPath))
+        let object = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+        let events = object["events"] as! [[String: Any]]
+        precondition(events.count == 78, "Expected 78 cursor events, got \(events.count)")
+        let area = object["recordingArea"] as! [String: Any]
+        precondition(area["width"] as? Int == 800 && area["height"] as? Int == 600)
+        precondition(object["meta"] is [String: Any])
+        print("CursorTracker buffered batching and window geometry cache passed")
     }
 }

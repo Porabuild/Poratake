@@ -19,6 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const BINARY_NAME: &str = "ffmpeg";
+const FASTSTART_MOVFLAGS: &str = "+faststart";
+#[cfg(any(target_os = "linux", test))]
+const FRAGMENTED_MOVFLAGS: &str = "+frag_keyframe+empty_moov+default_base_moof";
 
 /// The leading arguments every invocation shares: no banner, and errors only
 /// on stderr so callers can quote the one line that explains a failure.
@@ -57,6 +60,10 @@ pub enum VideoRate {
 /// square-pixel output, and a fast-start container so playback starts before
 /// the file finishes.
 pub fn h264_encode_args(rate: VideoRate) -> Vec<String> {
+    h264_encode_args_with_movflags(rate, FASTSTART_MOVFLAGS)
+}
+
+fn h264_encode_args_with_movflags(rate: VideoRate, movflags: &str) -> Vec<String> {
     let (key, value) = match rate {
         VideoRate::Crf(crf) => ("-crf", crf.to_string()),
         VideoRate::Bitrate(bps) => ("-b:v", bps.to_string()),
@@ -71,7 +78,7 @@ pub fn h264_encode_args(rate: VideoRate) -> Vec<String> {
         "-pix_fmt".into(),
         "yuv420p".into(),
         "-movflags".into(),
-        "+faststart".into(),
+        movflags.into(),
     ]
 }
 
@@ -273,13 +280,14 @@ fn append_linux_video_pipeline_args(
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub fn linux_h264_encode_args(
+fn linux_h264_args_with_movflags(
     kind: &LinuxH264Encoder,
     pixel_format: &str,
     width: u32,
     height: u32,
     frame_rate: u32,
     rate: VideoRate,
+    movflags: &str,
 ) -> Vec<String> {
     let mut args = quiet_args();
     append_linux_video_pipeline_args(&mut args, kind, pixel_format, width, height, frame_rate);
@@ -308,7 +316,7 @@ pub fn linux_h264_encode_args(
                 "-pix_fmt".into(),
                 "yuv420p".into(),
                 "-movflags".into(),
-                "+faststart".into(),
+                movflags.into(),
             ]);
         }
         LinuxH264Encoder::Vaapi { .. } => {
@@ -322,7 +330,7 @@ pub fn linux_h264_encode_args(
                 VideoRate::Crf(qp) => args.extend(["-qp".into(), qp.to_string()]),
                 VideoRate::Bitrate(bps) => args.extend(["-b:v".into(), bps.to_string()]),
             }
-            args.extend(["-movflags".into(), "+faststart".into()]);
+            args.extend(["-movflags".into(), movflags.into()]);
         }
         LinuxH264Encoder::Qsv => {
             args.extend([
@@ -339,13 +347,53 @@ pub fn linux_h264_encode_args(
                 "-pix_fmt".into(),
                 "nv12".into(),
                 "-movflags".into(),
-                "+faststart".into(),
+                movflags.into(),
             ]);
         }
-        LinuxH264Encoder::X264 => args.extend(h264_encode_args(rate)),
+        LinuxH264Encoder::X264 => args.extend(h264_encode_args_with_movflags(rate, movflags)),
     }
     args.push("-y".into());
     args
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn linux_h264_encode_args(
+    kind: &LinuxH264Encoder,
+    pixel_format: &str,
+    width: u32,
+    height: u32,
+    frame_rate: u32,
+    rate: VideoRate,
+) -> Vec<String> {
+    linux_h264_args_with_movflags(
+        kind,
+        pixel_format,
+        width,
+        height,
+        frame_rate,
+        rate,
+        FASTSTART_MOVFLAGS,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn linux_h264_recording_args(
+    kind: &LinuxH264Encoder,
+    pixel_format: &str,
+    width: u32,
+    height: u32,
+    frame_rate: u32,
+    rate: VideoRate,
+) -> Vec<String> {
+    linux_h264_args_with_movflags(
+        kind,
+        pixel_format,
+        width,
+        height,
+        frame_rate,
+        rate,
+        FRAGMENTED_MOVFLAGS,
+    )
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -881,5 +929,41 @@ Encoders:
             0,
             false
         ));
+    }
+
+    #[test]
+    fn builds_fragmented_linux_recording_args_for_all_encoders() {
+        let vaapi_kind = LinuxH264Encoder::Vaapi {
+            device: PathBuf::from("/dev/dri/renderD128"),
+        };
+        for kind in [
+            LinuxH264Encoder::Nvenc,
+            vaapi_kind,
+            LinuxH264Encoder::Qsv,
+            LinuxH264Encoder::X264,
+        ] {
+            for rate in [VideoRate::Crf(23), VideoRate::Bitrate(8_000_000)] {
+                let recording = linux_h264_recording_args(&kind, "rgba", 1280, 720, 30, rate);
+                assert!(
+                    recording
+                        .windows(2)
+                        .any(|pair| pair == ["-movflags", FRAGMENTED_MOVFLAGS]),
+                    "{kind:?} {rate:?}"
+                );
+                assert!(
+                    !recording.contains(&FASTSTART_MOVFLAGS.to_string()),
+                    "{kind:?} {rate:?}"
+                );
+                assert_eq!(recording.last().map(String::as_str), Some("-y"));
+
+                let export = linux_h264_encode_args(&kind, "bgra", 1280, 720, 30, rate);
+                assert!(
+                    export
+                        .windows(2)
+                        .any(|pair| pair == ["-movflags", FASTSTART_MOVFLAGS]),
+                    "{kind:?} {rate:?}"
+                );
+            }
+        }
     }
 }

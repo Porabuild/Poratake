@@ -1051,6 +1051,7 @@ struct AudioProcessor {
     last_source_end: Option<i64>,
     pending: VecDeque<BufferedAudioPacket>,
     pending_bytes: usize,
+    pcm_scratch: Vec<u8>,
 }
 
 impl AudioProcessor {
@@ -1063,6 +1064,7 @@ impl AudioProcessor {
             last_source_end: None,
             pending: VecDeque::new(),
             pending_bytes: 0,
+            pcm_scratch: Vec::new(),
         }
     }
 
@@ -1220,8 +1222,14 @@ impl AudioProcessor {
             }
             let data =
                 unsafe { std::slice::from_raw_parts(packet.data.add(byte_offset), byte_length) };
-            let pcm = convert_to_pcm16(data, segment.frame_count, self.format, output_frames)?;
-            encoder.write(&pcm, output_frames, segment.timestamp)?;
+            convert_to_pcm16(
+                data,
+                segment.frame_count,
+                self.format,
+                output_frames,
+                &mut self.pcm_scratch,
+            )?;
+            encoder.write(&self.pcm_scratch, output_frames, segment.timestamp)?;
         }
         self.next_time = segment
             .timestamp
@@ -1272,6 +1280,7 @@ struct AudioEncoder {
     temporary_path: PathBuf,
     block_align: u32,
     sample_rate: u32,
+    silence_scratch: Vec<u8>,
     mf_started: bool,
     committed: bool,
 }
@@ -1415,6 +1424,7 @@ impl AudioEncoder {
             temporary_path,
             block_align: AAC_BLOCK_ALIGN,
             sample_rate: AAC_SAMPLE_RATE,
+            silence_scratch: Vec::new(),
             mf_started: true,
             committed: false,
         })
@@ -1423,12 +1433,15 @@ impl AudioEncoder {
     fn write_silence(&mut self, frames: u32, timestamp: i64) -> Result<(), RecorderError> {
         let length = frames
             .checked_mul(self.block_align)
-            .ok_or_else(|| RecorderError::capture("Silent audio packet is too large"))?;
-        let silence = vec![0_u8; length as usize];
-        self.write(&silence, frames, timestamp)
+            .ok_or_else(|| RecorderError::capture("Silent audio packet is too large"))?
+            as usize;
+        if self.silence_scratch.len() < length {
+            self.silence_scratch.resize(length, 0);
+        }
+        self.write(&self.silence_scratch[..length], frames, timestamp)
     }
 
-    fn write(&mut self, data: &[u8], frames: u32, timestamp: i64) -> Result<(), RecorderError> {
+    fn write(&self, data: &[u8], frames: u32, timestamp: i64) -> Result<(), RecorderError> {
         let length = u32::try_from(data.len())
             .map_err(|_| RecorderError::capture("Captured audio packet is too large"))?;
         let buffer = unsafe { MFCreateMemoryBuffer(length) }.map_err(|error| {
@@ -1528,7 +1541,12 @@ fn audio_attribute_error(error: windows::core::Error) -> RecorderError {
     RecorderError::capture(format!("Failed to configure AAC media type: {error}"))
 }
 
+const MAX_PRECOMPUTED_CHANNELS: usize = 32;
+
 fn resampled_frame_count(source_frames: u32, source_rate: u32) -> u32 {
+    if source_rate == AAC_SAMPLE_RATE {
+        return source_frames;
+    }
     let frames = u64::from(source_frames)
         .saturating_mul(u64::from(AAC_SAMPLE_RATE))
         .saturating_add(u64::from(source_rate) / 2)
@@ -1536,12 +1554,18 @@ fn resampled_frame_count(source_frames: u32, source_rate: u32) -> u32 {
     frames.min(u64::from(u32::MAX)) as u32
 }
 
+fn is_standard_stereo(format: AudioFormat) -> bool {
+    format.channels == AAC_CHANNELS && matches!(format.channel_mask, None | Some(0) | Some(0x3))
+}
+
 fn convert_to_pcm16(
     data: &[u8],
     source_frames: u32,
     format: AudioFormat,
     output_frames: u32,
-) -> Result<Vec<u8>, RecorderError> {
+    output: &mut Vec<u8>,
+) -> Result<(), RecorderError> {
+    output.clear();
     let source_bytes = usize::try_from(source_frames)
         .unwrap_or(usize::MAX)
         .saturating_mul(format.block_align as usize);
@@ -1552,9 +1576,26 @@ fn convert_to_pcm16(
         .unwrap_or(usize::MAX)
         .checked_mul(AAC_BLOCK_ALIGN as usize)
         .ok_or_else(|| RecorderError::capture("Converted audio packet is too large"))?;
-    let mut output = Vec::with_capacity(output_bytes);
     if source_frames == 0 || output_frames == 0 {
-        return Ok(output);
+        return Ok(());
+    }
+    output.reserve(output_bytes);
+
+    if format.sample_rate == AAC_SAMPLE_RATE
+        && source_frames == output_frames
+        && is_standard_stereo(format)
+    {
+        return convert_stereo_48k_to_pcm16(&data[..source_bytes], source_frames, format, output);
+    }
+
+    let mix = ChannelMixTable::for_format(format);
+    if format.sample_rate == AAC_SAMPLE_RATE && source_frames == output_frames {
+        for frame in 0..source_frames {
+            let (left, right) = stereo_sample(data, frame, format, &mix)?;
+            output.extend_from_slice(&float_to_i16(left).to_le_bytes());
+            output.extend_from_slice(&float_to_i16(right).to_le_bytes());
+        }
+        return Ok(());
     }
 
     for output_frame in 0..output_frames {
@@ -1566,20 +1607,96 @@ fn convert_to_pcm16(
         let lower = source_position.floor() as u32;
         let upper = (lower + 1).min(source_frames - 1);
         let fraction = (source_position - f64::from(lower)) as f32;
-        let lower_sample = stereo_sample(data, lower, format)?;
-        let upper_sample = stereo_sample(data, upper, format)?;
+        let lower_sample = stereo_sample(data, lower, format, &mix)?;
+        let upper_sample = stereo_sample(data, upper, format, &mix)?;
         let left = lower_sample.0 + (upper_sample.0 - lower_sample.0) * fraction;
         let right = lower_sample.1 + (upper_sample.1 - lower_sample.1) * fraction;
         output.extend_from_slice(&float_to_i16(left).to_le_bytes());
         output.extend_from_slice(&float_to_i16(right).to_le_bytes());
     }
-    Ok(output)
+    Ok(())
+}
+
+fn convert_stereo_48k_to_pcm16(
+    data: &[u8],
+    source_frames: u32,
+    format: AudioFormat,
+    output: &mut Vec<u8>,
+) -> Result<(), RecorderError> {
+    if format.floating_point && format.bits_per_sample == 32 && format.block_align == 8 {
+        for chunk in data.as_chunks::<8>().0 {
+            let left = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let right = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            output.extend_from_slice(&float_to_i16(left).to_le_bytes());
+            output.extend_from_slice(&float_to_i16(right).to_le_bytes());
+        }
+        return Ok(());
+    }
+    if !format.floating_point
+        && format.bits_per_sample == 16
+        && format.valid_bits_per_sample == 16
+        && format.block_align == 4
+    {
+        output.extend_from_slice(data);
+        return Ok(());
+    }
+    for frame in 0..source_frames {
+        let left = channel_sample(data, frame, 0, format)?;
+        let right = channel_sample(data, frame, 1, format)?;
+        output.extend_from_slice(&float_to_i16(left).to_le_bytes());
+        output.extend_from_slice(&float_to_i16(right).to_le_bytes());
+    }
+    Ok(())
+}
+
+struct ChannelMixTable {
+    gains: [(f32, f32); MAX_PRECOMPUTED_CHANNELS],
+    len: usize,
+}
+
+impl ChannelMixTable {
+    fn for_format(format: AudioFormat) -> Self {
+        let mut gains = [(0.0_f32, 0.0_f32); MAX_PRECOMPUTED_CHANNELS];
+        let len = (format.channels as usize).min(MAX_PRECOMPUTED_CHANNELS);
+        for (index, entry) in gains.iter_mut().take(len).enumerate() {
+            *entry = channel_gains(format, index as u32);
+        }
+        Self { gains, len }
+    }
+
+    fn gains(&self, format: AudioFormat, channel: u32) -> (f32, f32) {
+        let index = channel as usize;
+        if index < self.len {
+            return self.gains[index];
+        }
+        channel_gains(format, channel)
+    }
+}
+
+fn channel_gains(format: AudioFormat, channel: u32) -> (f32, f32) {
+    let speaker = format
+        .channel_mask
+        .and_then(|mask| channel_speaker(mask, channel));
+    match speaker {
+        Some(0) => (1.0, 0.0),
+        Some(1) => (0.0, 1.0),
+        Some(2) => (0.707, 0.707),
+        Some(3) => (0.25, 0.25),
+        Some(4 | 9) => (0.707, 0.0),
+        Some(5 | 10) => (0.0, 0.707),
+        Some(8) => (0.5, 0.5),
+        Some(_) => (0.35, 0.35),
+        None if channel == 0 => (1.0, 0.0),
+        None if channel == 1 => (0.0, 1.0),
+        None => (0.25, 0.25),
+    }
 }
 
 fn stereo_sample(
     data: &[u8],
     frame: u32,
     format: AudioFormat,
+    mix: &ChannelMixTable,
 ) -> Result<(f32, f32), RecorderError> {
     if format.channels == 1 {
         let sample = channel_sample(data, frame, 0, format)?;
@@ -1590,37 +1707,9 @@ fn stereo_sample(
     let mut right = 0.0_f32;
     for channel in 0..format.channels {
         let sample = channel_sample(data, frame, channel, format)?;
-        let speaker = format
-            .channel_mask
-            .and_then(|mask| channel_speaker(mask, channel));
-        match speaker {
-            Some(0) => left += sample,
-            Some(1) => right += sample,
-            Some(2) => {
-                left += sample * 0.707;
-                right += sample * 0.707;
-            }
-            Some(3) => {
-                left += sample * 0.25;
-                right += sample * 0.25;
-            }
-            Some(4 | 9) => left += sample * 0.707,
-            Some(5 | 10) => right += sample * 0.707,
-            Some(8) => {
-                left += sample * 0.5;
-                right += sample * 0.5;
-            }
-            Some(_) => {
-                left += sample * 0.35;
-                right += sample * 0.35;
-            }
-            None if channel == 0 => left += sample,
-            None if channel == 1 => right += sample,
-            None => {
-                left += sample * 0.25;
-                right += sample * 0.25;
-            }
-        }
+        let (left_gain, right_gain) = mix.gains(format, channel);
+        left += sample * left_gain;
+        right += sample * right_gain;
     }
     Ok((left.clamp(-1.0, 1.0), right.clamp(-1.0, 1.0)))
 }
@@ -1758,6 +1847,128 @@ mod tests {
     #[test]
     fn microphone_selection_ignores_empty_values() {
         assert_eq!(microphone_selectors(Some(" "), Some("")), [None, None]);
+    }
+
+    fn stereo_48k_f32_format(channel_mask: Option<u32>) -> AudioFormat {
+        AudioFormat {
+            sample_rate: AAC_SAMPLE_RATE,
+            channels: 2,
+            bits_per_sample: 32,
+            valid_bits_per_sample: 32,
+            block_align: 8,
+            channel_mask,
+            floating_point: true,
+        }
+    }
+
+    fn pcm16_pairs(bytes: &[u8]) -> Vec<(i16, i16)> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| {
+                (
+                    i16::from_le_bytes([chunk[0], chunk[1]]),
+                    i16::from_le_bytes([chunk[2], chunk[3]]),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn convert_to_pcm16_fast_path_converts_48khz_f32_stereo_and_reuses_scratch() {
+        let format = stereo_48k_f32_format(Some(0x3));
+        let samples: [(f32, f32); 4] = [(0.0, 1.0), (-1.0, 0.5), (1.5, -1.5), (-0.25, 0.25)];
+        let mut input = Vec::with_capacity(samples.len() * 8);
+        for (left, right) in samples {
+            input.extend_from_slice(&left.to_le_bytes());
+            input.extend_from_slice(&right.to_le_bytes());
+        }
+
+        let mut scratch = Vec::new();
+        convert_to_pcm16(&input, 4, format, 4, &mut scratch).expect("first 48k stereo conversion");
+        assert_eq!(
+            pcm16_pairs(&scratch),
+            vec![
+                (0, i16::MAX),
+                (-i16::MAX, float_to_i16(0.5)),
+                (i16::MAX, -i16::MAX),
+                (float_to_i16(-0.25), float_to_i16(0.25)),
+            ]
+        );
+
+        let capacity_after_first = scratch.capacity();
+        let ptr_after_first = scratch.as_ptr();
+        convert_to_pcm16(&input[..16], 2, format, 2, &mut scratch)
+            .expect("second 48k stereo conversion");
+        assert_eq!(scratch.len(), 8);
+        assert_eq!(scratch.capacity(), capacity_after_first);
+        assert_eq!(scratch.as_ptr(), ptr_after_first);
+        assert_eq!(
+            pcm16_pairs(&scratch),
+            vec![(0, i16::MAX), (-i16::MAX, float_to_i16(0.5))]
+        );
+    }
+
+    #[test]
+    fn convert_to_pcm16_fast_path_copies_48khz_i16_stereo_losslessly() {
+        let format = AudioFormat {
+            sample_rate: AAC_SAMPLE_RATE,
+            channels: 2,
+            bits_per_sample: 16,
+            valid_bits_per_sample: 16,
+            block_align: 4,
+            channel_mask: Some(0x3),
+            floating_point: false,
+        };
+        let pairs: [(i16, i16); 3] = [(i16::MIN, i16::MAX), (-1234, 5678), (0, -1)];
+        let mut input = Vec::with_capacity(pairs.len() * 4);
+        for (left, right) in pairs {
+            input.extend_from_slice(&left.to_le_bytes());
+            input.extend_from_slice(&right.to_le_bytes());
+        }
+
+        let mut scratch = Vec::new();
+        convert_to_pcm16(&input, 3, format, 3, &mut scratch).expect("48k pcm16 copy");
+        assert_eq!(scratch, input);
+    }
+
+    #[test]
+    fn convert_to_pcm16_preserves_non_lr_channel_mask_and_resampling() {
+        let exotic = stereo_48k_f32_format(Some(0xC));
+        let mut input = Vec::new();
+        input.extend_from_slice(&1.0_f32.to_le_bytes());
+        input.extend_from_slice(&0.0_f32.to_le_bytes());
+
+        let mut scratch = Vec::new();
+        convert_to_pcm16(&input, 1, exotic, 1, &mut scratch).expect("exotic mask mix");
+        let expected = float_to_i16(0.707);
+        assert_eq!(pcm16_pairs(&scratch), vec![(expected, expected)]);
+
+        let rate_24k = AudioFormat {
+            sample_rate: 24_000,
+            channels: 2,
+            bits_per_sample: 32,
+            valid_bits_per_sample: 32,
+            block_align: 8,
+            channel_mask: Some(0x3),
+            floating_point: true,
+        };
+        let mut ramp = Vec::new();
+        for (left, right) in [(0.0_f32, 1.0_f32), (1.0_f32, 0.0_f32)] {
+            ramp.extend_from_slice(&left.to_le_bytes());
+            ramp.extend_from_slice(&right.to_le_bytes());
+        }
+        let output_frames = resampled_frame_count(2, rate_24k.sample_rate);
+        assert_eq!(output_frames, 4);
+        convert_to_pcm16(&ramp, 2, rate_24k, output_frames, &mut scratch)
+            .expect("24k to 48k resample");
+        let resampled = pcm16_pairs(&scratch);
+        assert_eq!(resampled.len(), 4);
+        assert_eq!(resampled[0], (0, i16::MAX));
+        assert_eq!(resampled[3], (i16::MAX, 0));
+        assert!(resampled[1].0 > resampled[0].0 && resampled[1].0 < resampled[2].0);
+        assert!(resampled[1].1 < resampled[0].1 && resampled[1].1 > resampled[2].1);
     }
 
     #[test]

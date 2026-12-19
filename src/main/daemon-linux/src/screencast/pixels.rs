@@ -1,5 +1,8 @@
 use std::fmt;
 
+use image::RgbaImage;
+use poratake_daemon_common::geometry::PixelFitRect;
+
 const BYTES_PER_PIXEL: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8,16 +11,6 @@ pub enum PixelFormat {
     Bgra,
     Rgbx,
     Rgba,
-}
-
-impl PixelFormat {
-    const fn swaps_red_and_blue(self) -> bool {
-        matches!(self, Self::Bgrx | Self::Bgra)
-    }
-
-    const fn ignores_alpha(self) -> bool {
-        matches!(self, Self::Bgrx | Self::Rgbx)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,12 +78,37 @@ pub fn pack_rgba(
             available: plane.len(),
         });
     }
-    let mut pixels = Vec::with_capacity(row * height);
-    for line in plane.chunks(stride).take(height) {
-        pixels.extend_from_slice(&line[..row]);
+    if format == PixelFormat::Rgba && stride == row {
+        return Ok(plane[..row * height].to_vec());
     }
-    normalize(format, &mut pixels);
+    let mut pixels = vec![0u8; row * height];
+    for (src_row, dst_row) in plane
+        .chunks(stride)
+        .take(height)
+        .zip(pixels.chunks_exact_mut(row))
+    {
+        convert_row(format, &src_row[..row], dst_row);
+    }
     Ok(pixels)
+}
+
+pub fn crop_rgba(image: &RgbaImage, crop: PixelFitRect) -> RgbaImage {
+    let img_width = image.width();
+    let img_height = image.height();
+    let x = crop.x.min(img_width);
+    let y = crop.y.min(img_height);
+    let width = crop.width.min(img_width - x);
+    let height = crop.height.min(img_height - y);
+    let src = image.as_raw();
+    let src_stride = img_width as usize * BYTES_PER_PIXEL;
+    let dst_row = width as usize * BYTES_PER_PIXEL;
+    let x_offset = x as usize * BYTES_PER_PIXEL;
+    let mut pixels = Vec::with_capacity(dst_row * height as usize);
+    for row in y as usize..(y + height) as usize {
+        let start = row * src_stride + x_offset;
+        pixels.extend_from_slice(&src[start..start + dst_row]);
+    }
+    RgbaImage::from_raw(width, height, pixels).expect("cropped RGBA buffer matches dimensions")
 }
 
 fn plane(data: &[u8], offset: usize, size: usize) -> Result<&[u8], PlaneError> {
@@ -104,16 +122,38 @@ fn plane(data: &[u8], offset: usize, size: usize) -> Result<&[u8], PlaneError> {
     })
 }
 
-fn normalize(format: PixelFormat, pixels: &mut [u8]) {
-    if !format.swaps_red_and_blue() && !format.ignores_alpha() {
-        return;
-    }
-    for pixel in pixels.as_chunks_mut::<BYTES_PER_PIXEL>().0 {
-        if format.swaps_red_and_blue() {
-            pixel.swap(0, 2);
+fn convert_row(format: PixelFormat, src: &[u8], dst: &mut [u8]) {
+    match format {
+        PixelFormat::Rgba => dst.copy_from_slice(src),
+        PixelFormat::Rgbx => {
+            for (s, d) in src
+                .as_chunks::<BYTES_PER_PIXEL>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<BYTES_PER_PIXEL>().0.iter_mut())
+            {
+                *d = [s[0], s[1], s[2], u8::MAX];
+            }
         }
-        if format.ignores_alpha() {
-            pixel[3] = u8::MAX;
+        PixelFormat::Bgra => {
+            for (s, d) in src
+                .as_chunks::<BYTES_PER_PIXEL>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<BYTES_PER_PIXEL>().0.iter_mut())
+            {
+                *d = [s[2], s[1], s[0], s[3]];
+            }
+        }
+        PixelFormat::Bgrx => {
+            for (s, d) in src
+                .as_chunks::<BYTES_PER_PIXEL>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<BYTES_PER_PIXEL>().0.iter_mut())
+            {
+                *d = [s[2], s[1], s[0], u8::MAX];
+            }
         }
     }
 }
@@ -246,5 +286,42 @@ mod tests {
             pack_rgba(PixelFormat::Rgba, tight(0, 2, &data), &data),
             Err(PlaneError::Empty)
         );
+    }
+
+    #[test]
+    fn crops_rgba_image_matching_sub_rectangle_and_clamping_edges() {
+        let image = RgbaImage::from_raw(
+            3,
+            2,
+            vec![
+                1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255, 13, 14, 15, 255, 16, 17,
+                18, 255,
+            ],
+        )
+        .expect("image");
+        let cropped = crop_rgba(
+            &image,
+            PixelFitRect {
+                x: 1,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+        );
+        assert_eq!(
+            cropped.into_raw(),
+            vec![4, 5, 6, 255, 7, 8, 9, 255, 13, 14, 15, 255, 16, 17, 18, 255]
+        );
+        let clamped = crop_rgba(
+            &image,
+            PixelFitRect {
+                x: 2,
+                y: 1,
+                width: 5,
+                height: 5,
+            },
+        );
+        assert_eq!(clamped.dimensions(), (1, 1));
+        assert_eq!(clamped.into_raw(), vec![16, 17, 18, 255]);
     }
 }

@@ -233,6 +233,19 @@ fn aligned_start(
     best
 }
 
+fn hann_window(length: usize) -> Vec<f32> {
+    if length <= 1 {
+        return vec![1.0; length];
+    }
+    let denom = (length - 1) as f32;
+    (0..length)
+        .map(|frame| {
+            let phase = frame as f32 / denom;
+            0.5 - 0.5 * (std::f32::consts::TAU * phase).cos()
+        })
+        .collect()
+}
+
 pub fn time_stretch(samples: &[i16], speed: f64) -> Pcm {
     let speed = speed.clamp(0.05, 20.0);
     let total = frames(samples);
@@ -247,6 +260,8 @@ pub fn time_stretch(samples: &[i16], speed: f64) -> Pcm {
 
     let mut output = vec![0.0_f32; output_frames * FRAME_SIZE];
     let mut weights = vec![0.0_f32; output_frames];
+    let full_window = hann_window(window);
+    let mut tail_window = Vec::new();
 
     let mut previous = None;
     let mut write = 0usize;
@@ -267,14 +282,15 @@ pub fn time_stretch(samples: &[i16], speed: f64) -> Pcm {
             )
         });
         let length = window.min(total - read).min(output_frames - write);
-        for frame in 0..length {
-            // A Hann window makes the overlapping copies sum to a flat gain.
-            let envelope = if length > 1 {
-                let phase = frame as f32 / (length - 1) as f32;
-                0.5 - 0.5 * (std::f32::consts::TAU * phase).cos()
-            } else {
-                1.0
-            };
+        let envelopes = if length == window {
+            full_window.as_slice()
+        } else {
+            if tail_window.len() != length {
+                tail_window = hann_window(length);
+            }
+            tail_window.as_slice()
+        };
+        for (frame, &envelope) in envelopes.iter().enumerate() {
             let source = (read + frame) * FRAME_SIZE;
             let target = (write + frame) * FRAME_SIZE;
             for channel in 0..FRAME_SIZE {
@@ -418,14 +434,44 @@ mod backend {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod backend {
-    use std::io::{BufReader, Read as _};
+    use std::io::{self, Read};
     use std::path::Path;
     use std::process::Stdio;
 
     use super::Pcm;
 
+    const PCM_READ_CHUNK_BYTES: usize = 64 * 1024;
+
     pub fn decode(path: &Path) -> Option<Pcm> {
         decode_with_ffmpeg(&crate::video::ffmpeg_path(), path)
+    }
+
+    fn read_pcm_s16le(reader: &mut impl Read) -> io::Result<Pcm> {
+        let mut samples = Vec::new();
+        let mut buffer = vec![0u8; PCM_READ_CHUNK_BYTES];
+        let mut carry = 0usize;
+        loop {
+            let read = match reader.read(&mut buffer[carry..]) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            let total = carry + read;
+            let even = total & !1;
+            samples.extend(
+                buffer[..even]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| i16::from_le_bytes(*pair)),
+            );
+            carry = total - even;
+            if carry == 1 {
+                buffer[0] = buffer[even];
+            }
+        }
+        Ok(samples)
     }
 
     fn decode_with_ffmpeg(ffmpeg: &Path, path: &Path) -> Option<Pcm> {
@@ -448,19 +494,7 @@ mod backend {
                 .stdin(Stdio::null()),
             std::time::Duration::from_secs(120),
             None,
-            |stdout| {
-                let mut stdout = BufReader::new(stdout);
-                let mut samples = Vec::new();
-                let mut bytes = [0; 2];
-                loop {
-                    match stdout.read_exact(&mut bytes) {
-                        Ok(()) => samples.push(i16::from_le_bytes(bytes)),
-                        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                        Err(error) => return Err(error),
-                    }
-                }
-                Ok(samples)
-            },
+            |mut stdout| read_pcm_s16le(&mut stdout),
         )
         .ok()?;
         if !output.status.success() || output.stdout.is_empty() {
@@ -474,6 +508,33 @@ mod backend {
         use std::os::unix::fs::PermissionsExt as _;
 
         use super::*;
+
+        struct OddChunkReader<'a> {
+            bytes: &'a [u8],
+            offset: usize,
+        }
+
+        impl Read for OddChunkReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.offset >= self.bytes.len() {
+                    return Ok(0);
+                }
+                let take = 3.min(buf.len()).min(self.bytes.len() - self.offset);
+                buf[..take].copy_from_slice(&self.bytes[self.offset..self.offset + take]);
+                self.offset += take;
+                Ok(take)
+            }
+        }
+
+        #[test]
+        fn chunked_pcm_reader_handles_odd_boundaries_and_trailing_byte() {
+            let raw = [0x01, 0x00, 0xff, 0xff, 0x34, 0x12, 0xaa];
+            let mut reader = OddChunkReader {
+                bytes: &raw,
+                offset: 0,
+            };
+            assert_eq!(read_pcm_s16le(&mut reader).unwrap(), vec![1, -1, 0x1234]);
+        }
 
         #[test]
         fn unix_ffmpeg_process_decodes_stereo_pcm() {

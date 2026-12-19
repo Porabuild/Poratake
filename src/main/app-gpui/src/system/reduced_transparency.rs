@@ -1,3 +1,11 @@
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+const CACHE_TTL: Duration = Duration::from_secs(2);
+
+static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+
 pub fn window_background(
     blurred: gpui::WindowBackgroundAppearance,
 ) -> gpui::WindowBackgroundAppearance {
@@ -9,7 +17,22 @@ pub fn window_background(
 }
 
 pub fn enabled() -> bool {
-    platform_reduced_transparency()
+    enabled_with(&CACHE, Instant::now(), platform_reduced_transparency)
+}
+
+fn enabled_with(
+    cache: &Mutex<Option<(Instant, bool)>>,
+    now: Instant,
+    query: impl FnOnce() -> bool,
+) -> bool {
+    if let Some((checked_at, value)) = *cache.lock() {
+        if now.saturating_duration_since(checked_at) < CACHE_TTL {
+            return value;
+        }
+    }
+    let value = query();
+    *cache.lock() = Some((now, value));
+    value
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
@@ -149,5 +172,33 @@ mod tests {
             window_background(gpui::WindowBackgroundAppearance::Opaque),
             gpui::WindowBackgroundAppearance::Opaque
         );
+    }
+
+    #[test]
+    fn caches_query_within_ttl_and_refreshes_after_expiry() {
+        let cache = Mutex::new(None);
+        let start = Instant::now();
+        let mut calls = 0usize;
+
+        let first = enabled_with(&cache, start, || {
+            calls += 1;
+            true
+        });
+        assert!(first);
+        assert_eq!(calls, 1);
+
+        let cached = enabled_with(&cache, start + Duration::from_secs(1), || {
+            calls += 1;
+            false
+        });
+        assert!(cached);
+        assert_eq!(calls, 1);
+
+        let refreshed = enabled_with(&cache, start + CACHE_TTL, || {
+            calls += 1;
+            false
+        });
+        assert!(!refreshed);
+        assert_eq!(calls, 2);
     }
 }

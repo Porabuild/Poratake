@@ -4,7 +4,9 @@ use super::*;
 impl Render for VideoEditorWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = active_theme(cx);
-        let shortcuts = crate::state::state(cx).config.get().shortcuts;
+        let sidebar_shortcuts = crate::state::state(cx)
+            .config
+            .read(|config| config.shortcuts.video_editor_sidebar.clone());
         let total_duration = self.total_duration();
         let has_project = self.path.is_some();
         let file_name = self
@@ -12,7 +14,6 @@ impl Render for VideoEditorWindow {
             .as_deref()
             .map(model::project_display_name)
             .unwrap_or_else(|| "Untitled".to_string());
-        let poster = self.path.as_deref().and_then(model::poster_frame);
         let has_cursor_data = self.sidecars.cursor;
         let has_camera = self.sidecars.camera;
         let has_keyboard = self.sidecars.keyboard;
@@ -45,17 +46,12 @@ impl Render for VideoEditorWindow {
             cx,
         );
 
-        let stage_content = match (&self.preview_image, self.preview_status, &poster) {
-            (Some(image), _, _) => img(image.clone())
+        let stage_content = match (&self.preview_image, self.preview_status) {
+            (Some(image), _) => img(image.clone())
                 .size_full()
                 .object_fit(gpui::ObjectFit::Contain)
                 .into_any_element(),
-            (None, PreviewStatus::Loading, Some(path)) => img(path.clone())
-                .size_full()
-                .object_fit(gpui::ObjectFit::Contain)
-                .into_any_element(),
-            (None, PreviewStatus::Loading, None) => loading_preview(&theme),
-            (None, PreviewStatus::Unavailable, _) => empty_preview(
+            (None, PreviewStatus::Unavailable) => empty_preview(
                 "Could not read this recording",
                 "The video file could not be decoded. Make sure FFmpeg is installed and the recording is not damaged.",
                 self.path
@@ -63,16 +59,19 @@ impl Render for VideoEditorWindow {
                     .map(|path| SharedString::from(path.to_string_lossy().to_string())),
                 &theme,
             ),
-            (None, _, Some(path)) => img(path.clone())
-                .size_full()
-                .object_fit(gpui::ObjectFit::Contain)
-                .into_any_element(),
-            (None, _, None) => empty_preview(
-                "No video loaded",
-                "Open a .poratake project to begin editing.",
-                None,
-                &theme,
-            ),
+            (None, status) => match self.path.as_deref().and_then(model::poster_frame) {
+                Some(path) => img(path)
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .into_any_element(),
+                None if status == PreviewStatus::Loading => loading_preview(&theme),
+                None => empty_preview(
+                    "No video loaded",
+                    "Open a .poratake project to begin editing.",
+                    None,
+                    &theme,
+                ),
+            },
         };
 
         let mut stage_box = div()
@@ -314,7 +313,7 @@ impl Render for VideoEditorWindow {
 
         stage = stage.child(sidebar::tab_rail(
             self.state.ui.sidebar_open.then(|| self.active_tab()),
-            &shortcuts.video_editor_sidebar,
+            &sidebar_shortcuts,
             &theme,
             cx,
         ));

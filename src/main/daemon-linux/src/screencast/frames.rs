@@ -5,15 +5,34 @@ use std::time::Instant;
 use image::RgbaImage;
 use poratake_daemon_common::geometry::PixelFitRect;
 
+use super::pixels::crop_rgba;
+
 #[derive(Debug)]
 pub struct CapturedFrame {
-    pub image: RgbaImage,
+    pub image: Arc<RgbaImage>,
     pub sequence: u64,
 }
 
 impl CapturedFrame {
+    pub fn is_full_crop(&self, crop: PixelFitRect) -> bool {
+        crop.x == 0
+            && crop.y == 0
+            && crop.width == self.image.width()
+            && crop.height == self.image.height()
+    }
+
+    pub fn crop_shared(&self, crop: PixelFitRect) -> Arc<RgbaImage> {
+        if self.is_full_crop(crop) {
+            return self.image.clone();
+        }
+        Arc::new(crop_rgba(&self.image, crop))
+    }
+
     pub fn crop(&self, crop: PixelFitRect) -> RgbaImage {
-        image::imageops::crop_imm(&self.image, crop.x, crop.y, crop.width, crop.height).to_image()
+        if self.is_full_crop(crop) {
+            return (*self.image).clone();
+        }
+        crop_rgba(&self.image, crop)
     }
 }
 
@@ -55,7 +74,7 @@ impl FrameSlot {
         }
         state.published += 1;
         state.latest = Some(Arc::new(CapturedFrame {
-            image,
+            image: Arc::new(image),
             sequence: state.published,
         }));
         drop(state);
@@ -181,7 +200,9 @@ mod tests {
     #[test]
     fn crops_a_frame_to_a_pixel_rect() {
         let frame = CapturedFrame {
-            image: RgbaImage::from_raw(2, 1, vec![1, 0, 0, 255, 2, 0, 0, 255]).expect("image"),
+            image: Arc::new(
+                RgbaImage::from_raw(2, 1, vec![1, 0, 0, 255, 2, 0, 0, 255]).expect("image"),
+            ),
             sequence: 1,
         };
         let cropped = frame.crop(PixelFitRect {
@@ -191,5 +212,30 @@ mod tests {
             height: 1,
         });
         assert_eq!(cropped.into_raw(), vec![2, 0, 0, 255]);
+    }
+
+    #[test]
+    fn full_frame_crop_shared_reuses_arc_without_copying() {
+        let frame = CapturedFrame {
+            image: Arc::new(
+                RgbaImage::from_raw(2, 1, vec![1, 0, 0, 255, 2, 0, 0, 255]).expect("image"),
+            ),
+            sequence: 1,
+        };
+        let full = frame.crop_shared(PixelFitRect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+        });
+        assert!(Arc::ptr_eq(&frame.image, &full));
+        let sub = frame.crop_shared(PixelFitRect {
+            x: 1,
+            y: 0,
+            width: 1,
+            height: 1,
+        });
+        assert!(!Arc::ptr_eq(&frame.image, &sub));
+        assert_eq!(sub.as_raw(), &vec![2, 0, 0, 255]);
     }
 }
