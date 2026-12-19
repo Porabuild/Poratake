@@ -1256,10 +1256,14 @@ pub(crate) fn pad_video_frame(image: RgbaImage, target: (u32, u32)) -> Result<Rg
 }
 
 pub fn list_windows(backend: Backend) -> Result<Vec<WindowInfo>> {
-    if backend != Backend::X11 {
-        return Err(anyhow!(
-            "window discovery is only available in X11 sessions"
-        ));
+    match backend {
+        Backend::Wayland => return crate::wayland_windows::list_windows(),
+        Backend::X11 => {}
+        Backend::Headless => {
+            return Err(anyhow!(
+                "window discovery is only available in X11 or Wayland sessions"
+            ));
+        }
     }
     let (connection, screen_number) = x11_connection()?;
     let screen = x11_screen(&connection, screen_number)?;
@@ -1275,9 +1279,102 @@ pub fn list_windows(backend: Backend) -> Result<Vec<WindowInfo>> {
         .collect())
 }
 
+#[cfg(feature = "wayland")]
+fn wayland_window_capture_context(
+    bounds: CaptureRect,
+    outputs: &[crate::screencast::WaylandOutput],
+) -> Option<DisplayCaptureContext> {
+    if !bounds.has_positive_size() || outputs.is_empty() {
+        return None;
+    }
+    let center_x = bounds.x + bounds.width / 2;
+    let center_y = bounds.y + bounds.height / 2;
+    let output = outputs
+        .iter()
+        .find(|output| {
+            let right = output.position.x + output.logical_size.0 as i32;
+            let bottom = output.position.y + output.logical_size.1 as i32;
+            center_x >= output.position.x
+                && center_x < right
+                && center_y >= output.position.y
+                && center_y < bottom
+        })
+        .or_else(|| {
+            outputs
+                .iter()
+                .filter_map(|output| {
+                    let ox1 = output.position.x;
+                    let oy1 = output.position.y;
+                    let ox2 = ox1 + output.logical_size.0 as i32;
+                    let oy2 = oy1 + output.logical_size.1 as i32;
+                    let ix = (bounds.x + bounds.width).min(ox2) - bounds.x.max(ox1);
+                    let iy = (bounds.y + bounds.height).min(oy2) - bounds.y.max(oy1);
+                    (ix > 0 && iy > 0).then_some((i64::from(ix) * i64::from(iy), output))
+                })
+                .max_by_key(|(area, _)| *area)
+                .map(|(_, output)| output)
+        })?;
+    let out_x = output.position.x;
+    let out_y = output.position.y;
+    let out_w = output.logical_size.0 as i32;
+    let out_h = output.logical_size.1 as i32;
+    let left = bounds.x.clamp(out_x, out_x + out_w.saturating_sub(1));
+    let top = bounds.y.clamp(out_y, out_y + out_h.saturating_sub(1));
+    let right = (bounds.x + bounds.width).clamp(left + 1, out_x + out_w);
+    let bottom = (bounds.y + bounds.height).clamp(top + 1, out_y + out_h);
+    let scale = output
+        .physical_size
+        .map(|(pw, _)| f64::from(pw) / f64::from(output.logical_size.0.max(1)))
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(1.0);
+    let scaled_rect = CaptureRect {
+        x: (f64::from(left) * scale).round() as i32,
+        y: (f64::from(top) * scale).round() as i32,
+        width: (f64::from(right - left) * scale).round().max(1.0) as i32,
+        height: (f64::from(bottom - top) * scale).round().max(1.0) as i32,
+    };
+    let scaled_origin = DisplayOrigin {
+        x: (f64::from(out_x) * scale).round() as i32,
+        y: (f64::from(out_y) * scale).round() as i32,
+    };
+    Some(DisplayCaptureContext::new(
+        scaled_rect,
+        scale,
+        scaled_origin,
+        None,
+    ))
+}
+
+#[cfg(feature = "wayland")]
+fn capture_wayland_window(window_id: i64) -> Result<RgbaImage> {
+    if let Some(bounds) = crate::wayland_windows::window_bounds(window_id) {
+        let outputs = crate::screencast::list_outputs();
+        if let Some(context) = wayland_window_capture_context(bounds, &outputs) {
+            return capture_wayland_area(&context);
+        }
+    }
+    crate::screencast::capture_window()
+}
+
 pub fn capture_window_to_file(backend: Backend, capture: &CaptureWindowRequest) -> Result<()> {
-    if backend != Backend::X11 {
-        return Err(anyhow!("window capture is only available in X11 sessions"));
+    match backend {
+        Backend::Wayland => {
+            #[cfg(feature = "wayland")]
+            {
+                let image = capture_wayland_window(capture.window_id)?;
+                return save_png(image, &capture.path);
+            }
+            #[cfg(not(feature = "wayland"))]
+            return Err(anyhow!(
+                "Wayland capture support was not included in this build"
+            ));
+        }
+        Backend::X11 => {}
+        Backend::Headless => {
+            return Err(anyhow!(
+                "window capture is only available in X11 or Wayland sessions"
+            ));
+        }
     }
     let window_id = u32::try_from(capture.window_id).context("X11 window id was invalid")?;
     let window = x::Window::new(window_id);
@@ -2062,5 +2159,61 @@ mod tests {
         .expect("decode 30-bit color");
 
         assert_eq!(image.into_raw(), vec![255, 0, 0, 255]);
+    }
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn builds_scaled_wayland_window_capture_context_across_monitors() {
+        let outputs = vec![
+            crate::screencast::WaylandOutput {
+                name: "DP-1".into(),
+                position: DisplayOrigin { x: 0, y: 0 },
+                logical_size: (1920, 1080),
+                physical_size: Some((1920, 1080)),
+            },
+            crate::screencast::WaylandOutput {
+                name: "DP-2".into(),
+                position: DisplayOrigin { x: 1920, y: 0 },
+                logical_size: (1600, 900),
+                physical_size: Some((2000, 1125)),
+            },
+        ];
+
+        let primary = wayland_window_capture_context(
+            CaptureRect {
+                x: 100,
+                y: 80,
+                width: 800,
+                height: 600,
+            },
+            &outputs,
+        )
+        .expect("1x context");
+        assert_eq!(primary.scale_factor, 1.0);
+        assert_eq!(primary.rect.x, 100);
+        assert_eq!(primary.rect.width, 800);
+        assert_eq!(primary.display_origin(), DisplayOrigin { x: 0, y: 0 });
+
+        let scaled = wayland_window_capture_context(
+            CaptureRect {
+                x: 2020,
+                y: 100,
+                width: 800,
+                height: 400,
+            },
+            &outputs,
+        )
+        .expect("1.25x multi-monitor context");
+        assert!((scaled.scale_factor - 1.25).abs() < 1e-6);
+        assert_eq!(
+            scaled.rect,
+            CaptureRect {
+                x: 2525,
+                y: 125,
+                width: 1000,
+                height: 500,
+            }
+        );
+        assert_eq!(scaled.display_origin(), DisplayOrigin { x: 2400, y: 0 });
     }
 }

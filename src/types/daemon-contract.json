@@ -38,7 +38,7 @@
   },
   "modules": {
     "camera-preview": {
-      "platforms": ["macos", "windows"],
+      "platforms": ["macos", "windows", "linux"],
       "shared": ["show", "hide", "update", "setContentProtection"],
       "linux": [],
       "methodRequests": {

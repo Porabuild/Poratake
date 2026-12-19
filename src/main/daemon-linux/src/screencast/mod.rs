@@ -18,8 +18,9 @@ use poratake_daemon_common::geometry::{DisplayInfo, DisplayOrigin};
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub use outputs::{WaylandOutput, list_outputs};
 pub use recording::RecordingSource;
-pub use still::{capture_area, capture_crop_on, capture_display_frames};
+pub use still::{capture_area, capture_crop_on, capture_display_frames, capture_window};
 
 use error::ScreencastError;
 use frames::{CapturedFrame, FrameWaitError};

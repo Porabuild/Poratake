@@ -4,7 +4,6 @@ use herogpui::gpui;
 use crate::capture::overlay::ScreenRect;
 use crate::ui::chrome;
 
-#[cfg(any(target_os = "macos", windows, test))]
 use super::{CAMERA_PREVIEW_MARGIN, CAMERA_PREVIEW_SIZE};
 use super::{COUNTDOWN_WINDOW_HEIGHT, DEVICE_MENU_WINDOW_HEIGHT};
 
@@ -17,7 +16,6 @@ pub(super) fn recording_control_width(recording: bool, has_target_name: bool) ->
     }
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
 pub(super) fn camera_preview_position(rect: ScreenRect) -> (i32, i32) {
     (
         rect.x + (rect.width - CAMERA_PREVIEW_SIZE - CAMERA_PREVIEW_MARGIN).max(0),

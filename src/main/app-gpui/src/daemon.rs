@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use parking_lot::{Condvar, Mutex};
-#[cfg(any(target_os = "macos", windows))]
 use poratake_daemon_common::contract::CameraPreviewUpdateRequest;
 #[cfg(target_os = "linux")]
 use poratake_daemon_common::contract::ScreenshotLinuxMethod;
@@ -822,7 +821,7 @@ impl CameraPreviewClient<'_> {
         )
     }
 
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     pub fn update(&self, request: &CameraPreviewUpdateRequest) -> Result<()> {
         self.daemon.ensure_running()?;
         self.call(

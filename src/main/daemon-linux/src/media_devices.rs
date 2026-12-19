@@ -178,6 +178,10 @@ fn resolve_cameras(pw: &PipeWireSnapshot) -> Vec<MediaDevice> {
     cameras
 }
 
+pub(crate) fn available_cameras() -> Vec<MediaDevice> {
+    resolve_cameras(&pipewire_snapshot(false, true))
+}
+
 fn discover_v4l2_cameras_in(sys_root: &Path, dev_root: &Path) -> Vec<MediaDevice> {
     let Ok(entries) = std::fs::read_dir(sys_root) else {
         return Vec::new();

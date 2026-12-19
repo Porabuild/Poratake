@@ -89,6 +89,7 @@ pub const LINUX_X11_FEATURES: &[Feature] = &[
 pub const LINUX_WAYLAND_FEATURES: &[Feature] = &[
     Feature::ScreenshotScreen,
     Feature::ScreenshotArea,
+    Feature::ScreenshotWindow,
     Feature::Ocr,
     Feature::QrCode,
     Feature::TimerCapture,

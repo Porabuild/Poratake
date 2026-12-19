@@ -72,11 +72,16 @@ desktop verification:
 
 - Screen and area screenshots through the ScreenCast portal across single or
   multiple `xdg_output` monitors
+- Window screenshots (`capture-window`) on Hyprland and Sway via compositor IPC
+  window discovery with ScreenCast fallback
 - Display selector, timer capture, freeze screen, and color picker (backed by
   non-interactive `org.freedesktop.portal.Screenshot` with ScreenCast fallback)
 - Screen and area recording through PipeWire ScreenCast with `SPA_META_Cursor`
-  pointer tracking (`cursor.json` sidecar) and PipeWire/V4L2 microphone and
-  camera device discovery + level metering (`media-devices`)
+  pointer tracking (`cursor.json` sidecar), live circular V4L2 camera preview
+  (`camera-preview`) sharing the camera stream with `camera.mov` recording,
+  click-through `wlr-layer-shell` recording outline overlay
+  (`recording-overlay`), and PipeWire/V4L2 microphone and camera device
+  discovery + level metering (`media-devices`)
 - The screenshot editor, all-in-one panel, history (with native FFmpeg video
   thumbnails), pin, print, and video editor
 - Application-level global shortcuts when the desktop exposes
@@ -100,10 +105,10 @@ Tesseract engine with English included and downloads missing `tessdata_fast`
   prompt. Answer it within a minute; otherwise the capture fails and the prompt
   stays open, so close it and capture again. Later captures reuse the saved
   restore token.
-- **Still X11-only:** window screenshots (`capture-window`), scroll capture,
-  desktop wallpaper (`desktop-wallpaper`), recording border outline overlay
-  (`recording-overlay` returns `visible: false` on Wayland), and the
-  desktop-icons toggle.
+- **Still X11-only:** scroll capture, desktop wallpaper (`desktop-wallpaper`),
+  and the desktop-icons toggle. On Wayland compositors without
+  `zwlr_layer_shell_v1` (such as GNOME), `recording-overlay` falls back to
+  `visible: false`; window discovery requires Hyprland or Sway.
 
 The first Wayland capture shows the desktop's screen-sharing prompt. Poratake
 asks the portal to remember that choice and keeps the restore token in

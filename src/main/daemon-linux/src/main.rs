@@ -1,4 +1,8 @@
 #[cfg(target_os = "linux")]
+mod camera_preview;
+#[cfg(target_os = "linux")]
+mod camera_source;
+#[cfg(target_os = "linux")]
 mod capture;
 #[cfg(target_os = "linux")]
 mod desktop_wallpaper;
@@ -32,11 +36,17 @@ mod screenshot;
 mod scroll_capture;
 #[cfg(target_os = "linux")]
 mod timer_control;
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+mod wayland_overlay;
+#[cfg(target_os = "linux")]
+mod wayland_windows;
 #[cfg(target_os = "linux")]
 mod window_selector;
 
 #[cfg(target_os = "linux")]
 use std::io::BufRead;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use poratake_daemon_common::contract::LINUX_MODULES;
@@ -70,6 +80,12 @@ fn main() {
     let mut router = Router::new();
     let frozen = capture::FrozenFrames::default();
     let gtk = gtk_runtime::GtkRuntime::new(backend);
+    let camera_hub = Arc::new(camera_source::CameraHub::new());
+    router.register(Box::new(camera_preview::CameraPreviewModule::new(
+        backend,
+        gtk.clone(),
+        camera_hub.clone(),
+    )));
     router.register(Box::new(desktop_wallpaper::DesktopWallpaperModule::new(
         backend,
     )));
@@ -87,7 +103,7 @@ fn main() {
     )));
     router.register(Box::new(screenshot::ScreenshotModule::new(backend, frozen)));
     router.register(Box::new(screen_recorder::ScreenRecorderModule::new(
-        backend,
+        backend, camera_hub,
     )));
     router.register(Box::new(scroll_capture::ScrollCaptureModule::new(
         gtk.clone(),

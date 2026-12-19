@@ -78,6 +78,10 @@ fn headless_daemon_serves_the_shared_system_protocol() {
             }
         })
         .to_string(),
+        r#"{"id":"camera-show","module":"camera-preview","method":"show","params":{}}"#.to_string(),
+        r#"{"id":"camera-update","module":"camera-preview","method":"update","params":{"flipped":true}}"#.to_string(),
+        r#"{"id":"camera-hide","module":"camera-preview","method":"hide"}"#.to_string(),
+        r#"{"id":"camera-protect","module":"camera-preview","method":"setContentProtection","params":{"enabled":true}}"#.to_string(),
     ];
     for request in &requests {
         writeln!(stdin, "{request}").expect("write request");
@@ -109,6 +113,7 @@ fn headless_daemon_serves_the_shared_system_protocol() {
     assert_eq!(
         response("modules")["result"]["modules"],
         serde_json::json!([
+            "camera-preview",
             "desktop-wallpaper",
             "freeze-screen",
             "media-devices",
@@ -125,6 +130,10 @@ fn headless_daemon_serves_the_shared_system_protocol() {
     );
     assert!(response("media-list")["result"]["microphones"].is_array());
     assert!(response("media-list")["result"]["cameras"].is_array());
+    assert_eq!(response("camera-show")["error"]["code"], "UI_ERROR");
+    assert_eq!(response("camera-update")["result"]["visible"], false);
+    assert_eq!(response("camera-hide")["result"]["visible"], false);
+    assert_eq!(response("camera-protect")["result"]["enabled"], true);
     assert_eq!(response("overlay-show")["result"]["visible"], false);
     assert_eq!(response("overlay-hide")["result"]["visible"], false);
     assert_eq!(response("freeze")["error"]["code"], "CAPTURE_FAILED");

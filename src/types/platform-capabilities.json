@@ -83,6 +83,7 @@
     "linuxWayland": [
       "screenshot-screen",
       "screenshot-area",
+      "screenshot-window",
       "ocr",
       "qrcode",
       "timer-capture",
