@@ -989,7 +989,7 @@ fn write_json_atomically(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ`, matching the Windows recorder's metadata.
-fn format_system_time(time: SystemTime) -> String {
+pub(crate) fn format_system_time(time: SystemTime) -> String {
     let elapsed = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let total_seconds = elapsed.as_secs() as i64;
     let millis = elapsed.subsec_millis();

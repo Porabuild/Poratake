@@ -40,7 +40,28 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 ] }
 
 [profile.release]
-opt-level = "z"
+opt-level = "s"
 lto = true
 strip = true
 panic = "abort"
+
+[profile.release.package.poratake-gpui]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.rusty_vp9]
+opt-level = 3
+
+[profile.release.package.rusty-opus]
+opt-level = 3
+
+[profile.release.package.zenwebp]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.moxcms]
+opt-level = 3

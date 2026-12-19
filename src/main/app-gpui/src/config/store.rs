@@ -190,6 +190,19 @@ impl ConfigStore {
         self.state.read().config.clone()
     }
 
+    pub fn snapshot(&self) -> (u64, SettingsConfig) {
+        let state = self.state.read();
+        (state.revision, state.config.clone())
+    }
+
+    pub fn snapshot_since(&self, revision: u64) -> Option<(u64, SettingsConfig)> {
+        let state = self.state.read();
+        if state.revision == revision {
+            return None;
+        }
+        Some((state.revision, state.config.clone()))
+    }
+
     pub fn read<R>(&self, read: impl FnOnce(&SettingsConfig) -> R) -> R {
         read(&self.state.read().config)
     }

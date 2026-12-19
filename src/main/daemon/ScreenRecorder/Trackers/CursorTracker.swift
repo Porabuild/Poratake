@@ -17,9 +17,15 @@ class CursorTracker: SyncableTracker {
     private var trackedWindowID: CGWindowID?
     private var recordingWidth: Int = 0
     private var recordingHeight: Int = 0
+    private let windowAreaLock = NSLock()
+    private var cachedWindowArea: CGRect?
+    private var cachedWindowAreaTime: TimeInterval = 0
+    private let windowAreaCacheInterval: TimeInterval = 0.2
 
     private var pollingTimer: DispatchSourceTimer?
     private let pollingQueue = DispatchQueue(label: "com.porabuild.poratake.cursor-tracker.polling")
+    private var pollTicksSinceFlush: Int = 0
+    private let flushPollTickInterval: Int = 16
 
     private var leftMouseDownMonitor: Any?
     private var leftMouseUpMonitor: Any?
@@ -31,22 +37,36 @@ class CursorTracker: SyncableTracker {
 
     private let movementThreshold: Double = 0.001
     private let pollingIntervalMs: Int = 16
+    private let flushBatchLimit: Int = 64
+    private let flushIntervalSeconds: TimeInterval = 0.25
 
     private var isSynced: Bool = false
     private var syncTime: Date?
     private var pendingEvents: [(position: NSPoint, type: String, button: String?, cursor: String?, wallTime: Date)] = []
+    private var writeBuffer = Data()
+    private var bufferedEventCount: Int = 0
+    private var lastFlushTime: TimeInterval = 0
     private let syncQueue = DispatchQueue(label: "com.porabuild.poratake.cursor-tracker.sync")
     
     private let cursorTypeDetector = CursorTypeDetector()
     private var lastWrittenCursorType: CursorType? = nil
 
     func start(bounds: CGRect, videoPath: String, windowID: CGWindowID? = nil) {
+        initializeSession(bounds: bounds, videoPath: videoPath, windowID: windowID, now: ProcessInfo.processInfo.systemUptime)
+
+        setupClickMonitors()
+        startPollingTimer()
+
+        let currentPos = NSEvent.mouseLocation
+        recordMove(at: currentPos, force: true)
+    }
+
+    private func initializeSession(bounds: CGRect, videoPath: String, windowID: CGWindowID?, now: TimeInterval) {
         self.bounds = bounds
         self.trackedWindowID = windowID
         self.recordingWidth = Int(bounds.width)
         self.recordingHeight = Int(bounds.height)
         self.startTime = Date()
-        self.eventCount = 0
         self.lastPosition = nil
         self.lastNormalizedX = -1
         self.lastNormalizedY = -1
@@ -55,17 +75,17 @@ class CursorTracker: SyncableTracker {
         self.totalPausedTime = 0
         self.lastLeftButtonDown = false
         self.lastRightButtonDown = false
-        self.isSynced = false
-        self.syncTime = nil
-        self.pendingEvents = []
         self.lastWrittenCursorType = nil
 
-        let videoDir = (videoPath as NSString).deletingLastPathComponent
-        cursorFilePath = (videoDir as NSString).appendingPathComponent("cursor.json")
+        windowAreaLock.lock()
+        cachedWindowArea = windowID != nil ? bounds : nil
+        cachedWindowAreaTime = now
+        windowAreaLock.unlock()
 
-        guard let path = cursorFilePath else { return }
+        let videoDir = (videoPath as NSString).deletingLastPathComponent
+        let path = (videoDir as NSString).appendingPathComponent("cursor.json")
         FileManager.default.createFile(atPath: path, contents: nil)
-        fileHandle = FileHandle(forWritingAtPath: path)
+        let handle = FileHandle(forWritingAtPath: path)
 
         let header = """
             {
@@ -76,13 +96,20 @@ class CursorTracker: SyncableTracker {
               "events": [
 
             """
-        fileHandle?.write(header.data(using: .utf8)!)
+        handle?.write(header.data(using: .utf8)!)
 
-        setupClickMonitors()
-        startPollingTimer()
-
-        let currentPos = NSEvent.mouseLocation
-        recordMove(at: currentPos, force: true)
+        syncQueue.sync {
+            cursorFilePath = path
+            fileHandle = handle
+            eventCount = 0
+            isSynced = false
+            syncTime = nil
+            pendingEvents = []
+            writeBuffer.removeAll(keepingCapacity: true)
+            writeBuffer.reserveCapacity(8192)
+            bufferedEventCount = 0
+            lastFlushTime = now
+        }
     }
 
     func syncWithVideoStart() {
@@ -107,6 +134,9 @@ class CursorTracker: SyncableTracker {
         guard !isPaused else { return }
         isPaused = true
         pauseStartTime = Date()
+        syncQueue.sync {
+            flushBufferLocked()
+        }
     }
 
     func resume() {
@@ -123,27 +153,60 @@ class CursorTracker: SyncableTracker {
         stopPollingTimer()
         removeClickMonitors()
 
-        let effectiveStart = syncTime ?? startTime
+        struct FinalizedCursorFile {
+            let handle: FileHandle
+            let path: String
+            let start: Date
+            let totalEvents: Int
+        }
 
-        guard let handle = fileHandle,
-              let path = cursorFilePath,
-              let start = effectiveStart
-        else {
+        let finalized = syncQueue.sync { () -> FinalizedCursorFile? in
+            flushBufferLocked()
+            let effectiveStart = syncTime ?? startTime
+            guard let handle = fileHandle,
+                  let path = cursorFilePath,
+                  let start = effectiveStart
+            else {
+                writeBuffer = Data()
+                bufferedEventCount = 0
+                pendingEvents.removeAll()
+                return nil
+            }
+            let totalEvents = eventCount
+            fileHandle = nil
+            cursorFilePath = nil
+            writeBuffer = Data()
+            bufferedEventCount = 0
+            pendingEvents.removeAll()
+            return FinalizedCursorFile(handle: handle, path: path, start: start, totalEvents: totalEvents)
+        }
+
+        windowAreaLock.lock()
+        cachedWindowArea = nil
+        cachedWindowAreaTime = 0
+        windowAreaLock.unlock()
+
+        guard let finalized else {
             return nil
         }
+
+        let handle = finalized.handle
+        let path = finalized.path
+        let start = finalized.start
+        let totalEvents = finalized.totalEvents
 
         var duration = Date().timeIntervalSince(start) - totalPausedTime
         if isPaused, let pauseStart = pauseStartTime {
             duration -= Date().timeIntervalSince(pauseStart)
         }
 
-        let sampleRate = eventCount > 0 && duration > 0 ? Int(Double(eventCount) / duration) : 0
+        let sampleRate = totalEvents > 0 && duration > 0 ? Int(Double(totalEvents) / duration) : 0
 
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let startTimeStr = formatter.string(from: start)
 
-        if eventCount > 0 {
+        if totalEvents > 0 {
             let currentPos = handle.offsetInFile
             if currentPos >= 2 {
                 handle.seek(toFileOffset: currentPos - 2)
@@ -163,13 +226,11 @@ class CursorTracker: SyncableTracker {
         handle.write(footer.data(using: .utf8)!)
         handle.closeFile()
 
-        fileHandle = nil
-        cursorFilePath = nil
-
         return path
     }
 
     private func startPollingTimer() {
+        pollTicksSinceFlush = 0
         let timer = DispatchSource.makeTimerSource(queue: pollingQueue)
         timer.schedule(
             deadline: .now(),
@@ -189,6 +250,14 @@ class CursorTracker: SyncableTracker {
 
     private func pollCursorPosition() {
         guard !isPaused else { return }
+
+        pollTicksSinceFlush += 1
+        if pollTicksSinceFlush >= flushPollTickInterval {
+            pollTicksSinceFlush = 0
+            syncQueue.async { [weak self] in
+                self?.flushBufferIfIntervalElapsedLocked()
+            }
+        }
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self, !self.isPaused else { return }
@@ -290,14 +359,42 @@ class CursorTracker: SyncableTracker {
     }
 
     private func trackedArea() -> CGRect {
-        guard let windowID = trackedWindowID,
-              let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID)
-                as? [[String: Any]],
-              let boundsDict = windows.first?[kCGWindowBounds as String] as? [String: Any],
-              let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
-              rect.width > 0, rect.height > 0
-        else {
+        trackedArea(now: ProcessInfo.processInfo.systemUptime, lookup: lookupWindowBounds)
+    }
+
+    private func trackedArea(
+        now: TimeInterval,
+        lookup: (CGWindowID) -> CGRect?
+    ) -> CGRect {
+        guard let windowID = trackedWindowID else {
             return bounds
+        }
+
+        windowAreaLock.lock()
+        if let cached = cachedWindowArea, now - cachedWindowAreaTime < windowAreaCacheInterval {
+            windowAreaLock.unlock()
+            return cached
+        }
+        windowAreaLock.unlock()
+
+        let resolved = lookup(windowID) ?? bounds
+
+        windowAreaLock.lock()
+        cachedWindowArea = resolved
+        cachedWindowAreaTime = now
+        windowAreaLock.unlock()
+
+        return resolved
+    }
+
+    private func lookupWindowBounds(windowID: CGWindowID) -> CGRect? {
+        guard let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID)
+            as? [[String: Any]],
+            let boundsDict = windows.first?[kCGWindowBounds as String] as? [String: Any],
+            let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+            rect.width > 0, rect.height > 0
+        else {
+            return nil
         }
 
         return rect
@@ -305,6 +402,10 @@ class CursorTracker: SyncableTracker {
 
     private func recordMove(at screenPos: NSPoint, force: Bool = false) {
         guard !isPaused else { return }
+
+        if !force, trackedWindowID == nil, let lastPos = lastPosition, lastPos == screenPos {
+            return
+        }
 
         let (x, y) = normalizePosition(screenPos)
 
@@ -353,8 +454,16 @@ class CursorTracker: SyncableTracker {
         }
     }
 
-    private func writeEvent(timestamp: Double, x: Double, y: Double, type: String, button: String?, cursor: String?) {
-        guard let handle = fileHandle else { return }
+    private func writeEvent(
+        timestamp: Double,
+        x: Double,
+        y: Double,
+        type: String,
+        button: String?,
+        cursor: String?,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        guard fileHandle != nil else { return }
 
         var fields = "\"timestamp\":\(String(format: "%.3f", timestamp)),\"x\":\(String(format: "%.4f", x)),\"y\":\(String(format: "%.4f", y)),\"type\":\"\(type)\""
         
@@ -368,8 +477,68 @@ class CursorTracker: SyncableTracker {
         }
         
         let eventJson = "    {\(fields)},\n"
-
-        handle.write(eventJson.data(using: .utf8)!)
+        writeBuffer.append(contentsOf: eventJson.utf8)
         eventCount += 1
+        bufferedEventCount += 1
+
+        if bufferedEventCount >= flushBatchLimit || now - lastFlushTime >= flushIntervalSeconds {
+            flushBufferLocked(now: now)
+        }
     }
+
+    private func flushBufferIfIntervalElapsedLocked() {
+        guard !writeBuffer.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastFlushTime >= flushIntervalSeconds else { return }
+        flushBufferLocked(now: now)
+    }
+
+    private func flushBufferLocked(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard !writeBuffer.isEmpty, let handle = fileHandle else { return }
+        handle.write(writeBuffer)
+        writeBuffer.removeAll(keepingCapacity: true)
+        bufferedEventCount = 0
+        lastFlushTime = now
+    }
+
+#if RECORDING_TIMELINE_TEST
+    func testStartBuffered(
+        bounds: CGRect,
+        videoPath: String,
+        windowID: CGWindowID? = nil,
+        now: TimeInterval
+    ) {
+        initializeSession(bounds: bounds, videoPath: videoPath, windowID: windowID, now: now)
+    }
+
+    func testRecordEvent(
+        timestamp: Double,
+        x: Double,
+        y: Double,
+        type: String,
+        button: String? = nil,
+        cursor: String? = nil,
+        now: TimeInterval
+    ) {
+        syncQueue.sync {
+            writeEvent(
+                timestamp: timestamp,
+                x: x,
+                y: y,
+                type: type,
+                button: button,
+                cursor: cursor,
+                now: now
+            )
+        }
+    }
+
+    var testBufferedEventCount: Int {
+        syncQueue.sync { bufferedEventCount }
+    }
+
+    func testTrackedArea(now: TimeInterval, lookup: (CGWindowID) -> CGRect?) -> CGRect {
+        trackedArea(now: now, lookup: lookup)
+    }
+#endif
 }

@@ -5,12 +5,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use poratake_daemon_common::contract::MediaDevice;
 use poratake_daemon_common::ffmpeg;
+use serde::Serialize;
 
 const DEFAULT_CAMERA_DEVICE: &str = "/dev/video0";
+const CAMERA_METADATA_NAME: &str = "camera.json";
+const MAX_CAMERA_FRAME_RATE: u32 = 30;
 const RECORDER_QUEUE_CAPACITY: usize = 8;
 
 pub struct CameraFrame {
@@ -28,6 +31,10 @@ pub struct CameraStreamSpec {
 }
 
 pub type PreviewSink = Arc<dyn Fn(Arc<CameraFrame>) + Send + Sync>;
+
+pub fn clamp_camera_frame_rate(frame_rate: u32) -> u32 {
+    frame_rate.clamp(1, MAX_CAMERA_FRAME_RATE)
+}
 
 pub fn parse_resolution(resolution: Option<&str>) -> (u32, u32) {
     match resolution.map(|value| value.trim().to_ascii_lowercase()) {
@@ -60,6 +67,14 @@ pub fn match_camera_device(
         .map(|device| device.id.clone())
 }
 
+pub fn match_camera_name(devices: &[MediaDevice], device_id: &str) -> String {
+    devices
+        .iter()
+        .find(|device| device.id == device_id && !device.label.trim().is_empty())
+        .map(|device| device.label.clone())
+        .unwrap_or_else(|| device_id.to_string())
+}
+
 pub fn resolve_camera_device(device_id: Option<&str>, device_name: Option<&str>) -> Option<String> {
     if let Some(id) = device_id.map(str::trim).filter(|value| !value.is_empty())
         && id.starts_with("/dev/")
@@ -77,6 +92,11 @@ pub fn resolve_camera_device(device_id: Option<&str>, device_name: Option<&str>)
     Path::new(DEFAULT_CAMERA_DEVICE)
         .exists()
         .then(|| DEFAULT_CAMERA_DEVICE.to_string())
+}
+
+fn resolve_camera_name(device_id: &str) -> String {
+    let devices = crate::media_devices::available_cameras();
+    match_camera_name(&devices, device_id)
 }
 
 struct RecorderSink {
@@ -115,7 +135,7 @@ impl CameraHub {
 
     pub fn attach_preview(
         &self,
-        spec: CameraStreamSpec,
+        mut spec: CameraStreamSpec,
         on_frame: PreviewSink,
     ) -> Result<(), String> {
         let ffmpeg_binary =
@@ -123,6 +143,7 @@ impl CameraHub {
         if !Path::new(&spec.device).exists() {
             return Err(format!("camera device {} was not found", spec.device));
         }
+        spec.frame_rate = clamp_camera_frame_rate(spec.frame_rate);
 
         let mut inner = self.inner.lock().unwrap();
         inner.sinks.lock().unwrap().preview = Some(on_frame);
@@ -184,7 +205,7 @@ impl CameraHub {
                 device: resolved,
                 width,
                 height,
-                frame_rate: frame_rate.max(1),
+                frame_rate: clamp_camera_frame_rate(frame_rate),
             };
             let reader = spawn_reader(
                 ffmpeg_binary.to_path_buf(),
@@ -228,6 +249,15 @@ impl CameraHub {
                     failed_label: active_kind.label(),
                 }
             });
+        let metadata = CameraMetadataContext {
+            output_path,
+            device_id: spec.device.clone(),
+            device_name: resolve_camera_name(&spec.device),
+            width: spec.width,
+            height: spec.height,
+            frame_rate: clamp_camera_frame_rate(spec.frame_rate),
+            started_at: SystemTime::now(),
+        };
 
         inner.sinks.lock().unwrap().recorder = Some(RecorderSink {
             sender: frame_tx.clone(),
@@ -237,7 +267,7 @@ impl CameraHub {
         let encoder_kill = kill_flag.clone();
         let join = std::thread::Builder::new()
             .name("linux-camera-encoder".into())
-            .spawn(move || run_encoder_loop(child, frame_rx, encoder_kill, fallback))
+            .spawn(move || run_encoder_loop(child, frame_rx, encoder_kill, fallback, metadata))
             .ok()?;
 
         Some(CameraTrackHandle {
@@ -324,35 +354,41 @@ fn stop_reader(reader: ReaderState) {
     let _ = reader.join.join();
 }
 
+fn reader_args(spec: &CameraStreamSpec) -> Vec<String> {
+    let fps = clamp_camera_frame_rate(spec.frame_rate);
+    let scale_filter = format!(
+        "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2",
+        spec.width, spec.height, spec.width, spec.height
+    );
+    let mut args = ffmpeg::quiet_args();
+    args.extend([
+        "-f".into(),
+        "v4l2".into(),
+        "-framerate".into(),
+        fps.to_string(),
+        "-video_size".into(),
+        format!("{}x{}", spec.width, spec.height),
+        "-i".into(),
+        spec.device.clone(),
+        "-vf".into(),
+        scale_filter,
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "bgra".into(),
+        "pipe:1".into(),
+    ]);
+    args
+}
+
 fn spawn_reader(
     ffmpeg_binary: PathBuf,
     spec: CameraStreamSpec,
     sinks: Arc<Mutex<Sinks>>,
 ) -> Result<ReaderState, String> {
-    let fps = spec.frame_rate.max(1);
-    let scale_filter = format!(
-        "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2",
-        spec.width, spec.height, spec.width, spec.height
-    );
+    let fps = clamp_camera_frame_rate(spec.frame_rate);
     let mut child = Command::new(&ffmpeg_binary)
-        .args(ffmpeg::quiet_args())
-        .args([
-            "-f",
-            "v4l2",
-            "-framerate",
-            &fps.to_string(),
-            "-video_size",
-            &format!("{}x{}", spec.width, spec.height),
-            "-i",
-            &spec.device,
-            "-vf",
-            &scale_filter,
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "bgra",
-            "pipe:1",
-        ])
+        .args(reader_args(&spec))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -428,6 +464,79 @@ struct CameraEncoderFallback {
     failed_label: &'static str,
 }
 
+struct CameraMetadataContext {
+    output_path: PathBuf,
+    device_id: String,
+    device_name: String,
+    width: u32,
+    height: u32,
+    frame_rate: u32,
+    started_at: SystemTime,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CameraDataFile<'a> {
+    video_file: &'a str,
+    meta: CameraMetadata<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CameraMetadata<'a> {
+    device_id: &'a str,
+    device_name: &'a str,
+    width: u32,
+    height: u32,
+    duration: f64,
+    start_time: String,
+    frame_rate: u32,
+    sync_offset_ms: f64,
+    synced: bool,
+}
+
+fn camera_metadata_path(output_path: &Path) -> PathBuf {
+    output_path.with_file_name(CAMERA_METADATA_NAME)
+}
+
+fn round(value: f64, decimals: u32) -> f64 {
+    let factor = 10_f64.powi(decimals as i32);
+    (value * factor).round() / factor
+}
+
+fn write_camera_metadata(
+    context: &CameraMetadataContext,
+    frames_written: u64,
+) -> std::io::Result<()> {
+    let fps = clamp_camera_frame_rate(context.frame_rate);
+    let duration = round(frames_written as f64 / f64::from(fps), 3);
+    let video_file = context
+        .output_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("camera.mov");
+    let data = CameraDataFile {
+        video_file,
+        meta: CameraMetadata {
+            device_id: &context.device_id,
+            device_name: &context.device_name,
+            width: context.width,
+            height: context.height,
+            duration,
+            start_time: crate::recording_input::format_system_time(context.started_at),
+            frame_rate: fps,
+            sync_offset_ms: 0.0,
+            synced: true,
+        },
+    };
+    let mut payload = serde_json::to_vec_pretty(&data).map_err(std::io::Error::other)?;
+    payload.push(b'\n');
+    let target = camera_metadata_path(&context.output_path);
+    let staged = target.with_file_name(format!(".{CAMERA_METADATA_NAME}.poratake-staged"));
+    std::fs::write(&staged, payload)?;
+    std::fs::rename(&staged, &target)
+}
+
 fn spawn_encoder_child(
     ffmpeg_binary: &Path,
     kind: &ffmpeg::LinuxH264Encoder,
@@ -436,12 +545,12 @@ fn spawn_encoder_child(
 ) -> Option<Child> {
     let mut command = Command::new(ffmpeg_binary);
     command
-        .args(ffmpeg::linux_h264_encode_args(
+        .args(ffmpeg::linux_h264_recording_args(
             kind,
             "bgra",
             spec.width,
             spec.height,
-            spec.frame_rate.max(1),
+            clamp_camera_frame_rate(spec.frame_rate),
             ffmpeg::VideoRate::Crf(23),
         ))
         .arg(output_path)
@@ -486,6 +595,7 @@ fn run_encoder_loop(
     frame_rx: Receiver<Arc<CameraFrame>>,
     kill_flag: Arc<AtomicBool>,
     mut fallback: Option<CameraEncoderFallback>,
+    metadata: CameraMetadataContext,
 ) {
     let mut stdin = match child.stdin.take() {
         Some(stdin) => stdin,
@@ -504,6 +614,7 @@ fn run_encoder_loop(
             drop(stdin);
             let _ = child.kill();
             let _ = child.wait();
+            let _ = std::fs::remove_file(camera_metadata_path(&metadata.output_path));
             return;
         }
         if stdin.write_all(&frame.bgra).is_err() {
@@ -527,14 +638,46 @@ fn run_encoder_loop(
     if kill_flag.load(Ordering::Acquire) {
         let _ = child.kill();
         let _ = child.wait();
+        let _ = std::fs::remove_file(camera_metadata_path(&metadata.output_path));
         return;
     }
-    ffmpeg::wait_for_exit(&mut child, Duration::from_secs(2));
+    let finalized = ffmpeg::wait_for_exit(&mut child, Duration::from_secs(2));
+    if finalized
+        && frames_written > 0
+        && let Err(error) = write_camera_metadata(&metadata, frames_written)
+    {
+        eprintln!("[recorder] could not write camera metadata: {error}");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn clamps_camera_frame_rate_to_v4l2_range() {
+        assert_eq!(clamp_camera_frame_rate(0), 1);
+        assert_eq!(clamp_camera_frame_rate(15), 15);
+        assert_eq!(clamp_camera_frame_rate(30), 30);
+        assert_eq!(clamp_camera_frame_rate(60), 30);
+        assert_eq!(clamp_camera_frame_rate(120), 30);
+        assert_eq!(clamp_camera_frame_rate(240), 30);
+    }
+
+    #[test]
+    fn reader_args_clamp_high_screen_frame_rates_to_30_fps() {
+        let spec = CameraStreamSpec {
+            device: "/dev/video0".into(),
+            width: 1280,
+            height: 720,
+            frame_rate: 120,
+        };
+        let args = reader_args(&spec);
+        assert!(args.windows(2).any(|pair| pair == ["-framerate", "30"]));
+        assert!(args.windows(2).any(|pair| pair == ["-f", "v4l2"]));
+        assert!(args.windows(2).any(|pair| pair == ["-i", "/dev/video0"]));
+    }
 
     #[test]
     fn parses_supported_camera_resolutions_with_720p_default() {
@@ -574,6 +717,52 @@ mod tests {
             Some("/dev/video0".into())
         );
         assert_eq!(match_camera_device(&[], None, None), None);
+        assert_eq!(
+            match_camera_name(&devices, "/dev/video2"),
+            "USB Webcam".to_string()
+        );
+        assert_eq!(
+            match_camera_name(&devices, "/dev/video9"),
+            "/dev/video9".to_string()
+        );
+    }
+
+    #[test]
+    fn writes_camera_json_matching_cross_platform_schema() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "poratake-camera-meta-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let context = CameraMetadataContext {
+            output_path: dir.join("camera.mov"),
+            device_id: "/dev/video0".into(),
+            device_name: "Integrated Camera".into(),
+            width: 1280,
+            height: 720,
+            frame_rate: 60,
+            started_at: UNIX_EPOCH + Duration::from_millis(1_709_209_845_123),
+        };
+        write_camera_metadata(&context, 90).expect("write camera.json");
+        let raw = std::fs::read_to_string(dir.join("camera.json")).expect("read camera.json");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse camera.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(parsed["videoFile"], "camera.mov");
+        assert_eq!(parsed["meta"]["deviceId"], "/dev/video0");
+        assert_eq!(parsed["meta"]["deviceName"], "Integrated Camera");
+        assert_eq!(parsed["meta"]["width"], 1280);
+        assert_eq!(parsed["meta"]["height"], 720);
+        assert_eq!(parsed["meta"]["duration"], 3.0);
+        assert_eq!(parsed["meta"]["startTime"], "2024-02-29T12:30:45.123Z");
+        assert_eq!(parsed["meta"]["frameRate"], 30);
+        assert_eq!(parsed["meta"]["syncOffsetMs"], 0.0);
+        assert_eq!(parsed["meta"]["synced"], true);
+        assert!(parsed["meta"].get("visibleRanges").is_none());
     }
 
     #[test]
@@ -618,8 +807,8 @@ mod tests {
     fn camera_encoder_falls_back_to_libx264_on_first_frame_failure() {
         use std::os::unix::fs::PermissionsExt;
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
@@ -640,7 +829,7 @@ mod tests {
             device: "/dev/video0".into(),
             width: 256,
             height: 256,
-            frame_rate: 30,
+            frame_rate: 60,
         };
         let child = spawn_encoder_child(&fake, &ffmpeg::LinuxH264Encoder::Nvenc, &spec, &output)
             .expect("spawn failing nvenc fake");
@@ -650,6 +839,15 @@ mod tests {
             output_path: output.clone(),
             failed_label: "h264_nvenc",
         });
+        let metadata = CameraMetadataContext {
+            output_path: output.clone(),
+            device_id: "/dev/video0".into(),
+            device_name: "USB Camera".into(),
+            width: 256,
+            height: 256,
+            frame_rate: 60,
+            started_at: UNIX_EPOCH,
+        };
         let (tx, rx) = mpsc::sync_channel(2);
         let payload = vec![7_u8; 256 * 256 * 4];
         tx.send(Arc::new(CameraFrame {
@@ -660,10 +858,62 @@ mod tests {
         .unwrap();
         drop(tx);
 
-        run_encoder_loop(child, rx, Arc::new(AtomicBool::new(false)), fallback);
+        run_encoder_loop(
+            child,
+            rx,
+            Arc::new(AtomicBool::new(false)),
+            fallback,
+            metadata,
+        );
 
         let actual = std::fs::read(&output).unwrap();
+        let meta_raw = std::fs::read_to_string(dir.join("camera.json")).expect("camera.json");
+        let meta: serde_json::Value = serde_json::from_str(&meta_raw).expect("parse camera.json");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(actual, payload);
+        assert_eq!(meta["videoFile"], "camera.mp4");
+        assert_eq!(meta["meta"]["frameRate"], 30);
+        assert_eq!(meta["meta"]["deviceName"], "USB Camera");
+        assert_eq!(meta["meta"]["synced"], true);
+    }
+
+    #[test]
+    fn camera_encoder_omits_metadata_when_killed_or_no_frames_written() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "poratake-camera-empty-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("camera.mov");
+        let child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cat");
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(tx);
+        run_encoder_loop(
+            child,
+            rx,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            CameraMetadataContext {
+                output_path: output,
+                device_id: "/dev/video0".into(),
+                device_name: "USB Camera".into(),
+                width: 640,
+                height: 480,
+                frame_rate: 30,
+                started_at: UNIX_EPOCH,
+            },
+        );
+        let exists = dir.join("camera.json").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!exists);
     }
 }

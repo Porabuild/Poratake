@@ -52,6 +52,7 @@ pub struct CloudTestStatus {
 pub struct SettingsWindow {
     store: Arc<ConfigStore>,
     config: SettingsConfig,
+    config_revision: u64,
     active: Category,
     search: Entity<InputState>,
     shortcut_search: Entity<InputState>,
@@ -80,9 +81,11 @@ impl SettingsWindow {
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         cx.observe(&shortcut_search, |_, _, cx| cx.notify())
             .detach();
+        let (config_revision, config) = store.snapshot();
 
         Self {
-            config: store.get(),
+            config,
+            config_revision,
             store,
             active,
             search,
@@ -102,6 +105,13 @@ impl SettingsWindow {
             release_notes_scroll: gpui::ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             backdrop_state: None,
+        }
+    }
+
+    fn sync_config(&mut self) {
+        if let Some((revision, config)) = self.store.snapshot_since(self.config_revision) {
+            self.config_revision = revision;
+            self.config = config;
         }
     }
 
@@ -142,7 +152,7 @@ impl SettingsWindow {
     }
 
     pub fn mutate(&mut self, cx: &mut Context<Self>, apply: impl FnOnce(&mut SettingsConfig)) {
-        self.config = self.store.get();
+        self.sync_config();
         let before_theme = (
             self.config.appearance.mode.clone(),
             self.config.appearance.theme.clone(),
@@ -150,7 +160,7 @@ impl SettingsWindow {
         let before_shortcuts = self.config.shortcuts.clone();
         let before_preview_corner = self.config.preview.corner.clone();
         self.store.update(apply);
-        self.config = self.store.get();
+        self.sync_config();
         crate::intents::refresh_shell(cx);
 
         if before_preview_corner != self.config.preview.corner {
@@ -634,7 +644,7 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.config = self.store.get();
+        self.sync_config();
         let theme = active_theme(cx);
         let dark = crate::theme::vars::active_mode(cx) == crate::theme::presets::ThemeMode::Dark;
         let translucent = !crate::system::reduced_transparency::enabled();
@@ -679,7 +689,7 @@ impl Render for SettingsWindow {
             .flex_row()
             .size_full()
             .text_color(theme.foreground)
-            .child(sidebar(self, &theme, window, cx))
+            .child(sidebar(self, &theme, translucent, window, cx))
             .child(
                 div()
                     .id("settings-content")
@@ -741,6 +751,7 @@ impl Render for SettingsWindow {
 fn sidebar(
     window: &mut SettingsWindow,
     theme: &ThemeVars,
+    translucent: bool,
     ui_window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
@@ -813,7 +824,7 @@ fn sidebar(
         footer = footer.child(entry(category, cx));
     }
 
-    let sidebar_bg = if crate::system::reduced_transparency::enabled() {
+    let sidebar_bg = if !translucent {
         theme.sidebar_background
     } else {
         let base = if cfg!(target_os = "macos") {

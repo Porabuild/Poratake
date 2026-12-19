@@ -102,7 +102,7 @@ impl ScreencastCapture {
                     .logical_size
                     .unwrap_or_else(|| frame.image.dimensions());
                 let origin = info.position.unwrap_or_default();
-                (frame.image, origin, logical)
+                (Arc::unwrap_or_clone(frame.image), origin, logical)
             })
             .collect();
         drop(_session);

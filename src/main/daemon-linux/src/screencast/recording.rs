@@ -20,7 +20,7 @@ pub struct RecordingSource {
     size: (u32, u32),
     crop_slot: Arc<Mutex<Option<PixelFitRect>>>,
     cursor_timeline: Arc<CursorTimeline>,
-    cached_frame: Mutex<Option<(u64, RgbaImage)>>,
+    cached_frame: Mutex<Option<(u64, Arc<RgbaImage>)>>,
 }
 
 impl RecordingSource {
@@ -79,7 +79,7 @@ impl RecordingSource {
             width: crop.width as i32,
             height: crop.height as i32,
         });
-        let cropped = first.crop(crop);
+        let cropped = first.crop_shared(crop);
         let size = (crop.width, crop.height);
         Ok(Self {
             screencast,
@@ -99,21 +99,32 @@ impl RecordingSource {
         self.cursor_timeline.clone()
     }
 
-    pub fn next_frame(&self) -> Result<RgbaImage> {
+    pub fn next_frame(&self) -> Result<Arc<RgbaImage>> {
         let frame = self
             .screencast
             .latest_frame(Instant::now() + FRAME_TIMEOUT)?;
-        if let Some((sequence, cached)) = self.cached_frame.lock().unwrap().as_ref()
-            && *sequence == frame.sequence
-        {
-            return Ok(cached.clone());
-        }
-        let crop = frame_crop(&self.screencast, self.region, &frame)?;
-        *self.crop_slot.lock().unwrap() = Some(crop);
-        let cropped = frame.crop(crop);
-        *self.cached_frame.lock().unwrap() = Some((frame.sequence, cropped.clone()));
-        Ok(cropped)
+        resolve_cached_frame(&self.cached_frame, &frame, || {
+            let crop = frame_crop(&self.screencast, self.region, &frame)?;
+            *self.crop_slot.lock().unwrap() = Some(crop);
+            Ok(crop)
+        })
     }
+}
+
+fn resolve_cached_frame(
+    cache: &Mutex<Option<(u64, Arc<RgbaImage>)>>,
+    frame: &CapturedFrame,
+    compute_crop: impl FnOnce() -> Result<PixelFitRect>,
+) -> Result<Arc<RgbaImage>> {
+    if let Some((sequence, cached)) = cache.lock().unwrap().as_ref()
+        && *sequence == frame.sequence
+    {
+        return Ok(cached.clone());
+    }
+    let crop = compute_crop()?;
+    let cropped = frame.crop_shared(crop);
+    *cache.lock().unwrap() = Some((frame.sequence, cropped.clone()));
+    Ok(cropped)
 }
 
 fn frame_crop(
@@ -207,5 +218,74 @@ mod tests {
                 height: 1082,
             }
         );
+    }
+
+    #[test]
+    fn cached_frame_reuses_arc_on_full_crop_and_repeated_sequences() {
+        let cache = Mutex::new(None);
+        let full_image = Arc::new(
+            RgbaImage::from_raw(
+                2,
+                2,
+                vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255],
+            )
+            .expect("image"),
+        );
+        let frame1 = CapturedFrame {
+            image: full_image.clone(),
+            sequence: 1,
+        };
+        let mut crop_calls = 0_usize;
+        let first = resolve_cached_frame(&cache, &frame1, || {
+            crop_calls += 1;
+            Ok(PixelFitRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            })
+        })
+        .expect("first full frame");
+        assert!(Arc::ptr_eq(&first, &full_image));
+        assert_eq!(crop_calls, 1);
+
+        let repeated = resolve_cached_frame(&cache, &frame1, || {
+            crop_calls += 1;
+            Ok(PixelFitRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            })
+        })
+        .expect("repeated full frame");
+        assert!(Arc::ptr_eq(&repeated, &first));
+        assert_eq!(crop_calls, 1);
+
+        let frame2 = CapturedFrame {
+            image: full_image,
+            sequence: 2,
+        };
+        let sub = resolve_cached_frame(&cache, &frame2, || {
+            crop_calls += 1;
+            Ok(PixelFitRect {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 2,
+            })
+        })
+        .expect("sub-rect frame");
+        assert_eq!(sub.dimensions(), (1, 2));
+        assert_eq!(sub.as_raw(), &vec![4, 5, 6, 255, 10, 11, 12, 255]);
+        assert_eq!(crop_calls, 2);
+
+        let sub_repeated = resolve_cached_frame(&cache, &frame2, || {
+            crop_calls += 1;
+            unreachable!("cache hit must not recompute crop")
+        })
+        .expect("repeated sub-rect frame");
+        assert!(Arc::ptr_eq(&sub_repeated, &sub));
+        assert_eq!(crop_calls, 2);
     }
 }

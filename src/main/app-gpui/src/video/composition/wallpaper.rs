@@ -88,12 +88,10 @@ pub struct Layout {
     pub shadow: Option<Shadow>,
 }
 
-pub fn render(
-    canvas: &mut Canvas,
+pub fn layout(
     wallpaper: Option<&VideoWallpaperSettings>,
     video_width: f64,
     video_height: f64,
-    background_image: Option<tiny_skia::PixmapRef<'_>>,
 ) -> Layout {
     let enabled = wallpaper.is_some_and(|settings| settings.enabled);
     let padding = if enabled {
@@ -118,26 +116,6 @@ pub fn render(
     };
 
     let dimensions = calculate_dimensions(video_width, video_height, padding, ratio);
-    canvas.clear();
-
-    if enabled {
-        let gradient = wallpaper.and_then(gradient_option);
-        match (gradient, background_image) {
-            (Some(gradient), _) if gradient.is_renderable() => gradient::fill(
-                canvas,
-                &gradient,
-                dimensions.width as f32,
-                dimensions.height as f32,
-            ),
-            (_, Some(image)) => gradient::fill_image(
-                canvas,
-                image,
-                dimensions.width as f32,
-                dimensions.height as f32,
-            ),
-            _ => {}
-        }
-    }
 
     Layout {
         composition_width: dimensions.width,
@@ -147,6 +125,49 @@ pub fn render(
         video_clip_radius: corners,
         shadow: shadow_config(shadow),
     }
+}
+
+pub fn has_backdrop(
+    wallpaper: Option<&VideoWallpaperSettings>,
+    has_background_image: bool,
+) -> bool {
+    let Some(settings) = wallpaper.filter(|settings| settings.enabled) else {
+        return false;
+    };
+    gradient_option(settings).is_some_and(|gradient| gradient.is_renderable())
+        || has_background_image
+}
+
+pub fn render(
+    canvas: &mut Canvas,
+    wallpaper: Option<&VideoWallpaperSettings>,
+    video_width: f64,
+    video_height: f64,
+    background_image: Option<tiny_skia::PixmapRef<'_>>,
+) -> Layout {
+    let computed = layout(wallpaper, video_width, video_height);
+    canvas.clear();
+
+    if wallpaper.is_some_and(|settings| settings.enabled) {
+        let gradient = wallpaper.and_then(gradient_option);
+        match (gradient, background_image) {
+            (Some(gradient), _) if gradient.is_renderable() => gradient::fill(
+                canvas,
+                &gradient,
+                computed.composition_width as f32,
+                computed.composition_height as f32,
+            ),
+            (_, Some(image)) => gradient::fill_image(
+                canvas,
+                image,
+                computed.composition_width as f32,
+                computed.composition_height as f32,
+            ),
+            _ => {}
+        }
+    }
+
+    computed
 }
 
 #[cfg(test)]

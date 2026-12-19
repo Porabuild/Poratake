@@ -270,13 +270,6 @@ pub(super) fn spawn_tracks(
     if spawned.is_empty() {
         return camera_tracks;
     }
-    // A source that does not exist fails within the first samples; a healthy
-    // encoder is still running after this grace period.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "an encoder with a missing source exits within its first samples and FFmpeg reports no readiness to wait on"
-    )]
-    std::thread::sleep(Duration::from_millis(250));
     let mut ready: Vec<Track> = spawned
         .into_iter()
         .filter_map(|mut track| {
@@ -381,5 +374,29 @@ mod tests {
                 "child process {pid} survived Track::drop (pause={pause})"
             );
         }
+    }
+
+    #[test]
+    fn spawn_tracks_starts_without_artificial_delay() {
+        let dir =
+            std::env::temp_dir().join(format!("poratake-tracks-nodelay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let started_at = std::time::Instant::now();
+        let tracks = spawn_tracks(
+            Path::new("sleep"),
+            &CameraHub::new(),
+            &[TrackKind::Microphone],
+            Some("default"),
+            None,
+            30,
+            &dir,
+        );
+        let elapsed = started_at.elapsed();
+        drop(tracks);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "spawn_tracks took {elapsed:?}, expected immediate startup without 250ms sleep"
+        );
     }
 }

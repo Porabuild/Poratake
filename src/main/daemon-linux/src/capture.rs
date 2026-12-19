@@ -1241,7 +1241,7 @@ pub(crate) fn even_video_dimensions(size: (u32, u32)) -> (u32, u32) {
     (size.0 + size.0 % 2, size.1 + size.1 % 2)
 }
 
-pub(crate) fn pad_video_frame(image: RgbaImage, target: (u32, u32)) -> Result<RgbaImage> {
+pub(crate) fn pad_video_frame(image: Arc<RgbaImage>, target: (u32, u32)) -> Result<Arc<RgbaImage>> {
     if image.width() > target.0 || image.height() > target.1 {
         return Err(anyhow!(
             "captured frame is larger than its encoded dimensions"
@@ -1251,8 +1251,8 @@ pub(crate) fn pad_video_frame(image: RgbaImage, target: (u32, u32)) -> Result<Rg
         return Ok(image);
     }
     let mut frame = RgbaImage::from_pixel(target.0, target.1, Rgba([0, 0, 0, 255]));
-    image::imageops::overlay(&mut frame, &image, 0, 0);
-    Ok(frame)
+    image::imageops::overlay(&mut frame, image.as_ref(), 0, 0);
+    Ok(Arc::new(frame))
 }
 
 pub fn list_windows(backend: Backend) -> Result<Vec<WindowInfo>> {
@@ -1434,10 +1434,118 @@ fn x11_to_rgba(width: u32, height: u32, data: &[u8], format: X11PixelFormat) -> 
             data.len()
         ));
     }
+    if width == 0 || height == 0 {
+        return RgbaImage::from_raw(width, height, Vec::new())
+            .ok_or_else(|| anyhow!("X11 frame was invalid"));
+    }
 
-    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-    for row in data.chunks_exact(row_bytes).take(height as usize) {
-        for pixel in row.chunks_exact(bytes_per_pixel).take(width as usize) {
+    let w = width as usize;
+    let h = height as usize;
+    let r = channel_byte_index(format.red_mask, bytes_per_pixel, format.lsb_first);
+    let g = channel_byte_index(format.green_mask, bytes_per_pixel, format.lsb_first);
+    let b = channel_byte_index(format.blue_mask, bytes_per_pixel, format.lsb_first);
+    let rgba = match (format.bits_per_pixel, r, g, b) {
+        (32, Some(2), Some(1), Some(0)) => decode_packed_fast::<4, 2, 1, 0>(data, row_bytes, w, h),
+        (32, Some(0), Some(1), Some(2)) => decode_packed_fast::<4, 0, 1, 2>(data, row_bytes, w, h),
+        (32, Some(1), Some(2), Some(3)) => decode_packed_fast::<4, 1, 2, 3>(data, row_bytes, w, h),
+        (32, Some(3), Some(2), Some(1)) => decode_packed_fast::<4, 3, 2, 1>(data, row_bytes, w, h),
+        (24, Some(2), Some(1), Some(0)) => decode_packed_fast::<3, 2, 1, 0>(data, row_bytes, w, h),
+        (24, Some(0), Some(1), Some(2)) => decode_packed_fast::<3, 0, 1, 2>(data, row_bytes, w, h),
+        (32, Some(r), Some(g), Some(b)) => {
+            decode_packed_indexed::<4>(data, row_bytes, w, h, r, g, b)
+        }
+        (24, Some(r), Some(g), Some(b)) => {
+            decode_packed_indexed::<3>(data, row_bytes, w, h, r, g, b)
+        }
+        _ => x11_to_rgba_generic(w, h, data, row_bytes, bytes_per_pixel, format),
+    };
+    RgbaImage::from_raw(width, height, rgba).ok_or_else(|| anyhow!("X11 frame was invalid"))
+}
+
+fn channel_byte_index(mask: u32, bytes_per_pixel: usize, lsb_first: bool) -> Option<usize> {
+    let shift = match mask {
+        0x0000_00ff => 0,
+        0x0000_ff00 => 1,
+        0x00ff_0000 => 2,
+        0xff00_0000 => 3,
+        _ => return None,
+    };
+    if shift >= bytes_per_pixel {
+        return None;
+    }
+    Some(if lsb_first {
+        shift
+    } else {
+        bytes_per_pixel - 1 - shift
+    })
+}
+
+fn decode_packed_fast<const BPP: usize, const R: usize, const G: usize, const B: usize>(
+    data: &[u8],
+    row_bytes: usize,
+    width: usize,
+    height: usize,
+) -> Vec<u8> {
+    let mut rgba = vec![0u8; width * height * 4];
+    let dst_row_bytes = width * 4;
+    for (src_row, dst_row) in data
+        .chunks_exact(row_bytes)
+        .take(height)
+        .zip(rgba.chunks_exact_mut(dst_row_bytes))
+    {
+        for (src, dst) in src_row
+            .as_chunks::<BPP>()
+            .0
+            .iter()
+            .take(width)
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            *dst = [src[R], src[G], src[B], 255];
+        }
+    }
+    rgba
+}
+
+fn decode_packed_indexed<const BPP: usize>(
+    data: &[u8],
+    row_bytes: usize,
+    width: usize,
+    height: usize,
+    r: usize,
+    g: usize,
+    b: usize,
+) -> Vec<u8> {
+    let mut rgba = vec![0u8; width * height * 4];
+    let dst_row_bytes = width * 4;
+    for (src_row, dst_row) in data
+        .chunks_exact(row_bytes)
+        .take(height)
+        .zip(rgba.chunks_exact_mut(dst_row_bytes))
+    {
+        for (src, dst) in src_row
+            .as_chunks::<BPP>()
+            .0
+            .iter()
+            .take(width)
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            *dst = [src[r], src[g], src[b], 255];
+        }
+    }
+    rgba
+}
+
+fn x11_to_rgba_generic(
+    width: usize,
+    height: usize,
+    data: &[u8],
+    row_bytes: usize,
+    bytes_per_pixel: usize,
+    format: X11PixelFormat,
+) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for row in data.chunks_exact(row_bytes).take(height) {
+        for pixel in row.chunks_exact(bytes_per_pixel).take(width) {
             let value = if format.lsb_first {
                 pixel.iter().enumerate().fold(0u32, |value, (index, byte)| {
                     value | (u32::from(*byte) << (index * 8))
@@ -1455,7 +1563,7 @@ fn x11_to_rgba(width: u32, height: u32, data: &[u8], format: X11PixelFormat) -> 
             ]);
         }
     }
-    RgbaImage::from_raw(width, height, rgba).ok_or_else(|| anyhow!("X11 frame was invalid"))
+    rgba
 }
 
 fn rgba_to_x11(
@@ -1652,7 +1760,7 @@ mod tests {
 
     #[test]
     fn pads_odd_area_frames_without_moving_or_resizing_the_captured_pixels() {
-        let image = RgbaImage::from_raw(3, 3, [9, 8, 7, 255].repeat(9)).expect("image");
+        let image = Arc::new(RgbaImage::from_raw(3, 3, [9, 8, 7, 255].repeat(9)).expect("image"));
         let padded = pad_video_frame(image, even_video_dimensions((3, 3))).expect("padded frame");
 
         assert_eq!(padded.dimensions(), (4, 4));
@@ -2215,5 +2323,154 @@ mod tests {
             }
         );
         assert_eq!(scaled.display_origin(), DisplayOrigin { x: 2400, y: 0 });
+    }
+
+    #[test]
+    fn fast_x11_to_rgba_matches_generic_masked_channel_across_24_and_32_bit_visuals() {
+        let formats = [
+            X11PixelFormat {
+                bits_per_pixel: 32,
+                scanline_pad: 32,
+                lsb_first: true,
+                red_mask: 0x00ff_0000,
+                green_mask: 0x0000_ff00,
+                blue_mask: 0x0000_00ff,
+            },
+            X11PixelFormat {
+                bits_per_pixel: 32,
+                scanline_pad: 32,
+                lsb_first: false,
+                red_mask: 0x00ff_0000,
+                green_mask: 0x0000_ff00,
+                blue_mask: 0x0000_00ff,
+            },
+            X11PixelFormat {
+                bits_per_pixel: 32,
+                scanline_pad: 32,
+                lsb_first: true,
+                red_mask: 0x0000_00ff,
+                green_mask: 0x0000_ff00,
+                blue_mask: 0x00ff_0000,
+            },
+            X11PixelFormat {
+                bits_per_pixel: 32,
+                scanline_pad: 32,
+                lsb_first: false,
+                red_mask: 0x0000_00ff,
+                green_mask: 0x0000_ff00,
+                blue_mask: 0x00ff_0000,
+            },
+            X11PixelFormat {
+                bits_per_pixel: 32,
+                scanline_pad: 64,
+                lsb_first: true,
+                red_mask: 0xff00_0000,
+                green_mask: 0x00ff_0000,
+                blue_mask: 0x0000_ff00,
+            },
+            X11PixelFormat {
+                bits_per_pixel: 32,
+                scanline_pad: 64,
+                lsb_first: false,
+                red_mask: 0xff00_0000,
+                green_mask: 0x00ff_0000,
+                blue_mask: 0x0000_ff00,
+            },
+            X11PixelFormat {
+                bits_per_pixel: 32,
+                scanline_pad: 32,
+                lsb_first: true,
+                red_mask: 0x0000_ff00,
+                green_mask: 0x00ff_0000,
+                blue_mask: 0xff00_0000,
+            },
+            X11PixelFormat {
+                bits_per_pixel: 24,
+                scanline_pad: 32,
+                lsb_first: true,
+                red_mask: 0x00ff_0000,
+                green_mask: 0x0000_ff00,
+                blue_mask: 0x0000_00ff,
+            },
+            X11PixelFormat {
+                bits_per_pixel: 24,
+                scanline_pad: 32,
+                lsb_first: false,
+                red_mask: 0x00ff_0000,
+                green_mask: 0x0000_ff00,
+                blue_mask: 0x0000_00ff,
+            },
+            X11PixelFormat {
+                bits_per_pixel: 24,
+                scanline_pad: 16,
+                lsb_first: true,
+                red_mask: 0x0000_00ff,
+                green_mask: 0x0000_ff00,
+                blue_mask: 0x00ff_0000,
+            },
+            X11PixelFormat {
+                bits_per_pixel: 24,
+                scanline_pad: 8,
+                lsb_first: false,
+                red_mask: 0x0000_00ff,
+                green_mask: 0x0000_ff00,
+                blue_mask: 0x00ff_0000,
+            },
+            X11PixelFormat {
+                bits_per_pixel: 24,
+                scanline_pad: 32,
+                lsb_first: true,
+                red_mask: 0x0000_ff00,
+                green_mask: 0x00ff_0000,
+                blue_mask: 0x0000_00ff,
+            },
+        ];
+
+        let width = 17_u32;
+        let height = 16_u32;
+        for format in formats {
+            let bpp = usize::from(format.bits_per_pixel).div_ceil(8);
+            let row_bits = width as usize * usize::from(format.bits_per_pixel);
+            let pad = usize::from(format.scanline_pad);
+            let row_bytes = row_bits.div_ceil(pad) * pad / 8;
+            let mut data = vec![0u8; row_bytes * height as usize];
+            for (index, byte) in data.iter_mut().enumerate() {
+                *byte = ((index * 37 + 13) & 0xff) as u8;
+            }
+            let fast = x11_to_rgba(width, height, &data, format).expect("fast x11 decode");
+            let expected = x11_to_rgba_generic(
+                width as usize,
+                height as usize,
+                &data,
+                row_bytes,
+                bpp,
+                format,
+            );
+            assert_eq!(
+                fast.into_raw(),
+                expected,
+                "mismatch for bpp={} pad={} lsb={} masks=({:#x},{:#x},{:#x})",
+                format.bits_per_pixel,
+                format.scanline_pad,
+                format.lsb_first,
+                format.red_mask,
+                format.green_mask,
+                format.blue_mask,
+            );
+        }
+    }
+
+    #[test]
+    fn pad_video_frame_reuses_arc_when_dimensions_already_match() {
+        let image = Arc::new(RgbaImage::from_pixel(4, 4, Rgba([5, 6, 7, 255])));
+        let same = pad_video_frame(image.clone(), (4, 4)).expect("same size");
+        assert!(Arc::ptr_eq(&image, &same));
+
+        let odd = Arc::new(RgbaImage::from_pixel(3, 3, Rgba([5, 6, 7, 255])));
+        let padded = pad_video_frame(odd.clone(), (4, 4)).expect("padded size");
+        assert!(!Arc::ptr_eq(&odd, &padded));
+        assert_eq!(padded.dimensions(), (4, 4));
+        assert_eq!(padded.get_pixel(2, 2).0, [5, 6, 7, 255]);
+        assert_eq!(padded.get_pixel(3, 3).0, [0, 0, 0, 255]);
     }
 }
