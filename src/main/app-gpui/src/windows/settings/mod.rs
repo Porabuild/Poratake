@@ -162,6 +162,7 @@ impl SettingsWindow {
         self.store.update(apply);
         self.sync_config();
         crate::intents::refresh_shell(cx);
+        cx.defer(crate::windows::recording_control::video_settings::notify_recording_views);
 
         if before_preview_corner != self.config.preview.corner {
             crate::windows::capture_preview::CapturePreviewWindow::reposition(cx);

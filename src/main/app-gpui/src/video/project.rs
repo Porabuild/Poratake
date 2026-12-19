@@ -138,9 +138,48 @@ pub fn recording_features(path: &Path) -> RecordingFeatures {
     }
 }
 
+pub fn create_direct_recording_path(directory: &Path, container: &str) -> Result<PathBuf, String> {
+    create_direct_recording_path_at(directory, container, chrono::Local::now())
+}
+
+fn create_direct_recording_path_at(
+    directory: &Path,
+    container: &str,
+    at: chrono::DateTime<chrono::Local>,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(directory).map_err(|error| {
+        format!(
+            "Could not create recording directory {}. {error}",
+            directory.display()
+        )
+    })?;
+    let extension = match container {
+        "mkv" => "mkv",
+        "mov" => "mov",
+        _ => "mp4",
+    };
+    let pattern = crate::config::schema::default_naming_pattern();
+    let generated =
+        crate::editor::filename::generate_filename(&pattern, "Recording", extension, at);
+    let ext_suffix = format!(".{extension}");
+    let stem = generated
+        .strip_suffix(&ext_suffix)
+        .unwrap_or(&generated)
+        .to_string();
+
+    let mut path = directory.join(&generated);
+    let mut suffix = 2_u32;
+    while path.exists() {
+        path = directory.join(format!("{stem} {suffix}.{extension}"));
+        suffix += 1;
+    }
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone as _;
 
     #[test]
     fn resolves_project_sidecars_inside_the_project_folder() {
@@ -187,5 +226,39 @@ mod tests {
         let renamed = rename_project(&project, "New: Name").expect("rename project");
         assert_eq!(renamed, dir.path().join("New- Name.poratake"));
         assert!(renamed.is_dir());
+    }
+
+    #[test]
+    fn create_direct_recording_path_uses_container_extension_and_avoids_collisions() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target_dir = dir.path().join("nested");
+        let at = chrono::Local
+            .with_ymd_and_hms(2026, 12, 19, 10, 30, 45)
+            .single()
+            .expect("timestamp");
+
+        let first = create_direct_recording_path_at(&target_dir, "mp4", at).expect("mp4 path");
+        assert_eq!(
+            first,
+            target_dir.join("Recording 2026-12-19 at 10.30.45.mp4")
+        );
+        assert!(target_dir.is_dir());
+
+        std::fs::write(&first, []).expect("occupy first path");
+        let second =
+            create_direct_recording_path_at(&target_dir, "unknown", at).expect("collision path");
+        assert_eq!(
+            second,
+            target_dir.join("Recording 2026-12-19 at 10.30.45 2.mp4")
+        );
+
+        let mkv = create_direct_recording_path_at(&target_dir, "mkv", at).expect("mkv path");
+        assert_eq!(mkv, target_dir.join("Recording 2026-12-19 at 10.30.45.mkv"));
+
+        let mov = create_direct_recording_path_at(&target_dir, "mov", at).expect("mov path");
+        assert_eq!(mov, target_dir.join("Recording 2026-12-19 at 10.30.45.mov"));
+
+        let live = create_direct_recording_path(&target_dir, "mp4").expect("live path");
+        assert_eq!(live.extension().and_then(|ext| ext.to_str()), Some("mp4"));
     }
 }

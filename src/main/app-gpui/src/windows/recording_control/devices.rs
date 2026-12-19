@@ -148,14 +148,15 @@ impl RecordingControl {
         if pending_for_owner || self.menu.is_open_for(owner.as_ref(), cx) {
             self.pending_device_menu = None;
             self.menu.close(window, cx);
-            self.sync_window_bounds(window, cx, false);
+            self.sync_window_bounds(window, cx, ExpandedPanel::None);
             cx.notify();
             return;
         }
 
+        self.video_settings_open = false;
         let expanded = window.bounds().size.height >= px(DEVICE_MENU_WINDOW_HEIGHT);
         self.pending_device_menu = Some((kind, owner));
-        self.sync_window_bounds(window, cx, true);
+        self.sync_window_bounds(window, cx, ExpandedPanel::DeviceMenu);
         if expanded {
             self.open_pending_device_menu(window, cx);
         }

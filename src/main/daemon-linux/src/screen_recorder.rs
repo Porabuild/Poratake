@@ -17,8 +17,9 @@
 
 use image::RgbaImage;
 use poratake_daemon_common::contract::{
-    RECORDING_TARGET_CLOSED, SCREEN_RECORDER_MODULE, ScreenRecorderMethod,
-    ScreenRecorderMicrophoneRequest, ScreenRecorderStartRequest, ScreenRecorderToggleRequest,
+    RECORDING_TARGET_CLOSED, SCREEN_RECORDER_MODULE, ScreenRecorderCapabilities,
+    ScreenRecorderMethod, ScreenRecorderMicrophoneRequest, ScreenRecorderStartRequest,
+    ScreenRecorderToggleRequest, resolve_scaled_dimensions,
 };
 use poratake_daemon_common::ffmpeg;
 use poratake_daemon_common::geometry::CaptureRect;
@@ -41,7 +42,10 @@ use crate::capture::{
     x11_region_source,
 };
 use crate::recording_input::{CursorTimeline, InputRecorder};
-use crate::recording_tracks::{Track, TrackKind, TrackPrefs, spawn_tracks};
+use crate::recording_tracks::{
+    MuxAudioSources, Track, TrackKind, TrackPrefs, resolve_mux_audio_sources, signal_child,
+    spawn_tracks,
+};
 
 enum RecorderInput {
     X11(InputRecorder),
@@ -148,6 +152,9 @@ struct ActiveRecording {
     pump_done: Option<Receiver<()>>,
     tracks: Vec<Track>,
     input: Option<RecorderInput>,
+    codec: Arc<Mutex<ffmpeg::LinuxVideoCodec>>,
+    container: &'static str,
+    has_muxed_audio: bool,
 }
 
 impl Drop for ActiveRecording {
@@ -249,13 +256,14 @@ impl ScreenRecorderModule {
         if wire.ios_device_id.is_some() {
             eprintln!("[recorder] iOS device overlays are not implemented on Linux; ignoring");
         }
-        let Some(ffmpeg_binary) = ffmpeg::resolve_h264() else {
+        let Some(ffmpeg_binary) = ffmpeg::resolve_h264().or_else(ffmpeg::resolve) else {
             return reply_error(
                 "CONFIGURATION_ERROR",
-                "recording on Linux needs FFmpeg with a working hardware H.264 encoder or libx264 on PATH \
+                "recording on Linux needs FFmpeg with a working hardware video encoder or libx264 on PATH \
                  (or PORATAKE_FFMPEG_PATH)",
             );
         };
+        let options = ResolvedStartOptions::from_wire(&wire);
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         if !reserve_setup(&self.recording, &self.setup_pending, generation) {
             return reply_error("INVALID_STATE", "a recording is already active");
@@ -278,23 +286,33 @@ impl ScreenRecorderModule {
             .parent()
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let mut kinds = Vec::new();
-        if self.track_prefs.system_enabled(wire.include_audio) {
-            kinds.push(TrackKind::System);
-        }
-        let microphone_device = if self.track_prefs.microphone_enabled(wire.mic_enabled) {
-            kinds.push(TrackKind::Microphone);
+        let system_enabled = self.track_prefs.system_enabled(wire.include_audio);
+        let mic_enabled = self.track_prefs.microphone_enabled(wire.mic_enabled);
+        let microphone_device = if mic_enabled {
             self.track_prefs
                 .microphone_device(wire.mic_device_id.as_deref())
         } else {
             None
         };
-        let camera_device = if self.track_prefs.camera_enabled(wire.camera_enabled) {
-            kinds.push(TrackKind::Camera);
+        let camera_enabled =
+            !options.is_direct && self.track_prefs.camera_enabled(wire.camera_enabled);
+        let camera_device = if camera_enabled {
             wire.camera_device_id.clone()
         } else {
             None
         };
+        let mut kinds = Vec::new();
+        if !options.mux_audio {
+            if system_enabled {
+                kinds.push(TrackKind::System);
+            }
+            if mic_enabled {
+                kinds.push(TrackKind::Microphone);
+            }
+        }
+        if camera_enabled {
+            kinds.push(TrackKind::Camera);
+        }
 
         let (first_frame_tx, first_frame_rx) = std::sync::mpsc::channel();
         let (fatal_tx, fatal_rx) = std::sync::mpsc::channel();
@@ -388,6 +406,8 @@ impl ScreenRecorderModule {
                         let source = match crate::screencast::RecordingSource::open(
                             capture_rect,
                             frame_rate,
+                            options.capture_cursor,
+                            options.track_cursor,
                         ) {
                             Ok(source) => source,
                             Err(error) => {
@@ -401,7 +421,7 @@ impl ScreenRecorderModule {
                             }
                         };
                         let (width, height) = source.size();
-                        wayland_cursor = Some(source.cursor_timeline());
+                        wayland_cursor = source.cursor_timeline();
                         grab_frame = Box::new(move || source.next_frame());
                         CaptureRect {
                             x: 0,
@@ -412,6 +432,7 @@ impl ScreenRecorderModule {
                     }
                     #[cfg(not(feature = "wayland"))]
                     {
+                        let _ = options.capture_cursor;
                         clear_setup_pending(&setup_pending, generation);
                         respond_error(
                             &request_id,
@@ -432,6 +453,12 @@ impl ScreenRecorderModule {
                 }
             };
             let encoded_size = even_video_dimensions((grab.width as u32, grab.height as u32));
+            let output_size = resolve_scaled_dimensions(
+                encoded_size.0,
+                encoded_size.1,
+                options.output_width,
+                options.output_height,
+            );
             let video_grab = CaptureRect {
                 width: encoded_size.0 as i32,
                 height: encoded_size.1 as i32,
@@ -439,39 +466,54 @@ impl ScreenRecorderModule {
             };
             let mut frame_source = grab_frame;
             grab_frame = Box::new(move || pad_video_frame(frame_source()?, encoded_size));
-            let available = ffmpeg::query_linux_h264_encoders(&ffmpeg_binary);
-            let Some(selected_kind) = ffmpeg::resolve_linux_h264_encoder(&ffmpeg_binary, available)
+            let Some(selected_encoder) = resolve_recording_encoder(&ffmpeg_binary, &options.codec)
             else {
                 clear_setup_pending(&setup_pending, generation);
                 respond_error(
                     &request_id,
                     "CONFIGURATION_ERROR",
-                    "recording on Linux needs FFmpeg with a working hardware H.264 encoder or libx264 on PATH \
+                    "recording on Linux needs FFmpeg with a working hardware video encoder or libx264 on PATH \
                      (or PORATAKE_FFMPEG_PATH)",
                 );
                 return;
             };
-            let (child, stdin, active_kind) = match spawn_ffmpeg_with_encoder(
-                &ffmpeg_binary,
-                &selected_kind,
-                encoded_size.0,
-                encoded_size.1,
+            let x264_available = ffmpeg::probe_linux_video_capabilities(&ffmpeg_binary)
+                .iter()
+                .any(|cap| cap.backend == "libx264");
+            let audio_sources = if options.mux_audio {
+                resolve_mux_audio_sources(system_enabled, mic_enabled, microphone_device.as_deref())
+            } else {
+                MuxAudioSources::default()
+            };
+            let has_muxed_audio = !audio_sources.is_empty();
+            let encode_config = FfmpegRecordingConfig {
+                src_width: encoded_size.0,
+                src_height: encoded_size.1,
+                out_width: output_size.0,
+                out_height: output_size.1,
                 frame_rate,
+                rate: options.rate,
+                container: options.container,
+                fragmented: options.fragmented,
+                audio_sources,
+            };
+            let (child, stdin, active_encoder) = match spawn_ffmpeg_with_encoder(
+                &ffmpeg_binary,
+                &selected_encoder,
+                &encode_config,
                 &output_path,
             ) {
-                Some((child, stdin)) => (child, stdin, selected_kind),
-                None if ffmpeg::should_fallback_to_software(&selected_kind, 0, available.x264) => {
+                Some((child, stdin)) => (child, stdin, selected_encoder),
+                None if should_fallback_video_to_software(&selected_encoder, 0, x264_available) => {
                     eprintln!(
                         "[recorder] encoder {} failed to spawn; falling back to libx264",
-                        selected_kind.label()
+                        selected_encoder.label()
                     );
-                    let fallback_kind = ffmpeg::LinuxH264Encoder::X264;
+                    let fallback_encoder = x264_encoder();
                     let Some((child, stdin)) = spawn_ffmpeg_with_encoder(
                         &ffmpeg_binary,
-                        &fallback_kind,
-                        encoded_size.0,
-                        encoded_size.1,
-                        frame_rate,
+                        &fallback_encoder,
+                        &encode_config,
                         &output_path,
                     ) else {
                         clear_setup_pending(&setup_pending, generation);
@@ -482,7 +524,7 @@ impl ScreenRecorderModule {
                         );
                         return;
                     };
-                    (child, stdin, fallback_kind)
+                    (child, stdin, fallback_encoder)
                 }
                 None => {
                     clear_setup_pending(&setup_pending, generation);
@@ -494,18 +536,22 @@ impl ScreenRecorderModule {
                     return;
                 }
             };
-            eprintln!("[recorder] using H.264 encoder: {}", active_kind.label());
+            eprintln!(
+                "[recorder] using {} encoder: {}",
+                active_encoder.codec.as_str(),
+                active_encoder.label()
+            );
             let child = Arc::new(Mutex::new(child));
+            let active_codec = Arc::new(Mutex::new(active_encoder.codec));
             let pump_fallback =
-                ffmpeg::should_fallback_to_software(&active_kind, 0, available.x264).then(|| {
+                should_fallback_video_to_software(&active_encoder, 0, x264_available).then(|| {
                     SoftwareFallback {
                         binary: ffmpeg_binary.clone(),
-                        width: encoded_size.0,
-                        height: encoded_size.1,
-                        frame_rate,
+                        config: encode_config,
                         output_path: output_path.clone(),
                         child: child.clone(),
-                        failed_label: active_kind.label(),
+                        active_codec: active_codec.clone(),
+                        failed_label: active_encoder.label(),
                     }
                 });
 
@@ -514,22 +560,32 @@ impl ScreenRecorderModule {
             // 0. A machine without a Pulse/PipeWire server or camera (or the
             // requested device) gets a recording without that track instead
             // of a failed start.
-            let tracks = spawn_tracks(
-                &ffmpeg_binary,
-                &camera_hub,
-                &kinds,
-                microphone_device.as_deref(),
-                camera_device.as_deref(),
-                frame_rate,
-                &output_directory,
-            );
+            let tracks = if kinds.is_empty() {
+                Vec::new()
+            } else {
+                spawn_tracks(
+                    &ffmpeg_binary,
+                    &camera_hub,
+                    &kinds,
+                    microphone_device.as_deref(),
+                    camera_device.as_deref(),
+                    frame_rate,
+                    &output_directory,
+                )
+            };
             let input = match backend {
-                Backend::X11 => {
-                    InputRecorder::start(grab, video_grab, keyboard_enabled, window_bounds)
-                        .map(RecorderInput::X11)
+                Backend::X11 if options.track_cursor || keyboard_enabled => InputRecorder::start(
+                    grab,
+                    video_grab,
+                    options.track_cursor,
+                    keyboard_enabled,
+                    window_bounds,
+                )
+                .map(RecorderInput::X11),
+                Backend::Wayland if options.track_cursor => {
+                    wayland_cursor.map(RecorderInput::Wayland)
                 }
-                Backend::Wayland => wayland_cursor.map(RecorderInput::Wayland),
-                Backend::Headless => None,
+                Backend::X11 | Backend::Wayland | Backend::Headless => None,
             };
 
             if let Some(input) = input.as_ref() {
@@ -550,6 +606,9 @@ impl ScreenRecorderModule {
                 pump_done: Some(done_rx),
                 tracks,
                 input,
+                codec: active_codec,
+                container: options.container,
+                has_muxed_audio,
             });
             clear_setup_pending(&setup_pending, generation);
             drop(recording);
@@ -655,6 +714,15 @@ impl ScreenRecorderModule {
         for track in &mut active.tracks {
             track.pause();
         }
+        if active.has_muxed_audio {
+            signal_child(
+                &mut active
+                    .child
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                libc::SIGSTOP,
+            );
+        }
         if let Some(input) = active.input.as_ref() {
             input.pause();
         }
@@ -698,6 +766,15 @@ impl ScreenRecorderModule {
         active.control.pace_changed.notify_all();
         for track in &mut active.tracks {
             track.resume();
+        }
+        if active.has_muxed_audio {
+            signal_child(
+                &mut active
+                    .child
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                libc::SIGCONT,
+            );
         }
         if let Some(input) = active.input.as_ref() {
             input.resume();
@@ -753,6 +830,15 @@ impl ScreenRecorderModule {
         Reply::Now(Ok(Some(payload)))
     }
 
+    fn capabilities(&self) -> Reply {
+        let binary = ffmpeg::resolve_h264().or_else(ffmpeg::resolve);
+        let capabilities = capabilities_for_binary(binary.as_deref());
+        match serde_json::to_value(capabilities) {
+            Ok(payload) => Reply::Now(Ok(Some(payload))),
+            Err(error) => reply_error("INTERNAL_ERROR", &format!("{error}")),
+        }
+    }
+
     fn set_microphone(&self, request: &Request) -> Reply {
         let Ok(params) = params::<ScreenRecorderMicrophoneRequest>(request) else {
             return reply_error("INVALID_PARAMS", "invalid microphone params");
@@ -791,6 +877,7 @@ impl Module for ScreenRecorderModule {
             Some(ScreenRecorderMethod::Resume) => self.resume(request),
             Some(ScreenRecorderMethod::Stop) => self.stop(request),
             Some(ScreenRecorderMethod::Status) => self.status(request),
+            Some(ScreenRecorderMethod::Capabilities) => self.capabilities(),
             Some(ScreenRecorderMethod::SetMicrophone) => self.set_microphone(request),
             Some(ScreenRecorderMethod::SetSystemAudio) => self.set_system_audio(request),
             Some(ScreenRecorderMethod::SetCamera) => self.set_camera(request),
@@ -840,6 +927,15 @@ fn finalize_stop(
     setup_pending: Arc<Mutex<Option<u64>>>,
 ) {
     signal_pump_stop(&active.control);
+    if active.has_muxed_audio {
+        signal_child(
+            &mut active
+                .child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            libc::SIGCONT,
+        );
+    }
     for track in &mut active.tracks {
         track.request_finalize();
     }
@@ -908,33 +1004,31 @@ fn finalize_stop(
     }
     let (cursor_path, keys_path) = input_files.unwrap_or((None, None));
     let output_path = active.output_path.to_string_lossy().into_owned();
+    let codec = active
+        .codec
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_str();
+    let file_size_bytes = std::fs::metadata(&active.output_path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let summary = StopSummary {
+        output_path,
+        cursor_path,
+        camera_path,
+        keys_path,
+        system_audio_path,
+        mic_audio_path,
+        duration,
+        codec,
+        container: active.container,
+        file_size_bytes,
+    };
     clear_setup_pending(&setup_pending, active.generation);
-    respond_success(
-        &request_id,
-        json!({
-            "success": true,
-            "state": "idle",
-            "message": "Recording stopped",
-            "outputPath": output_path,
-            "cursorPath": cursor_path,
-            "cameraPath": camera_path,
-            "keysPath": keys_path,
-            "systemAudioPath": system_audio_path,
-            "micAudioPath": mic_audio_path,
-            "duration": duration,
-        }),
-    );
+    respond_success(&request_id, stop_reply_payload(&summary));
     send_event(
         "screen-recorder:stopped",
-        Some(json!({
-            "outputPath": output_path,
-            "cursorPath": cursor_path,
-            "cameraPath": camera_path,
-            "keysPath": keys_path,
-            "systemAudioPath": system_audio_path,
-            "micAudioPath": mic_audio_path,
-            "duration": duration,
-        })),
+        Some(stop_event_payload(&summary)),
     );
 }
 
@@ -1042,11 +1136,10 @@ fn finish_pump_and_encoder(
 
 struct SoftwareFallback {
     binary: std::path::PathBuf,
-    width: u32,
-    height: u32,
-    frame_rate: u32,
+    config: FfmpegRecordingConfig,
     output_path: std::path::PathBuf,
     child: Arc<Mutex<Child>>,
+    active_codec: Arc<Mutex<ffmpeg::LinuxVideoCodec>>,
     failed_label: &'static str,
 }
 
@@ -1064,18 +1157,21 @@ fn swap_to_software_encoder(fallback: SoftwareFallback) -> Option<ChildStdin> {
         "[recorder] encoder {} failed on first frame; falling back to libx264",
         fallback.failed_label
     );
+    let fallback_encoder = x264_encoder();
     let (new_child, new_stdin) = spawn_ffmpeg_with_encoder(
         &fallback.binary,
-        &ffmpeg::LinuxH264Encoder::X264,
-        fallback.width,
-        fallback.height,
-        fallback.frame_rate,
+        &fallback_encoder,
+        &fallback.config,
         &fallback.output_path,
     )?;
     *fallback
         .child
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = new_child;
+    *fallback
+        .active_codec
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = fallback_encoder.codec;
     new_stdin.lock().unwrap().take()
 }
 
@@ -1274,22 +1370,258 @@ fn run_pump(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedStartOptions {
+    is_direct: bool,
+    mux_audio: bool,
+    capture_cursor: bool,
+    track_cursor: bool,
+    container: &'static str,
+    codec: String,
+    rate: ffmpeg::VideoRate,
+    output_width: Option<u32>,
+    output_height: Option<u32>,
+    fragmented: bool,
+}
+
+impl ResolvedStartOptions {
+    fn from_wire(wire: &ScreenRecorderStartRequest) -> Self {
+        let is_direct = matches!(wire.mode.as_deref(), Some("direct"));
+        let mux_audio = wire.mux_audio.unwrap_or(is_direct);
+        let capture_cursor = wire.capture_cursor.unwrap_or(is_direct);
+        let track_cursor = wire.track_cursor.unwrap_or(!is_direct);
+        let container = resolve_container(wire.container.as_deref(), &wire.output_path);
+        let codec = wire.codec.as_deref().unwrap_or("auto").to_string();
+        let rate = resolve_video_rate(
+            wire.rate_control.as_deref(),
+            wire.bitrate_kbps,
+            wire.quality_level,
+        );
+        let fragmented = wire.fragmented.unwrap_or(true);
+        Self {
+            is_direct,
+            mux_audio,
+            capture_cursor,
+            track_cursor,
+            container,
+            codec,
+            rate,
+            output_width: wire.output_width,
+            output_height: wire.output_height,
+            fragmented,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FfmpegRecordingConfig {
+    src_width: u32,
+    src_height: u32,
+    out_width: u32,
+    out_height: u32,
+    frame_rate: u32,
+    rate: ffmpeg::VideoRate,
+    container: &'static str,
+    fragmented: bool,
+    audio_sources: MuxAudioSources,
+}
+
+struct StopSummary {
+    output_path: String,
+    cursor_path: Option<std::path::PathBuf>,
+    camera_path: Option<String>,
+    keys_path: Option<std::path::PathBuf>,
+    system_audio_path: Option<String>,
+    mic_audio_path: Option<String>,
+    duration: f64,
+    codec: &'static str,
+    container: &'static str,
+    file_size_bytes: u64,
+}
+
+fn stop_reply_payload(summary: &StopSummary) -> serde_json::Value {
+    json!({
+        "success": true,
+        "state": "idle",
+        "message": "Recording stopped",
+        "outputPath": summary.output_path,
+        "cursorPath": summary.cursor_path,
+        "cameraPath": summary.camera_path,
+        "keysPath": summary.keys_path,
+        "systemAudioPath": summary.system_audio_path,
+        "micAudioPath": summary.mic_audio_path,
+        "duration": summary.duration,
+        "codec": summary.codec,
+        "container": summary.container,
+        "fileSizeBytes": summary.file_size_bytes,
+    })
+}
+
+fn stop_event_payload(summary: &StopSummary) -> serde_json::Value {
+    json!({
+        "outputPath": summary.output_path,
+        "cursorPath": summary.cursor_path,
+        "cameraPath": summary.camera_path,
+        "keysPath": summary.keys_path,
+        "systemAudioPath": summary.system_audio_path,
+        "micAudioPath": summary.mic_audio_path,
+        "duration": summary.duration,
+        "codec": summary.codec,
+        "container": summary.container,
+        "fileSizeBytes": summary.file_size_bytes,
+    })
+}
+
+fn capabilities_for_binary(binary: Option<&std::path::Path>) -> ScreenRecorderCapabilities {
+    let encoders = binary
+        .map(ffmpeg::probe_linux_video_capabilities)
+        .unwrap_or_default();
+    ScreenRecorderCapabilities {
+        encoders,
+        supports_muxed_audio: true,
+        supports_output_scaling: true,
+        supports_cursor_capture: true,
+        supports_fragmented_mp4: true,
+        supports_mkv: true,
+    }
+}
+
+fn resolve_container(requested: Option<&str>, output_path: &std::path::Path) -> &'static str {
+    if let Some(container) = requested {
+        return match container {
+            "mkv" => "mkv",
+            "mov" => "mov",
+            _ => "mp4",
+        };
+    }
+    match output_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("mkv") => "mkv",
+        Some("mov") => "mov",
+        _ => "mp4",
+    }
+}
+
+fn resolve_video_rate(
+    rate_control: Option<&str>,
+    bitrate_kbps: Option<u32>,
+    quality_level: Option<u32>,
+) -> ffmpeg::VideoRate {
+    match (rate_control, bitrate_kbps) {
+        (Some("cq"), _) => ffmpeg::VideoRate::Crf(quality_level.unwrap_or(23)),
+        (_, Some(kbps)) => ffmpeg::VideoRate::Bitrate(kbps.saturating_mul(1000)),
+        (_, None) => ffmpeg::VideoRate::Crf(quality_level.unwrap_or(23)),
+    }
+}
+
+fn x264_encoder() -> ffmpeg::LinuxVideoEncoder {
+    ffmpeg::LinuxVideoEncoder {
+        codec: ffmpeg::LinuxVideoCodec::H264,
+        backend: ffmpeg::LinuxVideoBackend::X264,
+    }
+}
+
+fn should_fallback_video_to_software(
+    encoder: &ffmpeg::LinuxVideoEncoder,
+    frames_written: u64,
+    x264_available: bool,
+) -> bool {
+    x264_available && frames_written == 0 && encoder.is_hardware()
+}
+
+fn resolve_recording_encoder(
+    binary: &std::path::Path,
+    requested_codec: &str,
+) -> Option<ffmpeg::LinuxVideoEncoder> {
+    ffmpeg::resolve_linux_video_encoder(binary, requested_codec).or_else(|| {
+        if requested_codec == "auto" {
+            return None;
+        }
+        eprintln!(
+            "[recorder] requested codec {requested_codec} is unavailable; falling back to auto"
+        );
+        ffmpeg::resolve_linux_video_encoder(binary, "auto")
+    })
+}
+
+fn split_video_input_and_output(video_args: &[String]) -> (&[String], &[String]) {
+    let pipe_end = video_args
+        .windows(2)
+        .position(|pair| pair[0] == "-i" && pair[1] == "pipe:0")
+        .map(|index| index + 2)
+        .unwrap_or(video_args.len());
+    let tail = &video_args[pipe_end..];
+    let output_end = match tail.last().map(String::as_str) {
+        Some("-y") => tail.len() - 1,
+        _ => tail.len(),
+    };
+    (&video_args[..pipe_end], &tail[..output_end])
+}
+
+fn muxed_audio_codec_args(container: &str) -> [&'static str; 8] {
+    match container {
+        "mkv" => [
+            "-c:a", "libopus", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+        ],
+        _ => ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"],
+    }
+}
+
+fn build_recording_ffmpeg_args(
+    encoder: &ffmpeg::LinuxVideoEncoder,
+    config: &FfmpegRecordingConfig,
+) -> Vec<String> {
+    let video_args = ffmpeg::linux_recording_video_args(
+        encoder,
+        "rgba",
+        config.src_width,
+        config.src_height,
+        config.out_width,
+        config.out_height,
+        config.frame_rate,
+        config.rate,
+        config.container,
+        config.fragmented,
+    );
+    let audio_inputs = config.audio_sources.inputs();
+    if audio_inputs.is_empty() {
+        return video_args;
+    }
+    let (input_prefix, output_video) = split_video_input_and_output(&video_args);
+    let mut args = Vec::with_capacity(video_args.len() + audio_inputs.len() * 4 + 16);
+    args.extend_from_slice(input_prefix);
+    for source in &audio_inputs {
+        args.extend(["-f".into(), "pulse".into(), "-i".into(), (*source).into()]);
+    }
+    match audio_inputs.len() {
+        1 => args.extend(["-map".into(), "0:v".into(), "-map".into(), "1:a".into()]),
+        _ => args.extend([
+            "-filter_complex".into(),
+            "[1:a][2:a]amix=inputs=2:duration=longest:normalize=0[aout]".into(),
+            "-map".into(),
+            "0:v".into(),
+            "-map".into(),
+            "[aout]".into(),
+        ]),
+    }
+    args.extend_from_slice(output_video);
+    args.extend(muxed_audio_codec_args(config.container).map(String::from));
+    args.push("-shortest".into());
+    args.push("-y".into());
+    args
+}
+
 fn spawn_ffmpeg_with_encoder(
     binary: &std::path::Path,
-    kind: &ffmpeg::LinuxH264Encoder,
-    width: u32,
-    height: u32,
-    frame_rate: u32,
+    encoder: &ffmpeg::LinuxVideoEncoder,
+    config: &FfmpegRecordingConfig,
     output_path: &std::path::Path,
 ) -> Option<(Child, Arc<Mutex<Option<ChildStdin>>>)> {
-    let args = ffmpeg::linux_h264_recording_args(
-        kind,
-        "rgba",
-        width,
-        height,
-        frame_rate,
-        ffmpeg::VideoRate::Crf(23),
-    );
+    let args = build_recording_ffmpeg_args(encoder, config);
     let mut command = Command::new(binary);
     command
         .args(&args)
@@ -1361,6 +1693,9 @@ mod tests {
             pump_done: Some(std::sync::mpsc::channel().1),
             tracks: Vec::new(),
             input: None,
+            codec: Arc::new(Mutex::new(ffmpeg::LinuxVideoCodec::H264)),
+            container: "mov",
+            has_muxed_audio: false,
         };
         assert_eq!(elapsed_seconds(&active), 5.0);
     }
@@ -1669,6 +2004,9 @@ mod tests {
             pump_done: Some(done_receiver),
             tracks: Vec::new(),
             input: None,
+            codec: Arc::new(Mutex::new(ffmpeg::LinuxVideoCodec::H264)),
+            container: "mp4",
+            has_muxed_audio: false,
         };
         let pending_for_cleanup = setup_pending.clone();
         let (cleanup_done_sender, cleanup_done_receiver) = std::sync::mpsc::channel();
@@ -1755,6 +2093,9 @@ mod tests {
                 pump_done: Some(done_receiver),
                 tracks: Vec::new(),
                 input: None,
+                codec: Arc::new(Mutex::new(ffmpeg::LinuxVideoCodec::H264)),
+                container: "mp4",
+                has_muxed_audio: false,
             },
             setup_pending.clone(),
             Duration::from_millis(50),
@@ -1869,6 +2210,9 @@ mod tests {
             pump_done: Some(std::sync::mpsc::channel().1),
             tracks: Vec::new(),
             input: None,
+            codec: Arc::new(Mutex::new(ffmpeg::LinuxVideoCodec::H264)),
+            container: "mp4",
+            has_muxed_audio: false,
         })));
         let setup_pending = Arc::new(Mutex::new(None));
         let (taken_sender, taken_receiver) = std::sync::mpsc::channel();
@@ -1948,6 +2292,9 @@ mod tests {
                 track_child,
             )],
             input: None,
+            codec: Arc::new(Mutex::new(ffmpeg::LinuxVideoCodec::H264)),
+            container: "mp4",
+            has_muxed_audio: false,
         });
         drop(module);
         assert!(held_arc.lock().unwrap().is_none());
@@ -1987,6 +2334,9 @@ mod tests {
             pump_done: Some(std::sync::mpsc::channel().1),
             tracks: Vec::new(),
             input: None,
+            codec: Arc::new(Mutex::new(ffmpeg::LinuxVideoCodec::H264)),
+            container: "mp4",
+            has_muxed_audio: false,
         };
         let guard = stdin.lock().unwrap();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -2011,8 +2361,11 @@ mod tests {
             .expect("spawn true")
     }
 
-    #[test]
-    fn pump_falls_back_to_libx264_on_first_frame_failure() {
+    fn assert_first_frame_fallback_to_libx264(
+        encoder: ffmpeg::LinuxVideoEncoder,
+        config: FfmpegRecordingConfig,
+        output_name: &str,
+    ) {
         use std::os::unix::fs::PermissionsExt;
 
         let nanos = std::time::SystemTime::now()
@@ -2025,24 +2378,21 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let fake = dir.join("ffmpeg");
+        let label = encoder.label();
         std::fs::write(
             &fake,
-            "#!/bin/sh\nfor arg in \"$@\"; do out=\"$arg\"; done\ncase \"$*\" in\n  *h264_nvenc*) printf partial > \"$out\"; exit 1 ;;\n  *libx264*) cat > \"$out\"; exit 0 ;;\n  *) exit 2 ;;\nesac\n",
+            format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do out=\"$arg\"; done\ncase \"$*\" in\n  *\"-c:v {label}\"*) printf partial > \"$out\"; exit 1 ;;\n  *\"-c:v libx264\"*) cat > \"$out\"; exit 0 ;;\n  *) exit 2 ;;\nesac\n"
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let output = dir.join("screen.mp4");
-        let (child, stdin) = spawn_ffmpeg_with_encoder(
-            &fake,
-            &ffmpeg::LinuxH264Encoder::Nvenc,
-            256,
-            256,
-            30,
-            &output,
-        )
-        .expect("spawn failing nvenc fake");
+        let output = dir.join(output_name);
+        let (child, stdin) =
+            spawn_ffmpeg_with_encoder(&fake, &encoder, &config, &output).expect("spawn fake");
         let child = Arc::new(Mutex::new(child));
+        let active_codec = Arc::new(Mutex::new(encoder.codec));
         let control = Arc::new(PumpControl {
             state: AtomicU8::new(STATE_RECORDING),
             stop: AtomicBool::new(false),
@@ -2058,15 +2408,18 @@ mod tests {
         let (fatal_tx, fatal_rx) = std::sync::mpsc::channel();
         let fallback = Some(SoftwareFallback {
             binary: fake,
-            width: 256,
-            height: 256,
-            frame_rate: 30,
+            config: config.clone(),
             output_path: output.clone(),
             child: child.clone(),
-            failed_label: "h264_nvenc",
+            active_codec: active_codec.clone(),
+            failed_label: label,
         });
         let frame_control = control.clone();
-        let image = Arc::new(RgbaImage::from_pixel(256, 256, Rgba([9, 8, 7, 255])));
+        let image = Arc::new(RgbaImage::from_pixel(
+            config.src_width,
+            config.src_height,
+            Rgba([9, 8, 7, 255]),
+        ));
         let expected = image.as_raw().clone();
 
         run_pump(
@@ -2076,7 +2429,7 @@ mod tests {
             }),
             stdin.clone(),
             control.clone(),
-            30,
+            config.frame_rate,
             fatal_tx,
             fallback,
         );
@@ -2084,11 +2437,69 @@ mod tests {
         assert!(first_rx.try_recv().is_ok());
         assert!(fatal_rx.try_recv().is_err());
         assert_eq!(control.frames.load(Ordering::SeqCst), 1);
+        assert_eq!(*active_codec.lock().unwrap(), ffmpeg::LinuxVideoCodec::H264);
         drop(stdin.lock().unwrap().take());
         assert!(child.lock().unwrap().wait().unwrap().success());
         let actual = std::fs::read(&output).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn pump_falls_back_to_libx264_on_first_frame_failure() {
+        let base_config = FfmpegRecordingConfig {
+            src_width: 256,
+            src_height: 256,
+            out_width: 256,
+            out_height: 256,
+            frame_rate: 30,
+            rate: ffmpeg::VideoRate::Crf(23),
+            container: "mp4",
+            fragmented: true,
+            audio_sources: MuxAudioSources::default(),
+        };
+        assert_first_frame_fallback_to_libx264(
+            ffmpeg::LinuxVideoEncoder {
+                codec: ffmpeg::LinuxVideoCodec::H264,
+                backend: ffmpeg::LinuxVideoBackend::Nvenc,
+            },
+            base_config.clone(),
+            "screen-h264.mp4",
+        );
+        assert_first_frame_fallback_to_libx264(
+            ffmpeg::LinuxVideoEncoder {
+                codec: ffmpeg::LinuxVideoCodec::Av1,
+                backend: ffmpeg::LinuxVideoBackend::Nvenc,
+            },
+            FfmpegRecordingConfig {
+                out_width: 128,
+                out_height: 128,
+                rate: ffmpeg::VideoRate::Bitrate(12_000_000),
+                audio_sources: MuxAudioSources {
+                    system: Some("sink.monitor".into()),
+                    microphone: Some("default".into()),
+                },
+                ..base_config.clone()
+            },
+            "screen-av1.mp4",
+        );
+        assert_first_frame_fallback_to_libx264(
+            ffmpeg::LinuxVideoEncoder {
+                codec: ffmpeg::LinuxVideoCodec::Hevc,
+                backend: ffmpeg::LinuxVideoBackend::Vaapi {
+                    device: std::path::PathBuf::from("/dev/dri/renderD128"),
+                },
+            },
+            FfmpegRecordingConfig {
+                container: "mkv",
+                audio_sources: MuxAudioSources {
+                    system: Some("sink.monitor".into()),
+                    microphone: None,
+                },
+                ..base_config
+            },
+            "screen-hevc.mkv",
+        );
     }
 
     #[test]
@@ -2184,5 +2595,351 @@ mod tests {
         }
         expected.extend_from_slice(frame_c.as_raw());
         assert_eq!(output.stdout, expected);
+    }
+
+    #[test]
+    fn capabilities_response_matches_linux_contract_schema() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let empty = capabilities_for_binary(None);
+        assert!(empty.encoders.is_empty());
+        assert!(empty.supports_muxed_audio);
+        assert!(empty.supports_output_scaling);
+        assert!(empty.supports_cursor_capture);
+        assert!(empty.supports_fragmented_mp4);
+        assert!(empty.supports_mkv);
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "poratake-linux-caps-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("ffmpeg");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-encoders\" ]; then\n    echo \" V..... av1_nvenc AV1\"\n    echo \" V..... hevc_nvenc HEVC\"\n    echo \" V..... h264_nvenc H264\"\n    echo \" V..... libx264 x264\"\n    exit 0\n  fi\n  if [ \"$arg\" = \"-decoders\" ]; then\n    echo \" VFS..D hevc HEVC\"\n    echo \" VFS..D h264 H264\"\n    exit 0\n  fi\ndone\ncat >/dev/null\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let probed = capabilities_for_binary(Some(&fake));
+        assert_eq!(probed.encoders.len(), 4);
+        assert_eq!(probed.encoders[0].codec, "av1");
+        assert_eq!(probed.encoders[0].backend, "nvenc");
+        assert!(probed.encoders[0].hardware);
+        assert!(!probed.encoders[0].can_decode_locally);
+        assert_eq!(probed.encoders[1].codec, "hevc");
+        assert!(probed.encoders[1].can_decode_locally);
+        assert_eq!(probed.encoders[2].codec, "h264");
+        assert!(probed.encoders[2].hardware);
+        assert_eq!(probed.encoders[3].backend, "libx264");
+        assert!(!probed.encoders[3].hardware);
+
+        let auto_encoder = resolve_recording_encoder(&fake, "auto").expect("auto hevc");
+        assert_eq!(auto_encoder.label(), "hevc_nvenc");
+        let explicit_av1 = resolve_recording_encoder(&fake, "av1").expect("explicit av1");
+        assert_eq!(explicit_av1.label(), "av1_nvenc");
+        let prores_fallback = resolve_recording_encoder(&fake, "prores").expect("fallback auto");
+        assert_eq!(prores_fallback.label(), "hevc_nvenc");
+
+        let mut module = ScreenRecorderModule::new(Backend::Headless, Arc::new(CameraHub::new()));
+        let request = Request {
+            id: "caps-1".into(),
+            module: SCREEN_RECORDER_MODULE.into(),
+            method: ScreenRecorderMethod::Capabilities.id().into(),
+            params: None,
+        };
+        let Reply::Now(Ok(Some(payload))) = module.handle(&request) else {
+            panic!("capabilities must return immediate success payload");
+        };
+        let decoded: ScreenRecorderCapabilities =
+            serde_json::from_value(payload).expect("deserialize ScreenRecorderCapabilities");
+        assert!(decoded.supports_muxed_audio);
+        assert!(decoded.supports_output_scaling);
+        assert!(decoded.supports_cursor_capture);
+        assert!(decoded.supports_fragmented_mp4);
+        assert!(decoded.supports_mkv);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolved_start_options_honors_defaults_and_overrides() {
+        let studio_wire = ScreenRecorderStartRequest {
+            output_path: std::path::PathBuf::from("/tmp/project/recording.mov"),
+            ..ScreenRecorderStartRequest::default()
+        };
+        let studio = ResolvedStartOptions::from_wire(&studio_wire);
+        assert!(!studio.is_direct);
+        assert!(!studio.mux_audio);
+        assert!(!studio.capture_cursor);
+        assert!(studio.track_cursor);
+        assert_eq!(studio.container, "mov");
+        assert_eq!(studio.codec, "auto");
+        assert_eq!(studio.rate, ffmpeg::VideoRate::Crf(23));
+        assert!(studio.fragmented);
+
+        let direct_wire = ScreenRecorderStartRequest {
+            output_path: std::path::PathBuf::from("/tmp/Recording.MKV"),
+            mode: Some("direct".into()),
+            codec: Some("av1".into()),
+            bitrate_kbps: Some(15_000),
+            output_width: Some(1920),
+            output_height: Some(1080),
+            ..ScreenRecorderStartRequest::default()
+        };
+        let direct = ResolvedStartOptions::from_wire(&direct_wire);
+        assert!(direct.is_direct);
+        assert!(direct.mux_audio);
+        assert!(direct.capture_cursor);
+        assert!(!direct.track_cursor);
+        assert_eq!(direct.container, "mkv");
+        assert_eq!(direct.codec, "av1");
+        assert_eq!(direct.rate, ffmpeg::VideoRate::Bitrate(15_000_000));
+        assert_eq!(direct.output_width, Some(1920));
+        assert_eq!(direct.output_height, Some(1080));
+        assert!(direct.fragmented);
+
+        let overridden_wire = ScreenRecorderStartRequest {
+            output_path: std::path::PathBuf::from("/tmp/out.mkv"),
+            mode: Some("direct".into()),
+            container: Some("mp4".into()),
+            rate_control: Some("cq".into()),
+            bitrate_kbps: Some(20_000),
+            quality_level: Some(19),
+            mux_audio: Some(false),
+            capture_cursor: Some(false),
+            track_cursor: Some(true),
+            fragmented: Some(false),
+            ..ScreenRecorderStartRequest::default()
+        };
+        let overridden = ResolvedStartOptions::from_wire(&overridden_wire);
+        assert_eq!(overridden.container, "mp4");
+        assert_eq!(overridden.rate, ffmpeg::VideoRate::Crf(19));
+        assert!(!overridden.mux_audio);
+        assert!(!overridden.capture_cursor);
+        assert!(overridden.track_cursor);
+        assert!(!overridden.fragmented);
+    }
+
+    #[test]
+    fn build_recording_ffmpeg_args_handles_muxed_audio_containers_scaling_and_codecs() {
+        let av1_nvenc = ffmpeg::LinuxVideoEncoder {
+            codec: ffmpeg::LinuxVideoCodec::Av1,
+            backend: ffmpeg::LinuxVideoBackend::Nvenc,
+        };
+        let hevc_vaapi = ffmpeg::LinuxVideoEncoder {
+            codec: ffmpeg::LinuxVideoCodec::Hevc,
+            backend: ffmpeg::LinuxVideoBackend::Vaapi {
+                device: std::path::PathBuf::from("/dev/dri/renderD128"),
+            },
+        };
+        let h264_x264 = x264_encoder();
+
+        let no_audio = build_recording_ffmpeg_args(
+            &h264_x264,
+            &FfmpegRecordingConfig {
+                src_width: 1920,
+                src_height: 1080,
+                out_width: 1920,
+                out_height: 1080,
+                frame_rate: 60,
+                rate: ffmpeg::VideoRate::Crf(23),
+                container: "mp4",
+                fragmented: true,
+                audio_sources: MuxAudioSources::default(),
+            },
+        );
+        assert!(!no_audio.contains(&"pulse".to_string()));
+        assert!(!no_audio.contains(&"-map".to_string()));
+        assert!(!no_audio.contains(&"-filter_complex".to_string()));
+        assert!(!no_audio.contains(&"-c:a".to_string()));
+        assert!(!no_audio.contains(&"-shortest".to_string()));
+        assert_eq!(no_audio.last().map(String::as_str), Some("-y"));
+
+        let system_only_mp4 = build_recording_ffmpeg_args(
+            &hevc_vaapi,
+            &FfmpegRecordingConfig {
+                src_width: 2560,
+                src_height: 1440,
+                out_width: 1920,
+                out_height: 1080,
+                frame_rate: 60,
+                rate: ffmpeg::VideoRate::Bitrate(12_000_000),
+                container: "mp4",
+                fragmented: true,
+                audio_sources: MuxAudioSources {
+                    system: Some("alsa_output.pci.monitor".into()),
+                    microphone: None,
+                },
+            },
+        );
+        let pipe_idx = system_only_mp4
+            .iter()
+            .position(|arg| arg == "pipe:0")
+            .expect("pipe:0");
+        let pulse_idx = system_only_mp4
+            .iter()
+            .position(|arg| arg == "pulse")
+            .expect("pulse input");
+        let cv_idx = system_only_mp4
+            .iter()
+            .position(|arg| arg == "-c:v")
+            .expect("-c:v");
+        assert!(pipe_idx < pulse_idx && pulse_idx < cv_idx);
+        assert!(
+            system_only_mp4
+                .windows(4)
+                .any(|w| w == ["-f", "pulse", "-i", "alsa_output.pci.monitor"])
+        );
+        assert!(system_only_mp4.windows(2).any(|w| w == ["-map", "0:v"]));
+        assert!(system_only_mp4.windows(2).any(|w| w == ["-map", "1:a"]));
+        assert!(!system_only_mp4.contains(&"-filter_complex".to_string()));
+        assert!(system_only_mp4.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(system_only_mp4.windows(2).any(|w| w == ["-b:a", "192k"]));
+        assert!(
+            system_only_mp4
+                .windows(2)
+                .any(|w| w == ["-vf", "format=nv12,hwupload,scale_vaapi=w=1920:h=1080"])
+        );
+        assert!(
+            system_only_mp4
+                .windows(2)
+                .any(|w| w == ["-c:v", "hevc_vaapi"])
+        );
+        assert!(system_only_mp4.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+        assert!(system_only_mp4.contains(&"-shortest".to_string()));
+        assert_eq!(system_only_mp4.last().map(String::as_str), Some("-y"));
+
+        let mic_only_mkv = build_recording_ffmpeg_args(
+            &av1_nvenc,
+            &FfmpegRecordingConfig {
+                src_width: 3840,
+                src_height: 2160,
+                out_width: 1920,
+                out_height: 1080,
+                frame_rate: 60,
+                rate: ffmpeg::VideoRate::Bitrate(10_000_000),
+                container: "mkv",
+                fragmented: true,
+                audio_sources: MuxAudioSources {
+                    system: None,
+                    microphone: Some("alsa_input.usb-mic".into()),
+                },
+            },
+        );
+        assert!(
+            mic_only_mkv
+                .windows(4)
+                .any(|w| w == ["-f", "pulse", "-i", "alsa_input.usb-mic"])
+        );
+        assert!(mic_only_mkv.windows(2).any(|w| w == ["-map", "0:v"]));
+        assert!(mic_only_mkv.windows(2).any(|w| w == ["-map", "1:a"]));
+        assert!(!mic_only_mkv.contains(&"-filter_complex".to_string()));
+        assert!(mic_only_mkv.windows(2).any(|w| w == ["-c:a", "libopus"]));
+        assert!(mic_only_mkv.windows(2).any(|w| w == ["-b:a", "128k"]));
+        assert!(
+            mic_only_mkv
+                .windows(2)
+                .any(|w| w == ["-vf", "scale=1920:1080"])
+        );
+        assert!(mic_only_mkv.windows(2).any(|w| w == ["-c:v", "av1_nvenc"]));
+        assert!(mic_only_mkv.windows(2).any(|w| w == ["-f", "matroska"]));
+        assert!(!mic_only_mkv.contains(&"-movflags".to_string()));
+        assert!(mic_only_mkv.contains(&"-shortest".to_string()));
+
+        let both_audio_mp4 = build_recording_ffmpeg_args(
+            &h264_x264,
+            &FfmpegRecordingConfig {
+                src_width: 2560,
+                src_height: 1440,
+                out_width: 1280,
+                out_height: 720,
+                frame_rate: 30,
+                rate: ffmpeg::VideoRate::Crf(22),
+                container: "mp4",
+                fragmented: false,
+                audio_sources: MuxAudioSources {
+                    system: Some("sink.monitor".into()),
+                    microphone: Some("default".into()),
+                },
+            },
+        );
+        assert!(
+            both_audio_mp4
+                .windows(4)
+                .any(|w| w == ["-f", "pulse", "-i", "sink.monitor"])
+        );
+        assert!(
+            both_audio_mp4
+                .windows(4)
+                .any(|w| w == ["-f", "pulse", "-i", "default"])
+        );
+        assert!(both_audio_mp4.windows(2).any(|w| {
+            w == [
+                "-filter_complex",
+                "[1:a][2:a]amix=inputs=2:duration=longest:normalize=0[aout]",
+            ]
+        }));
+        assert!(both_audio_mp4.windows(2).any(|w| w == ["-map", "0:v"]));
+        assert!(both_audio_mp4.windows(2).any(|w| w == ["-map", "[aout]"]));
+        assert!(both_audio_mp4.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(both_audio_mp4.windows(2).any(|w| w == ["-b:a", "192k"]));
+        assert!(
+            both_audio_mp4
+                .windows(2)
+                .any(|w| w == ["-vf", "scale=1280:720"])
+        );
+        assert!(
+            both_audio_mp4
+                .windows(2)
+                .any(|w| w == ["-movflags", "+faststart"])
+        );
+        assert!(both_audio_mp4.contains(&"-shortest".to_string()));
+    }
+
+    #[test]
+    fn stop_payloads_include_codec_container_and_file_size() {
+        let summary = StopSummary {
+            output_path: "/tmp/Recording.mp4".into(),
+            cursor_path: None,
+            camera_path: None,
+            keys_path: None,
+            system_audio_path: None,
+            mic_audio_path: None,
+            duration: 12.5,
+            codec: "hevc",
+            container: "mp4",
+            file_size_bytes: 4_194_304,
+        };
+        let reply = stop_reply_payload(&summary);
+        assert_eq!(reply["success"], true);
+        assert_eq!(reply["state"], "idle");
+        assert_eq!(reply["outputPath"], "/tmp/Recording.mp4");
+        assert_eq!(reply["duration"], 12.5);
+        assert_eq!(reply["codec"], "hevc");
+        assert_eq!(reply["container"], "mp4");
+        assert_eq!(reply["fileSizeBytes"], 4_194_304);
+
+        let event = stop_event_payload(&summary);
+        assert_eq!(event["outputPath"], "/tmp/Recording.mp4");
+        assert_eq!(event["codec"], "hevc");
+        assert_eq!(event["container"], "mp4");
+        assert_eq!(event["fileSizeBytes"], 4_194_304);
+    }
+
+    #[test]
+    fn input_recorder_skips_startup_when_cursor_and_keyboard_are_disabled() {
+        let rect = CaptureRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert!(InputRecorder::start(rect, rect, false, false, None).is_none());
     }
 }

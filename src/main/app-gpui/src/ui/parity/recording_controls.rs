@@ -305,6 +305,7 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path, sc
                 "Turn system sounds off",
                 #[cfg(target_os = "macos")]
                 "Select iPhone or iPad",
+                "Video settings",
                 "Close",
             ] {
                 key(cx, window, "tab");

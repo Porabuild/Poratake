@@ -19,9 +19,10 @@ use poratake_daemon_common::contract::{
     MediaDeviceKind, MediaDeviceListRequest, MediaDeviceLists, MediaDevicesMethod,
     MicrophoneTestRequest, OcrMethod, OcrRecognizeRequest, OcrRecognizeResult, PrintImageRequest,
     PrintMethod, QrCodeMethod, RecordingControlMethod, RecordingOverlayMethod,
-    RecordingOverlayShowWindowRequest, RecordingOverlayVisibilityResult, ScreenRecorderMethod,
-    ScreenRecorderMicrophoneRequest, ScreenRecorderStartRequest, ScreenRecorderToggleRequest,
-    ScreenshotMethod, ScrollCaptureFinishRequest, ScrollCaptureFinishResult, ScrollCaptureMethod,
+    RecordingOverlayShowWindowRequest, RecordingOverlayVisibilityResult,
+    ScreenRecorderCapabilities, ScreenRecorderMethod, ScreenRecorderMicrophoneRequest,
+    ScreenRecorderStartRequest, ScreenRecorderToggleRequest, ScreenshotMethod,
+    ScrollCaptureFinishRequest, ScrollCaptureFinishResult, ScrollCaptureMethod,
     ScrollCaptureStartRequest, TimerControlMethod, TimerShowRequest, WindowSelectorMethod,
     CAMERA_PREVIEW_MODULE, DESKTOP_HELPER_MODULE, DESKTOP_WALLPAPER_MODULE, FREEZE_SCREEN_MODULE,
     MEDIA_DEVICES_MODULE, OCR_MODULE, PRINT_MODULE, QRCODE_MODULE, RECORDING_CONTROL_MODULE,
@@ -573,6 +574,12 @@ impl DaemonHandle {
         ScreenRecorderClient { daemon: self }
     }
 
+    pub fn screen_recorder_capabilities(
+        &self,
+    ) -> std::result::Result<ScreenRecorderCapabilities, String> {
+        self.screen_recorder().capabilities()
+    }
+
     pub fn scroll_capture(&self) -> ScrollCaptureClient<'_> {
         ScrollCaptureClient { daemon: self }
     }
@@ -1047,6 +1054,21 @@ pub(crate) fn recording_stop_duration(response: &Value) -> Option<f64> {
 }
 
 impl ScreenRecorderClient<'_> {
+    pub fn capabilities(&self) -> std::result::Result<ScreenRecorderCapabilities, String> {
+        self.daemon
+            .ensure_running()
+            .map_err(|error| error.to_string())?;
+        let response = self
+            .daemon
+            .call(
+                SCREEN_RECORDER_MODULE,
+                ScreenRecorderMethod::Capabilities.id(),
+                None,
+            )
+            .map_err(|error| error.to_string())?;
+        serde_json::from_value(response).map_err(|error| error.to_string())
+    }
+
     pub fn start(&self, request: &ScreenRecorderStartRequest) -> Result<ScreenRecordingStart> {
         request.validate().map_err(anyhow::Error::msg)?;
         self.daemon.ensure_running()?;

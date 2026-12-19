@@ -10,6 +10,7 @@ pub mod qrcode;
 pub mod recorder_types;
 pub mod recording_audio;
 pub mod recording_camera;
+pub mod recording_codecs;
 pub mod recording_control;
 pub mod recording_input;
 pub mod recording_overlay;

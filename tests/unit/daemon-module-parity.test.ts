@@ -142,6 +142,7 @@ describe('native daemon contract', () => {
     });
 
     const recorder = value.modules['screen-recorder'];
+    expect(recorder.shared).toContain('capabilities');
     expect(recorder.methodRequests).toEqual({
       start: 'start',
       setMicrophone: 'microphone',
@@ -153,7 +154,24 @@ describe('native daemon contract', () => {
       invariants: [
         'x-y-width-height-all-or-none',
         'width-height-positive-when-present',
+        'output-width-height-both-or-neither',
+        'output-width-height-positive-when-present',
       ],
+      types: expect.objectContaining({
+        excludedWindowIds: 'optional-integer-array',
+        mode: 'optional-direct-or-studio',
+        container: 'optional-mp4-or-mkv-or-mov',
+        codec: 'optional-auto-or-h264-or-hevc-or-av1-or-prores',
+        rateControl: 'optional-vbr-or-cbr-or-cq',
+        bitrateKbps: 'optional-integer-500-through-200000',
+        qualityLevel: 'optional-integer-0-through-51',
+        outputWidth: 'optional-positive-integer',
+        outputHeight: 'optional-positive-integer',
+        muxAudio: 'optional-boolean',
+        captureCursor: 'optional-boolean',
+        trackCursor: 'optional-boolean',
+        fragmented: 'optional-boolean',
+      }),
     });
     expect(recorder.requestSchemas?.microphone).toMatchObject({
       fields: ['enabled', 'deviceId', 'deviceName'],

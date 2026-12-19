@@ -142,8 +142,160 @@ pub fn resolve_with_override(override_path: Option<&std::ffi::OsStr>) -> Option<
 
 #[cfg(any(target_os = "linux", test))]
 const PROBE_FRAME_SIZE: u32 = 256;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LinuxVideoCodec {
+    Av1,
+    Hevc,
+    H264,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxVideoCodec {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Av1 => "av1",
+            Self::Hevc => "hevc",
+            Self::H264 => "h264",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "av1" => Some(Self::Av1),
+            "hevc" => Some(Self::Hevc),
+            "h264" => Some(Self::H264),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LinuxVideoBackend {
+    Nvenc,
+    Vaapi { device: PathBuf },
+    Vulkan,
+    Qsv,
+    X264,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxVideoBackend {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Nvenc => "nvenc",
+            Self::Vaapi { .. } => "vaapi",
+            Self::Vulkan => "vulkan",
+            Self::Qsv => "qsv",
+            Self::X264 => "libx264",
+        }
+    }
+
+    fn priority(&self) -> u8 {
+        match self {
+            Self::Nvenc => 0,
+            Self::Vaapi { .. } => 1,
+            Self::Vulkan => 2,
+            Self::Qsv => 3,
+            Self::X264 => 4,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LinuxVideoEncoder {
+    pub codec: LinuxVideoCodec,
+    pub backend: LinuxVideoBackend,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxVideoEncoder {
+    pub const fn label(&self) -> &'static str {
+        match (self.codec, &self.backend) {
+            (LinuxVideoCodec::Av1, LinuxVideoBackend::Nvenc) => "av1_nvenc",
+            (LinuxVideoCodec::Av1, LinuxVideoBackend::Vaapi { .. }) => "av1_vaapi",
+            (LinuxVideoCodec::Av1, LinuxVideoBackend::Vulkan) => "av1_vulkan",
+            (LinuxVideoCodec::Av1, LinuxVideoBackend::Qsv) => "av1_qsv",
+            (LinuxVideoCodec::Hevc, LinuxVideoBackend::Nvenc) => "hevc_nvenc",
+            (LinuxVideoCodec::Hevc, LinuxVideoBackend::Vaapi { .. }) => "hevc_vaapi",
+            (LinuxVideoCodec::Hevc, LinuxVideoBackend::Vulkan) => "hevc_vulkan",
+            (LinuxVideoCodec::Hevc, LinuxVideoBackend::Qsv) => "hevc_qsv",
+            (LinuxVideoCodec::H264, LinuxVideoBackend::Nvenc) => "h264_nvenc",
+            (LinuxVideoCodec::H264, LinuxVideoBackend::Vaapi { .. }) => "h264_vaapi",
+            (LinuxVideoCodec::H264, LinuxVideoBackend::Vulkan) => "h264_vulkan",
+            (LinuxVideoCodec::H264, LinuxVideoBackend::Qsv) => "h264_qsv",
+            (_, LinuxVideoBackend::X264) => "libx264",
+        }
+    }
+
+    pub const fn is_hardware(&self) -> bool {
+        !matches!(self.backend, LinuxVideoBackend::X264)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinuxCodecBackends {
+    pub nvenc: bool,
+    pub vaapi: bool,
+    pub vulkan: bool,
+    pub qsv: bool,
+    pub x264: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxCodecBackends {
+    pub fn any(self) -> bool {
+        self.nvenc || self.vaapi || self.vulkan || self.qsv || self.x264
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinuxAvailableVideoEncoders {
+    pub av1: LinuxCodecBackends,
+    pub hevc: LinuxCodecBackends,
+    pub h264: LinuxCodecBackends,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxAvailableVideoEncoders {
+    pub fn for_codec(self, codec: LinuxVideoCodec) -> LinuxCodecBackends {
+        match codec {
+            LinuxVideoCodec::Av1 => self.av1,
+            LinuxVideoCodec::Hevc => self.hevc,
+            LinuxVideoCodec::H264 => self.h264,
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self.av1.any() || self.hevc.any() || self.h264.any()
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinuxAvailableVideoDecoders {
+    pub av1: bool,
+    pub hevc: bool,
+    pub h264: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxAvailableVideoDecoders {
+    pub fn supports(self, codec: LinuxVideoCodec) -> bool {
+        match codec {
+            LinuxVideoCodec::Av1 => self.av1,
+            LinuxVideoCodec::Hevc => self.hevc,
+            LinuxVideoCodec::H264 => self.h264,
+        }
+    }
+}
 
 #[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,6 +319,22 @@ impl LinuxH264Encoder {
 }
 
 #[cfg(any(target_os = "linux", test))]
+impl From<LinuxH264Encoder> for LinuxVideoEncoder {
+    fn from(value: LinuxH264Encoder) -> Self {
+        let backend = match value {
+            LinuxH264Encoder::Nvenc => LinuxVideoBackend::Nvenc,
+            LinuxH264Encoder::Vaapi { device } => LinuxVideoBackend::Vaapi { device },
+            LinuxH264Encoder::Qsv => LinuxVideoBackend::Qsv,
+            LinuxH264Encoder::X264 => LinuxVideoBackend::X264,
+        };
+        Self {
+            codec: LinuxVideoCodec::H264,
+            backend,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LinuxAvailableEncoders {
     pub nvenc: bool,
@@ -183,25 +351,70 @@ impl LinuxAvailableEncoders {
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub fn parse_linux_h264_encoders(stdout: &str) -> LinuxAvailableEncoders {
-    let mut available = LinuxAvailableEncoders::default();
+fn parse_ffmpeg_video_codec_name(line: &str) -> Option<&str> {
+    let mut tokens = line.split_whitespace();
+    let (flags, name) = (tokens.next()?, tokens.next()?);
+    if flags.len() != 6 || !flags.starts_with('V') {
+        return None;
+    }
+    Some(name)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_linux_video_encoders(stdout: &str) -> LinuxAvailableVideoEncoders {
+    let mut available = LinuxAvailableVideoEncoders::default();
     for line in stdout.lines() {
-        let mut tokens = line.split_whitespace();
-        let (Some(flags), Some(name)) = (tokens.next(), tokens.next()) else {
+        let Some(name) = parse_ffmpeg_video_codec_name(line) else {
             continue;
         };
-        if flags.len() != 6 || !flags.starts_with('V') {
-            continue;
-        }
         match name {
-            "h264_nvenc" => available.nvenc = true,
-            "h264_vaapi" => available.vaapi = true,
-            "h264_qsv" => available.qsv = true,
-            "libx264" => available.x264 = true,
+            "av1_nvenc" => available.av1.nvenc = true,
+            "av1_vaapi" => available.av1.vaapi = true,
+            "av1_vulkan" => available.av1.vulkan = true,
+            "av1_qsv" => available.av1.qsv = true,
+            "hevc_nvenc" => available.hevc.nvenc = true,
+            "hevc_vaapi" => available.hevc.vaapi = true,
+            "hevc_vulkan" => available.hevc.vulkan = true,
+            "hevc_qsv" => available.hevc.qsv = true,
+            "h264_nvenc" => available.h264.nvenc = true,
+            "h264_vaapi" => available.h264.vaapi = true,
+            "h264_vulkan" => available.h264.vulkan = true,
+            "h264_qsv" => available.h264.qsv = true,
+            "libx264" => available.h264.x264 = true,
             _ => {}
         }
     }
     available
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_linux_video_decoders(stdout: &str) -> LinuxAvailableVideoDecoders {
+    let mut available = LinuxAvailableVideoDecoders::default();
+    for line in stdout.lines() {
+        let Some(name) = parse_ffmpeg_video_codec_name(line) else {
+            continue;
+        };
+        match name {
+            "av1" | "libdav1d" | "libaom-av1" | "av1_cuvid" | "av1_qsv" => available.av1 = true,
+            "hevc" | "hevc_cuvid" | "hevc_qsv" | "hevc_v4l2m2m" => available.hevc = true,
+            "h264" | "h264_cuvid" | "h264_qsv" | "h264_v4l2m2m" | "libopenh264" => {
+                available.h264 = true;
+            }
+            _ => {}
+        }
+    }
+    available
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_linux_h264_encoders(stdout: &str) -> LinuxAvailableEncoders {
+    let h264 = parse_linux_video_encoders(stdout).h264;
+    LinuxAvailableEncoders {
+        nvenc: h264.nvenc,
+        vaapi: h264.vaapi,
+        qsv: h264.qsv,
+        x264: h264.x264,
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -259,17 +472,153 @@ pub fn select_linux_h264_encoder(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn append_linux_video_pipeline_args(
+pub fn probe_linux_video_encoders_with(
+    available: LinuxAvailableVideoEncoders,
+    render_devices: &[PathBuf],
+    mut probe: impl FnMut(&LinuxVideoEncoder) -> bool,
+) -> Vec<LinuxVideoEncoder> {
+    let mut working = Vec::new();
+    for codec in [
+        LinuxVideoCodec::Av1,
+        LinuxVideoCodec::Hevc,
+        LinuxVideoCodec::H264,
+    ] {
+        let backends = available.for_codec(codec);
+        if backends.nvenc {
+            let encoder = LinuxVideoEncoder {
+                codec,
+                backend: LinuxVideoBackend::Nvenc,
+            };
+            if probe(&encoder) {
+                working.push(encoder);
+            }
+        }
+        if backends.vaapi {
+            for device in render_devices {
+                let encoder = LinuxVideoEncoder {
+                    codec,
+                    backend: LinuxVideoBackend::Vaapi {
+                        device: device.clone(),
+                    },
+                };
+                if probe(&encoder) {
+                    working.push(encoder);
+                    break;
+                }
+            }
+        }
+        if backends.vulkan {
+            let encoder = LinuxVideoEncoder {
+                codec,
+                backend: LinuxVideoBackend::Vulkan,
+            };
+            if probe(&encoder) {
+                working.push(encoder);
+            }
+        }
+        if backends.qsv {
+            let encoder = LinuxVideoEncoder {
+                codec,
+                backend: LinuxVideoBackend::Qsv,
+            };
+            if probe(&encoder) {
+                working.push(encoder);
+            }
+        }
+        if codec == LinuxVideoCodec::H264 && backends.x264 {
+            working.push(LinuxVideoEncoder {
+                codec,
+                backend: LinuxVideoBackend::X264,
+            });
+        }
+    }
+    working
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn capabilities_from_linux_probe(
+    encoders: &[LinuxVideoEncoder],
+    decoders: LinuxAvailableVideoDecoders,
+) -> Vec<crate::contract::EncoderCapability> {
+    encoders
+        .iter()
+        .map(|encoder| crate::contract::EncoderCapability {
+            codec: encoder.codec.as_str().to_string(),
+            backend: encoder.backend.as_str().to_string(),
+            hardware: encoder.is_hardware(),
+            can_decode_locally: decoders.supports(encoder.codec),
+            max_width: None,
+            max_height: None,
+            max_fps: None,
+        })
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn best_linux_encoder_for_codec(
+    encoders: &[LinuxVideoEncoder],
+    codec: LinuxVideoCodec,
+    hardware_only: bool,
+) -> Option<LinuxVideoEncoder> {
+    encoders
+        .iter()
+        .filter(|encoder| encoder.codec == codec && (!hardware_only || encoder.is_hardware()))
+        .min_by_key(|encoder| encoder.backend.priority())
+        .cloned()
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn select_linux_video_encoder(
+    encoders: &[LinuxVideoEncoder],
+    decoders: LinuxAvailableVideoDecoders,
+    requested_codec: &str,
+) -> Option<LinuxVideoEncoder> {
+    match requested_codec {
+        "auto" => {
+            if decoders.av1
+                && let Some(encoder) =
+                    best_linux_encoder_for_codec(encoders, LinuxVideoCodec::Av1, true)
+            {
+                return Some(encoder);
+            }
+            if decoders.hevc
+                && let Some(encoder) =
+                    best_linux_encoder_for_codec(encoders, LinuxVideoCodec::Hevc, true)
+            {
+                return Some(encoder);
+            }
+            best_linux_encoder_for_codec(encoders, LinuxVideoCodec::H264, false)
+        }
+        _ => {
+            let codec = LinuxVideoCodec::parse(requested_codec)?;
+            best_linux_encoder_for_codec(encoders, codec, false)
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn append_linux_video_input_args(
     args: &mut Vec<String>,
-    kind: &LinuxH264Encoder,
+    backend: &LinuxVideoBackend,
     pixel_format: &str,
     width: u32,
     height: u32,
     frame_rate: u32,
 ) {
-    if let LinuxH264Encoder::Vaapi { device } = kind {
-        args.push("-vaapi_device".into());
-        args.push(device.to_string_lossy().into_owned());
+    match backend {
+        LinuxVideoBackend::Vaapi { device } => {
+            args.push("-vaapi_device".into());
+            args.push(device.to_string_lossy().into_owned());
+        }
+        LinuxVideoBackend::Vulkan => {
+            args.extend([
+                "-init_hw_device".into(),
+                "vulkan=vk".into(),
+                "-filter_hw_device".into(),
+                "vk".into(),
+            ]);
+        }
+        LinuxVideoBackend::Nvenc | LinuxVideoBackend::Qsv | LinuxVideoBackend::X264 => {}
     }
     args.extend(raw_video_input_args(
         pixel_format,
@@ -280,22 +629,29 @@ fn append_linux_video_pipeline_args(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn linux_h264_args_with_movflags(
-    kind: &LinuxH264Encoder,
+pub fn linux_recording_video_args(
+    encoder: &LinuxVideoEncoder,
     pixel_format: &str,
-    width: u32,
-    height: u32,
-    frame_rate: u32,
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+    fps: u32,
     rate: VideoRate,
-    movflags: &str,
+    container: &str,
+    fragmented: bool,
 ) -> Vec<String> {
     let mut args = quiet_args();
-    append_linux_video_pipeline_args(&mut args, kind, pixel_format, width, height, frame_rate);
-    match kind {
-        LinuxH264Encoder::Nvenc => {
+    append_linux_video_input_args(&mut args, &encoder.backend, pixel_format, src_w, src_h, fps);
+    let needs_scale = out_w > 0 && out_h > 0 && (out_w != src_w || out_h != src_h);
+    match &encoder.backend {
+        LinuxVideoBackend::Nvenc => {
+            if needs_scale {
+                args.extend(["-vf".into(), format!("scale={out_w}:{out_h}")]);
+            }
             args.extend([
                 "-c:v".into(),
-                "h264_nvenc".into(),
+                encoder.label().into(),
                 "-preset".into(),
                 "p4".into(),
             ]);
@@ -312,30 +668,39 @@ fn linux_h264_args_with_movflags(
                 }
                 VideoRate::Bitrate(bps) => args.extend(["-b:v".into(), bps.to_string()]),
             }
-            args.extend([
-                "-pix_fmt".into(),
-                "yuv420p".into(),
-                "-movflags".into(),
-                movflags.into(),
-            ]);
+            args.extend(["-pix_fmt".into(), "yuv420p".into()]);
         }
-        LinuxH264Encoder::Vaapi { .. } => {
-            args.extend([
-                "-vf".into(),
-                "format=nv12,hwupload".into(),
-                "-c:v".into(),
-                "h264_vaapi".into(),
-            ]);
+        LinuxVideoBackend::Vaapi { .. } => {
+            let filter = if needs_scale {
+                format!("format=nv12,hwupload,scale_vaapi=w={out_w}:h={out_h}")
+            } else {
+                "format=nv12,hwupload".into()
+            };
+            args.extend(["-vf".into(), filter, "-c:v".into(), encoder.label().into()]);
             match rate {
                 VideoRate::Crf(qp) => args.extend(["-qp".into(), qp.to_string()]),
                 VideoRate::Bitrate(bps) => args.extend(["-b:v".into(), bps.to_string()]),
             }
-            args.extend(["-movflags".into(), movflags.into()]);
         }
-        LinuxH264Encoder::Qsv => {
+        LinuxVideoBackend::Vulkan => {
+            let filter = if needs_scale {
+                format!("scale={out_w}:{out_h},format=nv12,hwupload")
+            } else {
+                "format=nv12,hwupload".into()
+            };
+            args.extend(["-vf".into(), filter, "-c:v".into(), encoder.label().into()]);
+            match rate {
+                VideoRate::Crf(qp) => args.extend(["-qp".into(), qp.to_string()]),
+                VideoRate::Bitrate(bps) => args.extend(["-b:v".into(), bps.to_string()]),
+            }
+        }
+        LinuxVideoBackend::Qsv => {
+            if needs_scale {
+                args.extend(["-vf".into(), format!("scale={out_w}:{out_h}")]);
+            }
             args.extend([
                 "-c:v".into(),
-                "h264_qsv".into(),
+                encoder.label().into(),
                 "-preset".into(),
                 "veryfast".into(),
             ]);
@@ -343,17 +708,69 @@ fn linux_h264_args_with_movflags(
                 VideoRate::Crf(q) => args.extend(["-global_quality".into(), q.to_string()]),
                 VideoRate::Bitrate(bps) => args.extend(["-b:v".into(), bps.to_string()]),
             }
+            args.extend(["-pix_fmt".into(), "nv12".into()]);
+        }
+        LinuxVideoBackend::X264 => {
+            if needs_scale {
+                args.extend(["-vf".into(), format!("scale={out_w}:{out_h}")]);
+            }
+            let (key, value) = match rate {
+                VideoRate::Crf(crf) => ("-crf", crf.to_string()),
+                VideoRate::Bitrate(bps) => ("-b:v", bps.to_string()),
+            };
             args.extend([
+                "-c:v".into(),
+                "libx264".into(),
+                "-preset".into(),
+                "veryfast".into(),
+                key.into(),
+                value,
                 "-pix_fmt".into(),
-                "nv12".into(),
-                "-movflags".into(),
-                movflags.into(),
+                "yuv420p".into(),
             ]);
         }
-        LinuxH264Encoder::X264 => args.extend(h264_encode_args_with_movflags(rate, movflags)),
+    }
+    if encoder.codec == LinuxVideoCodec::Hevc && container != "mkv" {
+        args.extend(["-tag:v".into(), "hvc1".into()]);
+    }
+    match container {
+        "mkv" => args.extend(["-f".into(), "matroska".into()]),
+        _ => {
+            let movflags = if fragmented {
+                FRAGMENTED_MOVFLAGS
+            } else {
+                FASTSTART_MOVFLAGS
+            };
+            args.extend(["-movflags".into(), movflags.into()]);
+        }
     }
     args.push("-y".into());
     args
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_h264_args_with_fragmented(
+    kind: &LinuxH264Encoder,
+    pixel_format: &str,
+    width: u32,
+    height: u32,
+    frame_rate: u32,
+    rate: VideoRate,
+    fragmented: bool,
+) -> Vec<String> {
+    let encoder = LinuxVideoEncoder::from(kind.clone());
+    linux_recording_video_args(
+        &encoder,
+        pixel_format,
+        width,
+        height,
+        width,
+        height,
+        frame_rate,
+        rate,
+        "mp4",
+        fragmented,
+    )
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -365,15 +782,7 @@ pub fn linux_h264_encode_args(
     frame_rate: u32,
     rate: VideoRate,
 ) -> Vec<String> {
-    linux_h264_args_with_movflags(
-        kind,
-        pixel_format,
-        width,
-        height,
-        frame_rate,
-        rate,
-        FASTSTART_MOVFLAGS,
-    )
+    linux_h264_args_with_fragmented(kind, pixel_format, width, height, frame_rate, rate, false)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -385,53 +794,45 @@ pub fn linux_h264_recording_args(
     frame_rate: u32,
     rate: VideoRate,
 ) -> Vec<String> {
-    linux_h264_args_with_movflags(
-        kind,
-        pixel_format,
-        width,
-        height,
-        frame_rate,
-        rate,
-        FRAGMENTED_MOVFLAGS,
-    )
+    linux_h264_args_with_fragmented(kind, pixel_format, width, height, frame_rate, rate, true)
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub fn linux_h264_probe_args(kind: &LinuxH264Encoder) -> Vec<String> {
+pub fn linux_video_probe_args(encoder: &LinuxVideoEncoder) -> Vec<String> {
     let mut args = quiet_args();
-    append_linux_video_pipeline_args(
+    append_linux_video_input_args(
         &mut args,
-        kind,
+        &encoder.backend,
         "bgra",
         PROBE_FRAME_SIZE,
         PROBE_FRAME_SIZE,
         25,
     );
     args.extend(["-frames:v".into(), "1".into()]);
-    match kind {
-        LinuxH264Encoder::Nvenc => args.extend([
+    match &encoder.backend {
+        LinuxVideoBackend::Nvenc => args.extend([
             "-c:v".into(),
-            "h264_nvenc".into(),
+            encoder.label().into(),
             "-preset".into(),
             "p4".into(),
             "-pix_fmt".into(),
             "yuv420p".into(),
         ]),
-        LinuxH264Encoder::Vaapi { .. } => args.extend([
+        LinuxVideoBackend::Vaapi { .. } | LinuxVideoBackend::Vulkan => args.extend([
             "-vf".into(),
             "format=nv12,hwupload".into(),
             "-c:v".into(),
-            "h264_vaapi".into(),
+            encoder.label().into(),
         ]),
-        LinuxH264Encoder::Qsv => args.extend([
+        LinuxVideoBackend::Qsv => args.extend([
             "-c:v".into(),
-            "h264_qsv".into(),
+            encoder.label().into(),
             "-preset".into(),
             "veryfast".into(),
             "-pix_fmt".into(),
             "nv12".into(),
         ]),
-        LinuxH264Encoder::X264 => args.extend([
+        LinuxVideoBackend::X264 => args.extend([
             "-c:v".into(),
             "libx264".into(),
             "-preset".into(),
@@ -442,6 +843,11 @@ pub fn linux_h264_probe_args(kind: &LinuxH264Encoder) -> Vec<String> {
     }
     args.extend(["-f".into(), "null".into(), "-".into()]);
     args
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn linux_h264_probe_args(kind: &LinuxH264Encoder) -> Vec<String> {
+    linux_video_probe_args(&LinuxVideoEncoder::from(kind.clone()))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -470,34 +876,76 @@ pub fn resolve_cached_linux_encoder_with(
     Some(selected)
 }
 
-#[cfg(target_os = "linux")]
-fn linux_encoder_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, LinuxH264Encoder>> {
-    static CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, LinuxH264Encoder>>> =
-        std::sync::OnceLock::new();
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LinuxVideoProbeEntry {
+    encoders: Vec<LinuxVideoEncoder>,
+    decoders: LinuxAvailableVideoDecoders,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_video_probe_cache()
+-> &'static Mutex<std::collections::HashMap<PathBuf, LinuxVideoProbeEntry>> {
+    static CACHE: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<PathBuf, LinuxVideoProbeEntry>>,
+    > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-#[cfg(target_os = "linux")]
-pub fn query_linux_h264_encoders(binary: &Path) -> LinuxAvailableEncoders {
+#[cfg(any(target_os = "linux", test))]
+fn resolve_cached_linux_video_probe_with(
+    cache: &Mutex<std::collections::HashMap<PathBuf, LinuxVideoProbeEntry>>,
+    binary: &Path,
+    probe: impl FnOnce(&Path) -> LinuxVideoProbeEntry,
+) -> LinuxVideoProbeEntry {
+    if let Some(cached) = cache.lock().unwrap().get(binary).cloned() {
+        return cached;
+    }
+    let probed = probe(binary);
+    if !probed.encoders.is_empty() {
+        cache
+            .lock()
+            .unwrap()
+            .insert(binary.to_path_buf(), probed.clone());
+    }
+    probed
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn query_linux_video_encoders(binary: &Path) -> LinuxAvailableVideoEncoders {
     let Ok(output) = Command::new(binary)
         .args(["-hide_banner", "-encoders"])
         .output()
     else {
-        return LinuxAvailableEncoders::default();
+        return LinuxAvailableVideoEncoders::default();
     };
     if !output.status.success() {
-        return LinuxAvailableEncoders::default();
+        return LinuxAvailableVideoEncoders::default();
     }
-    parse_linux_h264_encoders(&String::from_utf8_lossy(&output.stdout))
+    parse_linux_video_encoders(&String::from_utf8_lossy(&output.stdout))
 }
 
-#[cfg(target_os = "linux")]
-fn probe_linux_hardware_encoder(binary: &Path, kind: &LinuxH264Encoder) -> bool {
+#[cfg(any(target_os = "linux", test))]
+fn query_linux_video_decoders(binary: &Path) -> LinuxAvailableVideoDecoders {
+    let Ok(output) = Command::new(binary)
+        .args(["-hide_banner", "-decoders"])
+        .output()
+    else {
+        return LinuxAvailableVideoDecoders::default();
+    };
+    if !output.status.success() {
+        return LinuxAvailableVideoDecoders::default();
+    }
+    parse_linux_video_decoders(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn probe_linux_video_encoder_hardware(binary: &Path, encoder: &LinuxVideoEncoder) -> bool {
     use std::io::Write;
     use std::process::Stdio;
 
     let Ok(mut child) = Command::new(binary)
-        .args(linux_h264_probe_args(kind))
+        .args(linux_video_probe_args(encoder))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -510,6 +958,60 @@ fn probe_linux_hardware_encoder(binary: &Path, kind: &LinuxH264Encoder) -> bool 
         let _ = stdin.write_all(&frame);
     }
     wait_for_exit(&mut child, PROBE_TIMEOUT)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn probe_linux_video_entry(binary: &Path) -> LinuxVideoProbeEntry {
+    resolve_cached_linux_video_probe_with(linux_video_probe_cache(), binary, |candidate| {
+        let available = query_linux_video_encoders(candidate);
+        if !available.any() {
+            return LinuxVideoProbeEntry::default();
+        }
+        let decoders = query_linux_video_decoders(candidate);
+        let render_devices = discover_vaapi_devices_in(Path::new("/dev/dri"));
+        let encoders = probe_linux_video_encoders_with(available, &render_devices, |encoder| {
+            probe_linux_video_encoder_hardware(candidate, encoder)
+        });
+        LinuxVideoProbeEntry { encoders, decoders }
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn probe_linux_video_capabilities(binary: &Path) -> Vec<crate::contract::EncoderCapability> {
+    let entry = probe_linux_video_entry(binary);
+    capabilities_from_linux_probe(&entry.encoders, entry.decoders)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn resolve_linux_video_encoder(
+    binary: &Path,
+    requested_codec: &str,
+) -> Option<LinuxVideoEncoder> {
+    let entry = probe_linux_video_entry(binary);
+    select_linux_video_encoder(&entry.encoders, entry.decoders, requested_codec)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_encoder_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, LinuxH264Encoder>> {
+    static CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, LinuxH264Encoder>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(target_os = "linux")]
+pub fn query_linux_h264_encoders(binary: &Path) -> LinuxAvailableEncoders {
+    let h264 = query_linux_video_encoders(binary).h264;
+    LinuxAvailableEncoders {
+        nvenc: h264.nvenc,
+        vaapi: h264.vaapi,
+        qsv: h264.qsv,
+        x264: h264.x264,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_hardware_encoder(binary: &Path, kind: &LinuxH264Encoder) -> bool {
+    probe_linux_video_encoder_hardware(binary, &LinuxVideoEncoder::from(kind.clone()))
 }
 
 #[cfg(target_os = "linux")]
@@ -965,5 +1467,391 @@ Encoders:
                 );
             }
         }
+    }
+
+    #[test]
+    fn parses_linux_multi_codec_encoders_and_decoders() {
+        let encoders_output = "\
+Encoders:
+ V..... = Video
+ ------
+ V..... av1_nvenc            NVIDIA NVENC av1 encoder (codec av1)
+ V....D av1_vaapi            AV1 (VAAPI) (codec av1)
+ V..... av1_vulkan           AV1 (Vulkan) (codec av1)
+ V..... av1_qsv              AV1 (Intel Quick Sync Video) (codec av1)
+ V..... hevc_nvenc           NVIDIA NVENC hevc encoder (codec hevc)
+ V....D hevc_vaapi           H.265/HEVC (VAAPI) (codec hevc)
+ V..... hevc_vulkan          H.265/HEVC (Vulkan) (codec hevc)
+ V..... hevc_qsv             HEVC (Intel Quick Sync Video) (codec hevc)
+ V..... h264_nvenc           NVIDIA NVENC H.264 encoder (codec h264)
+ V....D h264_vaapi           H.264/AVC (VAAPI) (codec h264)
+ V..... h264_vulkan          H.264/AVC (Vulkan) (codec h264)
+ V..... h264_qsv             H.264/AVC (Intel Quick Sync Video) (codec h264)
+ V..... libx264              libx264 H.264 / AVC (codec h264)
+ A..... aac                  AAC
+";
+        let encoders = parse_linux_video_encoders(encoders_output);
+        assert!(
+            encoders.av1.nvenc && encoders.av1.vaapi && encoders.av1.vulkan && encoders.av1.qsv
+        );
+        assert!(!encoders.av1.x264);
+        assert!(
+            encoders.hevc.nvenc && encoders.hevc.vaapi && encoders.hevc.vulkan && encoders.hevc.qsv
+        );
+        assert!(
+            encoders.h264.nvenc
+                && encoders.h264.vaapi
+                && encoders.h264.vulkan
+                && encoders.h264.qsv
+                && encoders.h264.x264
+        );
+        assert!(encoders.any());
+
+        let decoders_output = "\
+Decoders:
+ V..... = Video
+ ------
+ VFS..D h264                 H.264 / AVC / MPEG-4 AVC / MPEG-2
+ VFS..D hevc                 HEVC (High Efficiency Video Coding)
+ V....D libdav1d             dav1d AV1 decoder by VideoLAN (codec av1)
+ A..... aac                  AAC
+";
+        let decoders = parse_linux_video_decoders(decoders_output);
+        assert!(decoders.av1);
+        assert!(decoders.hevc);
+        assert!(decoders.h264);
+
+        let no_av1 = parse_linux_video_decoders(" VFS..D h264 H.264\n VFS..D hevc HEVC\n");
+        assert!(!no_av1.av1);
+        assert!(no_av1.hevc);
+        assert!(no_av1.h264);
+    }
+
+    #[test]
+    fn probes_capabilities_and_selects_auto_and_explicit_codecs() {
+        let available = LinuxAvailableVideoEncoders {
+            av1: LinuxCodecBackends {
+                nvenc: true,
+                vaapi: true,
+                vulkan: false,
+                qsv: false,
+                x264: false,
+            },
+            hevc: LinuxCodecBackends {
+                nvenc: false,
+                vaapi: true,
+                vulkan: true,
+                qsv: true,
+                x264: false,
+            },
+            h264: LinuxCodecBackends {
+                nvenc: false,
+                vaapi: false,
+                vulkan: true,
+                qsv: true,
+                x264: true,
+            },
+        };
+        let render_nodes = vec![
+            PathBuf::from("/dev/dri/renderD128"),
+            PathBuf::from("/dev/dri/renderD129"),
+        ];
+        let probed = probe_linux_video_encoders_with(available, &render_nodes, |encoder| {
+            match (encoder.codec, &encoder.backend) {
+                (LinuxVideoCodec::Av1, LinuxVideoBackend::Nvenc) => true,
+                (LinuxVideoCodec::Hevc, LinuxVideoBackend::Vaapi { device }) => {
+                    device == Path::new("/dev/dri/renderD129")
+                }
+                (LinuxVideoCodec::Hevc, LinuxVideoBackend::Vulkan) => true,
+                (LinuxVideoCodec::H264, LinuxVideoBackend::Vulkan) => true,
+                (LinuxVideoCodec::H264, LinuxVideoBackend::Qsv) => true,
+                _ => false,
+            }
+        });
+
+        let decoders_without_av1 = LinuxAvailableVideoDecoders {
+            av1: false,
+            hevc: true,
+            h264: true,
+        };
+        let caps = capabilities_from_linux_probe(&probed, decoders_without_av1);
+        assert_eq!(caps.len(), 6);
+        assert_eq!(caps[0].codec, "av1");
+        assert_eq!(caps[0].backend, "nvenc");
+        assert!(caps[0].hardware);
+        assert!(!caps[0].can_decode_locally);
+        assert_eq!(caps[1].codec, "hevc");
+        assert_eq!(caps[1].backend, "vaapi");
+        assert!(caps[1].can_decode_locally);
+        assert_eq!(caps[5].codec, "h264");
+        assert_eq!(caps[5].backend, "libx264");
+        assert!(!caps[5].hardware);
+
+        let auto_without_av1_decode =
+            select_linux_video_encoder(&probed, decoders_without_av1, "auto").expect("auto hevc");
+        assert_eq!(auto_without_av1_decode.label(), "hevc_vaapi");
+
+        let decoders_all = LinuxAvailableVideoDecoders {
+            av1: true,
+            hevc: true,
+            h264: true,
+        };
+        let auto_with_av1 =
+            select_linux_video_encoder(&probed, decoders_all, "auto").expect("auto av1");
+        assert_eq!(auto_with_av1.label(), "av1_nvenc");
+
+        let decoders_h264_only = LinuxAvailableVideoDecoders {
+            av1: false,
+            hevc: false,
+            h264: true,
+        };
+        let auto_h264 =
+            select_linux_video_encoder(&probed, decoders_h264_only, "auto").expect("auto h264");
+        assert_eq!(auto_h264.label(), "h264_vulkan");
+
+        let explicit_av1 =
+            select_linux_video_encoder(&probed, decoders_without_av1, "av1").expect("explicit av1");
+        assert_eq!(explicit_av1.label(), "av1_nvenc");
+
+        let explicit_h264 =
+            select_linux_video_encoder(&probed, decoders_all, "h264").expect("explicit h264");
+        assert_eq!(explicit_h264.label(), "h264_vulkan");
+
+        assert_eq!(
+            select_linux_video_encoder(&probed, decoders_all, "prores"),
+            None
+        );
+
+        let sw_only = vec![LinuxVideoEncoder {
+            codec: LinuxVideoCodec::H264,
+            backend: LinuxVideoBackend::X264,
+        }];
+        let fallback = select_linux_video_encoder(&sw_only, decoders_all, "auto").expect("x264");
+        assert_eq!(fallback.label(), "libx264");
+        assert!(!fallback.is_hardware());
+        assert_eq!(
+            select_linux_video_encoder(&sw_only, decoders_all, "hevc"),
+            None
+        );
+    }
+
+    #[test]
+    fn builds_multi_codec_scaling_tag_and_container_recording_args() {
+        let hevc_vaapi = LinuxVideoEncoder {
+            codec: LinuxVideoCodec::Hevc,
+            backend: LinuxVideoBackend::Vaapi {
+                device: PathBuf::from("/dev/dri/renderD128"),
+            },
+        };
+        let scaled_hevc_mp4 = linux_recording_video_args(
+            &hevc_vaapi,
+            "rgba",
+            2560,
+            1440,
+            1920,
+            1080,
+            60,
+            VideoRate::Bitrate(18_000_000),
+            "mp4",
+            true,
+        );
+        assert!(
+            scaled_hevc_mp4
+                .windows(2)
+                .any(|p| p == ["-vf", "format=nv12,hwupload,scale_vaapi=w=1920:h=1080"])
+        );
+        assert!(
+            scaled_hevc_mp4
+                .windows(2)
+                .any(|p| p == ["-c:v", "hevc_vaapi"])
+        );
+        assert!(scaled_hevc_mp4.windows(2).any(|p| p == ["-tag:v", "hvc1"]));
+        assert!(
+            scaled_hevc_mp4
+                .windows(2)
+                .any(|p| p == ["-movflags", FRAGMENTED_MOVFLAGS])
+        );
+        assert!(!scaled_hevc_mp4.contains(&"matroska".to_string()));
+
+        let hevc_mkv = linux_recording_video_args(
+            &hevc_vaapi,
+            "rgba",
+            1920,
+            1080,
+            1920,
+            1080,
+            60,
+            VideoRate::Crf(23),
+            "mkv",
+            true,
+        );
+        assert!(
+            hevc_mkv
+                .windows(2)
+                .any(|p| p == ["-vf", "format=nv12,hwupload"])
+        );
+        assert!(hevc_mkv.windows(2).any(|p| p == ["-f", "matroska"]));
+        assert!(!hevc_mkv.contains(&"-tag:v".to_string()));
+        assert!(!hevc_mkv.contains(&"-movflags".to_string()));
+
+        let av1_nvenc = LinuxVideoEncoder {
+            codec: LinuxVideoCodec::Av1,
+            backend: LinuxVideoBackend::Nvenc,
+        };
+        let scaled_av1 = linux_recording_video_args(
+            &av1_nvenc,
+            "rgba",
+            3840,
+            2160,
+            1920,
+            1080,
+            60,
+            VideoRate::Crf(28),
+            "mp4",
+            false,
+        );
+        assert!(
+            scaled_av1
+                .windows(2)
+                .any(|p| p == ["-vf", "scale=1920:1080"])
+        );
+        assert!(scaled_av1.windows(2).any(|p| p == ["-c:v", "av1_nvenc"]));
+        assert!(
+            scaled_av1
+                .windows(2)
+                .any(|p| p == ["-movflags", FASTSTART_MOVFLAGS])
+        );
+        assert!(!scaled_av1.contains(&"-tag:v".to_string()));
+
+        let h264_vulkan = LinuxVideoEncoder {
+            codec: LinuxVideoCodec::H264,
+            backend: LinuxVideoBackend::Vulkan,
+        };
+        let scaled_vulkan = linux_recording_video_args(
+            &h264_vulkan,
+            "rgba",
+            2560,
+            1440,
+            1280,
+            720,
+            30,
+            VideoRate::Crf(24),
+            "mkv",
+            false,
+        );
+        assert!(
+            scaled_vulkan
+                .windows(2)
+                .any(|p| p == ["-init_hw_device", "vulkan=vk"])
+        );
+        assert!(
+            scaled_vulkan
+                .windows(2)
+                .any(|p| p == ["-filter_hw_device", "vk"])
+        );
+        assert!(
+            scaled_vulkan
+                .windows(2)
+                .any(|p| p == ["-vf", "scale=1280:720,format=nv12,hwupload"])
+        );
+        assert!(
+            scaled_vulkan
+                .windows(2)
+                .any(|p| p == ["-c:v", "h264_vulkan"])
+        );
+        assert!(scaled_vulkan.windows(2).any(|p| p == ["-qp", "24"]));
+        assert!(scaled_vulkan.windows(2).any(|p| p == ["-f", "matroska"]));
+
+        let vulkan_probe = linux_video_probe_args(&h264_vulkan);
+        assert!(
+            vulkan_probe
+                .windows(2)
+                .any(|p| p == ["-init_hw_device", "vulkan=vk"])
+        );
+        assert!(
+            vulkan_probe
+                .windows(2)
+                .any(|p| p == ["-c:v", "h264_vulkan"])
+        );
+    }
+
+    #[test]
+    fn linux_video_probe_caches_per_binary() {
+        let cache = Mutex::new(std::collections::HashMap::new());
+        let binary = Path::new("/usr/bin/ffmpeg-multi");
+        let mut calls = 0_usize;
+        let expected = LinuxVideoProbeEntry {
+            encoders: vec![LinuxVideoEncoder {
+                codec: LinuxVideoCodec::Hevc,
+                backend: LinuxVideoBackend::Nvenc,
+            }],
+            decoders: LinuxAvailableVideoDecoders {
+                av1: false,
+                hevc: true,
+                h264: true,
+            },
+        };
+
+        let first = resolve_cached_linux_video_probe_with(&cache, binary, |_| {
+            calls += 1;
+            expected.clone()
+        });
+        let second = resolve_cached_linux_video_probe_with(&cache, binary, |_| {
+            calls += 1;
+            LinuxVideoProbeEntry::default()
+        });
+        assert_eq!(first, expected);
+        assert_eq!(second, expected);
+        assert_eq!(calls, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probes_and_resolves_fake_linux_ffmpeg_binary_with_cache() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "poratake-ffmpeg-multi-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let count_file = dir.join("invocations");
+        let script = dir.join("fake-ffmpeg");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho x >> \"{}\"\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-encoders\" ]; then\n    echo \" V..... hevc_nvenc NVIDIA\"\n    echo \" V..... libx264 x264\"\n    exit 0\n  fi\n  if [ \"$arg\" = \"-decoders\" ]; then\n    echo \" VFS..D hevc HEVC\"\n    echo \" VFS..D h264 H264\"\n    exit 0\n  fi\ndone\ncat >/dev/null\nexit 0\n",
+                count_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let caps = probe_linux_video_capabilities(&script);
+        assert_eq!(caps.len(), 2);
+        assert_eq!(caps[0].codec, "hevc");
+        assert_eq!(caps[0].backend, "nvenc");
+        assert!(caps[0].hardware);
+        assert!(caps[0].can_decode_locally);
+        assert_eq!(caps[1].codec, "h264");
+        assert_eq!(caps[1].backend, "libx264");
+
+        let count_after_first = std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count();
+        let resolved = resolve_linux_video_encoder(&script, "auto").expect("resolved hevc");
+        assert_eq!(resolved.label(), "hevc_nvenc");
+        let count_after_second = std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(count_after_first, count_after_second);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -19,66 +19,85 @@ pub struct RecordingSource {
     region: Option<CaptureRect>,
     size: (u32, u32),
     crop_slot: Arc<Mutex<Option<PixelFitRect>>>,
-    cursor_timeline: Arc<CursorTimeline>,
+    cursor_timeline: Option<Arc<CursorTimeline>>,
     cached_frame: Mutex<Option<(u64, Arc<RgbaImage>)>>,
 }
 
+fn recording_cursor_mode(capture_cursor: bool) -> CaptureCursor {
+    if capture_cursor {
+        CaptureCursor::Embedded
+    } else {
+        CaptureCursor::Metadata
+    }
+}
+
 impl RecordingSource {
-    pub fn open(region: CaptureRect, frame_rate: u32) -> Result<Self> {
+    pub fn open(
+        region: CaptureRect,
+        frame_rate: u32,
+        capture_cursor: bool,
+        track_cursor: bool,
+    ) -> Result<Self> {
         let region = region.has_positive_size().then_some(region);
         let crop_slot: Arc<Mutex<Option<PixelFitRect>>> = Arc::new(Mutex::new(None));
-        let cursor_timeline = Arc::new(CursorTimeline::new(CaptureRect {
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
-        }));
-
-        let sink_crop = crop_slot.clone();
-        let sink_timeline = cursor_timeline.clone();
-        let cursor_sink = Arc::new(move |cursor_x: i32, cursor_y: i32| {
-            let Some(crop) = *sink_crop.lock().unwrap() else {
-                return;
-            };
-            let source_rect = CaptureRect {
-                x: crop.x as i32,
-                y: crop.y as i32,
-                width: crop.width as i32,
-                height: crop.height as i32,
-            };
-            let frame_rect = CaptureRect {
+        let (cursor_timeline, cursor_sink) = if track_cursor {
+            let timeline = Arc::new(CursorTimeline::new(CaptureRect {
                 x: 0,
                 y: 0,
-                width: source_rect.width,
-                height: source_rect.height,
-            };
-            if let Some((nx, ny)) = area_cursor_position(
-                (f64::from(cursor_x), f64::from(cursor_y)),
-                source_rect,
-                frame_rect,
-            ) {
-                sink_timeline.record_move(nx, ny);
-            }
-        });
+                width: 1,
+                height: 1,
+            }));
+            let sink_crop = crop_slot.clone();
+            let sink_timeline = timeline.clone();
+            let sink: super::stream::CursorSink = Arc::new(move |cursor_x: i32, cursor_y: i32| {
+                let Some(crop) = *sink_crop.lock().unwrap() else {
+                    return;
+                };
+                let source_rect = CaptureRect {
+                    x: crop.x as i32,
+                    y: crop.y as i32,
+                    width: crop.width as i32,
+                    height: crop.height as i32,
+                };
+                let frame_rect = CaptureRect {
+                    x: 0,
+                    y: 0,
+                    width: source_rect.width,
+                    height: source_rect.height,
+                };
+                if let Some((nx, ny)) = area_cursor_position(
+                    (f64::from(cursor_x), f64::from(cursor_y)),
+                    source_rect,
+                    frame_rect,
+                ) {
+                    sink_timeline.record_move(nx, ny);
+                }
+            });
+            (Some(timeline), Some(sink))
+        } else {
+            (None, None)
+        };
 
         let screencast = ScreencastCapture::open_with_cursor(
             SourceRequest {
                 kind: SourceKind::Monitor,
-                cursor: CaptureCursor::Metadata,
+                cursor: recording_cursor_mode(capture_cursor),
                 frame_rate,
                 target: region,
             },
-            Some(cursor_sink),
+            cursor_sink,
         )?;
         let first = screencast.latest_frame(Instant::now() + FRAME_TIMEOUT)?;
         let crop = frame_crop(&screencast, region, &first)?;
         *crop_slot.lock().unwrap() = Some(crop);
-        cursor_timeline.set_frame(CaptureRect {
-            x: 0,
-            y: 0,
-            width: crop.width as i32,
-            height: crop.height as i32,
-        });
+        if let Some(timeline) = cursor_timeline.as_ref() {
+            timeline.set_frame(CaptureRect {
+                x: 0,
+                y: 0,
+                width: crop.width as i32,
+                height: crop.height as i32,
+            });
+        }
         let cropped = first.crop_shared(crop);
         let size = (crop.width, crop.height);
         Ok(Self {
@@ -95,7 +114,7 @@ impl RecordingSource {
         self.size
     }
 
-    pub fn cursor_timeline(&self) -> Arc<CursorTimeline> {
+    pub fn cursor_timeline(&self) -> Option<Arc<CursorTimeline>> {
         self.cursor_timeline.clone()
     }
 
@@ -287,5 +306,11 @@ mod tests {
         .expect("repeated sub-rect frame");
         assert!(Arc::ptr_eq(&sub_repeated, &sub));
         assert_eq!(crop_calls, 2);
+    }
+
+    #[test]
+    fn recording_cursor_mode_maps_capture_cursor_to_embedded_or_metadata() {
+        assert_eq!(recording_cursor_mode(true), CaptureCursor::Embedded);
+        assert_eq!(recording_cursor_mode(false), CaptureCursor::Metadata);
     }
 }

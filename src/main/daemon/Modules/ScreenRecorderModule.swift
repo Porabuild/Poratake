@@ -48,7 +48,17 @@ class ScreenRecorderModule: Module {
             handleSetSystemAudio(params: params, requestId: requestId)
         case .setCamera:
             handleSetCamera(params: params, requestId: requestId)
+        case .capabilities:
+            handleCapabilities(requestId: requestId)
         }
+    }
+
+    static func capabilitiesResult() -> [String: Any] {
+        RecordingEncoding.capabilitiesPayload()
+    }
+
+    private func handleCapabilities(requestId: String) {
+        respond(id: requestId, result: Self.capabilitiesResult())
     }
     
     private func handleStart(params: [String: AnyCodable]?, requestId: String) {
@@ -61,7 +71,7 @@ class ScreenRecorderModule: Module {
             respondError(id: requestId, code: "INVALID_PARAMS", message: "outputPath is required")
             return
         }
-        if let field = invalidStartField(in: params) {
+        if let field = Self.invalidStartField(in: params) {
             respondError(
                 id: requestId,
                 code: "INVALID_PARAMS",
@@ -97,6 +107,24 @@ class ScreenRecorderModule: Module {
             )
             return
         }
+        let outputWidth = params["outputWidth"]?.int()
+        let outputHeight = params["outputHeight"]?.int()
+        if (outputWidth == nil) != (outputHeight == nil) {
+            respondError(
+                id: requestId,
+                code: "INVALID_PARAMS",
+                message: "outputWidth and outputHeight must be provided together"
+            )
+            return
+        }
+        if let outputWidth, let outputHeight, outputWidth <= 0 || outputHeight <= 0 {
+            respondError(
+                id: requestId,
+                code: "INVALID_PARAMS",
+                message: "outputWidth and outputHeight must be positive"
+            )
+            return
+        }
         let frameRate = params["frameRate"]?.int() ?? 60
         guard (1...240).contains(frameRate) else {
             respondError(
@@ -107,31 +135,10 @@ class ScreenRecorderModule: Module {
             return
         }
         
-        let iosDeviceId = params["iosDeviceId"]?.string()
-        let iosDeviceName = params["iosDeviceName"]?.string()
-        
-        let config = RecordingConfig(
-            x: params["x"]?.int(),
-            y: params["y"]?.int(),
-            width: params["width"]?.int(),
-            height: params["height"]?.int(),
-            displayID: params["displayId"]?.int().map { CGDirectDisplayID($0) },
-            windowID: params["windowId"]?.int().flatMap(CGWindowID.init(exactly:)),
-            excludedWindowIDs: (params["excludedWindowIds"]?.array() ?? [])
-                .compactMap { $0 as? Int }
-                .map(Int64.init),
-            includeAudio: params["includeAudio"]?.bool() ?? true,
-            micEnabled: params["micEnabled"]?.bool() ?? false,
-            micDeviceId: params["micDeviceId"]?.string(),
-            micDeviceName: params["micDeviceName"]?.string(),
-            cameraEnabled: params["cameraEnabled"]?.bool() ?? false,
-            cameraDeviceId: params["cameraDeviceId"]?.string(),
-            cameraDeviceName: params["cameraDeviceName"]?.string(),
-            keyboardEnabled: params["keyboardEnabled"]?.bool() ?? false,
-            frameRate: frameRate,
+        let config = Self.makeRecordingConfig(
+            from: params,
             outputPath: outputPath,
-            iosDeviceId: iosDeviceId,
-            iosDeviceName: iosDeviceName
+            frameRate: frameRate
         )
         
         let backend: RecorderBackend = config.isIOSDeviceRecording ? .ios : .screen
@@ -211,8 +218,52 @@ class ScreenRecorderModule: Module {
         }
     }
 
-    private func invalidStartField(in params: [String: AnyCodable]) -> String? {
-        for field in ["x", "y", "width", "height"] {
+    static func makeRecordingConfig(
+        from params: [String: AnyCodable],
+        outputPath: String,
+        frameRate: Int
+    ) -> RecordingConfig {
+        let mode = params["mode"]?.string() ?? "studio"
+        let isDirect = mode == "direct"
+        return RecordingConfig(
+            x: params["x"]?.int(),
+            y: params["y"]?.int(),
+            width: params["width"]?.int(),
+            height: params["height"]?.int(),
+            displayID: params["displayId"]?.int().map { CGDirectDisplayID($0) },
+            windowID: params["windowId"]?.int().flatMap(CGWindowID.init(exactly:)),
+            excludedWindowIDs: (params["excludedWindowIds"]?.array() ?? [])
+                .compactMap { $0 as? Int }
+                .map(Int64.init),
+            includeAudio: params["includeAudio"]?.bool() ?? true,
+            micEnabled: params["micEnabled"]?.bool() ?? false,
+            micDeviceId: params["micDeviceId"]?.string(),
+            micDeviceName: params["micDeviceName"]?.string(),
+            cameraEnabled: params["cameraEnabled"]?.bool() ?? false,
+            cameraDeviceId: params["cameraDeviceId"]?.string(),
+            cameraDeviceName: params["cameraDeviceName"]?.string(),
+            keyboardEnabled: params["keyboardEnabled"]?.bool() ?? false,
+            frameRate: frameRate,
+            outputPath: outputPath,
+            iosDeviceId: params["iosDeviceId"]?.string(),
+            iosDeviceName: params["iosDeviceName"]?.string(),
+            mode: mode,
+            container: params["container"]?.string(),
+            codec: params["codec"]?.string(),
+            rateControl: params["rateControl"]?.string(),
+            bitrateKbps: params["bitrateKbps"]?.int(),
+            qualityLevel: params["qualityLevel"]?.int(),
+            outputWidth: params["outputWidth"]?.int(),
+            outputHeight: params["outputHeight"]?.int(),
+            muxAudio: params["muxAudio"]?.bool() ?? isDirect,
+            captureCursor: params["captureCursor"]?.bool() ?? isDirect,
+            trackCursor: params["trackCursor"]?.bool() ?? !isDirect,
+            fragmented: params["fragmented"]?.bool() ?? true
+        )
+    }
+
+    static func invalidStartField(in params: [String: AnyCodable]) -> String? {
+        for field in ["x", "y", "width", "height", "outputWidth", "outputHeight"] {
             guard let value = params[field], !(value.value is NSNull) else { continue }
             guard let integer = value.value as? Int, Int32(exactly: integer) != nil else {
                 return field
@@ -241,8 +292,24 @@ class ScreenRecorderModule: Module {
         if let value = params["frameRate"], !(value.value is Int) {
             return "frameRate"
         }
+        if let value = params["bitrateKbps"], !(value.value is NSNull) {
+            guard let integer = value.value as? Int, (500...200_000).contains(integer) else {
+                return "bitrateKbps"
+            }
+        }
+        if let value = params["qualityLevel"], !(value.value is NSNull) {
+            guard let integer = value.value as? Int, (0...51).contains(integer) else {
+                return "qualityLevel"
+            }
+        }
         for field in ["includeAudio", "micEnabled", "cameraEnabled", "keyboardEnabled"] {
             if let value = params[field], !(value.value is Bool) {
+                return field
+            }
+        }
+        for field in ["muxAudio", "captureCursor", "trackCursor", "fragmented"] {
+            guard let value = params[field], !(value.value is NSNull) else { continue }
+            guard value.value is Bool else {
                 return field
             }
         }
@@ -251,6 +318,18 @@ class ScreenRecorderModule: Module {
             "iosDeviceId", "iosDeviceName"
         ] {
             if let value = params[field], !(value.value is NSNull), !(value.value is String) {
+                return field
+            }
+        }
+        let allowedEnums: [(String, Set<String>)] = [
+            ("mode", ["direct", "studio"]),
+            ("container", ["mp4", "mkv", "mov"]),
+            ("codec", ["auto", "h264", "hevc", "av1", "prores"]),
+            ("rateControl", ["vbr", "cbr", "cq"]),
+        ]
+        for (field, allowed) in allowedEnums {
+            guard let value = params[field], !(value.value is NSNull) else { continue }
+            guard let string = value.value as? String, allowed.contains(string) else {
                 return field
             }
         }
@@ -319,6 +398,22 @@ class ScreenRecorderModule: Module {
         }
     }
     
+    private func stopEventPayload(_ result: RecordingResult) -> [String: Any] {
+        [
+            "outputPath": result.outputPath,
+            "cursorPath": result.cursorPath as Any,
+            "cameraPath": result.cameraPath as Any,
+            "cameraTrackMissing": result.cameraTrackMissing,
+            "keysPath": result.keysPath as Any,
+            "systemAudioPath": result.systemAudioPath as Any,
+            "micAudioPath": result.micAudioPath as Any,
+            "duration": result.duration,
+            "codec": result.codec as Any,
+            "container": result.container as Any,
+            "fileSizeBytes": result.fileSizeBytes as Any
+        ]
+    }
+
     private func handleStop(requestId: String) {
         Task { @MainActor in
             guard let sessionID = recorderLifecycle.currentSessionID else {
@@ -327,19 +422,11 @@ class ScreenRecorderModule: Module {
             }
             do {
                 let result = try await stopRecording(sessionID)
-                respond(id: requestId, result: [
-                    "success": true,
-                    "state": "idle",
-                    "message": "Recording stopped",
-                    "outputPath": result.outputPath,
-                    "cursorPath": result.cursorPath as Any,
-                    "cameraPath": result.cameraPath as Any,
-                    "cameraTrackMissing": result.cameraTrackMissing,
-                    "keysPath": result.keysPath as Any,
-                    "systemAudioPath": result.systemAudioPath as Any,
-                    "micAudioPath": result.micAudioPath as Any,
-                    "duration": result.duration
-                ])
+                var payload = stopEventPayload(result)
+                payload["success"] = true
+                payload["state"] = "idle"
+                payload["message"] = "Recording stopped"
+                respond(id: requestId, result: payload)
             } catch let error as RecorderError {
                 respondError(id: requestId, code: error.code, message: error.localizedDescription)
             } catch {
@@ -366,16 +453,7 @@ class ScreenRecorderModule: Module {
             case .screen:
                 result = try await self.screenRecorder.stop()
             }
-            self.emit(event: "stopped", data: [
-                "outputPath": result.outputPath,
-                "cursorPath": result.cursorPath as Any,
-                "cameraPath": result.cameraPath as Any,
-                "cameraTrackMissing": result.cameraTrackMissing,
-                "keysPath": result.keysPath as Any,
-                "systemAudioPath": result.systemAudioPath as Any,
-                "micAudioPath": result.micAudioPath as Any,
-                "duration": result.duration
-            ])
+            self.emit(event: "stopped", data: self.stopEventPayload(result))
             return result
         }
     }

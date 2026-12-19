@@ -27,12 +27,13 @@ mod camera;
 mod devices;
 mod geometry;
 mod platform;
+pub(crate) mod video_settings;
 mod view;
 #[cfg(test)]
 use devices::{merge_device_refresh, take_ready_device_menu};
 use geometry::camera_preview_position;
 pub(crate) use geometry::display_for_rect;
-use geometry::{bar_bounds, recording_control_width};
+use geometry::{bar_bounds, recording_control_width, ExpandedPanel};
 #[cfg(test)]
 use geometry::{capture_display_geometry, control_window_metrics, display_matching_rect};
 #[cfg(all(windows, not(test)))]
@@ -142,6 +143,8 @@ pub struct RecordingControl {
     devices: crate::system::devices::MediaDeviceLists,
     device_request: u64,
     pending_device_menu: Option<(DeviceMenuKind, SharedString)>,
+    video_settings_open: bool,
+    capabilities_subscription: Option<Subscription>,
     menu: MenuHandle,
     bounds_subscription: Option<Subscription>,
     #[cfg(any(target_os = "macos", windows))]
@@ -275,7 +278,7 @@ impl RecordingControl {
         let config = config.recording;
         let width = recording_control_width(false, target_name.is_some());
         let display = display_for_rect(cx, rect);
-        let bounds = bar_bounds(display.as_deref(), width, false, false, false);
+        let bounds = bar_bounds(display.as_deref(), width, ExpandedPanel::None, false, false);
         let platform_display_id = display.as_ref().map(|display| display.id());
         let window_bounds = display
             .as_ref()
@@ -332,6 +335,8 @@ impl RecordingControl {
                     devices: crate::system::devices::MediaDeviceLists::default(),
                     device_request: 0,
                     pending_device_menu: None,
+                    video_settings_open: false,
+                    capabilities_subscription: None,
                     menu: MenuHandle::new(),
                     bounds_subscription: None,
                     #[cfg(any(target_os = "macos", windows))]
@@ -372,6 +377,11 @@ impl RecordingControl {
                         Some(cx.observe_window_bounds(window, |this, window, cx| {
                             this.open_pending_device_menu(window, cx);
                         }));
+                    if let Some(capabilities) = crate::state::recorder_capabilities_entity(cx) {
+                        this.capabilities_subscription =
+                            Some(cx.observe(&capabilities, |_, _, cx| cx.notify()));
+                    }
+                    crate::state::prefetch_recorder_capabilities(cx);
                     #[cfg(target_os = "macos")]
                     {
                         this.activation_subscription =
@@ -529,7 +539,7 @@ impl RecordingControl {
             };
             let cancelled = handle
                 .update(cx, |this, window, cx| {
-                    if this.dismiss_device_menu(window, cx) && !switching_capture {
+                    if this.dismiss_expanded_panel(window, cx) && !switching_capture {
                         return false;
                     }
                     if !can_cancel_with_escape(this.mode) {
@@ -547,9 +557,52 @@ impl RecordingControl {
         false
     }
 
+    fn dismiss_expanded_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.video_settings_open {
+            self.close_video_settings(window, cx);
+            return true;
+        }
+        self.dismiss_device_menu(window, cx)
+    }
+
+    fn expanded_panel(&self, cx: &App) -> ExpandedPanel {
+        if self.video_settings_open && self.mode == Mode::PreRecording {
+            return ExpandedPanel::VideoSettings;
+        }
+        if self.pending_device_menu.is_some() || self.menu.is_present(cx) {
+            return ExpandedPanel::DeviceMenu;
+        }
+        ExpandedPanel::None
+    }
+
+    pub(crate) fn toggle_video_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != Mode::PreRecording || self.countdown_active {
+            return;
+        }
+        if self.video_settings_open {
+            self.close_video_settings(window, cx);
+            return;
+        }
+        self.pending_device_menu = None;
+        self.menu.close(window, cx);
+        self.video_settings_open = true;
+        crate::state::prefetch_recorder_capabilities(cx);
+        self.sync_window_bounds(window, cx, ExpandedPanel::VideoSettings);
+        cx.notify();
+    }
+
+    pub(crate) fn close_video_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.video_settings_open {
+            return;
+        }
+        self.video_settings_open = false;
+        self.sync_window_bounds(window, cx, ExpandedPanel::None);
+        cx.notify();
+    }
+
     fn dismiss_device_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.pending_device_menu.take().is_some() {
-            self.sync_window_bounds(window, cx, false);
+            self.sync_window_bounds(window, cx, ExpandedPanel::None);
             cx.notify();
             return true;
         }
@@ -557,7 +610,7 @@ impl RecordingControl {
             return false;
         }
         self.menu.close(window, cx);
-        self.sync_window_bounds(window, cx, false);
+        self.sync_window_bounds(window, cx, ExpandedPanel::None);
         true
     }
 
@@ -619,7 +672,7 @@ impl RecordingControl {
         let bounds = bar_bounds(
             display_for_rect(cx, rect).as_deref(),
             recording_control_width(false, target_name.is_some()),
-            false,
+            ExpandedPanel::None,
             false,
             false,
         );
@@ -653,6 +706,7 @@ impl RecordingControl {
                         }
                         if moved || this.target != target || this.window_id != window_id {
                             this.cancel_camera_protection(cx);
+                            this.video_settings_open = false;
                             this.pending_device_menu = None;
                             this.menu.close(window, cx);
                             this.device_request = this.device_request.wrapping_add(1);
@@ -671,9 +725,20 @@ impl RecordingControl {
                     if moved || !cfg!(target_os = "macos") {
                         this.reposition_camera_preview(cx);
                     }
-                    let device_menu_open = cfg!(target_os = "macos")
-                        && (this.pending_device_menu.is_some() || this.menu.is_open(cx));
-                    this.sync_window_bounds(window, cx, device_menu_open);
+                    let panel = if cfg!(target_os = "macos") {
+                        if this.video_settings_open {
+                            ExpandedPanel::VideoSettings
+                        } else if this.pending_device_menu.is_some() || this.menu.is_open(cx) {
+                            ExpandedPanel::DeviceMenu
+                        } else {
+                            ExpandedPanel::None
+                        }
+                    } else if this.video_settings_open {
+                        ExpandedPanel::VideoSettings
+                    } else {
+                        ExpandedPanel::None
+                    };
+                    this.sync_window_bounds(window, cx, panel);
                     #[cfg(windows)]
                     raise_toolbar_topmost(window);
                     cx.notify();
@@ -724,6 +789,9 @@ impl RecordingControl {
         if !self.start_enabled(cx) {
             return;
         }
+        self.video_settings_open = false;
+        self.pending_device_menu = None;
+        self.menu.close(window, cx);
         self.device_request = self.device_request.wrapping_add(1);
         let delay = crate::state::state(cx)
             .config
@@ -756,7 +824,7 @@ impl RecordingControl {
         self.countdown_active = true;
         self.countdown_remaining = Some(delay);
         window.focus(&self.focus_handle, cx);
-        self.sync_window_bounds(window, cx, false);
+        self.sync_window_bounds(window, cx, ExpandedPanel::None);
         cx.notify();
         cx.spawn_in(window, async move |entity, cx| loop {
             let Ok(Some(remaining)) = entity.update_in(cx, |this, window, cx| {
@@ -839,11 +907,8 @@ impl RecordingControl {
             crate::capture::overlay::rollback_recording_handoff(cx);
         }
         set_pre_recording_escape(true, cx);
-        self.sync_window_bounds(
-            window,
-            cx,
-            self.pending_device_menu.is_some() || self.menu.is_present(cx),
-        );
+        let panel = self.expanded_panel(cx);
+        self.sync_window_bounds(window, cx, panel);
         crate::windows::toast::Toast::show(cx, "Recording failed", message);
         crate::intents::refresh_shell(cx);
         cx.notify();
@@ -1005,8 +1070,14 @@ impl RecordingControl {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let supports_mkv = video_settings::supports_mkv_container(
+            crate::state::cached_recorder_capabilities(cx).as_ref(),
+        );
         #[cfg(not(target_os = "macos"))]
-        match recorder::create_project(&crate::state::state(cx).config) {
+        match recorder::create_recording_output_for_store(
+            &crate::state::state(cx).config,
+            supports_mkv,
+        ) {
             Ok(project) => self.start_after_handoff(project, excluded_window_ids, window, cx),
             Err(error) => self.project_creation_failed(error, cx),
         }
@@ -1038,9 +1109,10 @@ impl RecordingControl {
                     return;
                 }
                 let mut prepared = Some(match protection {
-                    Ok(_) => {
-                        Ok(smol::unblock(move || recorder::create_project(&service.config)).await)
-                    }
+                    Ok(_) => Ok(smol::unblock(move || {
+                        recorder::create_recording_output_for_store(&service.config, supports_mkv)
+                    })
+                    .await),
                     Err(error) => Err(error),
                 });
                 let _ = entity.update_in(cx, |this, window, cx| {
@@ -1059,7 +1131,7 @@ impl RecordingControl {
                 });
                 if let Some(Ok(Ok(project))) = prepared {
                     smol::unblock(move || {
-                        let _ = std::fs::remove_dir(project);
+                        remove_recording_output_if_empty(&project);
                     })
                     .await;
                 }
@@ -1120,7 +1192,21 @@ impl RecordingControl {
         cx: &mut Context<Self>,
     ) {
         let service = crate::state::state(cx);
-        let recording = service.config.get().recording;
+        let supports_mkv = video_settings::supports_mkv_container(
+            crate::state::cached_recorder_capabilities(cx).as_ref(),
+        );
+        let mut recording = service.config.get().recording;
+        recording.normalize();
+        let is_direct = !crate::video::project::is_project(&project);
+        recording.mode = if is_direct {
+            "direct".into()
+        } else {
+            "studio".into()
+        };
+        if is_direct {
+            recording.container =
+                recorder::resolved_direct_container(&recording.container, supports_mkv);
+        }
         let config = RecordingConfig {
             x: self.rect.x,
             y: self.rect.y,
@@ -1136,9 +1222,11 @@ impl RecordingControl {
             camera_device_id: recording.camera.selected_device_id.clone(),
             ios_device_id: self.selected_ios_id.clone(),
             ios_device_name: self.selected_ios_name.clone(),
-            keyboard_enabled: true,
+            keyboard_enabled: !is_direct,
+            track_cursor: !is_direct,
             frame_rate: recording.frame_rate,
             output_path: project.clone(),
+            settings: recording,
         };
 
         self.recording_error_generation = self.recording_error_generation.wrapping_add(1);
@@ -1170,6 +1258,7 @@ impl RecordingControl {
         #[cfg(windows)]
         raise_toolbar_topmost(window);
 
+        self.video_settings_open = false;
         self.project = Some(project);
         self.mode = Mode::Recording;
         self.camera_locked = self.camera;
@@ -1177,11 +1266,8 @@ impl RecordingControl {
         self.paused_at = None;
         self.paused_total = Duration::ZERO;
         self.elapsed = 0;
-        self.sync_window_bounds(
-            window,
-            cx,
-            self.pending_device_menu.is_some() || self.menu.is_present(cx),
-        );
+        let panel = self.expanded_panel(cx);
+        self.sync_window_bounds(window, cx, panel);
         crate::intents::refresh_shell(cx);
         if started {
             self.tick(cx);
@@ -1683,7 +1769,7 @@ impl RecordingControl {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        std::fs::remove_dir_all(&project).map_err(|error| (project, error))
+                        remove_recording_output(&project).map_err(|error| (project, error))
                     })
                     .await;
                 let Err((project, error)) = result else {
@@ -1694,10 +1780,7 @@ impl RecordingControl {
                         crate::windows::toast::Toast::show(
                             cx,
                             "Recording could not be discarded",
-                            format!(
-                                "Check the recording folder at {}. {error}",
-                                project.display()
-                            ),
+                            format!("Check the recording at {}. {error}", project.display()),
                         );
                     });
                 }
@@ -1718,15 +1801,18 @@ impl RecordingControl {
             .detach();
         }
 
-        let (history_enabled, max_items, show_preview, recording) = {
+        let (history_enabled, max_items, recording) = {
             let config = service.config.get();
             (
                 config.history.enabled,
                 config.history.max_items as usize,
-                config.recording.show_preview,
                 config.recording.clone(),
             )
         };
+        let is_project = crate::video::project::is_project(&project);
+        let post_stop_action = recording.effective_post_stop_action().to_string();
+        let opens_preview =
+            post_stop_action == "preview" || (post_stop_action == "copy" && is_project);
         let mut state = crate::windows::video_editor::model::VideoEditorState {
             saved_at: chrono::Utc::now().to_rfc3339(),
             recording_type: self
@@ -1758,7 +1844,7 @@ impl RecordingControl {
             };
             (write, item)
         });
-        let finalization = show_preview.then(|| {
+        let finalization = opens_preview.then(|| {
             let (sender, receiver) = smol::channel::bounded(1);
             crate::windows::capture_preview::CapturePreviewWindow::open_video(
                 cx,
@@ -1768,26 +1854,28 @@ impl RecordingControl {
             sender
         });
         cx.spawn(async move |_, cx| {
-            let state_project = project.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    if recording.auto_zoom {
-                        if let Some(cursor_data) =
-                            crate::video::sidecars::load_cursor(&state_project)
-                        {
-                            state.zoom_segments = crate::video::auto_zoom::generate(
-                                &cursor_data,
-                                chrono::Utc::now().timestamp_millis(),
-                            );
-                            if !state.zoom_segments.is_empty() {
-                                state.ui.sidebar_open = true;
-                                state.ui.sidebar_tab = "zoom".to_string();
+            if is_project {
+                let state_project = project.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        if recording.auto_zoom {
+                            if let Some(cursor_data) =
+                                crate::video::sidecars::load_cursor(&state_project)
+                            {
+                                state.zoom_segments = crate::video::auto_zoom::generate(
+                                    &cursor_data,
+                                    chrono::Utc::now().timestamp_millis(),
+                                );
+                                if !state.zoom_segments.is_empty() {
+                                    state.ui.sidebar_open = true;
+                                    state.ui.sidebar_tab = "zoom".to_string();
+                                }
                             }
                         }
-                    }
-                    save_initial_recording_state(&state_project, &state);
-                })
-                .await;
+                        save_initial_recording_state(&state_project, &state);
+                    })
+                    .await;
+            }
 
             if let Some((write, item)) = history {
                 if let Some((title, message)) = write.persist(item, cx).await.warning("recording") {
@@ -1795,15 +1883,9 @@ impl RecordingControl {
                 }
             }
             drop(finalization);
-            if !show_preview {
+            if !opens_preview {
                 cx.update(|cx| {
-                    let path = project.to_string_lossy().into_owned();
-                    let focus = !crate::capture::overlay::is_active(cx);
-                    crate::windows::video_editor::VideoEditorWindow::open_with_focus(
-                        cx,
-                        Some(path),
-                        focus,
-                    );
+                    execute_post_stop_action(&post_stop_action, &project, cx);
                 });
             }
         })
@@ -1822,6 +1904,7 @@ impl RecordingControl {
     }
 
     fn close_pre_recording_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.video_settings_open = false;
         self.recording_error_generation = self.recording_error_generation.wrapping_add(1);
         self.countdown_generation += 1;
         self.countdown_active = false;
@@ -1841,7 +1924,7 @@ impl RecordingControl {
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        device_menu_open: bool,
+        panel: ExpandedPanel,
     ) {
         let width = self.measured_width.unwrap_or_else(|| {
             let mut estimate =
@@ -1855,7 +1938,7 @@ impl RecordingControl {
         let bounds = bar_bounds(
             display_for_rect(cx, self.rect).as_deref(),
             width,
-            device_menu_open,
+            panel,
             self.countdown_active,
             keyboard_tooltip,
         );
@@ -1923,11 +2006,80 @@ impl RecordingControl {
 #[cfg(all(target_os = "macos", feature = "parity"))]
 pub(crate) const PARITY_RECORDING_CONTROL_WINDOW_ID: i64 = 7103;
 
+fn saved_recording_label(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn execute_post_stop_action(action: &str, output_path: &std::path::Path, cx: &mut App) {
+    match action {
+        "copy" => {
+            if crate::system::clipboard::ClipboardService::write_file(output_path) {
+                crate::windows::toast::Toast::show_transient(
+                    cx,
+                    "Recording copied",
+                    format!("{} copied to clipboard", saved_recording_label(output_path)),
+                );
+            } else {
+                crate::windows::toast::Toast::show(
+                    cx,
+                    "Recording saved",
+                    format!(
+                        "Saved {}, but could not copy it to the clipboard.",
+                        saved_recording_label(output_path)
+                    ),
+                );
+            }
+        }
+        "editor" => {
+            let path = output_path.to_string_lossy().into_owned();
+            let focus = !crate::capture::overlay::is_active(cx);
+            crate::windows::video_editor::VideoEditorWindow::open_with_focus(cx, Some(path), focus);
+        }
+        "reveal" => {
+            crate::system::desktop::show_capture_in_folder(cx, output_path);
+            crate::windows::toast::Toast::show_transient(
+                cx,
+                "Recording saved",
+                saved_recording_label(output_path),
+            );
+        }
+        "none" => {
+            crate::windows::toast::Toast::show_transient(
+                cx,
+                "Recording saved",
+                saved_recording_label(output_path),
+            );
+        }
+        _ => {}
+    }
+}
+
+fn remove_recording_output(path: &std::path::Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        return std::fs::remove_dir_all(path);
+    }
+    std::fs::remove_file(path)
+}
+
+fn remove_recording_output_if_empty(path: &std::path::Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(metadata) if metadata.is_dir() => std::fs::remove_dir(path).is_ok(),
+        Ok(metadata) if metadata.is_file() => {
+            metadata.len() == 0 && std::fs::remove_file(path).is_ok()
+        }
+        _ => false,
+    }
+}
+
 fn remove_empty_failed_start_project(project: &std::path::Path, error: &anyhow::Error) -> bool {
     let definite_failure = error
         .downcast_ref::<crate::daemon::DaemonRpcError>()
         .is_some_and(|error| error.code != "DAEMON_UNAVAILABLE");
-    definite_failure && std::fs::remove_dir(project).is_ok()
+    definite_failure && remove_recording_output_if_empty(project)
 }
 
 fn save_initial_recording_state(

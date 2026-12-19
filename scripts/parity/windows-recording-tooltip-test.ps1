@@ -2332,7 +2332,7 @@ try {
     $nativeOwner = [PoratakeTooltipProbe]::GetWindow($visibleTooltip.Handle, 4)
     if ($nativeOwner -ne $owner) { throw "Tooltip owner HWND $nativeOwner does not match the recording-control HWND $owner." }
 
-    $expectedText = @('Start recording', 'Select microphone', 'Turn system sounds off', 'Turn system sounds on', 'Select camera', 'Close')
+    $expectedText = @('Start recording', 'Select microphone', 'Turn system sounds off', 'Turn system sounds on', 'Select camera', 'Video settings', 'Close')
     if ($visibleTooltip.Text -notin $expectedText) { throw "Unexpected recording tooltip text: '$($visibleTooltip.Text)'" }
     $tooltipBounds = New-Object PoratakeTooltipProbe+Rect
     if (-not [PoratakeTooltipProbe]::GetWindowRect($visibleTooltip.Handle, [ref]$tooltipBounds)) { throw 'Could not read the native tooltip bounds.' }
@@ -3790,6 +3790,7 @@ try {
         onboarding = @{ completed = $true }
         screenshot = @{ freezeScreen = $true; hideDesktopIcons = $false }
         recording = @{
+            mode = 'studio'
             startDelay = 0
             frameRate = 10
             showPreview = $false

@@ -291,6 +291,14 @@ pub struct RecordingSettings {
     pub selected_mic_name: Option<String>,
     pub camera: CameraSettings,
     pub ios_device: Option<IosDeviceSettings>,
+    pub mode: String,
+    pub quality_preset: String,
+    pub resolution: String,
+    pub codec: String,
+    pub container: String,
+    pub bitrate_mbps: u32,
+    pub capture_cursor: bool,
+    pub post_stop_action: String,
 }
 
 impl Default for RecordingSettings {
@@ -306,7 +314,102 @@ impl Default for RecordingSettings {
             selected_mic_name: None,
             camera: CameraSettings::default(),
             ios_device: None,
+            mode: "direct".into(),
+            quality_preset: "medium".into(),
+            resolution: "native".into(),
+            codec: "auto".into(),
+            container: "mp4".into(),
+            bitrate_mbps: 15,
+            capture_cursor: true,
+            post_stop_action: "preview".into(),
         }
+    }
+}
+
+impl RecordingSettings {
+    pub fn normalize(&mut self) {
+        if !matches!(self.mode.as_str(), "direct" | "studio") {
+            self.mode = "direct".into();
+        }
+        if !matches!(
+            self.quality_preset.as_str(),
+            "low" | "medium" | "high" | "custom"
+        ) {
+            self.quality_preset = "medium".into();
+        }
+        if !matches!(
+            self.resolution.as_str(),
+            "native" | "2160p" | "1440p" | "1080p" | "720p"
+        ) {
+            self.resolution = "native".into();
+        }
+        if !matches!(
+            self.codec.as_str(),
+            "auto" | "h264" | "hevc" | "av1" | "prores"
+        ) {
+            self.codec = "auto".into();
+        }
+        if !matches!(self.container.as_str(), "mp4" | "mkv" | "mov") {
+            self.container = "mp4".into();
+        }
+        self.bitrate_mbps = self.bitrate_mbps.clamp(2, 100);
+        if !matches!(
+            self.post_stop_action.as_str(),
+            "preview" | "copy" | "editor" | "reveal" | "none"
+        ) {
+            self.post_stop_action = "preview".into();
+        }
+    }
+
+    pub fn effective_post_stop_action(&self) -> &str {
+        if self.post_stop_action == "preview" && !self.show_preview {
+            return "editor";
+        }
+        match self.post_stop_action.as_str() {
+            "preview" | "copy" | "editor" | "reveal" | "none" => self.post_stop_action.as_str(),
+            _ => "preview",
+        }
+    }
+
+    pub fn effective_bitrate_mbps(&self) -> u32 {
+        if self.quality_preset == "custom" {
+            return self.bitrate_mbps.clamp(2, 100);
+        }
+        Self::preset_bitrate_mbps(
+            &self.quality_preset,
+            &self.resolution,
+            self.frame_rate,
+            &self.codec,
+        )
+    }
+
+    pub fn sync_preset_bitrate(&mut self) {
+        if self.quality_preset != "custom" {
+            self.bitrate_mbps = Self::preset_bitrate_mbps(
+                &self.quality_preset,
+                &self.resolution,
+                self.frame_rate,
+                &self.codec,
+            );
+        }
+    }
+
+    pub fn preset_bitrate_mbps(
+        quality_preset: &str,
+        resolution: &str,
+        frame_rate: u32,
+        codec: &str,
+    ) -> u32 {
+        let (width, height) =
+            poratake_daemon_common::contract::resolution_bounds(resolution).unwrap_or((1920, 1080));
+        let kbps = poratake_daemon_common::contract::recording_bitrate_kbps(
+            width,
+            height,
+            frame_rate,
+            quality_preset,
+            codec,
+        );
+        ((kbps + 500) / 1_000).clamp(2, 100)
     }
 }
 
@@ -592,6 +695,15 @@ mod tests {
             assert!(json.get(key).is_some(), "missing {key}");
         }
         assert_eq!(json["recording"]["frameRate"], 60);
+        assert_eq!(json["recording"]["mode"], "direct");
+        assert_eq!(json["recording"]["qualityPreset"], "medium");
+        assert_eq!(json["recording"]["resolution"], "native");
+        assert_eq!(json["recording"]["codec"], "auto");
+        assert_eq!(json["recording"]["container"], "mp4");
+        assert_eq!(json["recording"]["bitrateMbps"], 15);
+        assert_eq!(json["recording"]["captureCursor"], true);
+        assert_eq!(json["recording"]["postStopAction"], "preview");
+        assert_eq!(json["recording"]["showPreview"], true);
     }
 
     #[test]
@@ -624,5 +736,78 @@ mod tests {
         ]
         .concat();
         assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[test]
+    fn recording_settings_normalize_clamps_bitrate_and_resets_invalid_values() {
+        let mut invalid = RecordingSettings {
+            mode: "bad".into(),
+            quality_preset: "ultra".into(),
+            resolution: "8k".into(),
+            codec: "vp9".into(),
+            container: "avi".into(),
+            bitrate_mbps: 1,
+            post_stop_action: "email".into(),
+            ..RecordingSettings::default()
+        };
+        invalid.normalize();
+        assert_eq!(invalid.mode, "direct");
+        assert_eq!(invalid.quality_preset, "medium");
+        assert_eq!(invalid.resolution, "native");
+        assert_eq!(invalid.codec, "auto");
+        assert_eq!(invalid.container, "mp4");
+        assert_eq!(invalid.bitrate_mbps, 2);
+        assert_eq!(invalid.post_stop_action, "preview");
+
+        let mut valid = RecordingSettings {
+            mode: "studio".into(),
+            quality_preset: "custom".into(),
+            resolution: "1440p".into(),
+            codec: "hevc".into(),
+            container: "mkv".into(),
+            bitrate_mbps: 250,
+            post_stop_action: "editor".into(),
+            ..RecordingSettings::default()
+        };
+        valid.normalize();
+        assert_eq!(valid.mode, "studio");
+        assert_eq!(valid.quality_preset, "custom");
+        assert_eq!(valid.resolution, "1440p");
+        assert_eq!(valid.codec, "hevc");
+        assert_eq!(valid.container, "mkv");
+        assert_eq!(valid.bitrate_mbps, 100);
+        assert_eq!(valid.post_stop_action, "editor");
+
+        let mut copy_action = RecordingSettings {
+            post_stop_action: "copy".into(),
+            ..RecordingSettings::default()
+        };
+        copy_action.normalize();
+        assert_eq!(copy_action.post_stop_action, "copy");
+        assert_eq!(copy_action.effective_post_stop_action(), "copy");
+
+        let legacy_no_preview = RecordingSettings {
+            show_preview: false,
+            post_stop_action: "preview".into(),
+            ..RecordingSettings::default()
+        };
+        assert_eq!(legacy_no_preview.effective_post_stop_action(), "editor");
+    }
+
+    #[test]
+    fn recording_settings_preset_bitrate_mbps_matches_resolution_preset_and_codec() {
+        let default_mbps = RecordingSettings::preset_bitrate_mbps("medium", "native", 60, "auto");
+        assert_eq!(default_mbps, 15);
+
+        let low = RecordingSettings::preset_bitrate_mbps("low", "1080p", 60, "h264");
+        let high = RecordingSettings::preset_bitrate_mbps("high", "1080p", 60, "h264");
+        assert!(low < default_mbps && default_mbps < high);
+
+        let av1 = RecordingSettings::preset_bitrate_mbps("medium", "1080p", 60, "av1");
+        let hevc = RecordingSettings::preset_bitrate_mbps("medium", "1080p", 60, "hevc");
+        assert!(av1 < hevc && hevc < default_mbps);
+
+        let uhd = RecordingSettings::preset_bitrate_mbps("medium", "2160p", 60, "h264");
+        assert!(uhd > default_mbps && uhd <= 100);
     }
 }

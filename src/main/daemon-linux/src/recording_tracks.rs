@@ -118,7 +118,7 @@ impl Track {
     }
 }
 
-fn signal_child(child: &mut Child, sig: i32) {
+pub(super) fn signal_child(child: &mut Child, sig: i32) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
     }
@@ -241,7 +241,7 @@ pub(super) fn spawn_tracks(
                     .args(aac_args());
             }
             TrackKind::Microphone => {
-                let source = microphone_device.unwrap_or("default").to_string();
+                let source = resolve_microphone_source(microphone_device);
                 command
                     .args(["-f", "pulse", "-i", &source])
                     .args(aac_args());
@@ -304,10 +304,95 @@ fn aac_args() -> [String; 8] {
     ]
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct MuxAudioSources {
+    pub system: Option<String>,
+    pub microphone: Option<String>,
+}
+
+impl MuxAudioSources {
+    pub(super) fn is_empty(&self) -> bool {
+        self.system.is_none() && self.microphone.is_none()
+    }
+
+    pub(super) fn inputs(&self) -> Vec<&str> {
+        let mut inputs = Vec::new();
+        if let Some(system) = self.system.as_deref() {
+            inputs.push(system);
+        }
+        if let Some(microphone) = self.microphone.as_deref() {
+            inputs.push(microphone);
+        }
+        inputs
+    }
+}
+
+pub(super) fn resolve_mux_audio_sources(
+    system_enabled: bool,
+    microphone_enabled: bool,
+    microphone_device: Option<&str>,
+) -> MuxAudioSources {
+    if !system_enabled && !microphone_enabled {
+        return MuxAudioSources::default();
+    }
+    let pactl = pactl_info();
+    let sources = match pactl.as_ref() {
+        Some(output) if output.status.success() => {
+            let info = String::from_utf8_lossy(&output.stdout);
+            resolve_mux_audio_sources_from_info(
+                Some(&info),
+                system_enabled,
+                microphone_enabled,
+                microphone_device,
+            )
+        }
+        Some(_) => {
+            eprintln!("[recorder] PulseAudio/PipeWire is unavailable; recording without audio");
+            MuxAudioSources::default()
+        }
+        None => resolve_mux_audio_sources_from_info(
+            None,
+            system_enabled,
+            microphone_enabled,
+            microphone_device,
+        ),
+    };
+    if system_enabled && sources.system.is_none() {
+        eprintln!("[recorder] could not resolve a Pulse monitor for system audio");
+    }
+    sources
+}
+
+fn resolve_mux_audio_sources_from_info(
+    info: Option<&str>,
+    system_enabled: bool,
+    microphone_enabled: bool,
+    microphone_device: Option<&str>,
+) -> MuxAudioSources {
+    let system = system_enabled
+        .then(|| info.and_then(default_sink_from_info))
+        .flatten()
+        .map(|sink| format!("{sink}.monitor"));
+    let microphone = microphone_enabled.then(|| resolve_microphone_source(microphone_device));
+    MuxAudioSources { system, microphone }
+}
+
+fn resolve_microphone_source(microphone_device: Option<&str>) -> String {
+    microphone_device
+        .map(str::trim)
+        .filter(|device| !device.is_empty())
+        .unwrap_or("default")
+        .to_string()
+}
+
+fn pactl_info() -> Option<std::process::Output> {
+    Command::new("pactl").arg("info").output().ok()
+}
+
 /// The default sink's monitor source, read from `pactl` (the PulseAudio
 /// compatibility entry point that PipeWire also provides).
 fn default_sink_monitor() -> Option<String> {
-    let output = Command::new("pactl").arg("info").output().ok()?;
+    let output = pactl_info()?;
     if !output.status.success() {
         return None;
     }
@@ -398,5 +483,37 @@ mod tests {
             elapsed < Duration::from_millis(200),
             "spawn_tracks took {elapsed:?}, expected immediate startup without 250ms sleep"
         );
+    }
+
+    #[test]
+    fn resolves_mux_audio_sources_from_pactl_info() {
+        let info = "Server String: /run/user/1000/pulse/native\n\
+                    Default Sink: alsa_output.pci-0000_00_1f.3.analog-stereo\n";
+        let none = resolve_mux_audio_sources_from_info(Some(info), false, false, None);
+        assert!(none.is_empty());
+        assert!(none.inputs().is_empty());
+
+        let system_only = resolve_mux_audio_sources_from_info(Some(info), true, false, None);
+        assert_eq!(
+            system_only.inputs(),
+            vec!["alsa_output.pci-0000_00_1f.3.analog-stereo.monitor"]
+        );
+
+        let mic_only = resolve_mux_audio_sources_from_info(Some(info), false, true, Some("  "));
+        assert_eq!(mic_only.inputs(), vec!["default"]);
+
+        let both =
+            resolve_mux_audio_sources_from_info(Some(info), true, true, Some("alsa_input.usb-mic"));
+        assert_eq!(
+            both.inputs(),
+            vec![
+                "alsa_output.pci-0000_00_1f.3.analog-stereo.monitor",
+                "alsa_input.usb-mic",
+            ]
+        );
+
+        let without_pactl = resolve_mux_audio_sources_from_info(None, true, true, None);
+        assert_eq!(without_pactl.system, None);
+        assert_eq!(without_pactl.microphone.as_deref(), Some("default"));
     }
 }

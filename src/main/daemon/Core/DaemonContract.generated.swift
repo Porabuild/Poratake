@@ -113,6 +113,7 @@ enum DaemonContract {
             case setMicrophone = "setMicrophone"
             case setSystemAudio = "setSystemAudio"
             case setCamera = "setCamera"
+            case capabilities = "capabilities"
         }
     }
 

@@ -310,6 +310,7 @@ mod tests {
             "scissors",
             "settings",
             "shuffle",
+            "sliders-horizontal",
             "square",
             "square-dashed",
             "subtitles",

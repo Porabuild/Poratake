@@ -103,6 +103,8 @@ pub type Options = &'static [(&'static str, &'static str)];
 pub enum OptionSource {
     Static(Options),
     Themes,
+    RecordingContainers,
+    RecordingCodecs,
 }
 
 impl OptionSource {
@@ -110,6 +112,25 @@ impl OptionSource {
         match self {
             Self::Static(options) => options.to_vec(),
             Self::Themes => crate::theme::presets::theme_options(),
+            Self::RecordingContainers => {
+                if cfg!(target_os = "linux") {
+                    vec![("mp4", "MP4"), ("mkv", "MKV")]
+                } else {
+                    vec![("mp4", "MP4")]
+                }
+            }
+            Self::RecordingCodecs => {
+                let mut options = vec![
+                    ("auto", "Auto (Best HW)"),
+                    ("av1", "AV1"),
+                    ("hevc", "HEVC (H.265)"),
+                    ("h264", "H.264 (Compatible)"),
+                ];
+                if cfg!(target_os = "macos") {
+                    options.push(("prores", "ProRes (macOS Studio)"));
+                }
+                options
+            }
         }
     }
 }
@@ -583,8 +604,81 @@ fn screenshot_items() -> Vec<Item> {
     ]
 }
 
+fn is_direct_recording(config: &SettingsConfig) -> bool {
+    config.recording.mode != "studio"
+}
+
+fn is_studio_recording(config: &SettingsConfig) -> bool {
+    config.recording.mode == "studio"
+}
+
 fn recording_items() -> Vec<Item> {
+    use crate::windows::recording_control::video_settings;
+
     vec![
+        select!(
+            "recording.mode",
+            Category::Recording,
+            "Mode",
+            "Recording mode",
+            "Direct saves ready-to-share video files; Studio creates editable multi-track bundles",
+            "mode direct studio mp4 bundle record",
+            OptionSource::Static(video_settings::RECORDING_MODES),
+            |config| config.recording.mode.clone(),
+            |config, value| {
+                config.recording.mode = value.to_string();
+                if value == "direct" && config.recording.codec == "prores" {
+                    config.recording.codec = "auto".into();
+                }
+                config.recording.sync_preset_bitrate();
+                config.recording.normalize();
+            }
+        ),
+        select!(
+            "recording.container",
+            Category::Recording,
+            "Mode",
+            "Container format",
+            "File container used for direct video recordings",
+            "container format mp4 mkv file video",
+            OptionSource::RecordingContainers,
+            |config| config.recording.container.clone(),
+            |config, value| {
+                config.recording.container = value.to_string();
+                config.recording.normalize();
+            },
+            visible = is_direct_recording
+        ),
+        select!(
+            "recording.qualityPreset",
+            Category::Recording,
+            "Quality",
+            "Quality",
+            "Choose a bitrate preset or tune bitrate manually with Custom",
+            "quality preset low medium high custom bitrate",
+            OptionSource::Static(video_settings::QUALITY_PRESETS),
+            |config| config.recording.quality_preset.clone(),
+            |config, value| {
+                config.recording.quality_preset = value.to_string();
+                config.recording.sync_preset_bitrate();
+                config.recording.normalize();
+            }
+        ),
+        select!(
+            "recording.resolution",
+            Category::Recording,
+            "Quality",
+            "Resolution",
+            "Scale output video up to a maximum resolution or keep native pixels",
+            "resolution scale 4k 2160p 1440p 1080p 720p native",
+            OptionSource::Static(video_settings::RESOLUTIONS),
+            |config| config.recording.resolution.clone(),
+            |config, value| {
+                config.recording.resolution = value.to_string();
+                config.recording.sync_preset_bitrate();
+                config.recording.normalize();
+            }
+        ),
         select!(
             "recording.frameRate",
             Category::Recording,
@@ -597,18 +691,70 @@ fn recording_items() -> Vec<Item> {
             |config, value| {
                 if let Ok(value) = value.parse() {
                     config.recording.frame_rate = value;
+                    config.recording.sync_preset_bitrate();
                 }
             }
         ),
+        select!(
+            "recording.codec",
+            Category::Recording,
+            "Quality",
+            "Codec",
+            "Choose the hardware video encoder used for recordings",
+            "codec encoder auto av1 hevc h265 h264 prores hardware",
+            OptionSource::RecordingCodecs,
+            |config| config.recording.codec.clone(),
+            |config, value| {
+                config.recording.codec = value.to_string();
+                config.recording.sync_preset_bitrate();
+                config.recording.normalize();
+            }
+        ),
+        Item {
+            id: "recording.bitrateMbps",
+            category: Category::Recording,
+            section: "Quality",
+            label: "Bitrate (Mbps)",
+            description: "Target video bitrate in Mbps; adjusting switches quality to Custom",
+            keywords: "bitrate mbps quality size custom bandwidth",
+            feature: None,
+            visible_when: None,
+            control: Control::Slider {
+                min: 2.0,
+                max: 100.0,
+                step: 1.0,
+                get: |config| f64::from(config.recording.effective_bitrate_mbps()),
+                set: |config, value| {
+                    config.recording.bitrate_mbps = value.round().clamp(2.0, 100.0) as u32;
+                    config.recording.quality_preset = "custom".into();
+                },
+            },
+        },
         switch!(
-            "recording.showPreview",
+            "recording.captureCursor",
             Category::Recording,
             "Behavior",
-            "Show recording preview",
-            "Show a preview window after recording",
-            "preview recording video record",
-            |config| config.recording.show_preview,
-            |config, value| config.recording.show_preview = value
+            "Capture cursor",
+            "Include the mouse pointer in direct video recordings",
+            "cursor mouse pointer direct recording",
+            |config| config.recording.capture_cursor,
+            |config, value| config.recording.capture_cursor = value,
+            visible = is_direct_recording
+        ),
+        select!(
+            "recording.postStopAction",
+            Category::Recording,
+            "Behavior",
+            "After stop",
+            "What to do as soon as a recording finishes",
+            "after stop preview copy clipboard editor reveal folder quiet recording",
+            OptionSource::Static(video_settings::POST_STOP_ACTIONS),
+            |config| config.recording.effective_post_stop_action().to_string(),
+            |config, value| {
+                config.recording.post_stop_action = value.to_string();
+                config.recording.show_preview = value == "preview";
+                config.recording.normalize();
+            }
         ),
         Item {
             id: "recording.startDelay",
@@ -632,10 +778,11 @@ fn recording_items() -> Vec<Item> {
             Category::Recording,
             "Behavior",
             "Auto zoom after recording",
-            "Automatically generate zoom segments based on cursor clicks for new recordings",
-            "zoom auto recording cursor clicks",
+            "Automatically generate zoom segments based on cursor clicks for Studio recordings",
+            "zoom auto recording cursor clicks studio",
             |config| config.recording.auto_zoom,
-            |config, value| config.recording.auto_zoom = value
+            |config, value| config.recording.auto_zoom = value,
+            visible = is_studio_recording
         ),
     ]
 }
@@ -1017,5 +1164,37 @@ mod tests {
         assert!(cloud_upload_disabled(&config));
         config.cloud.rest.response_is_plain_text = true;
         assert!(!cloud_upload_disabled(&config));
+    }
+
+    #[test]
+    fn recording_settings_mirror_direct_and_studio_visibility_and_sync() {
+        let mut config = SettingsConfig::default();
+        let all = recording_items();
+        let find = |id: &str| all.iter().find(|item| item.id == id).expect(id);
+
+        assert!(find("recording.container").is_visible(&config));
+        assert!(find("recording.captureCursor").is_visible(&config));
+        assert!(!find("recording.autoZoom").is_visible(&config));
+
+        config.recording.mode = "studio".into();
+        assert!(!find("recording.container").is_visible(&config));
+        assert!(!find("recording.captureCursor").is_visible(&config));
+        assert!(find("recording.autoZoom").is_visible(&config));
+
+        let Control::Slider { set, .. } = &find("recording.bitrateMbps").control else {
+            panic!("expected slider for bitrateMbps");
+        };
+        set(&mut config, 38.0);
+        assert_eq!(config.recording.bitrate_mbps, 38);
+        assert_eq!(config.recording.quality_preset, "custom");
+
+        let Control::Select { set, .. } = &find("recording.postStopAction").control else {
+            panic!("expected select for postStopAction");
+        };
+        set(&mut config, "copy");
+        assert_eq!(config.recording.post_stop_action, "copy");
+        assert!(!config.recording.show_preview);
+        set(&mut config, "preview");
+        assert!(config.recording.show_preview);
     }
 }

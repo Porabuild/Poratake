@@ -12,6 +12,7 @@ use crate::ui::menu::{MenuBuilder, MenuHandle, MenuItem, MenuPlacement};
 use crate::ui::toolbar;
 
 const COLOR_LABEL: &str = "Pick color";
+const VIDEO_SETTINGS_LABEL: &str = "Video settings";
 const CLOSE_LABEL: &str = "Close";
 const MODE_TABS_ID: &str = "all-in-one-mode";
 const TARGET_MENU_ID: &str = "all-in-one-target";
@@ -23,6 +24,7 @@ const TARGET_ICON_GROUP_WIDTH: f32 =
 pub fn render(
     choices: Choices,
     menu: &MenuHandle,
+    video_settings_open: bool,
     theme: &ThemeVars,
     cx: &mut Context<AreaOverlay>,
 ) -> AnyElement {
@@ -105,6 +107,19 @@ pub fn render(
                     cx,
                 ))
             })
+            .when(choices.mode == Mode::Record, |el| {
+                el.child(toolbar_button(
+                    "all-in-one-video-settings",
+                    "sliders-horizontal",
+                    VIDEO_SETTINGS_LABEL,
+                    video_settings_open,
+                    theme,
+                    |this, window, cx| {
+                        this.toggle_video_settings(window, cx);
+                    },
+                    cx,
+                ))
+            })
             .child(toolbar::hairline(theme))
             .child(toolbar_button(
                 "all-in-one-close",
@@ -125,15 +140,19 @@ pub(super) fn tooltip_visible(window: &mut Window, cx: &mut gpui::App) -> bool {
     window.with_id(
         std::any::type_name::<herogpui::components::Tooltip>(),
         |window| {
-            [Mode::Ocr.label(), COLOR_LABEL, CLOSE_LABEL]
-                .into_iter()
-                .any(|key| {
-                    let state = window.use_keyed_state(key, cx, |_, _| {
-                        herogpui::components::TooltipHover::closed()
-                    });
-                    let state = state.read(cx);
-                    state.is_open() || state.is_focus_open()
-                })
+            [
+                Mode::Ocr.label(),
+                COLOR_LABEL,
+                VIDEO_SETTINGS_LABEL,
+                CLOSE_LABEL,
+            ]
+            .into_iter()
+            .any(|key| {
+                let state = window
+                    .use_keyed_state(key, cx, |_, _| herogpui::components::TooltipHover::closed());
+                let state = state.read(cx);
+                state.is_open() || state.is_focus_open()
+            })
         },
     )
 }
@@ -239,7 +258,10 @@ fn target_menu(choices: Choices, menu: &MenuHandle, cx: &mut Context<AreaOverlay
                 .on_press(move |event, window, cx| {
                     let focus = window.focused(cx);
                     if let Some(owner) = owner.upgrade() {
-                        owner.update(cx, |this, _| this.set_all_in_one_menu_focus(focus));
+                        owner.update(cx, |this, cx| {
+                            this.close_video_settings(cx);
+                            this.set_all_in_one_menu_focus(focus);
+                        });
                     }
                     if matches!(event, gpui::ClickEvent::Keyboard(_)) {
                         let handle = handle.clone();

@@ -307,6 +307,7 @@ fn recording_tooltip_timer_requests_show_and_dismisses_on_leave_or_key(
         "Select camera",
         "Select microphone",
         "Turn system sounds off",
+        "Video settings",
         "Close",
         "Start recording",
     ] {
@@ -1060,7 +1061,7 @@ fn recording_controls_use_the_largest_display_intersection() {
 #[test]
 fn recording_window_fits_the_bar_and_expands_for_menus() {
     assert_eq!(
-        control_window_metrics(236.0, false, false, false),
+        control_window_metrics(236.0, ExpandedPanel::None, false, false),
         if cfg!(target_os = "macos") {
             (236.0, 0.0, 44.0)
         } else {
@@ -1068,11 +1069,11 @@ fn recording_window_fits_the_bar_and_expands_for_menus() {
         }
     );
     assert_eq!(
-        control_window_metrics(236.0, false, true, false),
+        control_window_metrics(236.0, ExpandedPanel::None, true, false),
         (332.0, 48.0, 148.0)
     );
     assert_eq!(
-        control_window_metrics(540.0, false, false, false),
+        control_window_metrics(540.0, ExpandedPanel::None, false, false),
         if cfg!(target_os = "macos") {
             (540.0, 0.0, 44.0)
         } else {
@@ -1080,19 +1081,23 @@ fn recording_window_fits_the_bar_and_expands_for_menus() {
         }
     );
     assert_eq!(
-        control_window_metrics(236.0, true, false, false),
+        control_window_metrics(236.0, ExpandedPanel::DeviceMenu, false, false),
         (332.0, 48.0, 300.0)
     );
     assert_eq!(
-        control_window_metrics(400.0, true, false, false),
+        control_window_metrics(400.0, ExpandedPanel::DeviceMenu, false, false),
         (432.0, 16.0, 300.0)
     );
+    let (settings_w, _, settings_h) =
+        control_window_metrics(270.0, ExpandedPanel::VideoSettings, false, false);
+    assert!(settings_w >= video_settings::MODAL_WIDTH + chrome::RECORDING_WINDOW_GUTTER * 2.0);
+    assert!(settings_h >= video_settings::MODAL_WINDOW_HEIGHT);
     assert_eq!(
         (chrome::OVERLAY_TARGET_TRIGGER_WIDTH - DEVICE_DROPDOWN_WIDTH) / 2.0,
         -104.0
     );
     assert_eq!(
-        control_window_metrics(236.0, false, false, true),
+        control_window_metrics(236.0, ExpandedPanel::None, false, true),
         (332.0, 48.0, 52.0)
     );
 }
@@ -1147,6 +1152,8 @@ fn microphone_menu_matches_electron_rows(cx: &mut gpui::TestAppContext) {
             },
             device_request: 0,
             pending_device_menu: None,
+            video_settings_open: false,
+            capabilities_subscription: None,
             menu: MenuHandle::new(),
             bounds_subscription: None,
             #[cfg(any(target_os = "macos", windows))]
@@ -1398,6 +1405,8 @@ fn bounds_notification_opens_the_pending_device_menu(cx: &mut gpui::TestAppConte
             devices: crate::system::devices::MediaDeviceLists::default(),
             device_request: 0,
             pending_device_menu: None,
+            video_settings_open: false,
+            capabilities_subscription: None,
             menu: MenuHandle::new(),
             bounds_subscription: None,
             #[cfg(any(target_os = "macos", windows))]
@@ -1730,4 +1739,222 @@ fn delayed_start_hands_off_overlay_and_failure_rolls_back_only_area_targets(
     cx.update(|cx| {
         assert!(RecordingControl::cancel_pre_recording(cx));
     });
+}
+
+#[test]
+fn failed_start_handles_direct_recording_files() {
+    let root = tempfile::tempdir().unwrap();
+    let rejection = anyhow::Error::new(crate::daemon::DaemonRpcError {
+        code: "START_FAILED".into(),
+        message: "rejected".into(),
+    });
+    let missing = root.path().join("missing.mp4");
+    assert!(remove_empty_failed_start_project(&missing, &rejection));
+
+    let empty = root.path().join("empty.mp4");
+    std::fs::write(&empty, []).unwrap();
+    assert!(remove_empty_failed_start_project(&empty, &rejection));
+    assert!(!empty.exists());
+
+    let partial = root.path().join("partial.mp4");
+    std::fs::write(&partial, b"ftypmp42").unwrap();
+    assert!(!remove_empty_failed_start_project(&partial, &rejection));
+    assert!(partial.is_file());
+
+    let uncertain = root.path().join("uncertain.mp4");
+    std::fs::write(&uncertain, []).unwrap();
+    let timeout = anyhow::anyhow!("Request timeout: screen-recorder.start");
+    assert!(!remove_empty_failed_start_project(&uncertain, &timeout));
+    assert!(uncertain.is_file());
+}
+
+#[test]
+fn discard_cleanup_removes_both_direct_files_and_studio_projects() {
+    let root = tempfile::tempdir().unwrap();
+    let direct = root.path().join("clip.mp4");
+    std::fs::write(&direct, b"mp4data").unwrap();
+    remove_recording_output(&direct).unwrap();
+    assert!(!direct.exists());
+
+    let studio = root.path().join("take.poratake");
+    std::fs::create_dir(&studio).unwrap();
+    std::fs::write(studio.join("recording.mov"), b"movdata").unwrap();
+    remove_recording_output(&studio).unwrap();
+    assert!(!studio.exists());
+}
+
+#[herogpui::test]
+fn video_settings_modal_opens_renders_codec_hint_and_closes_on_escape(
+    cx: &mut gpui::TestAppContext,
+) {
+    use herogpui::test::TestWindowExt;
+    use poratake_daemon_common::contract::{EncoderCapability, ScreenRecorderCapabilities};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Arc::new(
+        crate::config::store::ConfigStore::load_at(dir.path().join("config.json")).unwrap(),
+    );
+    cx.update(|cx| {
+        herogpui::init(cx);
+        crate::state::set_test_state(cx, config.clone());
+        crate::state::set_recorder_capabilities_for_test(
+            cx,
+            Some(ScreenRecorderCapabilities {
+                encoders: vec![
+                    EncoderCapability {
+                        codec: "av1".into(),
+                        backend: "nvenc".into(),
+                        hardware: true,
+                        can_decode_locally: false,
+                        max_width: None,
+                        max_height: None,
+                        max_fps: None,
+                    },
+                    EncoderCapability {
+                        codec: "h264".into(),
+                        backend: "nvenc".into(),
+                        hardware: true,
+                        can_decode_locally: true,
+                        max_width: None,
+                        max_height: None,
+                        max_fps: None,
+                    },
+                ],
+                supports_muxed_audio: true,
+                supports_output_scaling: true,
+                supports_cursor_capture: true,
+                supports_fragmented_mp4: true,
+                supports_mkv: true,
+            }),
+        );
+        RecordingControl::open(
+            cx,
+            RecordingTarget::Area,
+            ScreenRect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 360,
+            },
+            None,
+            None,
+            None,
+            PreferenceScope::Global,
+        );
+    });
+    let control = cx
+        .update(|cx| registry::handle(RegistryKind::RecordingControl, cx))
+        .unwrap()
+        .downcast::<RecordingControl>()
+        .unwrap();
+    let mut visual = gpui::VisualTestContext::from_window(control.into(), cx);
+    visual.settle();
+    assert!(visual.debug_bounds("video-settings-modal").is_none());
+
+    control
+        .update(&mut visual, |this, window, cx| {
+            this.toggle_video_settings(window, cx);
+        })
+        .unwrap();
+    visual.settle();
+    assert!(control
+        .update(&mut visual, |this, _, _| this.video_settings_open)
+        .unwrap());
+    assert!(visual.debug_bounds("video-settings-modal").is_some());
+    assert!(visual.debug_bounds("video-settings-codec-hint").is_none());
+
+    visual.update(|_, cx| {
+        video_settings::update_recording_settings(cx, |recording| {
+            recording.codec = "av1".into();
+        });
+    });
+    visual.settle();
+    assert!(visual.debug_bounds("video-settings-codec-hint").is_some());
+
+    visual.press("escape");
+    visual.settle();
+    assert!(!control
+        .update(&mut visual, |this, _, _| this.video_settings_open)
+        .unwrap());
+    assert!(visual.debug_bounds("video-settings-modal").is_none());
+    drop(visual);
+    assert!(cx.update(|cx| registry::handle(RegistryKind::RecordingControl, cx).is_some()));
+
+    cx.update(|cx| {
+        assert!(RecordingControl::cancel_pre_recording(cx));
+    });
+}
+
+#[herogpui::test]
+fn direct_mode_finish_stopped_skips_state_json_and_honors_post_stop_action(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Arc::new(
+        crate::config::store::ConfigStore::load_at(dir.path().join("config.json")).unwrap(),
+    );
+    config.update(|settings| {
+        settings.history.enabled = false;
+        settings.recording.mode = "direct".into();
+        settings.recording.post_stop_action = "none".into();
+        settings.recording.show_preview = false;
+        settings.recording.auto_zoom = true;
+    });
+    let output_file = dir.path().join("Recording 2026-12-19.mp4");
+    std::fs::write(&output_file, b"mp4-content").unwrap();
+    let notifications = crate::system::notification::capture_for_test();
+
+    cx.update(|cx| {
+        herogpui::init(cx);
+        crate::state::set_test_state(cx, config);
+        RecordingControl::open(
+            cx,
+            RecordingTarget::Area,
+            ScreenRect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 360,
+            },
+            None,
+            None,
+            None,
+            PreferenceScope::Global,
+        );
+        let control = registry::handle(RegistryKind::RecordingControl, cx)
+            .unwrap()
+            .downcast::<RecordingControl>()
+            .unwrap();
+        control
+            .update(cx, |this, window, cx| {
+                this.mode = Mode::Recording;
+                this.project = Some(output_file.clone());
+                let stopped = this.finish_stopped(
+                    false,
+                    crate::daemon::ScreenRecordingStopInfo {
+                        duration: Some(3.0),
+                        camera_track_missing: false,
+                    },
+                    3.0,
+                    window,
+                    cx,
+                );
+                assert!(stopped);
+            })
+            .unwrap();
+    });
+    cx.run_until_parked();
+
+    let state_sidecar = crate::video::project::editor_state_path(&output_file);
+    assert!(
+        !state_sidecar.exists(),
+        "direct mode must not create a sidecar state file at {}",
+        state_sidecar.display()
+    );
+    assert!(cx.update(|cx| registry::handle(RegistryKind::CapturePreview, cx).is_none()));
+    assert!(cx.update(|cx| registry::handle(RegistryKind::VideoEditor, cx).is_none()));
+    assert!(notifications
+        .borrow()
+        .iter()
+        .any(|title| title == "Recording saved"));
 }
