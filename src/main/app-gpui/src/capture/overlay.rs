@@ -51,14 +51,12 @@ mod window;
 use platform::capture_overlay_window_ids;
 #[cfg(test)]
 use platform::local_recording_rect;
-#[cfg(windows)]
-pub(crate) use platform::place_hwnd_below_toolbar;
-#[cfg(windows)]
-pub(crate) use platform::windows_build;
 #[cfg(feature = "parity")]
 pub(crate) use platform::PARITY_OVERLAY_WINDOW_IDS;
 #[cfg(windows)]
 use platform::{after_next_present, park_overlay, set_overlay_cloaked, set_overlay_topmost};
+#[cfg(all(windows, test))]
+pub(crate) use platform::{place_hwnd_below_toolbar, windows_build};
 #[cfg(any(all(test, windows), feature = "parity"))]
 pub(crate) use session::active_intents_for_test;
 #[cfg(not(target_os = "macos"))]
@@ -67,6 +65,8 @@ pub use session::begin_recording_handoff;
 pub(crate) use session::begin_recording_preparation;
 use session::conceal_for_capture;
 use session::conceal_for_intent;
+#[cfg(all(target_os = "macos", test))]
+use session::conceal_for_scroll;
 #[cfg(any(all(target_os = "macos", not(test)), all(windows, test)))]
 pub(crate) use session::evict_pooled;
 #[cfg(all(target_os = "macos", feature = "parity", not(test)))]

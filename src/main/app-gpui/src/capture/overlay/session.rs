@@ -1,14 +1,12 @@
-#[cfg(not(target_os = "macos"))]
-use super::platform::local_recording_rect;
 #[cfg(target_os = "macos")]
 use super::platform::park_macos_overlay;
-use super::platform::set_overlay_hole;
-#[cfg(any(windows, target_os = "macos"))]
-use super::platform::set_overlay_topmost;
 #[cfg(windows)]
 use super::platform::{
     cloak_for_park, order_overlay_below_recording_control, park_overlay, schedule_park_hide,
+    set_overlay_topmost,
 };
+#[cfg(not(target_os = "macos"))]
+use super::platform::{local_recording_rect, set_overlay_hole};
 #[cfg(all(target_os = "macos", feature = "parity", not(test)))]
 use super::window::track_overlay;
 use super::*;
