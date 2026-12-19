@@ -70,3 +70,7 @@ mod tests {
         assert_eq!(resting.a, 0.5);
     }
 }
+
+#[cfg(test)]
+#[path = "scrollbars_tests.rs"]
+mod scrollbars_tests;

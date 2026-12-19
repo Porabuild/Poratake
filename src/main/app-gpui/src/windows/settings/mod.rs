@@ -1240,6 +1240,7 @@ mod tests {
 mod render_tests {
     use super::*;
     use crate::windows::registry::{is_open, remember, WindowKind};
+    use gpui::InputEvent;
 
     #[herogpui::test]
     fn settings_mutation_preserves_preferences_changed_by_another_window(
@@ -1476,6 +1477,86 @@ mod render_tests {
             "the settings window must stay registered"
         );
         cx.run_until_parked();
+    }
+
+    #[herogpui::test]
+    fn settings_about_release_notes_scrolls_before_settings_page(cx: &mut gpui::TestAppContext) {
+        let (_dir, window) = open_about(cx);
+        let notes = (0..40)
+            .map(|i| format!("Line {i}: release note detail"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let any_window: gpui::AnyWindowHandle = window.into();
+        window
+            .update(cx, |settings, _, cx| {
+                settings
+                    .update
+                    .lock()
+                    .unwrap()
+                    .publish(crate::update::Status::Available {
+                        version: "9.9.9".into(),
+                        artifact: crate::update::Artifact {
+                            name: "a".into(),
+                            url: "not a url".into(),
+                            size: 0,
+                        },
+                        sha512: "s".into(),
+                        notes: Some(notes),
+                    });
+                cx.notify();
+            })
+            .unwrap();
+        cx.simulate_window_resize(any_window, gpui::size(px(800.0), px(420.0)));
+        cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        let (notes_scroll, content_scroll) = window
+            .read_with(cx, |settings, _| {
+                (
+                    settings.release_notes_scroll.clone(),
+                    settings.content_scroll.clone(),
+                )
+            })
+            .unwrap();
+        assert!(notes_scroll.max_offset().y > px(0.0));
+        assert!(content_scroll.max_offset().y > px(0.0));
+        let visible = notes_scroll.bounds().intersect(&content_scroll.bounds());
+        assert!(!visible.is_empty());
+        let target = visible.center();
+
+        let dispatch = |cx: &mut gpui::TestAppContext, dy: f32| {
+            cx.update_window(any_window, |_, window, cx| {
+                window.dispatch_event(
+                    gpui::ScrollEvent {
+                        position: target,
+                        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(dy))),
+                        touch_phase: gpui::TouchPhase::Moved,
+                        source: gpui::ScrollSource::Pointer,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+
+        dispatch(cx, -60.0);
+        assert_eq!(notes_scroll.offset().y, px(-60.0));
+        assert_eq!(content_scroll.offset().y, px(0.0));
+
+        let remaining = notes_scroll.max_offset().y + notes_scroll.offset().y;
+        dispatch(cx, -(f32::from(remaining) + 40.0));
+        assert_eq!(notes_scroll.offset().y, -notes_scroll.max_offset().y);
+        assert_eq!(content_scroll.offset().y, px(0.0));
+
+        dispatch(cx, -40.0);
+        assert_eq!(notes_scroll.offset().y, -notes_scroll.max_offset().y);
+        assert_eq!(content_scroll.offset().y, px(-40.0));
     }
 }
 

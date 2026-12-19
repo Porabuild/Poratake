@@ -15,6 +15,7 @@
 //! and Tailwind-like styling that you can use to build your own custom elements. Div is
 //! constructed by combining these two systems into an all-in-one element.
 
+use super::smooth_scroll::{SmoothScrollState, should_smooth_wheel};
 use crate::{
     Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, BackGestureEvent, Bounds, ClickEvent,
     DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
@@ -36,7 +37,7 @@ use std::{
     fmt::Debug,
     marker::PhantomData,
     mem,
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::Arc,
     time::Duration,
 };
@@ -2235,7 +2236,9 @@ pub struct Interactivity {
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
     pub(crate) scroll_anchor: Option<ScrollAnchor>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
+    pub(crate) scroll_max: Option<Rc<Cell<Point<Pixels>>>>,
     pub(crate) ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
+    pub(crate) smooth_scroll: Option<Rc<RefCell<SmoothScrollState>>>,
     pub(crate) group: Option<SharedString>,
     /// The base style of the element, before any modifications are applied
     /// by focus, active, etc.
@@ -2362,7 +2365,9 @@ impl Interactivity {
                 if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
                     let scroll_handle_state = scroll_handle.0.borrow();
                     self.scroll_offset = Some(scroll_handle_state.offset.clone());
+                    self.scroll_max = Some(scroll_handle_state.max_offset.clone());
                     self.ongoing_scroll = Some(scroll_handle_state.ongoing_scroll.clone());
+                    self.smooth_scroll = Some(scroll_handle_state.smooth_scroll.clone());
                 } else if (self.base_style.overflow.x == Some(Overflow::Scroll)
                     || self.base_style.overflow.y == Some(Overflow::Scroll))
                     && let Some(element_state) = element_state.as_mut()
@@ -2373,10 +2378,22 @@ impl Interactivity {
                             .get_or_insert_with(Rc::default)
                             .clone(),
                     );
+                    self.scroll_max = Some(
+                        element_state
+                            .scroll_max
+                            .get_or_insert_with(Rc::default)
+                            .clone(),
+                    );
                     self.ongoing_scroll = Some(
                         element_state
                             .ongoing_scroll
                             .get_or_insert_with(|| Rc::new(RefCell::new(OngoingScroll::default())))
+                            .clone(),
+                    );
+                    self.smooth_scroll = Some(
+                        element_state
+                            .smooth_scroll
+                            .get_or_insert_with(Rc::default)
                             .clone(),
                     );
                 }
@@ -2599,8 +2616,14 @@ impl Interactivity {
                 scroll_offset.y = scroll_offset.y.clamp(-scroll_max.y, px(0.));
             }
 
+            if let Some(scroll_max_cell) = self.scroll_max.as_ref() {
+                scroll_max_cell.set(scroll_max);
+            }
+            if let Some(smooth_scroll) = self.smooth_scroll.as_ref() {
+                smooth_scroll.borrow_mut().clamp_target(scroll_max);
+            }
+
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
-                scroll_handle_state.max_offset = scroll_max;
                 scroll_handle_state.bounds = bounds;
             }
 
@@ -2700,13 +2723,13 @@ impl Interactivity {
                                                 );
                                             }
 
+                                            self.paint_scroll_listener(hitbox, &style, window, cx);
                                             self.paint_mouse_listeners(
                                                 hitbox,
                                                 element_state.as_mut(),
                                                 window,
                                                 cx,
                                             );
-                                            self.paint_scroll_listener(hitbox, &style, window, cx);
                                         }
 
                                         self.paint_keyboard_listeners(window, cx);
@@ -3452,62 +3475,105 @@ impl Interactivity {
         window: &mut Window,
         _cx: &mut App,
     ) {
-        if let Some(scroll_offset) = self.scroll_offset.clone() {
-            let ongoing_scroll = self.ongoing_scroll.clone();
-            let overflow = style.overflow;
-            let allow_concurrent_scroll = style.allow_concurrent_scroll;
-            let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
-            let line_height = window.line_height();
-            let hitbox = hitbox.clone();
-            let current_view = window.current_view();
-            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
-                    let mut scroll_offset = scroll_offset.borrow_mut();
-                    let old_scroll_offset = *scroll_offset;
-                    let mut delta = event.delta.pixel_delta(line_height);
+        let Some(scroll_offset) = self.scroll_offset.clone() else {
+            return;
+        };
+        let Some(scroll_max) = self.scroll_max.clone() else {
+            return;
+        };
+        let Some(smooth_scroll) = self.smooth_scroll.clone() else {
+            return;
+        };
+        let ongoing_scroll = self.ongoing_scroll.clone();
+        let overflow = style.overflow;
+        let allow_concurrent_scroll = style.allow_concurrent_scroll;
+        let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
+        let line_height = window.line_height();
+        let hitbox = hitbox.clone();
+        let current_view = window.current_view();
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble
+                || window.default_prevented()
+                || !hitbox.should_handle_scroll(window)
+            {
+                return;
+            }
+            let mut delta = event.delta.pixel_delta(line_height);
 
-                    if restrict_scroll_to_axis
-                        && event.delta.precise()
-                        && let Some(ongoing_scroll) = &ongoing_scroll
-                    {
-                        ongoing_scroll
-                            .borrow_mut()
-                            .filter(&mut delta, event.touch_phase);
-                    }
+            if restrict_scroll_to_axis
+                && event.delta.precise()
+                && let Some(ongoing_scroll) = &ongoing_scroll
+            {
+                ongoing_scroll
+                    .borrow_mut()
+                    .filter(&mut delta, event.touch_phase);
+            }
 
-                    let mut delta_x = match overflow.x {
-                        Overflow::Scroll if !delta.x.is_zero() => delta.x,
-                        Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll =>
-                        {
-                            delta.y
-                        }
-                        _ => Pixels::ZERO,
-                    };
-                    let mut delta_y = match overflow.y {
-                        Overflow::Scroll if !delta.y.is_zero() => delta.y,
-                        Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
-                        {
-                            delta.x
-                        }
-                        _ => Pixels::ZERO,
-                    };
-                    if !allow_concurrent_scroll && !delta_x.is_zero() && !delta_y.is_zero() {
-                        if delta_x.abs() > delta_y.abs() {
-                            delta_y = Pixels::ZERO;
-                        } else {
-                            delta_x = Pixels::ZERO;
-                        }
-                    }
-                    scroll_offset.y += delta_y;
-                    scroll_offset.x += delta_x;
-                    if *scroll_offset != old_scroll_offset {
-                        cx.notify(current_view);
-                    }
+            let mut delta_x = match overflow.x {
+                Overflow::Scroll if !delta.x.is_zero() => delta.x,
+                Overflow::Scroll if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll => {
+                    delta.y
                 }
-            });
-        }
+                _ => Pixels::ZERO,
+            };
+            let mut delta_y = match overflow.y {
+                Overflow::Scroll if !delta.y.is_zero() => delta.y,
+                Overflow::Scroll if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll => {
+                    delta.x
+                }
+                _ => Pixels::ZERO,
+            };
+            if !allow_concurrent_scroll && !delta_x.is_zero() && !delta_y.is_zero() {
+                if delta_x.abs() > delta_y.abs() {
+                    delta_y = Pixels::ZERO;
+                } else {
+                    delta_x = Pixels::ZERO;
+                }
+            }
+            if delta_x.is_zero() && delta_y.is_zero() {
+                return;
+            }
+
+            let max_offset = scroll_max.get();
+            if should_smooth_wheel(event, cx.reduce_motion()) {
+                let current = *scroll_offset.borrow();
+                let now = cx.background_executor().now();
+                let mut smooth = smooth_scroll.borrow_mut();
+                if !smooth.apply_wheel_delta(current, point(delta_x, delta_y), max_offset, now) {
+                    return;
+                }
+                let should_schedule = smooth.mark_frame_scheduled();
+                drop(smooth);
+                window.prevent_default();
+                if should_schedule {
+                    schedule_div_smooth_scroll_tick(
+                        Rc::downgrade(&scroll_offset),
+                        Rc::downgrade(&scroll_max),
+                        Rc::downgrade(&smooth_scroll),
+                        current_view,
+                        window,
+                    );
+                }
+                return;
+            }
+
+            smooth_scroll.borrow_mut().cancel();
+            let mut offset = scroll_offset.borrow_mut();
+            let old_x = offset.x.clamp(-max_offset.x, Pixels::ZERO);
+            let old_y = offset.y.clamp(-max_offset.y, Pixels::ZERO);
+            let new_x = (old_x + delta_x).clamp(-max_offset.x, Pixels::ZERO);
+            let new_y = (old_y + delta_y).clamp(-max_offset.y, Pixels::ZERO);
+            let moved =
+                (!delta_x.is_zero() && new_x != old_x) || (!delta_y.is_zero() && new_y != old_y);
+            if !moved {
+                return;
+            }
+            offset.x = new_x;
+            offset.y = new_y;
+            drop(offset);
+            window.prevent_default();
+            cx.notify(current_view);
+        });
     }
 
     /// Compute the visual style for this element, based on the current bounds and the element's state.
@@ -3745,7 +3811,9 @@ pub struct InteractiveElementState {
     /// blur). `None` means no activation key is pending.
     pub(crate) pending_keyboard_down: Option<Rc<RefCell<Option<u64>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
+    scroll_max: Option<Rc<Cell<Point<Pixels>>>>,
     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
+    smooth_scroll: Option<Rc<RefCell<SmoothScrollState>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
     /// The bounds of the element's hitbox in the latest prepaint, used to check whether a pending
     /// or visible tooltip is still hovered after the element has moved.
@@ -4345,12 +4413,68 @@ impl ScrollAnchor {
     }
 }
 
+fn schedule_div_smooth_scroll_tick(
+    scroll_offset: Weak<RefCell<Point<Pixels>>>,
+    scroll_max: Weak<Cell<Point<Pixels>>>,
+    smooth_scroll: Weak<RefCell<SmoothScrollState>>,
+    current_view: EntityId,
+    window: &Window,
+) {
+    window.on_next_frame(move |window, cx| {
+        let Some(scroll_offset) = scroll_offset.upgrade() else {
+            return;
+        };
+        let Some(scroll_max) = scroll_max.upgrade() else {
+            return;
+        };
+        let Some(smooth_scroll) = smooth_scroll.upgrade() else {
+            return;
+        };
+        let max_offset = scroll_max.get();
+        let current = *scroll_offset.borrow();
+        let mut smooth = smooth_scroll.borrow_mut();
+        smooth.clear_frame_scheduled();
+        if !smooth.is_active() {
+            return;
+        }
+        if cx.reduce_motion() {
+            let target = smooth.finish(max_offset);
+            drop(smooth);
+            if target != current {
+                *scroll_offset.borrow_mut() = target;
+                cx.notify(current_view);
+            }
+            return;
+        }
+        let now = cx.background_executor().now();
+        let next = smooth.tick(current, max_offset, now);
+        let should_schedule = smooth.is_active() && smooth.mark_frame_scheduled();
+        drop(smooth);
+        if let Some(next) = next
+            && next != current
+        {
+            *scroll_offset.borrow_mut() = next;
+            cx.notify(current_view);
+        }
+        if should_schedule {
+            schedule_div_smooth_scroll_tick(
+                Rc::downgrade(&scroll_offset),
+                Rc::downgrade(&scroll_max),
+                Rc::downgrade(&smooth_scroll),
+                current_view,
+                window,
+            );
+        }
+    });
+}
+
 #[derive(Default, Debug)]
 struct ScrollHandleState {
     offset: Rc<RefCell<Point<Pixels>>>,
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
+    smooth_scroll: Rc<RefCell<SmoothScrollState>>,
     bounds: Bounds<Pixels>,
-    max_offset: Point<Pixels>,
+    max_offset: Rc<Cell<Point<Pixels>>>,
     child_bounds: Vec<Bounds<Pixels>>,
     scroll_to_bottom: bool,
     overflow: Point<Overflow>,
@@ -4395,7 +4519,7 @@ impl ScrollHandle {
 
     /// Get the maximum scroll offset.
     pub fn max_offset(&self) -> Point<Pixels> {
-        self.0.borrow().max_offset
+        self.0.borrow().max_offset.get()
     }
 
     /// Get the top child that's scrolled into view.
@@ -4477,6 +4601,7 @@ impl ScrollHandle {
 
         let active_item = match state.child_bounds.get(active_item.index) {
             Some(bounds) => {
+                state.smooth_scroll.borrow_mut().cancel();
                 let mut scroll_offset = state.offset.borrow_mut();
 
                 match active_item.strategy {
@@ -4519,6 +4644,7 @@ impl ScrollHandle {
     /// Scrolls to the bottom.
     pub fn scroll_to_bottom(&self) {
         let mut state = self.0.borrow_mut();
+        state.smooth_scroll.borrow_mut().cancel();
         state.scroll_to_bottom = true;
     }
 
@@ -4527,6 +4653,7 @@ impl ScrollHandle {
     /// As you scroll further down the offset becomes more negative.
     pub fn set_offset(&self, position: Point<Pixels>) {
         let state = self.0.borrow();
+        state.smooth_scroll.borrow_mut().cancel();
         *state.offset.borrow_mut() = position;
     }
 
@@ -6015,5 +6142,144 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    #[gpui::test]
+    fn test_nested_div_scroll_chains_inner_first_then_outer(cx: &mut TestAppContext) {
+        struct Nested {
+            outer: ScrollHandle,
+            inner: ScrollHandle,
+        }
+
+        impl Render for Nested {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .id("outer")
+                    .w(px(200.))
+                    .h(px(200.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .child(
+                        div()
+                            .id("inner")
+                            .w(px(200.))
+                            .h(px(150.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.inner)
+                            .child(div().w_full().h(px(300.))),
+                    )
+                    .child(div().w_full().h(px(400.)))
+            }
+        }
+
+        let outer = ScrollHandle::new();
+        let inner = ScrollHandle::new();
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let outer = outer.clone();
+                let inner = inner.clone();
+                move |_, _| Nested { outer, inner }
+            })
+            .into();
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        let dispatch = |cx: &mut TestAppContext, dy: f32| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    ScrollEvent {
+                        position: point(px(50.), px(50.)),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+
+        dispatch(cx, -80.);
+        assert_eq!(inner.offset().y, px(-80.));
+        assert_eq!(outer.offset().y, px(0.));
+
+        dispatch(cx, -120.);
+        assert_eq!(inner.offset().y, px(-150.));
+        assert_eq!(outer.offset().y, px(0.));
+
+        dispatch(cx, -60.);
+        assert_eq!(inner.offset().y, px(-150.));
+        assert_eq!(outer.offset().y, px(-60.));
+    }
+
+    #[gpui::test]
+    fn test_div_smooth_wheel_interpolates_and_settles(cx: &mut TestAppContext) {
+        struct Scroller {
+            scroll: ScrollHandle,
+        }
+
+        impl Render for Scroller {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .id("scroller")
+                    .w(px(200.))
+                    .h(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(div().w_full().h(px(500.)))
+            }
+        }
+
+        let scroll = ScrollHandle::new();
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let scroll = scroll.clone();
+                move |_, _| Scroller { scroll }
+            })
+            .into();
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                ScrollEvent {
+                    position: point(px(50.), px(50.)),
+                    delta: ScrollDelta::Lines(point(0., -3.)),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+
+        assert_eq!(scroll.offset().y, px(0.));
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.update_window(window, |_, window, cx| {
+            assert!(window.simulate_next_frame(cx) > 0);
+        })
+        .unwrap();
+        let mid = scroll.offset().y;
+        assert!(mid < px(0.) && mid > px(-60.), "mid offset was {mid:?}");
+
+        for _ in 0..30 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            let ran = cx
+                .update_window(window, |_, window, cx| window.simulate_next_frame(cx))
+                .unwrap();
+            if ran == 0 {
+                break;
+            }
+        }
+        assert_eq!(scroll.offset().y, px(-60.));
     }
 }
