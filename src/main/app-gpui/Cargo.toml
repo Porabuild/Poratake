@@ -47,6 +47,12 @@ sha2 = "0.11.0"
 hmac = "0.13.0"
 base64 = "0.23.1"
 rodio = "0.22"
+zenwebp = { version = "0.5.0", default-features = false, features = [
+  "std",
+  "fast-yuv",
+] }
+rusty_vp9 = "0.4.0"
+rusty-opus = "1.2.1"
 
 [target.'cfg(windows)'.dependencies]
 poratake-daemon = { path = "../daemon-win" }

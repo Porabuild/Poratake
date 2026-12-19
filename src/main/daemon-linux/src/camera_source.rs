@@ -200,7 +200,34 @@ impl CameraHub {
         let (frame_tx, frame_rx) = mpsc::sync_channel(RECORDER_QUEUE_CAPACITY);
         let paused = Arc::new(AtomicBool::new(false));
         let kill_flag = Arc::new(AtomicBool::new(false));
-        let child = spawn_encoder_child(ffmpeg_binary, &spec, &output_path)?;
+        let available = ffmpeg::query_linux_h264_encoders(ffmpeg_binary);
+        let selected_kind = ffmpeg::resolve_linux_h264_encoder(ffmpeg_binary, available)
+            .unwrap_or(ffmpeg::LinuxH264Encoder::X264);
+        let (child, active_kind) =
+            match spawn_encoder_child(ffmpeg_binary, &selected_kind, &spec, &output_path) {
+                Some(child) => (child, selected_kind),
+                None if ffmpeg::should_fallback_to_software(&selected_kind, 0, available.x264) => {
+                    eprintln!(
+                        "[recorder] camera encoder {} failed to spawn; falling back to libx264",
+                        selected_kind.label()
+                    );
+                    let fallback_kind = ffmpeg::LinuxH264Encoder::X264;
+                    (
+                        spawn_encoder_child(ffmpeg_binary, &fallback_kind, &spec, &output_path)?,
+                        fallback_kind,
+                    )
+                }
+                None => return None,
+            };
+        let fallback =
+            ffmpeg::should_fallback_to_software(&active_kind, 0, available.x264).then(|| {
+                CameraEncoderFallback {
+                    ffmpeg_binary: ffmpeg_binary.to_path_buf(),
+                    spec: spec.clone(),
+                    output_path: output_path.clone(),
+                    failed_label: active_kind.label(),
+                }
+            });
 
         inner.sinks.lock().unwrap().recorder = Some(RecorderSink {
             sender: frame_tx.clone(),
@@ -210,7 +237,7 @@ impl CameraHub {
         let encoder_kill = kill_flag.clone();
         let join = std::thread::Builder::new()
             .name("linux-camera-encoder".into())
-            .spawn(move || run_encoder_loop(child, frame_rx, encoder_kill))
+            .spawn(move || run_encoder_loop(child, frame_rx, encoder_kill, fallback))
             .ok()?;
 
         Some(CameraTrackHandle {
@@ -394,22 +421,29 @@ fn spawn_reader(
     })
 }
 
+struct CameraEncoderFallback {
+    ffmpeg_binary: PathBuf,
+    spec: CameraStreamSpec,
+    output_path: PathBuf,
+    failed_label: &'static str,
+}
+
 fn spawn_encoder_child(
     ffmpeg_binary: &Path,
+    kind: &ffmpeg::LinuxH264Encoder,
     spec: &CameraStreamSpec,
     output_path: &Path,
 ) -> Option<Child> {
     let mut command = Command::new(ffmpeg_binary);
     command
-        .args(ffmpeg::quiet_args())
-        .args(ffmpeg::raw_video_input_args(
+        .args(ffmpeg::linux_h264_encode_args(
+            kind,
             "bgra",
             spec.width,
             spec.height,
             spec.frame_rate.max(1),
+            ffmpeg::VideoRate::Crf(23),
         ))
-        .args(ffmpeg::h264_encode_args(ffmpeg::VideoRate::Crf(23)))
-        .arg("-y")
         .arg(output_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -420,16 +454,51 @@ fn spawn_encoder_child(
         .ok()
 }
 
+fn fallback_camera_encoder(
+    child: &mut Child,
+    fallback: &mut Option<CameraEncoderFallback>,
+) -> Option<std::process::ChildStdin> {
+    let fb = fallback.take()?;
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&fb.output_path);
+    eprintln!(
+        "[recorder] camera encoder {} failed on first frame; falling back to libx264",
+        fb.failed_label
+    );
+    let mut next_child = spawn_encoder_child(
+        &fb.ffmpeg_binary,
+        &ffmpeg::LinuxH264Encoder::X264,
+        &fb.spec,
+        &fb.output_path,
+    )?;
+    let Some(stdin) = next_child.stdin.take() else {
+        let _ = next_child.kill();
+        let _ = next_child.wait();
+        return None;
+    };
+    *child = next_child;
+    Some(stdin)
+}
+
 fn run_encoder_loop(
     mut child: Child,
     frame_rx: Receiver<Arc<CameraFrame>>,
     kill_flag: Arc<AtomicBool>,
+    mut fallback: Option<CameraEncoderFallback>,
 ) {
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return;
+    let mut stdin = match child.stdin.take() {
+        Some(stdin) => stdin,
+        None => match fallback_camera_encoder(&mut child, &mut fallback) {
+            Some(stdin) => stdin,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        },
     };
+    let mut frames_written = 0_u64;
     while let Ok(frame) = frame_rx.recv() {
         if kill_flag.load(Ordering::Acquire) {
             drop(stdin);
@@ -438,8 +507,21 @@ fn run_encoder_loop(
             return;
         }
         if stdin.write_all(&frame.bgra).is_err() {
-            break;
+            if frames_written != 0 {
+                break;
+            }
+            drop(stdin);
+            let Some(next_stdin) = fallback_camera_encoder(&mut child, &mut fallback) else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            };
+            stdin = next_stdin;
+            if stdin.write_all(&frame.bgra).is_err() {
+                break;
+            }
         }
+        frames_written += 1;
     }
     drop(stdin);
     if kill_flag.load(Ordering::Acquire) {
@@ -530,5 +612,58 @@ mod tests {
         );
         assert!(frame_rx.try_recv().is_err());
         handle.wait_finalized();
+    }
+
+    #[test]
+    fn camera_encoder_falls_back_to_libx264_on_first_frame_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "poratake-camera-fallback-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("ffmpeg");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nfor arg in \"$@\"; do out=\"$arg\"; done\ncase \"$*\" in\n  *h264_nvenc*) printf partial > \"$out\"; exit 1 ;;\n  *libx264*) cat > \"$out\"; exit 0 ;;\n  *) exit 2 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let output = dir.join("camera.mp4");
+        let spec = CameraStreamSpec {
+            device: "/dev/video0".into(),
+            width: 256,
+            height: 256,
+            frame_rate: 30,
+        };
+        let child = spawn_encoder_child(&fake, &ffmpeg::LinuxH264Encoder::Nvenc, &spec, &output)
+            .expect("spawn failing nvenc fake");
+        let fallback = Some(CameraEncoderFallback {
+            ffmpeg_binary: fake,
+            spec,
+            output_path: output.clone(),
+            failed_label: "h264_nvenc",
+        });
+        let (tx, rx) = mpsc::sync_channel(2);
+        let payload = vec![7_u8; 256 * 256 * 4];
+        tx.send(Arc::new(CameraFrame {
+            width: 256,
+            height: 256,
+            bgra: payload.clone(),
+        }))
+        .unwrap();
+        drop(tx);
+
+        run_encoder_loop(child, rx, Arc::new(AtomicBool::new(false)), fallback);
+
+        let actual = std::fs::read(&output).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(actual, payload);
     }
 }

@@ -1,9 +1,15 @@
+#[path = "export/ebml.rs"]
+mod ebml;
 #[path = "export/gif.rs"]
 mod gif;
 #[path = "export/pipeline.rs"]
 mod pipeline;
 #[path = "export/spec.rs"]
 mod spec;
+#[path = "export/webm.rs"]
+mod webm;
+#[path = "export/webp.rs"]
+mod webp;
 
 #[cfg(test)]
 use std::path::{Path, PathBuf};

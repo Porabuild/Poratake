@@ -136,7 +136,7 @@ impl Drop for ScreenRecorderModule {
 /// slot, so every field is owned by whoever holds the slot.
 struct ActiveRecording {
     control: Arc<PumpControl>,
-    child: Child,
+    child: Arc<Mutex<Child>>,
     /// Shared with the pump thread: `stop` closes the pipe so the pump's next
     /// write fails, and a fatally broken pump closes it so FFmpeg finalizes.
     stdin: Arc<Mutex<Option<ChildStdin>>>,
@@ -153,10 +153,15 @@ struct ActiveRecording {
 impl Drop for ActiveRecording {
     fn drop(&mut self) {
         signal_pump_stop(&self.control);
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        let mut child = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
         }
+        drop(child);
         if let Ok(mut stdin) = self.stdin.try_lock() {
             stdin.take();
         }
@@ -247,7 +252,7 @@ impl ScreenRecorderModule {
         let Some(ffmpeg_binary) = ffmpeg::resolve_h264() else {
             return reply_error(
                 "CONFIGURATION_ERROR",
-                "recording on Linux needs FFmpeg with the libx264 encoder on PATH \
+                "recording on Linux needs FFmpeg with a working hardware H.264 encoder or libx264 on PATH \
                  (or PORATAKE_FFMPEG_PATH)",
             );
         };
@@ -433,21 +438,75 @@ impl ScreenRecorderModule {
             };
             let mut frame_source = grab_frame;
             grab_frame = Box::new(move || pad_video_frame(frame_source()?, encoded_size));
-            let Some((child, stdin)) = spawn_ffmpeg(
+            let available = ffmpeg::query_linux_h264_encoders(&ffmpeg_binary);
+            let Some(selected_kind) = ffmpeg::resolve_linux_h264_encoder(&ffmpeg_binary, available)
+            else {
+                clear_setup_pending(&setup_pending, generation);
+                respond_error(
+                    &request_id,
+                    "CONFIGURATION_ERROR",
+                    "recording on Linux needs FFmpeg with a working hardware H.264 encoder or libx264 on PATH \
+                     (or PORATAKE_FFMPEG_PATH)",
+                );
+                return;
+            };
+            let (child, stdin, active_kind) = match spawn_ffmpeg_with_encoder(
                 &ffmpeg_binary,
+                &selected_kind,
                 encoded_size.0,
                 encoded_size.1,
                 frame_rate,
                 &output_path,
-            ) else {
-                clear_setup_pending(&setup_pending, generation);
-                respond_error(
-                    &request_id,
-                    "START_FAILED",
-                    "could not spawn the FFmpeg encoder",
-                );
-                return;
+            ) {
+                Some((child, stdin)) => (child, stdin, selected_kind),
+                None if ffmpeg::should_fallback_to_software(&selected_kind, 0, available.x264) => {
+                    eprintln!(
+                        "[recorder] encoder {} failed to spawn; falling back to libx264",
+                        selected_kind.label()
+                    );
+                    let fallback_kind = ffmpeg::LinuxH264Encoder::X264;
+                    let Some((child, stdin)) = spawn_ffmpeg_with_encoder(
+                        &ffmpeg_binary,
+                        &fallback_kind,
+                        encoded_size.0,
+                        encoded_size.1,
+                        frame_rate,
+                        &output_path,
+                    ) else {
+                        clear_setup_pending(&setup_pending, generation);
+                        respond_error(
+                            &request_id,
+                            "START_FAILED",
+                            "could not spawn the FFmpeg encoder",
+                        );
+                        return;
+                    };
+                    (child, stdin, fallback_kind)
+                }
+                None => {
+                    clear_setup_pending(&setup_pending, generation);
+                    respond_error(
+                        &request_id,
+                        "START_FAILED",
+                        "could not spawn the FFmpeg encoder",
+                    );
+                    return;
+                }
             };
+            eprintln!("[recorder] using H.264 encoder: {}", active_kind.label());
+            let child = Arc::new(Mutex::new(child));
+            let pump_fallback =
+                ffmpeg::should_fallback_to_software(&active_kind, 0, available.x264).then(|| {
+                    SoftwareFallback {
+                        binary: ffmpeg_binary.clone(),
+                        width: encoded_size.0,
+                        height: encoded_size.1,
+                        frame_rate,
+                        output_path: output_path.clone(),
+                        child: child.clone(),
+                        failed_label: active_kind.label(),
+                    }
+                });
 
             // Side tracks spawn before the video pump so their first sample
             // does not lag the first frame — the editor muxes both at offset
@@ -556,7 +615,14 @@ impl ScreenRecorderModule {
             // This thread IS the pump: it parks per frame (X11 grab or
             // portal stream) and exits when stop or a fatal error closes
             // the pipe.
-            run_pump(grab_frame, pump_stdin, control, frame_rate, fatal_tx);
+            run_pump(
+                grab_frame,
+                pump_stdin,
+                control,
+                frame_rate,
+                fatal_tx,
+                pump_fallback,
+            );
         });
 
         Reply::Deferred
@@ -779,13 +845,19 @@ fn finalize_stop(
         Some(pump_done) => finish_pump_and_encoder(
             pump_done,
             &active.stdin,
-            &mut active.child,
+            &active.child,
             PUMP_EXIT_TIMEOUT,
             FINALIZE_TIMEOUT,
         ),
         None => (
             true,
-            ffmpeg::wait_for_exit(&mut active.child, FINALIZE_TIMEOUT),
+            ffmpeg::wait_for_exit(
+                &mut active
+                    .child
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                FINALIZE_TIMEOUT,
+            ),
         ),
     };
     for track in &mut active.tracks {
@@ -872,7 +944,11 @@ fn cleanup_failed_start(
 ) {
     let generation = active.generation;
     signal_pump_stop(&active.control);
-    let _ = active.child.kill();
+    let _ = active
+        .child
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .kill();
     if let Some(input) = active.input.as_mut() {
         input.shutdown();
     }
@@ -880,7 +956,13 @@ fn cleanup_failed_start(
         track.kill();
         let _ = std::fs::remove_file(&track.path);
     }
-    let _ = ffmpeg::wait_for_exit(&mut active.child, pump_timeout);
+    let _ = ffmpeg::wait_for_exit(
+        &mut active
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        pump_timeout,
+    );
     if let Some(pump_done) = active.pump_done.take() {
         release_setup_when_pump_stops(pump_done, setup_pending, generation, pump_timeout);
     } else {
@@ -920,14 +1002,17 @@ fn release_setup_when_pump_stops(
 fn finish_pump_and_encoder(
     pump_done: &Receiver<()>,
     stdin: &Arc<Mutex<Option<ChildStdin>>>,
-    child: &mut Child,
+    child: &Arc<Mutex<Child>>,
     pump_timeout: Duration,
     encoder_timeout: Duration,
 ) -> (bool, bool) {
     let pump_finished = match pump_done.recv_timeout(pump_timeout) {
         Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => true,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            let _ = child.kill();
+            let _ = child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .kill();
             !matches!(
                 pump_done.recv_timeout(pump_timeout),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
@@ -940,8 +1025,52 @@ fn finish_pump_and_encoder(
         Err(std::sync::TryLockError::WouldBlock) => None,
     };
     drop(pipe);
-    let encoder_finished = ffmpeg::wait_for_exit(child, encoder_timeout);
+    let encoder_finished = ffmpeg::wait_for_exit(
+        &mut child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        encoder_timeout,
+    );
     (pump_finished, encoder_finished)
+}
+
+struct SoftwareFallback {
+    binary: std::path::PathBuf,
+    width: u32,
+    height: u32,
+    frame_rate: u32,
+    output_path: std::path::PathBuf,
+    child: Arc<Mutex<Child>>,
+    failed_label: &'static str,
+}
+
+fn swap_to_software_encoder(fallback: SoftwareFallback) -> Option<ChildStdin> {
+    {
+        let mut child = fallback
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let _ = std::fs::remove_file(&fallback.output_path);
+    eprintln!(
+        "[recorder] encoder {} failed on first frame; falling back to libx264",
+        fallback.failed_label
+    );
+    let (new_child, new_stdin) = spawn_ffmpeg_with_encoder(
+        &fallback.binary,
+        &ffmpeg::LinuxH264Encoder::X264,
+        fallback.width,
+        fallback.height,
+        fallback.frame_rate,
+        &fallback.output_path,
+    )?;
+    *fallback
+        .child
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = new_child;
+    new_stdin.lock().unwrap().take()
 }
 
 /// Drives one recording session's frame pump: grabs a frame, feeds it to the
@@ -953,6 +1082,7 @@ fn run_pump(
     control: Arc<PumpControl>,
     frame_rate: u32,
     fatal: Sender<String>,
+    mut fallback: Option<SoftwareFallback>,
 ) {
     let frame_interval = Duration::from_secs_f64(1.0 / f64::from(frame_rate.max(1)));
 
@@ -991,28 +1121,46 @@ fn run_pump(
         let frame = grab_frame();
         match frame {
             Ok(image) => {
-                let mut pipe = stdin.lock().unwrap();
-                match pipe.as_mut() {
-                    Some(pipe) => {
-                        if pipe.write_all(image.as_raw()).is_err() {
-                            // The encoder exited (crash, OOM, a failed
-                            // output write); report so the session does not
-                            // linger as active forever.
-                            let _ = fatal
-                                .send("the encoder stopped before the recording finished".into());
-                            // Fail a still-pending start immediately instead
-                            // of at the first-frame deadline.
-                            control.first_frame.lock().unwrap().take();
-                            break;
+                let mut pipe_guard = stdin.lock().unwrap();
+                if pipe_guard.is_none() {
+                    break;
+                }
+                let wrote = pipe_guard
+                    .as_mut()
+                    .is_some_and(|pipe| pipe.write_all(image.as_raw()).is_ok());
+                if !wrote {
+                    let recovered = if control.frames.load(Ordering::SeqCst) == 0
+                        && let Some(fb) = fallback.take()
+                    {
+                        drop(pipe_guard.take());
+                        match swap_to_software_encoder(fb) {
+                            Some(mut new_pipe) => {
+                                let ok = new_pipe.write_all(image.as_raw()).is_ok();
+                                *pipe_guard = Some(new_pipe);
+                                ok
+                            }
+                            None => false,
                         }
-                        control.failures.store(0, Ordering::SeqCst);
-                        if control.frames.fetch_add(1, Ordering::SeqCst) == 0
-                            && let Some(sender) = control.first_frame.lock().unwrap().take()
-                        {
-                            let _ = sender.send(());
-                        }
+                    } else {
+                        false
+                    };
+                    if !recovered {
+                        // The encoder exited (crash, OOM, a failed
+                        // output write); report so the session does not
+                        // linger as active forever.
+                        let _ =
+                            fatal.send("the encoder stopped before the recording finished".into());
+                        // Fail a still-pending start immediately instead
+                        // of at the first-frame deadline.
+                        control.first_frame.lock().unwrap().take();
+                        break;
                     }
-                    None => break, // stop() closed the pipe.
+                }
+                control.failures.store(0, Ordering::SeqCst);
+                if control.frames.fetch_add(1, Ordering::SeqCst) == 0
+                    && let Some(sender) = control.first_frame.lock().unwrap().take()
+                {
+                    let _ = sender.send(());
                 }
                 *control.pace.lock().unwrap() += frame_interval;
             }
@@ -1050,19 +1198,22 @@ fn run_pump(
     }
 }
 
-fn spawn_ffmpeg(
+fn spawn_ffmpeg_with_encoder(
     binary: &std::path::Path,
+    kind: &ffmpeg::LinuxH264Encoder,
     width: u32,
     height: u32,
     frame_rate: u32,
     output_path: &std::path::Path,
 ) -> Option<(Child, Arc<Mutex<Option<ChildStdin>>>)> {
-    let mut args = ffmpeg::quiet_args();
-    args.extend(ffmpeg::raw_video_input_args(
-        "rgba", width, height, frame_rate,
-    ));
-    args.extend(ffmpeg::h264_encode_args(ffmpeg::VideoRate::Crf(23)));
-    args.push("-y".into());
+    let args = ffmpeg::linux_h264_encode_args(
+        kind,
+        "rgba",
+        width,
+        height,
+        frame_rate,
+        ffmpeg::VideoRate::Crf(23),
+    );
     let mut command = Command::new(binary);
     command
         .args(&args)
@@ -1126,7 +1277,7 @@ mod tests {
         };
         let active = ActiveRecording {
             control: Arc::new(control),
-            child: ffmpeg_placeholder_child(),
+            child: Arc::new(Mutex::new(ffmpeg_placeholder_child())),
             stdin: Arc::new(Mutex::new(None)),
             output_path: std::path::PathBuf::from("/tmp/recording.mov"),
             frame_rate: 30,
@@ -1177,6 +1328,7 @@ mod tests {
             control.clone(),
             30,
             fatal_sender,
+            None,
         );
 
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
@@ -1225,6 +1377,7 @@ mod tests {
                 pump_control,
                 30,
                 fatal_sender,
+                None,
             )
         });
         frame_started_receiver
@@ -1238,7 +1391,7 @@ mod tests {
             finish_pump_and_encoder(
                 &done_receiver,
                 &stop_stdin,
-                &mut child,
+                &Arc::new(Mutex::new(child)),
                 Duration::from_secs(1),
                 Duration::from_secs(1),
             )
@@ -1296,6 +1449,7 @@ mod tests {
                 pump_control,
                 30,
                 fatal_sender,
+                None,
             )
         });
         frame_started_receiver
@@ -1318,7 +1472,7 @@ mod tests {
         let (pump_finished, encoder_finished) = finish_pump_and_encoder(
             &done_receiver,
             &stdin,
-            &mut child,
+            &Arc::new(Mutex::new(child)),
             Duration::from_millis(50),
             Duration::from_millis(50),
         );
@@ -1356,7 +1510,7 @@ mod tests {
         let (pump_finished, encoder_finished) = finish_pump_and_encoder(
             &done_receiver,
             &stdin,
-            &mut child,
+            &Arc::new(Mutex::new(child)),
             Duration::from_millis(50),
             Duration::from_secs(1),
         );
@@ -1402,6 +1556,7 @@ mod tests {
                 pump_control,
                 30,
                 fatal_sender,
+                None,
             )
         });
         frame_started_receiver
@@ -1422,7 +1577,7 @@ mod tests {
         let setup_pending = Arc::new(Mutex::new(Some(0)));
         let active = ActiveRecording {
             control,
-            child,
+            child: Arc::new(Mutex::new(child)),
             stdin,
             output_path: std::path::PathBuf::from("/tmp/failed-start.mp4"),
             frame_rate: 30,
@@ -1498,6 +1653,7 @@ mod tests {
                 pump_control,
                 30,
                 fatal_sender,
+                None,
             )
         });
         frame_started_receiver
@@ -1507,7 +1663,7 @@ mod tests {
         spawn_failed_start_cleanup(
             ActiveRecording {
                 control,
-                child,
+                child: Arc::new(Mutex::new(child)),
                 stdin,
                 output_path: std::path::PathBuf::from("/tmp/stuck-start.mp4"),
                 frame_rate: 30,
@@ -1574,6 +1730,7 @@ mod tests {
                 pump_control,
                 30,
                 fatal_sender,
+                None,
             )
         });
         frame_started_receiver
@@ -1584,7 +1741,7 @@ mod tests {
         let (pump_finished, encoder_finished) = finish_pump_and_encoder(
             &done_receiver,
             &stdin,
-            &mut child,
+            &Arc::new(Mutex::new(child)),
             Duration::from_millis(50),
             Duration::from_millis(50),
         );
@@ -1620,7 +1777,7 @@ mod tests {
         });
         let recording = Arc::new(Mutex::new(Some(ActiveRecording {
             control,
-            child: ffmpeg_placeholder_child(),
+            child: Arc::new(Mutex::new(ffmpeg_placeholder_child())),
             stdin: Arc::new(Mutex::new(None)),
             output_path: std::path::PathBuf::from("/tmp/same-output.mp4"),
             frame_rate: 30,
@@ -1635,14 +1792,19 @@ mod tests {
         let cleanup_recording = recording.clone();
         let cleanup_gate = setup_pending.clone();
         let cleanup = std::thread::spawn(move || {
-            let mut active = take_session(&cleanup_recording, &cleanup_gate, Some(1))
+            let active = take_session(&cleanup_recording, &cleanup_gate, Some(1))
                 .expect("take session for stop finalization");
             taken_sender.send(()).expect("signal session transfer");
             finalize_receiver
                 .recv()
                 .expect("finish old output before releasing reservation");
             clear_setup_pending(&cleanup_gate, active.generation);
-            active.child.wait().expect("wait for completed encoder");
+            active
+                .child
+                .lock()
+                .unwrap()
+                .wait()
+                .expect("wait for completed encoder");
         });
         taken_receiver
             .recv_timeout(Duration::from_secs(1))
@@ -1690,7 +1852,7 @@ mod tests {
         });
         *module.recording.lock().unwrap() = Some(ActiveRecording {
             control,
-            child: video_child,
+            child: Arc::new(Mutex::new(video_child)),
             stdin: Arc::new(Mutex::new(None)),
             output_path: std::path::PathBuf::from("/tmp/drop-module.mp4"),
             frame_rate: 30,
@@ -1733,7 +1895,7 @@ mod tests {
         });
         let active = ActiveRecording {
             control,
-            child,
+            child: Arc::new(Mutex::new(child)),
             stdin: stdin.clone(),
             output_path: std::path::PathBuf::from("/tmp/drop-deadlock.mp4"),
             frame_rate: 30,
@@ -1763,5 +1925,85 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn true")
+    }
+
+    #[test]
+    fn pump_falls_back_to_libx264_on_first_frame_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "poratake-pump-fallback-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("ffmpeg");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nfor arg in \"$@\"; do out=\"$arg\"; done\ncase \"$*\" in\n  *h264_nvenc*) printf partial > \"$out\"; exit 1 ;;\n  *libx264*) cat > \"$out\"; exit 0 ;;\n  *) exit 2 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let output = dir.join("screen.mp4");
+        let (child, stdin) = spawn_ffmpeg_with_encoder(
+            &fake,
+            &ffmpeg::LinuxH264Encoder::Nvenc,
+            256,
+            256,
+            30,
+            &output,
+        )
+        .expect("spawn failing nvenc fake");
+        let child = Arc::new(Mutex::new(child));
+        let control = Arc::new(PumpControl {
+            state: AtomicU8::new(STATE_RECORDING),
+            stop: AtomicBool::new(false),
+            frames: AtomicU64::new(0),
+            failures: AtomicU32::new(0),
+            first_frame: Mutex::new(None),
+            done: Mutex::new(None),
+            pace: Mutex::new(Instant::now()),
+            pace_changed: Condvar::new(),
+        });
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        *control.first_frame.lock().unwrap() = Some(first_tx);
+        let (fatal_tx, fatal_rx) = std::sync::mpsc::channel();
+        let fallback = Some(SoftwareFallback {
+            binary: fake,
+            width: 256,
+            height: 256,
+            frame_rate: 30,
+            output_path: output.clone(),
+            child: child.clone(),
+            failed_label: "h264_nvenc",
+        });
+        let frame_control = control.clone();
+        let image = RgbaImage::from_pixel(256, 256, Rgba([9, 8, 7, 255]));
+        let expected = image.as_raw().clone();
+
+        run_pump(
+            Box::new(move || {
+                frame_control.stop.store(true, Ordering::SeqCst);
+                Ok(image.clone())
+            }),
+            stdin.clone(),
+            control.clone(),
+            30,
+            fatal_tx,
+            fallback,
+        );
+
+        assert!(first_rx.try_recv().is_ok());
+        assert!(fatal_rx.try_recv().is_err());
+        assert_eq!(control.frames.load(Ordering::SeqCst), 1);
+        drop(stdin.lock().unwrap().take());
+        assert!(child.lock().unwrap().wait().unwrap().success());
+        let actual = std::fs::read(&output).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(actual, expected);
     }
 }

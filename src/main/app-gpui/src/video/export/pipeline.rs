@@ -14,6 +14,8 @@ use super::gif::run_gif;
 use super::spec::{
     audio_offset, bitrate, export_dimensions, export_frame_count, frame_rate, Dimensions, Request,
 };
+use super::webm::run_webm;
+use super::webp::run_webp;
 
 pub fn run(
     request: Request,
@@ -29,8 +31,6 @@ pub fn run_with_camera_segments_presence(
     progress: &mut dyn FnMut(f32),
     should_cancel: &(dyn Fn() -> bool + Sync),
 ) -> Result<PathBuf, String> {
-    let is_gif = request.state.export_settings.format == "gif";
-
     let video_path = project::recording_video_path(&request.project);
     let decoder = VideoDecoder::open(&video_path)
         .ok_or_else(|| "the recording could not be decoded".to_string())?;
@@ -97,20 +97,23 @@ pub fn run_with_camera_segments_presence(
         camera_frame: None,
     };
 
-    let result = if is_gif {
-        run_gif(&request, &mut session, progress, should_cancel)
-    } else {
-        let result = encode(
-            &request,
-            &request.output,
-            &mut session,
-            progress,
-            should_cancel,
-        );
-        if result.is_err() {
-            let _ = std::fs::remove_file(&request.output);
+    let result = match request.state.export_settings.format.as_str() {
+        "gif" => run_gif(&request, &mut session, progress, should_cancel),
+        "webp" => run_webp(&request, &mut session, progress, should_cancel),
+        "webm" => run_webm(&request, &mut session, progress, should_cancel),
+        _ => {
+            let result = encode(
+                &request,
+                &request.output,
+                &mut session,
+                progress,
+                should_cancel,
+            );
+            if result.is_err() {
+                let _ = std::fs::remove_file(&request.output);
+            }
+            result.map(|()| request.output.clone())
         }
-        result.map(|()| request.output.clone())
     };
     if result.is_ok() && should_cancel() {
         let _ = std::fs::remove_file(&request.output);

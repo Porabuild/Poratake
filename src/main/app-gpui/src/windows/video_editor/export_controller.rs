@@ -11,12 +11,9 @@ impl VideoEditorWindow {
         };
         let state = self.state.clone();
         let suggested = crate::video::export::default_output_path(&project, &state);
-        let is_gif = state.export_settings.format == "gif";
-        let (filter_name, extensions): (&str, &[&str]) = if is_gif {
-            ("GIF Image", &["gif"])
-        } else {
-            ("MP4 Video", &["mp4"])
-        };
+        let extension = styles::format_extension(&state.export_settings.format);
+        let (filter_name, extensions) = styles::format_file_filter(&state.export_settings.format);
+        let fallback_name = format!("export.{extension}");
         let saved_directory = PathBuf::from(
             crate::state::state(cx)
                 .config
@@ -35,7 +32,7 @@ impl VideoEditorWindow {
                 suggested
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .unwrap_or(if is_gif { "export.gif" } else { "export.mp4" }),
+                    .unwrap_or(&fallback_name),
             )
             .set_directory(&directory)
             .set_parent(window);
@@ -45,7 +42,7 @@ impl VideoEditorWindow {
         cx.spawn(async move |entity, cx| {
             let Some(file) = dialog.save_file().await else {
                 let _ = entity.update(cx, |this, cx| {
-                    this.finish_export_dialog(None, project, state, is_gif, cx);
+                    this.finish_export_dialog(None, project, state, cx);
                 });
                 return;
             };
@@ -55,7 +52,7 @@ impl VideoEditorWindow {
                     let parent = parent.to_string_lossy().to_string();
                     config.update(move |config| config.save_locations.video = parent);
                 }
-                this.finish_export_dialog(Some(output), project, state, is_gif, cx);
+                this.finish_export_dialog(Some(output), project, state, cx);
             });
         })
         .detach();
@@ -66,7 +63,6 @@ impl VideoEditorWindow {
         output: Option<PathBuf>,
         project: PathBuf,
         state: VideoEditorState,
-        is_gif: bool,
         cx: &mut Context<Self>,
     ) {
         self.is_file_dialog_open = false;
@@ -74,12 +70,13 @@ impl VideoEditorWindow {
             cx.notify();
             return;
         };
-        let output = match is_gif
+        let extension = styles::format_extension(&state.export_settings.format);
+        let output = match extension != "mp4"
             && !output
                 .extension()
-                .is_some_and(|value| value.eq_ignore_ascii_case("gif"))
+                .is_some_and(|value| value.eq_ignore_ascii_case(extension))
         {
-            true => output.with_extension("gif"),
+            true => output.with_extension(extension),
             false => output,
         };
         self.start_export_to_path(project, output, state, cx);
