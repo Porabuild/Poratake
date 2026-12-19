@@ -178,4 +178,19 @@ describe('release asset validation', () => {
       /cpSync\(\s*path\.join\(ROOT_DIR, 'public', 'sounds'\),\s*path\.join\(stageDir, 'sounds'\),\s*\{\s*recursive: true/
     );
   });
+
+  it('installs and checks SPIRV-Headers for Linux Vulkan Whisper builds', () => {
+    const workflow = readFileSync(
+      path.join(process.cwd(), '.github', 'workflows', 'release.yml'),
+      'utf8'
+    );
+    const whisperBuild = readFileSync(
+      path.join(process.cwd(), 'scripts', 'build-whisper.sh'),
+      'utf8'
+    );
+    expect(workflow).toContain('libvulkan-dev spirv-headers glslc');
+    expect(workflow).toContain('SPIRV-Headers');
+    expect(whisperBuild).toContain('has_spirv_headers');
+    expect(whisperBuild).toContain('SPIRV-Headers');
+  });
 });
