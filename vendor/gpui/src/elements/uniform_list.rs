@@ -369,6 +369,8 @@ impl Element for UniformList {
         };
 
         let shared_scroll_offset = self.interactivity.scroll_offset.clone().unwrap();
+        let shared_scroll_max = self.interactivity.scroll_max.clone();
+        let shared_smooth_scroll = self.interactivity.smooth_scroll.clone();
         let item_height = longest_item_size.height;
         let shared_scroll_to_item = self.scroll_handle.as_mut().and_then(|handle| {
             let mut handle = handle.0.borrow_mut();
@@ -413,6 +415,21 @@ impl Element for UniformList {
                         scroll_offset.x = Pixels::ZERO;
                     }
 
+                    let max_scroll = point(
+                        if can_scroll_horizontally {
+                            (content_size.width - padded_bounds.size.width).max(Pixels::ZERO)
+                        } else {
+                            Pixels::ZERO
+                        },
+                        (content_height - padded_bounds.size.height).max(Pixels::ZERO),
+                    );
+                    if let Some(scroll_max) = shared_scroll_max.as_ref() {
+                        scroll_max.set(max_scroll);
+                    }
+                    if let Some(smooth_scroll) = shared_smooth_scroll.as_ref() {
+                        smooth_scroll.borrow_mut().clamp_target(max_scroll);
+                    }
+
                     if let Some(DeferredScrollToItem {
                         mut item_index,
                         mut strategy,
@@ -420,6 +437,9 @@ impl Element for UniformList {
                         scroll_strict,
                     }) = shared_scroll_to_item
                     {
+                        if let Some(smooth_scroll) = shared_smooth_scroll.as_ref() {
+                            smooth_scroll.borrow_mut().cancel();
+                        }
                         if y_flipped {
                             item_index = self.item_count.saturating_sub(item_index + 1);
                         }
