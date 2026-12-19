@@ -78,6 +78,7 @@ describe('native daemon contract', () => {
       'camera-preview',
       'desktop-wallpaper',
       'freeze-screen',
+      'instant-replay',
       'media-devices',
       'ocr',
       'print',
@@ -89,6 +90,103 @@ describe('native daemon contract', () => {
       'timer-control',
       'window-selector',
     ]);
+  });
+
+  it('keeps instant-replay methods, events, and request schemas in the contract', () => {
+    const replay = contract().modules['instant-replay'];
+
+    expect(replay.platforms).toEqual(['macos', 'windows', 'linux']);
+    expect(replay.shared).toEqual([
+      'start',
+      'stop',
+      'save',
+      'status',
+      'configure',
+      'setHud',
+    ]);
+    expect(replay.linux).toEqual([]);
+    expect(replay.events).toEqual({
+      shared: [
+        'instant-replay:saved',
+        'instant-replay:error',
+        'instant-replay:state',
+      ],
+    });
+    expect(replay.methodRequests).toEqual({
+      start: 'start',
+      save: 'save',
+      configure: 'configure',
+      setHud: 'hud',
+    });
+    expect(replay.requestSchemas?.start).toMatchObject({
+      required: [],
+      invariants: [
+        'output-width-height-both-or-neither',
+        'output-width-height-positive-when-present',
+      ],
+      fields: [
+        'displayId',
+        'frameRate',
+        'codec',
+        'container',
+        'bitrateKbps',
+        'qualityLevel',
+        'outputWidth',
+        'outputHeight',
+        'includeAudio',
+        'micEnabled',
+        'micDeviceId',
+        'micDeviceName',
+        'captureCursor',
+        'bufferDurationSeconds',
+        'maxRamMb',
+        'diskSpillEnabled',
+        'hudMode',
+        'hudCorner',
+        'dark',
+        'accentColor',
+      ],
+      types: expect.objectContaining({
+        bufferDurationSeconds: 'optional-integer-15-through-1200',
+        maxRamMb: 'optional-integer-128-through-8192',
+        hudMode: 'optional-pill-and-toast-or-toast-only-or-sound-only-or-off',
+        hudCorner:
+          'optional-top-left-or-top-right-or-bottom-left-or-bottom-right',
+        accentColor: 'optional-six-digit-hex',
+      }),
+    });
+    expect(replay.requestSchemas?.save).toMatchObject({
+      fields: ['outputPath', 'durationSeconds'],
+      required: ['outputPath'],
+    });
+    expect(replay.requestSchemas?.configure).toMatchObject({
+      fields: [
+        'bufferDurationSeconds',
+        'maxRamMb',
+        'diskSpillEnabled',
+        'hudMode',
+        'hudCorner',
+        'dark',
+        'accentColor',
+        'includeAudio',
+        'micEnabled',
+        'micDeviceId',
+        'micDeviceName',
+      ],
+      required: [],
+    });
+    expect(replay.requestSchemas?.hud).toMatchObject({
+      fields: [
+        'visible',
+        'hudMode',
+        'hudCorner',
+        'label',
+        'savedFlash',
+        'dark',
+        'accentColor',
+      ],
+      required: ['visible'],
+    });
   });
 
   it('keeps capture and recorder request invariants language-neutral', () => {

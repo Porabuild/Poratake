@@ -6,6 +6,7 @@ pub mod decoder;
 pub mod encoder;
 pub mod export;
 pub mod frame_pool;
+pub mod instant_replay;
 pub mod keyboard_audio;
 pub mod music;
 pub mod music_retention;

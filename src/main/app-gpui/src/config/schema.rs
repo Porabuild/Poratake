@@ -278,6 +278,62 @@ pub struct IosDeviceSettings {
     pub name: Option<String>,
 }
 
+pub fn normalize_replay_post_save_action(action: &str) -> &'static str {
+    match action {
+        "toast" => "toast",
+        "preview" => "preview",
+        "copy" => "copy",
+        "editor" => "editor",
+        "reveal" => "reveal",
+        "none" => "none",
+        _ => "toast",
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct InstantReplaySettings {
+    pub enabled: bool,
+    pub duration_seconds: u32,
+    pub max_ram_mb: u32,
+    pub disk_spill_enabled: bool,
+    pub hud_mode: String,
+    pub hud_corner: String,
+    pub play_save_sound: bool,
+    pub post_save_action: String,
+}
+
+impl Default for InstantReplaySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            duration_seconds:
+                poratake_daemon_common::contract::INSTANT_REPLAY_DEFAULT_DURATION_SECS,
+            max_ram_mb: poratake_daemon_common::contract::INSTANT_REPLAY_DEFAULT_RAM_MB,
+            disk_spill_enabled: true,
+            hud_mode: "pill-and-toast".into(),
+            hud_corner: "top-right".into(),
+            play_save_sound: true,
+            post_save_action: "toast".into(),
+        }
+    }
+}
+
+impl InstantReplaySettings {
+    pub fn normalize(&mut self) {
+        self.duration_seconds = poratake_daemon_common::contract::normalize_replay_duration_seconds(
+            self.duration_seconds,
+        );
+        self.max_ram_mb =
+            poratake_daemon_common::contract::normalize_replay_max_ram_mb(self.max_ram_mb);
+        self.hud_mode =
+            poratake_daemon_common::contract::normalize_replay_hud_mode(&self.hud_mode).into();
+        self.hud_corner =
+            poratake_daemon_common::contract::normalize_replay_hud_corner(&self.hud_corner).into();
+        self.post_save_action = normalize_replay_post_save_action(&self.post_save_action).into();
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RecordingSettings {
@@ -299,6 +355,7 @@ pub struct RecordingSettings {
     pub bitrate_mbps: u32,
     pub capture_cursor: bool,
     pub post_stop_action: String,
+    pub instant_replay: InstantReplaySettings,
 }
 
 impl Default for RecordingSettings {
@@ -322,6 +379,7 @@ impl Default for RecordingSettings {
             bitrate_mbps: 15,
             capture_cursor: true,
             post_stop_action: "preview".into(),
+            instant_replay: InstantReplaySettings::default(),
         }
     }
 }
@@ -359,6 +417,7 @@ impl RecordingSettings {
         ) {
             self.post_stop_action = "preview".into();
         }
+        self.instant_replay.normalize();
     }
 
     pub fn effective_post_stop_action(&self) -> &str {
@@ -809,5 +868,59 @@ mod tests {
 
         let uhd = RecordingSettings::preset_bitrate_mbps("medium", "2160p", 60, "h264");
         assert!(uhd > default_mbps && uhd <= 100);
+    }
+
+    #[test]
+    fn instant_replay_settings_normalize_and_serialize_defaults() {
+        let mut settings = RecordingSettings {
+            instant_replay: InstantReplaySettings {
+                enabled: true,
+                duration_seconds: 5,
+                max_ram_mb: 32,
+                disk_spill_enabled: false,
+                hud_mode: "invalid".into(),
+                hud_corner: "center".into(),
+                play_save_sound: false,
+                post_save_action: "email".into(),
+            },
+            ..RecordingSettings::default()
+        };
+        settings.normalize();
+        assert!(settings.instant_replay.enabled);
+        assert_eq!(settings.instant_replay.duration_seconds, 15);
+        assert_eq!(settings.instant_replay.max_ram_mb, 128);
+        assert!(!settings.instant_replay.disk_spill_enabled);
+        assert_eq!(settings.instant_replay.hud_mode, "pill-and-toast");
+        assert_eq!(settings.instant_replay.hud_corner, "top-right");
+        assert!(!settings.instant_replay.play_save_sound);
+        assert_eq!(settings.instant_replay.post_save_action, "toast");
+
+        settings.instant_replay.duration_seconds = 9999;
+        settings.instant_replay.max_ram_mb = 99999;
+        settings.instant_replay.hud_mode = "sound-only".into();
+        settings.instant_replay.hud_corner = "bottom-left".into();
+        settings.instant_replay.post_save_action = "editor".into();
+        settings.normalize();
+        assert_eq!(settings.instant_replay.duration_seconds, 1200);
+        assert_eq!(settings.instant_replay.max_ram_mb, 8192);
+        assert_eq!(settings.instant_replay.hud_mode, "sound-only");
+        assert_eq!(settings.instant_replay.hud_corner, "bottom-left");
+        assert_eq!(settings.instant_replay.post_save_action, "editor");
+
+        let json = serde_json::to_value(SettingsConfig::default()).expect("settings");
+        assert_eq!(json["recording"]["instantReplay"]["enabled"], false);
+        assert_eq!(json["recording"]["instantReplay"]["durationSeconds"], 30);
+        assert_eq!(json["recording"]["instantReplay"]["maxRamMb"], 1024);
+        assert_eq!(json["recording"]["instantReplay"]["diskSpillEnabled"], true);
+        assert_eq!(
+            json["recording"]["instantReplay"]["hudMode"],
+            "pill-and-toast"
+        );
+        assert_eq!(json["recording"]["instantReplay"]["hudCorner"], "top-right");
+        assert_eq!(json["recording"]["instantReplay"]["playSaveSound"], true);
+        assert_eq!(
+            json["recording"]["instantReplay"]["postSaveAction"],
+            "toast"
+        );
     }
 }

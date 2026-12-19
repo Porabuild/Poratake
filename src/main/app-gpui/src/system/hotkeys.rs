@@ -32,6 +32,14 @@ pub fn bindings(config: &SettingsConfig) -> Vec<(Intent, String)> {
         (Intent::RecordArea, shortcuts.recording.area.clone()),
         (Intent::RecordWindow, shortcuts.recording.window.clone()),
         (Intent::RecordScreen, shortcuts.recording.screen.clone()),
+        (
+            Intent::ToggleInstantReplay,
+            shortcuts.recording.toggle_instant_replay.clone(),
+        ),
+        (
+            Intent::SaveInstantReplay,
+            shortcuts.recording.save_instant_replay.clone(),
+        ),
     ]
     .into_iter()
     .filter(|(intent, _)| intent.is_supported())
@@ -188,6 +196,8 @@ impl HotkeyRegistry {
     }
 
     pub fn apply(&mut self, bindings: &[(Intent, String)]) {
+        #[cfg(windows)]
+        crate::system::raw_input_hotkeys::update_bindings(bindings);
         #[cfg(target_os = "linux")]
         if let Some(wayland) = &self.wayland {
             wayland.apply(bindings);
@@ -651,6 +661,8 @@ fn run_wayland_shortcuts_loop(
             Intent::RecordArea => "Record Area",
             Intent::RecordWindow => "Record Window",
             Intent::RecordScreen => "Record Screen",
+            Intent::ToggleInstantReplay => "Toggle Instant Replay",
+            Intent::SaveInstantReplay => "Save Instant Replay",
             Intent::History => "Open Capture History",
             Intent::OpenInEditor => "Open Image in Editor",
             Intent::OpenClipboardInEditor => "Open Clipboard in Editor",

@@ -1,6 +1,7 @@
 {
   "ci": [
     "display-coordinates.swift",
+    "instant-replay-ring.swift",
     "ocr-bounding-boxes.swift",
     "recording-display-selection.swift",
     "recording-empty-video.swift",

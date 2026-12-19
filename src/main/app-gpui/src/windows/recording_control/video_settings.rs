@@ -2,11 +2,15 @@ use gpui::{
     div, prelude::*, px, AnyElement, App, Context, FontWeight, MouseButton, SharedString, Styled,
     Window,
 };
-use herogpui::components::{Select, Size, SliderSize, TabItem, Tabs, TabsVariant};
+use herogpui::components::{Button, Select, Size, SliderSize, TabItem, Tabs, TabsVariant, Variant};
 use herogpui::gpui;
-use poratake_daemon_common::contract::{EncoderCapability, ScreenRecorderCapabilities};
+use poratake_daemon_common::contract::{
+    estimate_replay_storage, EncoderCapability, ScreenRecorderCapabilities,
+    INSTANT_REPLAY_MAX_DURATION_SECS, INSTANT_REPLAY_MIN_DURATION_SECS,
+};
 
-use crate::config::schema::RecordingSettings;
+use crate::config::schema::{RecordingSettings, SettingsConfig};
+use crate::system::capabilities::{is_supported, Feature};
 use crate::theme::vars::ThemeVars;
 use crate::ui::chrome;
 use crate::ui::icon::icon_element;
@@ -22,6 +26,7 @@ pub(crate) const MODAL_GAP: f32 = 8.0;
 const MODAL_HEADER_HEIGHT: f32 = 44.0;
 const MIN_BITRATE_MBPS: u32 = 2;
 const MAX_BITRATE_MBPS: u32 = 100;
+const MODAL_TABS: &[(&str, &str)] = &[("video", "Video"), ("replay", "Instant Replay")];
 
 pub(crate) const RECORDING_MODES: &[(&str, &str)] = &[("direct", "Direct"), ("studio", "Studio")];
 
@@ -49,6 +54,160 @@ pub(crate) const POST_STOP_ACTIONS: &[(&str, &str)] = &[
     ("reveal", "Show in folder"),
     ("none", "Save quietly"),
 ];
+
+pub(crate) const REPLAY_DURATION_PRESETS: &[(u32, &str)] = &[
+    (15, "15s"),
+    (30, "30s"),
+    (60, "1m"),
+    (120, "2m"),
+    (300, "5m"),
+    (600, "10m"),
+    (1200, "20m"),
+];
+
+pub(crate) const REPLAY_RAM_CAPS: &[(&str, &str)] = &[
+    ("256", "256 MB"),
+    ("512", "512 MB"),
+    ("1024", "1 GB"),
+    ("2048", "2 GB"),
+    ("4096", "4 GB"),
+];
+
+pub(crate) const REPLAY_HUD_MODES: &[(&str, &str)] = &[
+    ("pill-and-toast", "Pill + Toast"),
+    ("toast-only", "Toast only"),
+    ("sound-only", "Sound only"),
+    ("off", "Off"),
+];
+
+pub(crate) const REPLAY_HUD_CORNERS: &[(&str, &str)] = &[
+    ("top-right", "Top right"),
+    ("top-left", "Top left"),
+    ("bottom-right", "Bottom right"),
+    ("bottom-left", "Bottom left"),
+];
+
+pub(crate) const REPLAY_POST_SAVE_ACTIONS: &[(&str, &str)] = &[
+    ("toast", "Show toast"),
+    ("preview", "Show preview"),
+    ("copy", "Copy to clipboard"),
+    ("editor", "Open in editor"),
+    ("reveal", "Show in folder"),
+    ("none", "Save quietly"),
+];
+
+struct VideoSettingsTabState {
+    tab: &'static str,
+}
+
+impl gpui::Global for VideoSettingsTabState {}
+
+pub(crate) fn active_modal_tab(cx: &App) -> &'static str {
+    match cx
+        .try_global::<VideoSettingsTabState>()
+        .map(|state| state.tab)
+    {
+        Some("replay") if is_supported(Feature::InstantReplay) => "replay",
+        _ => "video",
+    }
+}
+
+pub(crate) fn set_active_modal_tab(tab: &str, cx: &mut App) {
+    let next = if tab == "replay" && is_supported(Feature::InstantReplay) {
+        "replay"
+    } else {
+        "video"
+    };
+    cx.set_global(VideoSettingsTabState { tab: next });
+}
+
+pub(crate) fn format_replay_duration(seconds: u32) -> String {
+    if seconds < 60 {
+        return format!("{seconds}s");
+    }
+    let minutes = seconds / 60;
+    let remainder = seconds % 60;
+    if remainder == 0 {
+        return format!("{minutes}m");
+    }
+    format!("{minutes}m {remainder}s")
+}
+
+pub(crate) fn format_bytes_short(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 MB".into();
+    }
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * MIB;
+    let size = bytes as f64;
+    if size >= GIB {
+        return format!("{:.1} GB", size / GIB);
+    }
+    format!("{} MB", (size / MIB).round().max(1.0) as u64)
+}
+
+pub(crate) fn replay_storage_summary(settings: &RecordingSettings) -> String {
+    let video_kbps = settings.effective_bitrate_mbps().saturating_mul(1_000);
+    let audio_kbps = u32::from(settings.system_audio) * 192 + u32::from(settings.mic_enabled) * 128;
+    let replay = &settings.instant_replay;
+    let estimate = estimate_replay_storage(
+        replay.duration_seconds,
+        video_kbps,
+        audio_kbps,
+        replay.max_ram_mb,
+        replay.disk_spill_enabled,
+    );
+    if estimate.disk_spill_bytes > 0 {
+        return format!(
+            "~{} RAM + ~{} disk spill",
+            format_bytes_short(estimate.ram_bytes),
+            format_bytes_short(estimate.disk_spill_bytes)
+        );
+    }
+    if estimate.clipped_by_ram_cap {
+        return format!("~{} RAM (capped)", format_bytes_short(estimate.ram_bytes));
+    }
+    format!("~{} RAM", format_bytes_short(estimate.ram_bytes))
+}
+
+pub(crate) fn replay_status_badge(
+    active: bool,
+    saving: bool,
+    paused: bool,
+    duration_seconds: u32,
+) -> String {
+    if saving {
+        return "Saving...".into();
+    }
+    if paused {
+        return "Paused".into();
+    }
+    if active {
+        return format!("Armed · {}", format_replay_duration(duration_seconds));
+    }
+    "Idle".into()
+}
+
+pub(crate) fn replay_shortcuts_summary(toggle: &str, save: &str) -> String {
+    let format_key = |value: &str| {
+        let display = crate::system::accelerator::display(value);
+        if display.is_empty() {
+            "Unassigned".to_string()
+        } else {
+            display
+        }
+    };
+    format!(
+        "Toggle: {} · Save: {}",
+        format_key(toggle),
+        format_key(save)
+    )
+}
+
+pub(crate) fn replay_uipi_note(is_windows: bool) -> Option<&'static str> {
+    is_windows
+        .then_some("Elevated/admin games require running Poratake as administrator for hotkeys.")
+}
 
 pub(crate) fn estimated_mb_per_min(bitrate_mbps: u32) -> u32 {
     ((f64::from(bitrate_mbps) * 60.0) / 8.0).round() as u32
@@ -257,7 +416,7 @@ pub(crate) fn update_recording_settings(cx: &mut App, apply: impl FnOnce(&mut Re
     cx.defer(notify_recording_views);
 }
 
-pub(crate) fn notify_recording_views(cx: &mut App) {
+pub(crate) fn notify_recording_views_only(cx: &mut App) {
     if let Some(handle) = registry::handle(RegistryKind::Settings, cx)
         .and_then(|handle| handle.downcast::<crate::windows::settings::SettingsWindow>())
     {
@@ -275,6 +434,11 @@ pub(crate) fn notify_recording_views(cx: &mut App) {
     }
 }
 
+pub(crate) fn notify_recording_views(cx: &mut App) {
+    notify_recording_views_only(cx);
+    crate::video::instant_replay::sync_config(cx);
+}
+
 fn field_column(label: &'static str, control: AnyElement, theme: &ThemeVars) -> gpui::Div {
     div()
         .flex()
@@ -286,16 +450,13 @@ fn field_column(label: &'static str, control: AnyElement, theme: &ThemeVars) -> 
         .child(control)
 }
 
-pub(crate) fn render_modal<V: 'static>(
+fn render_video_tab<V: 'static>(
     id_prefix: &'static str,
+    settings: &RecordingSettings,
+    capabilities: Option<&ScreenRecorderCapabilities>,
     theme: &ThemeVars,
-    max_height: f32,
-    on_close: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
-) -> AnyElement {
-    let mut settings = crate::state::state(cx).config.get().recording;
-    settings.normalize();
-    let capabilities = crate::state::cached_recorder_capabilities(cx);
+) -> Vec<AnyElement> {
     let is_direct = settings.mode == "direct";
     let effective_bitrate = settings.effective_bitrate_mbps();
     let bitrate_summary = format!(
@@ -303,7 +464,7 @@ pub(crate) fn render_modal<V: 'static>(
         estimated_mb_per_min(effective_bitrate)
     );
     let effective_post_stop = settings.effective_post_stop_action().to_string();
-    let effective_container = if supports_mkv_container(capabilities.as_ref()) {
+    let effective_container = if supports_mkv_container(capabilities) {
         settings.container.clone()
     } else {
         "mp4".to_string()
@@ -401,7 +562,7 @@ pub(crate) fn render_modal<V: 'static>(
 
     let codec_items = rows::picker_items(codec_options(
         &settings.mode,
-        capabilities.as_ref(),
+        capabilities,
         chrome::is_macos(),
     ));
     let codec_value = rows::selected_value(&codec_items, &settings.codec);
@@ -427,7 +588,7 @@ pub(crate) fn render_modal<V: 'static>(
     }))
     .into_any_element();
 
-    let container_items = rows::picker_items(container_options(capabilities.as_ref()));
+    let container_items = rows::picker_items(container_options(capabilities));
     let container_value = rows::selected_value(&container_items, &effective_container);
     let container_select = Select::new(
         SharedString::from(format!("{id_prefix}-container")),
@@ -450,7 +611,7 @@ pub(crate) fn render_modal<V: 'static>(
     }))
     .into_any_element();
 
-    let codec_hint_text = codec_hint(&settings.codec, capabilities.as_ref());
+    let codec_hint_text = codec_hint(&settings.codec, capabilities);
 
     let bitrate_slider = rows::slider_control(
         SharedString::from(format!("{id_prefix}-bitrate")),
@@ -498,92 +659,79 @@ pub(crate) fn render_modal<V: 'static>(
         cx.notify();
     }));
 
-    let body_max_h = (max_height - MODAL_HEADER_HEIGHT - 2.0).max(160.0);
-
-    let mut body = div()
-        .id(SharedString::from(format!("{id_prefix}-body")))
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .p(px(14.0))
-        .max_h(px(body_max_h))
-        .overflow_y_scroll()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(rows::label("Recording mode", theme))
-                .child(mode_tabs)
-                .child(rows::hint(mode_subtitle(&settings.mode), theme)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(rows::label("Quality", theme))
-                .child(quality_tabs),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
-                .child(field_column("Resolution", resolution_select, theme))
-                .child(field_column("Frame rate", fps_select, theme)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
+    let mut sections: Vec<AnyElement> = vec![
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(rows::label("Recording mode", theme))
+            .child(mode_tabs)
+            .child(rows::hint(mode_subtitle(&settings.mode), theme))
+            .into_any_element(),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(rows::label("Quality", theme))
+            .child(quality_tabs)
+            .into_any_element(),
+        div()
+            .flex()
+            .flex_row()
+            .gap(px(10.0))
+            .child(field_column("Resolution", resolution_select, theme))
+            .child(field_column("Frame rate", fps_select, theme))
+            .into_any_element(),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .child(field_column("Codec", codec_select, theme))
+                    .when(is_direct, |el| {
+                        el.child(field_column("Container", container_select, theme))
+                    }),
+            )
+            .when_some(codec_hint_text, |el, hint| {
+                el.child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(10.0))
-                        .child(field_column("Codec", codec_select, theme))
-                        .when(is_direct, |el| {
-                            el.child(field_column("Container", container_select, theme))
-                        }),
+                        .debug_selector(|| "video-settings-codec-hint".into())
+                        .child(rows::hint(hint, theme)),
                 )
-                .when_some(codec_hint_text, |el, hint| {
-                    el.child(
+            })
+            .into_any_element(),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(rows::label("Bitrate", theme))
+                    .child(
                         div()
-                            .debug_selector(|| "video-settings-codec-hint".into())
-                            .child(rows::hint(hint, theme)),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(rows::label("Bitrate", theme))
-                        .child(
-                            div()
-                                .debug_selector(|| "video-settings-bitrate-readout".into())
-                                .font_family(crate::ui::colors::MONO_FONT)
-                                .text_size(px(chrome::TEXT_XS))
-                                .text_color(theme.muted_foreground)
-                                .child(bitrate_summary),
-                        ),
-                )
-                .child(bitrate_slider),
-        )
-        .child(herogpui::Separator::new());
+                            .debug_selector(|| "video-settings-bitrate-readout".into())
+                            .font_family(crate::ui::colors::MONO_FONT)
+                            .text_size(px(chrome::TEXT_XS))
+                            .text_color(theme.muted_foreground)
+                            .child(bitrate_summary),
+                    ),
+            )
+            .child(bitrate_slider)
+            .into_any_element(),
+        herogpui::Separator::new().into_any_element(),
+    ];
 
     if is_direct {
-        body = body.child(
+        sections.push(
             div()
                 .flex()
                 .flex_row()
@@ -610,11 +758,12 @@ pub(crate) fn render_modal<V: 'static>(
                     )
                     .size(Size::Sm)
                     .aria_label("Capture cursor"),
-                ),
+                )
+                .into_any_element(),
         );
     }
 
-    body = body.child(
+    sections.push(
         div()
             .flex()
             .flex_row()
@@ -622,8 +771,454 @@ pub(crate) fn render_modal<V: 'static>(
             .justify_between()
             .gap(px(12.0))
             .child(rows::label("After stop", theme))
-            .child(post_stop_select),
+            .child(post_stop_select)
+            .into_any_element(),
     );
+
+    sections
+}
+
+fn render_replay_tab<V: 'static>(
+    id_prefix: &'static str,
+    config: &SettingsConfig,
+    settings: &RecordingSettings,
+    theme: &ThemeVars,
+    cx: &mut Context<V>,
+) -> Vec<AnyElement> {
+    let replay = &settings.instant_replay;
+    let live_status = crate::video::instant_replay::last_status();
+    let is_active = crate::video::instant_replay::is_active();
+    let is_saving = crate::video::instant_replay::is_saving();
+    let is_paused = crate::video::instant_replay::is_paused_for_recording();
+    let badge_duration = if is_active && live_status.target_duration_seconds > 0 {
+        live_status.target_duration_seconds
+    } else {
+        replay.duration_seconds
+    };
+    let status_text = replay_status_badge(is_active, is_saving, is_paused, badge_duration);
+    let storage_text = if is_active && (live_status.ram_bytes > 0 || live_status.disk_bytes > 0) {
+        if live_status.disk_bytes > 0 {
+            format!(
+                "{} RAM + {} disk",
+                format_bytes_short(live_status.ram_bytes),
+                format_bytes_short(live_status.disk_bytes)
+            )
+        } else {
+            format!("{} RAM", format_bytes_short(live_status.ram_bytes))
+        }
+    } else {
+        replay_storage_summary(settings)
+    };
+    let hud_uses_corner = !matches!(replay.hud_mode.as_str(), "sound-only" | "off");
+
+    let status_pill = div()
+        .debug_selector(|| "video-settings-replay-status".into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .rounded_full()
+        .px(px(8.0))
+        .py(px(2.0))
+        .bg(if is_active || is_saving {
+            theme.ring
+        } else {
+            theme.surface_tertiary
+        })
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if is_active || is_saving {
+            theme.foreground
+        } else {
+            theme.muted_foreground
+        })
+        .when(is_active && !is_saving, |el| {
+            el.child(div().size(px(6.0)).rounded_full().bg(theme.accent))
+        })
+        .child(status_text);
+
+    let header_card = div()
+        .debug_selector(|| "video-settings-replay-panel".into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.surface_secondary)
+        .px(px(12.0))
+        .py(px(10.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    rows::switch(
+                        SharedString::from(format!("{id_prefix}-replay-enabled")),
+                        replay.enabled || is_active,
+                        cx,
+                        |_, checked, cx| {
+                            update_recording_settings(cx, move |recording| {
+                                recording.instant_replay.enabled = checked;
+                            });
+                            cx.notify();
+                        },
+                    )
+                    .size(Size::Sm)
+                    .aria_label("Instant Replay"),
+                )
+                .child(rows::label("Instant Replay", theme))
+                .child(status_pill),
+        )
+        .child(
+            Button::new(SharedString::from(format!("{id_prefix}-replay-save")))
+                .label(if is_saving { "Saving..." } else { "Save Clip" })
+                .variant(Variant::Primary)
+                .recipe("compact")
+                .is_disabled(!is_active || is_saving)
+                .on_press(cx.listener(|_, _, _, cx| {
+                    crate::video::instant_replay::save_clip(cx);
+                    cx.notify();
+                })),
+        );
+
+    let preset_pills = div().flex().flex_row().flex_wrap().gap(px(4.0)).children(
+        REPLAY_DURATION_PRESETS.iter().map(|&(seconds, label)| {
+            let selected = replay.duration_seconds == seconds;
+            Button::new(SharedString::from(format!(
+                "{id_prefix}-replay-preset-{seconds}"
+            )))
+            .label(label)
+            .variant(if selected {
+                Variant::Primary
+            } else {
+                Variant::Secondary
+            })
+            .height(px(24.0))
+            .padding_x(px(8.0))
+            .text_size(px(11.0))
+            .on_press(cx.listener(move |_, _, _, cx| {
+                update_recording_settings(cx, move |recording| {
+                    recording.instant_replay.duration_seconds = seconds;
+                });
+                cx.notify();
+            }))
+        }),
+    );
+
+    let duration_slider = rows::slider_control(
+        SharedString::from(format!("{id_prefix}-replay-duration")),
+        f64::from(replay.duration_seconds),
+        f64::from(INSTANT_REPLAY_MIN_DURATION_SECS),
+        f64::from(INSTANT_REPLAY_MAX_DURATION_SECS),
+        15.0,
+        cx,
+        |_, next, cx| {
+            let seconds = next.round().clamp(
+                f64::from(INSTANT_REPLAY_MIN_DURATION_SECS),
+                f64::from(INSTANT_REPLAY_MAX_DURATION_SECS),
+            ) as u32;
+            update_recording_settings(cx, move |recording| {
+                recording.instant_replay.duration_seconds = seconds;
+            });
+            cx.notify();
+        },
+    )
+    .size(SliderSize::Sm)
+    .step(15.0)
+    .aria_label("Replay length");
+
+    let ram_items = rows::picker_items(REPLAY_RAM_CAPS.iter().copied());
+    let ram_current = replay.max_ram_mb.to_string();
+    let ram_value = rows::selected_value(&ram_items, &ram_current);
+    let ram_select = Select::new(
+        SharedString::from(format!("{id_prefix}-replay-ram-cap")),
+        ram_items,
+    )
+    .recipe("compact")
+    .fit_panel_width(true)
+    .w(px(140.0))
+    .aria_label("RAM Cap")
+    .value(ram_value)
+    .on_selection_change(cx.listener(|_, value: &Option<SharedString>, _, cx| {
+        let Some(mb) = value.as_ref().and_then(|v| v.parse::<u32>().ok()) else {
+            return;
+        };
+        update_recording_settings(cx, move |recording| {
+            recording.instant_replay.max_ram_mb = mb;
+        });
+        cx.notify();
+    }));
+
+    let hud_mode_items = rows::picker_items(REPLAY_HUD_MODES.iter().copied());
+    let hud_mode_value = rows::selected_value(&hud_mode_items, &replay.hud_mode);
+    let hud_mode_select = Select::new(
+        SharedString::from(format!("{id_prefix}-replay-hud-mode")),
+        hud_mode_items,
+    )
+    .recipe("compact")
+    .fit_panel_width(true)
+    .full_width(true)
+    .aria_label("Indicator")
+    .value(hud_mode_value)
+    .on_selection_change(cx.listener(|_, value: &Option<SharedString>, _, cx| {
+        let Some(value) = value else {
+            return;
+        };
+        let mode = value.to_string();
+        update_recording_settings(cx, move |recording| {
+            recording.instant_replay.hud_mode = mode;
+        });
+        cx.notify();
+    }))
+    .into_any_element();
+
+    let hud_corner_items = rows::picker_items(REPLAY_HUD_CORNERS.iter().copied());
+    let hud_corner_value = rows::selected_value(&hud_corner_items, &replay.hud_corner);
+    let hud_corner_select = Select::new(
+        SharedString::from(format!("{id_prefix}-replay-hud-corner")),
+        hud_corner_items,
+    )
+    .recipe("compact")
+    .fit_panel_width(true)
+    .full_width(true)
+    .is_disabled(!hud_uses_corner)
+    .aria_label("Corner")
+    .value(hud_corner_value)
+    .on_selection_change(cx.listener(|_, value: &Option<SharedString>, _, cx| {
+        let Some(value) = value else {
+            return;
+        };
+        let corner = value.to_string();
+        update_recording_settings(cx, move |recording| {
+            recording.instant_replay.hud_corner = corner;
+        });
+        cx.notify();
+    }))
+    .into_any_element();
+
+    let post_save_items = rows::picker_items(REPLAY_POST_SAVE_ACTIONS.iter().copied());
+    let post_save_value = rows::selected_value(&post_save_items, &replay.post_save_action);
+    let post_save_select = Select::new(
+        SharedString::from(format!("{id_prefix}-replay-post-save")),
+        post_save_items,
+    )
+    .recipe("compact")
+    .fit_panel_width(true)
+    .w(px(172.0))
+    .aria_label("After saving clip")
+    .value(post_save_value)
+    .on_selection_change(cx.listener(|_, value: &Option<SharedString>, _, cx| {
+        let Some(value) = value else {
+            return;
+        };
+        let action = value.to_string();
+        update_recording_settings(cx, move |recording| {
+            recording.instant_replay.post_save_action = action;
+        });
+        cx.notify();
+    }));
+
+    let shortcuts_text = replay_shortcuts_summary(
+        &config.shortcuts.recording.toggle_instant_replay,
+        &config.shortcuts.recording.save_instant_replay,
+    );
+    let uipi_note = replay_uipi_note(cfg!(windows));
+
+    vec![
+        header_card.into_any_element(),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(rows::label(
+                        format!(
+                            "Replay length ({})",
+                            format_replay_duration(replay.duration_seconds)
+                        ),
+                        theme,
+                    ))
+                    .child(
+                        div()
+                            .debug_selector(|| "video-settings-replay-storage".into())
+                            .font_family(crate::ui::colors::MONO_FONT)
+                            .text_size(px(chrome::TEXT_XS))
+                            .text_color(theme.muted_foreground)
+                            .child(storage_text),
+                    ),
+            )
+            .child(preset_pills)
+            .child(duration_slider)
+            .into_any_element(),
+        herogpui::Separator::new().into_any_element(),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(rows::label("RAM Cap", theme))
+                    .child(ram_select),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(rows::title_desc_stack(
+                        "Spill overflow to disk",
+                        "Store older chunks temporarily on disk when RAM cap is reached",
+                        FontWeight::MEDIUM,
+                        theme,
+                    ))
+                    .child(
+                        rows::switch(
+                            SharedString::from(format!("{id_prefix}-replay-disk-spill")),
+                            replay.disk_spill_enabled,
+                            cx,
+                            |_, checked, cx| {
+                                update_recording_settings(cx, move |recording| {
+                                    recording.instant_replay.disk_spill_enabled = checked;
+                                });
+                                cx.notify();
+                            },
+                        )
+                        .size(Size::Sm)
+                        .aria_label("Spill overflow to disk"),
+                    ),
+            )
+            .into_any_element(),
+        herogpui::Separator::new().into_any_element(),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .child(field_column("Indicator", hud_mode_select, theme))
+                    .child(field_column("Corner", hud_corner_select, theme)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(rows::label("Save sound", theme))
+                    .child(
+                        rows::switch(
+                            SharedString::from(format!("{id_prefix}-replay-save-sound")),
+                            replay.play_save_sound,
+                            cx,
+                            |_, checked, cx| {
+                                update_recording_settings(cx, move |recording| {
+                                    recording.instant_replay.play_save_sound = checked;
+                                });
+                                cx.notify();
+                            },
+                        )
+                        .size(Size::Sm)
+                        .aria_label("Save sound"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(rows::label("After saving clip", theme))
+                    .child(post_save_select),
+            )
+            .into_any_element(),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .pt(px(2.0))
+            .child(rows::hint(shortcuts_text, theme))
+            .when_some(uipi_note, |el, note| el.child(rows::hint(note, theme)))
+            .into_any_element(),
+    ]
+}
+
+pub(crate) fn render_modal<V: 'static>(
+    id_prefix: &'static str,
+    theme: &ThemeVars,
+    max_height: f32,
+    on_close: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let config = crate::state::state(cx).config.get();
+    let mut settings = config.recording.clone();
+    settings.normalize();
+    let capabilities = crate::state::cached_recorder_capabilities(cx);
+    let replay_supported = is_supported(Feature::InstantReplay);
+    let active_tab = active_modal_tab(cx);
+
+    let tab_bar = replay_supported.then(|| {
+        Tabs::new(
+            SharedString::from(format!("{id_prefix}-tab")),
+            MODAL_TABS
+                .iter()
+                .map(|(value, label)| TabItem::new(*value, *label))
+                .collect(),
+            "video",
+        )
+        .variant(TabsVariant::Secondary)
+        .selected_key(active_tab)
+        .full_width(true)
+        .aria_label("Video settings section")
+        .on_selection_change(cx.listener(|_, key: &SharedString, _, cx| {
+            let next = key.as_str();
+            set_active_modal_tab(next, cx);
+            if next == "replay" {
+                crate::video::instant_replay::refresh_status(cx);
+            }
+            cx.notify();
+        }))
+    });
+
+    let sections = match active_tab {
+        "replay" => render_replay_tab(id_prefix, &config, &settings, theme, cx),
+        _ => render_video_tab(id_prefix, &settings, capabilities.as_ref(), theme, cx),
+    };
+
+    let body_max_h = (max_height - MODAL_HEADER_HEIGHT - 2.0).max(160.0);
+
+    let body = div()
+        .id(SharedString::from(format!("{id_prefix}-body")))
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .p(px(14.0))
+        .max_h(px(body_max_h))
+        .overflow_y_scroll()
+        .when_some(tab_bar, |el, tabs| el.child(tabs))
+        .children(sections);
 
     let header = div()
         .h(px(MODAL_HEADER_HEIGHT))
@@ -808,5 +1403,47 @@ mod tests {
             "HW"
         );
         assert_eq!(backend_label(&capability("av1", "mf", true, true)), "HW");
+    }
+
+    #[test]
+    fn replay_duration_and_storage_summary_format_ram_and_spill() {
+        assert_eq!(format_replay_duration(15), "15s");
+        assert_eq!(format_replay_duration(60), "1m");
+        assert_eq!(format_replay_duration(90), "1m 30s");
+        assert_eq!(format_replay_duration(1200), "20m");
+
+        assert_eq!(replay_status_badge(false, false, false, 30), "Idle");
+        assert_eq!(replay_status_badge(true, false, false, 30), "Armed · 30s");
+        assert_eq!(replay_status_badge(true, true, false, 30), "Saving...");
+        assert_eq!(replay_status_badge(false, false, true, 30), "Paused");
+
+        let mut settings = RecordingSettings::default();
+        settings.instant_replay.duration_seconds = 30;
+        settings.instant_replay.max_ram_mb = 1024;
+        settings.instant_replay.disk_spill_enabled = true;
+        let ram_only = replay_storage_summary(&settings);
+        assert!(
+            ram_only.contains("RAM") && !ram_only.contains("spill"),
+            "{ram_only}"
+        );
+
+        settings.quality_preset = "custom".into();
+        settings.bitrate_mbps = 40;
+        settings.instant_replay.duration_seconds = 600;
+        settings.instant_replay.max_ram_mb = 256;
+        let spilled = replay_storage_summary(&settings);
+        assert!(
+            spilled.contains("RAM") && spilled.contains("disk spill"),
+            "{spilled}"
+        );
+
+        settings.instant_replay.disk_spill_enabled = false;
+        let capped = replay_storage_summary(&settings);
+        assert!(capped.contains("(capped)"), "{capped}");
+
+        let shortcuts = replay_shortcuts_summary("Alt+Shift+R", "");
+        assert!(shortcuts.contains("Unassigned"), "{shortcuts}");
+        assert!(replay_uipi_note(true).is_some());
+        assert!(replay_uipi_note(false).is_none());
     }
 }

@@ -2,6 +2,7 @@ pub const CAMERA_PREVIEW_MODULE: &str = "camera-preview";
 pub const DESKTOP_HELPER_MODULE: &str = "desktop-helper";
 pub const DESKTOP_WALLPAPER_MODULE: &str = "desktop-wallpaper";
 pub const FREEZE_SCREEN_MODULE: &str = "freeze-screen";
+pub const INSTANT_REPLAY_MODULE: &str = "instant-replay";
 pub const MEDIA_DEVICES_MODULE: &str = "media-devices";
 pub const OCR_MODULE: &str = "ocr";
 pub const PRINT_MODULE: &str = "print";
@@ -19,6 +20,7 @@ pub const MACOS_MODULES: &[&str] = &[
     DESKTOP_HELPER_MODULE,
     DESKTOP_WALLPAPER_MODULE,
     FREEZE_SCREEN_MODULE,
+    INSTANT_REPLAY_MODULE,
     MEDIA_DEVICES_MODULE,
     OCR_MODULE,
     PRINT_MODULE,
@@ -37,6 +39,7 @@ pub const WINDOWS_MODULES: &[&str] = &[
     DESKTOP_HELPER_MODULE,
     DESKTOP_WALLPAPER_MODULE,
     FREEZE_SCREEN_MODULE,
+    INSTANT_REPLAY_MODULE,
     MEDIA_DEVICES_MODULE,
     OCR_MODULE,
     PRINT_MODULE,
@@ -54,6 +57,7 @@ pub const LINUX_MODULES: &[&str] = &[
     CAMERA_PREVIEW_MODULE,
     DESKTOP_WALLPAPER_MODULE,
     FREEZE_SCREEN_MODULE,
+    INSTANT_REPLAY_MODULE,
     MEDIA_DEVICES_MODULE,
     OCR_MODULE,
     PRINT_MODULE,
@@ -106,6 +110,14 @@ daemon_methods!(FreezeScreenMethod, {
     Freeze => "freeze",
     Release => "release",
     Prewarm => "prewarm",
+});
+daemon_methods!(InstantReplayMethod, {
+    Start => "start",
+    Stop => "stop",
+    Save => "save",
+    Status => "status",
+    Configure => "configure",
+    SetHud => "setHud",
 });
 daemon_methods!(MediaDevicesMethod, {
     List => "list",

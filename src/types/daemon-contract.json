@@ -135,6 +135,146 @@
       "linux": [],
       "errors": ["CAPTURE_FAILED", "UI_ERROR"]
     },
+    "instant-replay": {
+      "platforms": ["macos", "windows", "linux"],
+      "shared": ["start", "stop", "save", "status", "configure", "setHud"],
+      "linux": [],
+      "events": {
+        "shared": [
+          "instant-replay:saved",
+          "instant-replay:error",
+          "instant-replay:state"
+        ]
+      },
+      "methodRequests": {
+        "start": "start",
+        "save": "save",
+        "configure": "configure",
+        "setHud": "hud"
+      },
+      "requestSchemas": {
+        "start": {
+          "invariants": [
+            "output-width-height-both-or-neither",
+            "output-width-height-positive-when-present"
+          ],
+          "fields": [
+            "displayId",
+            "frameRate",
+            "codec",
+            "container",
+            "bitrateKbps",
+            "qualityLevel",
+            "outputWidth",
+            "outputHeight",
+            "includeAudio",
+            "micEnabled",
+            "micDeviceId",
+            "micDeviceName",
+            "captureCursor",
+            "bufferDurationSeconds",
+            "maxRamMb",
+            "diskSpillEnabled",
+            "hudMode",
+            "hudCorner",
+            "dark",
+            "accentColor"
+          ],
+          "required": [],
+          "types": {
+            "displayId": "optional-unsigned-integer",
+            "frameRate": "optional-integer-1-through-240",
+            "codec": "optional-auto-or-h264-or-hevc-or-av1",
+            "container": "optional-mp4-or-mkv-or-mov",
+            "bitrateKbps": "optional-integer-500-through-200000",
+            "qualityLevel": "optional-integer-0-through-51",
+            "outputWidth": "optional-positive-integer",
+            "outputHeight": "optional-positive-integer",
+            "includeAudio": "optional-boolean",
+            "micEnabled": "optional-boolean",
+            "micDeviceId": "optional-string",
+            "micDeviceName": "optional-string",
+            "captureCursor": "optional-boolean",
+            "bufferDurationSeconds": "optional-integer-15-through-1200",
+            "maxRamMb": "optional-integer-128-through-8192",
+            "diskSpillEnabled": "optional-boolean",
+            "hudMode": "optional-pill-and-toast-or-toast-only-or-sound-only-or-off",
+            "hudCorner": "optional-top-left-or-top-right-or-bottom-left-or-bottom-right",
+            "dark": "optional-boolean",
+            "accentColor": "optional-six-digit-hex"
+          },
+          "defaults": {
+            "frameRate": 60,
+            "includeAudio": true,
+            "micEnabled": false,
+            "captureCursor": true,
+            "bufferDurationSeconds": 30,
+            "maxRamMb": 1024,
+            "diskSpillEnabled": false,
+            "hudMode": "pill-and-toast",
+            "hudCorner": "top-right"
+          }
+        },
+        "save": {
+          "fields": ["outputPath", "durationSeconds"],
+          "required": ["outputPath"],
+          "types": {
+            "outputPath": "path",
+            "durationSeconds": "optional-integer-1-through-1200"
+          }
+        },
+        "configure": {
+          "fields": [
+            "bufferDurationSeconds",
+            "maxRamMb",
+            "diskSpillEnabled",
+            "hudMode",
+            "hudCorner",
+            "dark",
+            "accentColor",
+            "includeAudio",
+            "micEnabled",
+            "micDeviceId",
+            "micDeviceName"
+          ],
+          "required": [],
+          "types": {
+            "bufferDurationSeconds": "optional-integer-15-through-1200",
+            "maxRamMb": "optional-integer-128-through-8192",
+            "diskSpillEnabled": "optional-boolean",
+            "hudMode": "optional-pill-and-toast-or-toast-only-or-sound-only-or-off",
+            "hudCorner": "optional-top-left-or-top-right-or-bottom-left-or-bottom-right",
+            "dark": "optional-boolean",
+            "accentColor": "optional-six-digit-hex",
+            "includeAudio": "optional-boolean",
+            "micEnabled": "optional-boolean",
+            "micDeviceId": "optional-string",
+            "micDeviceName": "optional-string"
+          }
+        },
+        "hud": {
+          "fields": [
+            "visible",
+            "hudMode",
+            "hudCorner",
+            "label",
+            "savedFlash",
+            "dark",
+            "accentColor"
+          ],
+          "required": ["visible"],
+          "types": {
+            "visible": "boolean",
+            "hudMode": "optional-pill-and-toast-or-toast-only-or-sound-only-or-off",
+            "hudCorner": "optional-top-left-or-top-right-or-bottom-left-or-bottom-right",
+            "label": "optional-string",
+            "savedFlash": "optional-boolean",
+            "dark": "optional-boolean",
+            "accentColor": "optional-six-digit-hex"
+          }
+        }
+      }
+    },
     "media-devices": {
       "platforms": ["macos", "windows", "linux"],
       "shared": ["list", "startMicTest", "stopMicTest"],

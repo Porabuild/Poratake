@@ -37,6 +37,8 @@ installed app's profile and lock, so the installed app receives it.
 - `record-screen`
 - `record-area`
 - `record-window`
+- `toggle-instant-replay`
+- `save-instant-replay`
 - `open-in-video-editor`
 - `history`
 - `toggle-desktop-icons`
@@ -223,7 +225,7 @@ installed app's profile and lock, so the installed app receives it.
 - `PORATAKE_DEV_PID`: `scripts/dev-lock.mjs`
 - `PORATAKE_DEV_UPDATE_VERSION`: `src/main/app-gpui/src/update.rs`
 - `PORATAKE_DISABLE_OS_KEYCHAIN`: `src/main/app-gpui/src/config/cloud_secrets.rs`
-- `PORATAKE_FFMPEG_PATH`: `.github/workflows/checks.yml`, `src/main/app-gpui/src/daemon.rs`, `src/main/app-gpui/src/video/encoder.rs`, `src/main/app-gpui/src/video/mod.rs`, `src/main/daemon-common/src/ffmpeg.rs`, `src/main/daemon-linux/src/screen_recorder.rs`, `src/main/daemon-linux/tests/x11.rs`
+- `PORATAKE_FFMPEG_PATH`: `.github/workflows/checks.yml`, `src/main/app-gpui/src/daemon.rs`, `src/main/app-gpui/src/video/encoder.rs`, `src/main/app-gpui/src/video/mod.rs`, `src/main/daemon-common/src/ffmpeg.rs`, `src/main/daemon-linux/src/instant_replay.rs`, `src/main/daemon-linux/src/screen_recorder.rs`, `src/main/daemon-linux/tests/x11.rs`
 - `PORATAKE_GIF_DIAGNOSTIC_DIR`: `src/main/app-gpui/src/video/gif_parity_diagnostic.rs`
 - `PORATAKE_HISTORY_PROBE_CAMERA_RETRY`: `tests/native/macos-capture-history-probe.py`
 - `PORATAKE_HISTORY_PROBE_LARGE_CAPTURE`: `tests/native/macos-capture-history-probe.py`

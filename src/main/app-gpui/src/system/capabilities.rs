@@ -65,7 +65,9 @@ fn runtime_dependency(
     feature: Feature,
 ) -> Option<fn(&crate::system::linux_session::LinuxCapabilities) -> bool> {
     match feature {
-        Feature::Recording => Some(|capabilities| capabilities.ffmpeg_encoder),
+        Feature::Recording | Feature::InstantReplay => {
+            Some(|capabilities| capabilities.ffmpeg_encoder)
+        }
         Feature::Ocr => Some(|capabilities| capabilities.ocr_engine),
         _ => None,
     }
@@ -222,10 +224,42 @@ mod tests {
         assert!(!wayland_supported(Feature::Ocr, probes(true, true, false)));
         assert!(!HEADLESS_FEATURES.contains(&Feature::Ocr));
     }
+
+    #[test]
+    fn instant_replay_matches_recording_dependencies_on_linux_sessions() {
+        assert!(LINUX_X11_FEATURES.contains(&Feature::InstantReplay));
+        assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::InstantReplay));
+        assert!(!HEADLESS_FEATURES.contains(&Feature::InstantReplay));
+        assert!(x11_supported(
+            Feature::InstantReplay,
+            probes(false, true, false)
+        ));
+        assert!(!x11_supported(
+            Feature::InstantReplay,
+            probes(true, false, true)
+        ));
+        assert!(wayland_supported(
+            Feature::InstantReplay,
+            probes(true, true, false)
+        ));
+        assert!(!wayland_supported(
+            Feature::InstantReplay,
+            probes(true, false, true)
+        ));
+        assert!(!wayland_supported(
+            Feature::InstantReplay,
+            probes(false, true, true)
+        ));
+        assert!(!wayland_supported(
+            Feature::InstantReplay,
+            probes(false, false, false)
+        ));
+    }
 }
 
 #[cfg(all(test, any(target_os = "macos", windows)))]
 #[test]
 fn capture_sound_is_available_on_macos_and_windows() {
     assert!(is_supported(Feature::CaptureSound));
+    assert!(is_supported(Feature::InstantReplay));
 }

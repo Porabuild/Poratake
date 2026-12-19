@@ -15,6 +15,7 @@ use modules::camera_preview::CameraPreviewModule;
 use modules::desktop_helper::DesktopHelperModule;
 use modules::desktop_wallpaper::DesktopWallpaperModule;
 use modules::freeze_screen::FreezeScreenModule;
+use modules::instant_replay::InstantReplayModule;
 use modules::media_devices::MediaDevicesModule;
 use modules::ocr::OcrModule;
 use modules::print::PrintModule;
@@ -44,6 +45,7 @@ pub fn run() {
     router.register(Box::new(DesktopHelperModule));
     router.register(Box::new(DesktopWallpaperModule));
     router.register(Box::new(FreezeScreenModule::new()));
+    router.register(Box::new(InstantReplayModule::new()));
     router.register(Box::new(TimerControlModule));
     router.register(Box::new(WindowSelectorModule::new()));
     router.register(Box::new(PrintModule));

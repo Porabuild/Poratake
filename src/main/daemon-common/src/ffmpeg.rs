@@ -629,20 +629,21 @@ fn append_linux_video_input_args(
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub fn linux_recording_video_args(
+pub const DEFAULT_REPLAY_GOP_SECONDS: u32 = 2;
+
+#[cfg(any(target_os = "linux", test))]
+const REPLAY_FRAGMENTED_MOVFLAGS: &str = "frag_keyframe+empty_moov+default_base_moof";
+
+#[cfg(any(target_os = "linux", test))]
+fn append_linux_video_encode_args(
+    args: &mut Vec<String>,
     encoder: &LinuxVideoEncoder,
-    pixel_format: &str,
     src_w: u32,
     src_h: u32,
     out_w: u32,
     out_h: u32,
-    fps: u32,
     rate: VideoRate,
-    container: &str,
-    fragmented: bool,
-) -> Vec<String> {
-    let mut args = quiet_args();
-    append_linux_video_input_args(&mut args, &encoder.backend, pixel_format, src_w, src_h, fps);
+) {
     let needs_scale = out_w > 0 && out_h > 0 && (out_w != src_w || out_h != src_h);
     match &encoder.backend {
         LinuxVideoBackend::Nvenc => {
@@ -730,6 +731,24 @@ pub fn linux_recording_video_args(
             ]);
         }
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn linux_recording_video_args(
+    encoder: &LinuxVideoEncoder,
+    pixel_format: &str,
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+    fps: u32,
+    rate: VideoRate,
+    container: &str,
+    fragmented: bool,
+) -> Vec<String> {
+    let mut args = quiet_args();
+    append_linux_video_input_args(&mut args, &encoder.backend, pixel_format, src_w, src_h, fps);
+    append_linux_video_encode_args(&mut args, encoder, src_w, src_h, out_w, out_h, rate);
     if encoder.codec == LinuxVideoCodec::Hevc && container != "mkv" {
         args.extend(["-tag:v".into(), "hvc1".into()]);
     }
@@ -745,6 +764,116 @@ pub fn linux_recording_video_args(
         }
     }
     args.push("-y".into());
+    args
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayAudioPipe {
+    pub path: PathBuf,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub bitrate_kbps: u32,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl ReplayAudioPipe {
+    pub fn pcm_s16le(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: 192,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayEncoderArgs {
+    pub encoder: LinuxVideoEncoder,
+    pub pixel_format: String,
+    pub src_width: u32,
+    pub src_height: u32,
+    pub out_width: u32,
+    pub out_height: u32,
+    pub fps: u32,
+    pub rate: VideoRate,
+    pub gop_seconds: u32,
+    pub audio_pipe: Option<ReplayAudioPipe>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn build_fmp4_replay_args(spec: &ReplayEncoderArgs) -> Vec<String> {
+    let fps = spec.fps.max(1);
+    let gop_seconds = spec.gop_seconds.max(1);
+    let gop_frames = fps.saturating_mul(gop_seconds);
+    let mut args = quiet_args();
+    append_linux_video_input_args(
+        &mut args,
+        &spec.encoder.backend,
+        &spec.pixel_format,
+        spec.src_width,
+        spec.src_height,
+        fps,
+    );
+    if let Some(audio) = spec.audio_pipe.as_ref() {
+        args.extend([
+            "-f".into(),
+            "s16le".into(),
+            "-ar".into(),
+            audio.sample_rate.max(8_000).to_string(),
+            "-ac".into(),
+            audio.channels.clamp(1, 8).to_string(),
+            "-i".into(),
+            audio.path.to_string_lossy().into_owned(),
+            "-map".into(),
+            "0:v".into(),
+            "-map".into(),
+            "1:a".into(),
+        ]);
+    }
+    append_linux_video_encode_args(
+        &mut args,
+        &spec.encoder,
+        spec.src_width,
+        spec.src_height,
+        spec.out_width,
+        spec.out_height,
+        spec.rate,
+    );
+    if spec.encoder.codec == LinuxVideoCodec::Hevc {
+        args.extend(["-tag:v".into(), "hvc1".into()]);
+    }
+    args.extend([
+        "-g".into(),
+        gop_frames.to_string(),
+        "-keyint_min".into(),
+        gop_frames.to_string(),
+        "-bf".into(),
+        "0".into(),
+        "-force_key_frames".into(),
+        format!("expr:gte(t,n_forced*{gop_seconds})"),
+    ]);
+    if let Some(audio) = spec.audio_pipe.as_ref() {
+        args.extend([
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            format!("{}k", audio.bitrate_kbps.max(64)),
+            "-ar".into(),
+            audio.sample_rate.max(8_000).to_string(),
+            "-ac".into(),
+            audio.channels.clamp(1, 8).to_string(),
+        ]);
+    }
+    args.extend([
+        "-movflags".into(),
+        REPLAY_FRAGMENTED_MOVFLAGS.into(),
+        "-f".into(),
+        "mp4".into(),
+        "pipe:1".into(),
+    ]);
     args
 }
 
@@ -1853,5 +1982,127 @@ Decoders:
         assert_eq!(count_after_first, count_after_second);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_fmp4_replay_args_for_vaapi_nvenc_software_audio_and_scaling() {
+        let vaapi_args = build_fmp4_replay_args(&ReplayEncoderArgs {
+            encoder: LinuxVideoEncoder {
+                codec: LinuxVideoCodec::Hevc,
+                backend: LinuxVideoBackend::Vaapi {
+                    device: PathBuf::from("/dev/dri/renderD128"),
+                },
+            },
+            pixel_format: "rgba".into(),
+            src_width: 2560,
+            src_height: 1440,
+            out_width: 1920,
+            out_height: 1080,
+            fps: 60,
+            rate: VideoRate::Bitrate(16_000_000),
+            gop_seconds: DEFAULT_REPLAY_GOP_SECONDS,
+            audio_pipe: None,
+        });
+        assert!(
+            vaapi_args
+                .windows(2)
+                .any(|p| p == ["-vaapi_device", "/dev/dri/renderD128"])
+        );
+        assert!(
+            vaapi_args
+                .windows(2)
+                .any(|p| p == ["-vf", "format=nv12,hwupload,scale_vaapi=w=1920:h=1080"])
+        );
+        assert!(vaapi_args.windows(2).any(|p| p == ["-c:v", "hevc_vaapi"]));
+        assert!(vaapi_args.windows(2).any(|p| p == ["-tag:v", "hvc1"]));
+        assert!(vaapi_args.windows(2).any(|p| p == ["-g", "120"]));
+        assert!(vaapi_args.windows(2).any(|p| p == ["-keyint_min", "120"]));
+        assert!(vaapi_args.windows(2).any(|p| p == ["-bf", "0"]));
+        assert!(
+            vaapi_args
+                .windows(2)
+                .any(|p| p == ["-force_key_frames", "expr:gte(t,n_forced*2)"])
+        );
+        assert!(!vaapi_args.contains(&"-c:a".to_string()));
+        assert!(vaapi_args.ends_with(&[
+            "-movflags".to_string(),
+            REPLAY_FRAGMENTED_MOVFLAGS.to_string(),
+            "-f".to_string(),
+            "mp4".to_string(),
+            "pipe:1".to_string(),
+        ]));
+
+        let nvenc_args = build_fmp4_replay_args(&ReplayEncoderArgs {
+            encoder: LinuxVideoEncoder {
+                codec: LinuxVideoCodec::H264,
+                backend: LinuxVideoBackend::Nvenc,
+            },
+            pixel_format: "bgra".into(),
+            src_width: 3840,
+            src_height: 2160,
+            out_width: 1920,
+            out_height: 1080,
+            fps: 30,
+            rate: VideoRate::Crf(22),
+            gop_seconds: DEFAULT_REPLAY_GOP_SECONDS,
+            audio_pipe: Some(ReplayAudioPipe::pcm_s16le("/tmp/replay-audio.pcm")),
+        });
+        assert!(
+            nvenc_args
+                .windows(2)
+                .any(|p| p == ["-i", "/tmp/replay-audio.pcm"])
+        );
+        assert!(nvenc_args.windows(2).any(|p| p == ["-map", "0:v"]));
+        assert!(nvenc_args.windows(2).any(|p| p == ["-map", "1:a"]));
+        assert!(
+            nvenc_args
+                .windows(2)
+                .any(|p| p == ["-vf", "scale=1920:1080"])
+        );
+        assert!(nvenc_args.windows(2).any(|p| p == ["-c:v", "h264_nvenc"]));
+        assert!(nvenc_args.windows(2).any(|p| p == ["-g", "60"]));
+        assert!(nvenc_args.windows(2).any(|p| p == ["-keyint_min", "60"]));
+        assert!(nvenc_args.windows(2).any(|p| p == ["-c:a", "aac"]));
+        assert!(nvenc_args.windows(2).any(|p| p == ["-b:a", "192k"]));
+        assert!(nvenc_args.ends_with(&[
+            "-movflags".to_string(),
+            REPLAY_FRAGMENTED_MOVFLAGS.to_string(),
+            "-f".to_string(),
+            "mp4".to_string(),
+            "pipe:1".to_string(),
+        ]));
+
+        let sw_args = build_fmp4_replay_args(&ReplayEncoderArgs {
+            encoder: LinuxVideoEncoder {
+                codec: LinuxVideoCodec::H264,
+                backend: LinuxVideoBackend::X264,
+            },
+            pixel_format: "rgba".into(),
+            src_width: 1920,
+            src_height: 1080,
+            out_width: 1920,
+            out_height: 1080,
+            fps: 60,
+            rate: VideoRate::Crf(23),
+            gop_seconds: DEFAULT_REPLAY_GOP_SECONDS,
+            audio_pipe: None,
+        });
+        assert!(!sw_args.contains(&"-vf".to_string()));
+        assert!(sw_args.windows(2).any(|p| p == ["-c:v", "libx264"]));
+        assert!(sw_args.windows(2).any(|p| p == ["-crf", "23"]));
+        assert!(sw_args.windows(2).any(|p| p == ["-g", "120"]));
+        assert!(sw_args.windows(2).any(|p| p == ["-bf", "0"]));
+        assert!(
+            sw_args
+                .windows(2)
+                .any(|p| p == ["-force_key_frames", "expr:gte(t,n_forced*2)"])
+        );
+        assert!(sw_args.ends_with(&[
+            "-movflags".to_string(),
+            REPLAY_FRAGMENTED_MOVFLAGS.to_string(),
+            "-f".to_string(),
+            "mp4".to_string(),
+            "pipe:1".to_string(),
+        ]));
     }
 }

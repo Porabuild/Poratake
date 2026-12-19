@@ -125,11 +125,24 @@ impl Default for VideoEditorSidebarShortcuts {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
-#[derive(Default)]
 pub struct RecordingShortcuts {
     pub area: String,
     pub screen: String,
     pub window: String,
+    pub toggle_instant_replay: String,
+    pub save_instant_replay: String,
+}
+
+impl Default for RecordingShortcuts {
+    fn default() -> Self {
+        Self {
+            area: String::new(),
+            screen: String::new(),
+            window: String::new(),
+            toggle_instant_replay: default_toggle_instant_replay_shortcut(),
+            save_instant_replay: default_save_instant_replay_shortcut(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -228,4 +241,16 @@ pub const DEFAULT_UPLOAD_TO_CLOUD_SHORTCUT: &str = "CommandOrControl+Shift+U";
 
 pub fn default_upload_to_cloud_shortcut() -> String {
     DEFAULT_UPLOAD_TO_CLOUD_SHORTCUT.to_string()
+}
+
+pub fn default_toggle_instant_replay_shortcut() -> String {
+    format!("{}+R", default_global_shortcut_modifiers())
+}
+
+pub fn default_save_instant_replay_shortcut() -> String {
+    if cfg!(windows) {
+        "Alt+F10".to_string()
+    } else {
+        "CommandOrControl+Shift+F10".to_string()
+    }
 }
