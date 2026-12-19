@@ -1411,7 +1411,7 @@ mod backend {
         let trace_pid =
             std::env::var_os("PORATAKE_NATIVE_SMOKE_VIDEO_PLAYBACK").map(|_| child.id());
         let (frame_tx, frames) = smol::channel::bounded(1);
-        let pool = crate::video::frame_pool::FramePool::new(1);
+        let pool = crate::video::frame_pool::FramePool::new(3);
         let reader_pool = pool.clone();
         if std::thread::Builder::new()
             .name("ffmpeg-frame-reader".into())

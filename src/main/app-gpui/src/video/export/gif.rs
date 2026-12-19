@@ -6,9 +6,9 @@ use tiny_skia::Pixmap;
 
 use crate::video::composition::opaque::rgba as to_rgba;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use super::pipeline::encode;
 use super::pipeline::{compose_pixmap, Session};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use super::pipeline::{encode, EncodeOptions};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::spec::gif_width;
 use super::spec::{gif_dimensions, Request};
@@ -53,6 +53,9 @@ fn run_gif_with_ffmpeg(
             request,
             &intermediate,
             session,
+            EncodeOptions {
+                include_audio: false,
+            },
             &mut |fraction| progress(phase_fraction(0.0, GIF_FRAME_PASS_SHARE, fraction)),
             should_cancel,
         )?;
@@ -196,7 +199,7 @@ fn run_gif_direct(
 
     let file = std::fs::File::create(&request.output)
         .map_err(|error| format!("could not create the file: {error}"))?;
-    let mut encoder = GifEncoder::new_with_speed(std::io::BufWriter::new(file), 1);
+    let mut encoder = GifEncoder::new_with_speed(std::io::BufWriter::new(file), 10);
     encoder
         .set_repeat(Repeat::Infinite)
         .map_err(|error| format!("could not start the GIF: {error}"))?;

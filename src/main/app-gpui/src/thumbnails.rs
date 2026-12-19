@@ -571,6 +571,51 @@ fn generate_video_thumbnail(original: &Path, target: &Path) -> bool {
             return false;
         }
     };
+    save_video_thumbnail(decoded, target)
+}
+
+#[cfg(windows)]
+fn generate_video_thumbnail(original: &Path, target: &Path) -> bool {
+    let Some(source) = resolve_video_source(original).filter(|path| path.is_file()) else {
+        return false;
+    };
+    let Some(decoder) = crate::video::decoder::VideoDecoder::open(&source) else {
+        return false;
+    };
+    let Some(frame) = decoder.first_frame() else {
+        return false;
+    };
+    let Some(decoded) = decoded_frame_to_image(&frame) else {
+        return false;
+    };
+    save_video_thumbnail(decoded, target)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn generate_video_thumbnail(_original: &Path, _target: &Path) -> bool {
+    false
+}
+
+#[cfg(any(windows, test))]
+fn decoded_frame_to_image(
+    frame: &crate::video::decoder::DecodedFrame,
+) -> Option<image::DynamicImage> {
+    if frame.width == 0 || frame.height == 0 {
+        return None;
+    }
+    let expected_len = (frame.width as usize)
+        .checked_mul(frame.height as usize)?
+        .checked_mul(4)?;
+    if frame.bgra.len() != expected_len {
+        return None;
+    }
+    let mut rgba = vec![0u8; expected_len];
+    crate::video::composition::opaque::copy_bgra_to_rgba(&frame.bgra, &mut rgba);
+    image::RgbaImage::from_raw(frame.width, frame.height, rgba).map(image::DynamicImage::ImageRgba8)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn save_video_thumbnail(decoded: image::DynamicImage, target: &Path) -> bool {
     let Some(parent) = target.parent() else {
         return false;
     };
@@ -584,12 +629,7 @@ fn generate_video_thumbnail(original: &Path, target: &Path) -> bool {
     write_jpeg_thumbnail(decoded, target)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn generate_video_thumbnail(_original: &Path, _target: &Path) -> bool {
-    false
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 fn resolve_video_source(original: &Path) -> Option<PathBuf> {
     let project_video = crate::video::project::recording_video_path(original);
     if project_video.is_file() {
@@ -720,5 +760,25 @@ mod tests {
         std::fs::create_dir_all(project_video.parent().expect("parent")).expect("create bundle");
         std::fs::write(&project_video, b"bundle mov").expect("seed bundle video");
         assert_eq!(resolve_video_source(&project), Some(project_video));
+    }
+
+    #[test]
+    fn converts_decoded_bgra_frame_into_rgba_thumbnail_image() {
+        let frame = crate::video::decoder::DecodedFrame {
+            width: 2,
+            height: 1,
+            bgra: vec![220, 140, 40, 255, 10, 20, 30, 255].into(),
+        };
+        let image = decoded_frame_to_image(&frame).expect("converted frame");
+        let rgba = image.to_rgba8();
+        assert_eq!(rgba.get_pixel(0, 0).0, [40, 140, 220, 255]);
+        assert_eq!(rgba.get_pixel(1, 0).0, [30, 20, 10, 255]);
+
+        let mismatched = crate::video::decoder::DecodedFrame {
+            width: 2,
+            height: 2,
+            bgra: vec![0u8; 4].into(),
+        };
+        assert!(decoded_frame_to_image(&mismatched).is_none());
     }
 }

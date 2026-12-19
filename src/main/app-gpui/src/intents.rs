@@ -321,6 +321,7 @@ fn quit(cx: &mut App) {
             .spawn(async move {
                 desktop_icons::show(&service.daemon, HideSource::System);
                 service.config.flush();
+                crate::config::window_state::flush();
                 service.daemon.stop();
             })
             .await;

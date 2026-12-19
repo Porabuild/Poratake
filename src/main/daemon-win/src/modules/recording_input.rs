@@ -3,11 +3,13 @@ use super::window_selector::window_bounds;
 use crate::time_format::format_system_time;
 use poratake_daemon_common::geometry::fit_rect;
 use serde::Serialize;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime};
@@ -30,9 +32,14 @@ use windows::core::PCWSTR;
 
 const MOVEMENT_THRESHOLD: f64 = 0.001;
 const WHEEL_DELTA: f64 = 120.0;
+const MOUSE_EVENT_CHANNEL_CAPACITY: usize = 512;
 const MODIFIER_KEYS: [u32; 8] = [0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
 
 static ACTIVE_TRACKER: OnceLock<Mutex<Option<Weak<TrackerShared>>>> = OnceLock::new();
+
+thread_local! {
+    static MOUSE_HOOK_DISPATCH: RefCell<Option<MouseHookDispatch>> = const { RefCell::new(None) };
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,14 +158,226 @@ impl TrackerBounds {
     }
 
     fn normalize(&self, point: POINT) -> Option<(f64, f64)> {
+        self.normalize_with_thresholds(point)
+            .map(|(position, _)| position)
+    }
+
+    fn normalize_with_thresholds(&self, point: POINT) -> Option<((f64, f64), (i32, i32))> {
         let area = self.area()?;
         let relative = relative_position(point, area)?;
+        let thresholds = movement_thresholds_for_area(self.source, area, self.frame);
 
         if self.source == TrackerSource::Screen {
-            return Some(relative);
+            return Some((relative, thresholds));
         }
 
-        Some(place_in_frame(relative, area, self.frame))
+        Some((place_in_frame(relative, area, self.frame), thresholds))
+    }
+}
+
+fn pixel_movement_threshold(dimension: i32) -> i32 {
+    if dimension <= 0 {
+        return 1;
+    }
+    (dimension as u32).div_ceil(1_000).max(1) as i32
+}
+
+fn initial_movement_thresholds(bounds: TrackerBounds) -> (i32, i32) {
+    (
+        pixel_movement_threshold(bounds.frame.width),
+        pixel_movement_threshold(bounds.frame.height),
+    )
+}
+
+fn movement_thresholds_for_area(
+    source: TrackerSource,
+    area: CaptureRect,
+    frame: CaptureRect,
+) -> (i32, i32) {
+    if source == TrackerSource::Screen || frame.width <= 0 || frame.height <= 0 {
+        return (
+            pixel_movement_threshold(area.width),
+            pixel_movement_threshold(area.height),
+        );
+    }
+    if area.width <= 0 || area.height <= 0 {
+        return (1, 1);
+    }
+    let fit = fit_rect(
+        (area.width as u32, area.height as u32),
+        (frame.width as u32, frame.height as u32),
+    );
+    if fit.width <= 0.0 || fit.height <= 0.0 {
+        return (1, 1);
+    }
+    let effective_width =
+        (f64::from(area.width) * f64::from(frame.width) / fit.width).floor() as i32;
+    let effective_height =
+        (f64::from(area.height) * f64::from(frame.height) / fit.height).floor() as i32;
+    (
+        pixel_movement_threshold(effective_width),
+        pixel_movement_threshold(effective_height),
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HookMouseEvent {
+    x: i32,
+    y: i32,
+    msg: u32,
+    mouse_data: u32,
+    timestamp: Instant,
+}
+
+struct MouseHookControls {
+    paused: AtomicBool,
+    threshold_x: AtomicI32,
+    threshold_y: AtomicI32,
+}
+
+impl MouseHookControls {
+    fn new(bounds: TrackerBounds) -> Self {
+        let (threshold_x, threshold_y) = initial_movement_thresholds(bounds);
+        Self {
+            paused: AtomicBool::new(false),
+            threshold_x: AtomicI32::new(threshold_x),
+            threshold_y: AtomicI32::new(threshold_y),
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
+    fn thresholds(&self) -> (i32, i32) {
+        (
+            self.threshold_x.load(Ordering::Relaxed).max(1),
+            self.threshold_y.load(Ordering::Relaxed).max(1),
+        )
+    }
+
+    fn update_thresholds(&self, threshold_x: i32, threshold_y: i32) {
+        self.threshold_x
+            .store(threshold_x.max(1), Ordering::Relaxed);
+        self.threshold_y
+            .store(threshold_y.max(1), Ordering::Relaxed);
+    }
+}
+
+struct MouseHookDispatch {
+    controls: Arc<MouseHookControls>,
+    sender: SyncSender<HookMouseEvent>,
+    last_point: Cell<Option<POINT>>,
+}
+
+impl MouseHookDispatch {
+    fn new(controls: Arc<MouseHookControls>, sender: SyncSender<HookMouseEvent>) -> Self {
+        Self {
+            controls,
+            sender,
+            last_point: Cell::new(None),
+        }
+    }
+
+    fn dispatch(&self, point: POINT, msg: u32, mouse_data: u32, timestamp: Instant) -> bool {
+        if self.controls.is_paused() || !is_tracked_mouse_message(msg) {
+            return false;
+        }
+        if msg == WM_MOUSEMOVE && self.below_movement_threshold(point) {
+            return false;
+        }
+        let event = HookMouseEvent {
+            x: point.x,
+            y: point.y,
+            msg,
+            mouse_data,
+            timestamp,
+        };
+        if self.sender.try_send(event).is_err() {
+            return false;
+        }
+        self.last_point.set(Some(point));
+        true
+    }
+
+    fn below_movement_threshold(&self, point: POINT) -> bool {
+        let Some(last) = self.last_point.get() else {
+            return false;
+        };
+        let (threshold_x, threshold_y) = self.controls.thresholds();
+        let dx = (i64::from(point.x) - i64::from(last.x)).abs();
+        let dy = (i64::from(point.y) - i64::from(last.y)).abs();
+        dx < i64::from(threshold_x) && dy < i64::from(threshold_y)
+    }
+}
+
+struct MouseHookDispatchGuard;
+
+impl MouseHookDispatchGuard {
+    fn install(dispatch: MouseHookDispatch) -> Self {
+        MOUSE_HOOK_DISPATCH.with(|slot| {
+            *slot.borrow_mut() = Some(dispatch);
+        });
+        Self
+    }
+}
+
+impl Drop for MouseHookDispatchGuard {
+    fn drop(&mut self) {
+        MOUSE_HOOK_DISPATCH.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+fn is_tracked_mouse_message(message: u32) -> bool {
+    matches!(
+        message,
+        WM_MOUSEMOVE
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONUP
+            | WM_MBUTTONDOWN
+            | WM_MBUTTONUP
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+    )
+}
+
+fn decode_mouse_message(
+    message: u32,
+    mouse_data: u32,
+) -> Option<(&'static str, Option<&'static str>, Option<ScrollDelta>)> {
+    match message {
+        WM_MOUSEMOVE => Some(("move", None, None)),
+        WM_LBUTTONDOWN => Some(("down", Some("left"), None)),
+        WM_LBUTTONUP => Some(("up", Some("left"), None)),
+        WM_RBUTTONDOWN => Some(("down", Some("right"), None)),
+        WM_RBUTTONUP => Some(("up", Some("right"), None)),
+        WM_MBUTTONDOWN => Some(("down", Some("middle"), None)),
+        WM_MBUTTONUP => Some(("up", Some("middle"), None)),
+        WM_MOUSEWHEEL => Some((
+            "scroll",
+            None,
+            Some(ScrollDelta {
+                x: 0.0,
+                y: wheel_delta(mouse_data),
+            }),
+        )),
+        WM_MOUSEHWHEEL => Some((
+            "scroll",
+            None,
+            Some(ScrollDelta {
+                x: wheel_delta(mouse_data),
+                y: 0.0,
+            }),
+        )),
+        _ => None,
     }
 }
 
@@ -255,12 +474,18 @@ impl ModifierState {
 }
 
 struct TrackerShared {
+    controls: Arc<MouseHookControls>,
     inner: Mutex<TrackerInner>,
 }
 
 impl TrackerShared {
-    fn new(bounds: TrackerBounds, keyboard_enabled: bool) -> Self {
+    fn new(
+        bounds: TrackerBounds,
+        keyboard_enabled: bool,
+        controls: Arc<MouseHookControls>,
+    ) -> Self {
         Self {
+            controls,
             inner: Mutex::new(TrackerInner {
                 bounds,
                 keyboard_enabled,
@@ -303,6 +528,7 @@ impl TrackerShared {
 
         inner.paused = true;
         inner.pause_start = Some(Instant::now());
+        self.controls.set_paused(true);
     }
 
     fn resume(&self) {
@@ -318,16 +544,18 @@ impl TrackerShared {
             inner.pauses.push((start, Instant::now()));
         }
         inner.paused = false;
+        self.controls.set_paused(false);
     }
 
-    fn record_mouse(
+    fn record_mouse_resolved(
         &self,
-        point: POINT,
+        position: (f64, f64),
+        cursor: &'static str,
         event_type: &'static str,
         button: Option<&'static str>,
         scroll_delta: Option<ScrollDelta>,
+        wall_time: Instant,
     ) {
-        let cursor = current_cursor_type();
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
@@ -336,10 +564,7 @@ impl TrackerShared {
             return;
         }
 
-        let Some((x, y)) = inner.bounds.normalize(point) else {
-            return;
-        };
-
+        let (x, y) = position;
         if event_type == "move"
             && (x - inner.last_x).abs() < MOVEMENT_THRESHOLD
             && (y - inner.last_y).abs() < MOVEMENT_THRESHOLD
@@ -357,7 +582,7 @@ impl TrackerShared {
         inner.last_x = x;
         inner.last_y = y;
         inner.cursor_events.push(RawCursorEvent {
-            wall_time: Instant::now(),
+            wall_time,
             x,
             y,
             event_type,
@@ -402,6 +627,7 @@ impl TrackerShared {
                 inner.pauses.push((start, Instant::now()));
             }
             inner.paused = false;
+            self.controls.set_paused(false);
         }
 
         let Some(origin) = inner.synced_at else {
@@ -473,15 +699,22 @@ impl TrackerShared {
 }
 
 pub struct InputTracker {
+    bounds: TrackerBounds,
     shared: Arc<TrackerShared>,
     stop_event: Option<HANDLE>,
     terminal: Receiver<Result<(), String>>,
     thread: Option<JoinHandle<Result<(), String>>>,
+    mouse_worker: Option<JoinHandle<()>>,
 }
 
 impl InputTracker {
     pub fn start(bounds: TrackerBounds, keyboard_enabled: bool) -> Result<Self, RecorderError> {
-        let shared = Arc::new(TrackerShared::new(bounds, keyboard_enabled));
+        let controls = Arc::new(MouseHookControls::new(bounds));
+        let shared = Arc::new(TrackerShared::new(
+            bounds,
+            keyboard_enabled,
+            controls.clone(),
+        ));
         let active = ACTIVE_TRACKER.get_or_init(|| Mutex::new(None));
         let mut current = active
             .lock()
@@ -499,13 +732,14 @@ impl InputTracker {
             })?;
         *current = Some(Arc::downgrade(&shared));
         drop(current);
+        let (mouse_tx, mouse_rx) = std::sync::mpsc::sync_channel(MOUSE_EVENT_CHANNEL_CAPACITY);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (terminal_tx, terminal_rx) = std::sync::mpsc::channel();
         let stop_event_bits = stop_event.0 as usize;
         let thread = std::thread::spawn(move || {
             let stop_event = HANDLE(stop_event_bits as *mut _);
             let result = std::panic::catch_unwind(|| {
-                run_hook_thread(keyboard_enabled, stop_event, ready_tx)
+                run_hook_thread(keyboard_enabled, stop_event, ready_tx, controls, mouse_tx)
             })
             .unwrap_or_else(|_| Err("Input hook thread terminated unexpectedly".to_string()));
             let _ = terminal_tx.send(result.clone());
@@ -535,11 +769,18 @@ impl InputTracker {
             }
         }
 
+        let worker_shared = shared.clone();
+        let mouse_worker = std::thread::spawn(move || {
+            run_mouse_worker(mouse_rx, worker_shared, bounds);
+        });
+
         let tracker = Self {
+            bounds,
             shared,
             stop_event: Some(stop_event),
             terminal: terminal_rx,
             thread: Some(thread),
+            mouse_worker: Some(mouse_worker),
         };
         tracker.record_initial_cursor();
         Ok(tracker)
@@ -614,13 +855,20 @@ impl InputTracker {
 
     fn record_initial_cursor(&self) {
         let mut point = POINT::default();
-        if unsafe { GetCursorPos(&mut point) }.is_ok() {
-            self.shared.record_mouse(point, "move", None, None);
+        if unsafe { GetCursorPos(&mut point) }.is_ok()
+            && let Some(position) = self.bounds.normalize(point)
+        {
+            let cursor = current_cursor_type();
+            self.shared
+                .record_mouse_resolved(position, cursor, "move", None, None, Instant::now());
         }
     }
 
     fn stop_hooks(&mut self) -> Result<(), RecorderError> {
         if self.thread.is_none() {
+            if let Some(worker) = self.mouse_worker.take() {
+                let _ = worker.join();
+            }
             return Ok(());
         }
 
@@ -632,8 +880,14 @@ impl InputTracker {
         let joined = thread.join();
         let closed = unsafe { CloseHandle(stop_event) };
         clear_active_tracker();
+        let worker_joined = self.mouse_worker.take().map(JoinHandle::join);
         let result = joined
             .map_err(|_| RecorderError::capture("Input hook thread terminated unexpectedly"))?;
+        if let Some(Err(_)) = worker_joined {
+            return Err(RecorderError::capture(
+                "Input mouse worker thread terminated unexpectedly",
+            ));
+        }
         closed.map_err(|error| {
             RecorderError::capture(format!("Failed to close input hook stop event: {error}"))
         })?;
@@ -676,11 +930,51 @@ impl Drop for InputTracker {
     }
 }
 
+fn run_mouse_worker(
+    receiver: Receiver<HookMouseEvent>,
+    shared: Arc<TrackerShared>,
+    bounds: TrackerBounds,
+) {
+    while let Ok(event) = receiver.recv() {
+        if shared.controls.is_paused() {
+            continue;
+        }
+        let Some((event_type, button, scroll_delta)) =
+            decode_mouse_message(event.msg, event.mouse_data)
+        else {
+            continue;
+        };
+        let point = POINT {
+            x: event.x,
+            y: event.y,
+        };
+        let Some((position, thresholds)) = bounds.normalize_with_thresholds(point) else {
+            continue;
+        };
+        shared
+            .controls
+            .update_thresholds(thresholds.0, thresholds.1);
+        let cursor = current_cursor_type();
+        shared.record_mouse_resolved(
+            position,
+            cursor,
+            event_type,
+            button,
+            scroll_delta,
+            event.timestamp,
+        );
+    }
+}
+
 fn run_hook_thread(
     keyboard_enabled: bool,
     stop_event: HANDLE,
     ready: std::sync::mpsc::Sender<Result<(), String>>,
+    controls: Arc<MouseHookControls>,
+    mouse_sender: SyncSender<HookMouseEvent>,
 ) -> Result<(), String> {
+    let _dispatch_guard =
+        MouseHookDispatchGuard::install(MouseHookDispatch::new(controls, mouse_sender));
     let mut message = MSG::default();
     unsafe {
         let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
@@ -775,36 +1069,13 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     if code >= 0 {
         let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         let message = wparam.0 as u32;
-        if let Some(shared) = active_tracker() {
-            match message {
-                WM_MOUSEMOVE => shared.record_mouse(info.pt, "move", None, None),
-                WM_LBUTTONDOWN => shared.record_mouse(info.pt, "down", Some("left"), None),
-                WM_LBUTTONUP => shared.record_mouse(info.pt, "up", Some("left"), None),
-                WM_RBUTTONDOWN => shared.record_mouse(info.pt, "down", Some("right"), None),
-                WM_RBUTTONUP => shared.record_mouse(info.pt, "up", Some("right"), None),
-                WM_MBUTTONDOWN => shared.record_mouse(info.pt, "down", Some("middle"), None),
-                WM_MBUTTONUP => shared.record_mouse(info.pt, "up", Some("middle"), None),
-                WM_MOUSEWHEEL => shared.record_mouse(
-                    info.pt,
-                    "scroll",
-                    None,
-                    Some(ScrollDelta {
-                        x: 0.0,
-                        y: wheel_delta(info.mouseData),
-                    }),
-                ),
-                WM_MOUSEHWHEEL => shared.record_mouse(
-                    info.pt,
-                    "scroll",
-                    None,
-                    Some(ScrollDelta {
-                        x: wheel_delta(info.mouseData),
-                        y: 0.0,
-                    }),
-                ),
-                _ => {}
+        MOUSE_HOOK_DISPATCH.with(|slot| {
+            if let Ok(guard) = slot.try_borrow()
+                && let Some(dispatch) = guard.as_ref()
+            {
+                dispatch.dispatch(info.pt, message, info.mouseData, Instant::now());
             }
-        }
+        });
     }
 
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -1150,5 +1421,82 @@ mod tests {
         assert_eq!(thread_token, 42);
         assert!(stop_event.is_none());
         assert!(thread.is_none());
+    }
+
+    #[test]
+    fn mouse_hook_dispatch_skips_events_while_paused() {
+        let bounds = TrackerBounds::new(TrackerSource::Screen, rect(0, 0, 1920, 1080));
+        let controls = Arc::new(MouseHookControls::new(bounds));
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let dispatch = MouseHookDispatch::new(controls.clone(), tx);
+        let now = Instant::now();
+
+        controls.set_paused(true);
+        assert!(!dispatch.dispatch(POINT { x: 100, y: 100 }, WM_MOUSEMOVE, 0, now));
+        assert!(!dispatch.dispatch(POINT { x: 100, y: 100 }, WM_LBUTTONDOWN, 0, now));
+        assert!(rx.try_recv().is_err());
+
+        controls.set_paused(false);
+        assert!(dispatch.dispatch(POINT { x: 100, y: 100 }, WM_MOUSEMOVE, 0, now));
+        let queued = rx.try_recv().expect("resumed move event");
+        assert_eq!((queued.x, queued.y, queued.msg), (100, 100, WM_MOUSEMOVE));
+    }
+
+    #[test]
+    fn mouse_hook_dispatch_filters_sub_threshold_moves_and_preserves_clicks() {
+        let bounds = TrackerBounds::new(TrackerSource::Screen, rect(0, 0, 1920, 1080));
+        let controls = Arc::new(MouseHookControls::new(bounds));
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let dispatch = MouseHookDispatch::new(controls, tx);
+        let now = Instant::now();
+
+        assert!(dispatch.dispatch(POINT { x: 100, y: 100 }, WM_MOUSEMOVE, 0, now));
+        assert!(!dispatch.dispatch(POINT { x: 101, y: 100 }, WM_MOUSEMOVE, 0, now));
+        assert!(dispatch.dispatch(POINT { x: 102, y: 100 }, WM_MOUSEMOVE, 0, now));
+        assert!(dispatch.dispatch(POINT { x: 102, y: 100 }, WM_LBUTTONDOWN, 0, now));
+
+        let events = rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(events.len(), 3);
+        assert_eq!((events[0].x, events[0].msg), (100, WM_MOUSEMOVE));
+        assert_eq!((events[1].x, events[1].msg), (102, WM_MOUSEMOVE));
+        assert_eq!((events[2].x, events[2].msg), (102, WM_LBUTTONDOWN));
+    }
+
+    #[test]
+    fn mouse_hook_dispatch_drops_without_blocking_when_channel_is_full() {
+        let bounds = TrackerBounds::new(TrackerSource::Screen, rect(0, 0, 1920, 1080));
+        let controls = Arc::new(MouseHookControls::new(bounds));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let dispatch = MouseHookDispatch::new(controls, tx);
+        let now = Instant::now();
+
+        assert!(dispatch.dispatch(POINT { x: 100, y: 100 }, WM_MOUSEMOVE, 0, now));
+        assert!(!dispatch.dispatch(POINT { x: 200, y: 200 }, WM_MOUSEMOVE, 0, now));
+
+        let first = rx.try_recv().expect("first queued event");
+        assert_eq!((first.x, first.y), (100, 100));
+        assert!(rx.try_recv().is_err());
+
+        assert!(dispatch.dispatch(POINT { x: 102, y: 100 }, WM_MOUSEMOVE, 0, now));
+        let next = rx.try_recv().expect("subsequent queued event");
+        assert_eq!((next.x, next.y), (102, 100));
+    }
+
+    #[test]
+    fn movement_thresholds_scale_with_capture_dimensions() {
+        assert_eq!(pixel_movement_threshold(400), 1);
+        assert_eq!(pixel_movement_threshold(1000), 1);
+        assert_eq!(pixel_movement_threshold(1920), 2);
+        assert_eq!(pixel_movement_threshold(3840), 4);
+
+        let frame = rect(0, 0, 1920, 1080);
+        assert_eq!(
+            movement_thresholds_for_area(TrackerSource::Window(1), rect(0, 0, 3840, 2160), frame),
+            (4, 3)
+        );
+        assert_eq!(
+            movement_thresholds_for_area(TrackerSource::Window(1), rect(0, 0, 960, 540), frame),
+            (1, 1)
+        );
     }
 }

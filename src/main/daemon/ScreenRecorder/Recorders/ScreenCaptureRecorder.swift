@@ -2,12 +2,52 @@ import AVFoundation
 import AudioToolbox
 import AppKit
 import CoreMedia
+import CoreVideo
 import Foundation
 import ScreenCaptureKit
 
 @available(macOS 12.3, *)
 class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
-    private var stream: SCStream?
+    private struct SharedState {
+        var state: RecorderState = .idle
+        var acceptingStartupFrames = false
+        var sessionStarted = false
+        var firstFrameTime: CMTime?
+        var lastFrameTime: CMTime = .zero
+        var pauseStartTime: CMTime?
+        var totalPauseDuration: CMTime = .zero
+        var recordingDuration: Double = 0
+        var videoFrameCount: Int = 0
+        var lastVideoTime: CMTime = .zero
+        var micAudioSessionStarted = false
+        var micWriterStartClaimed = false
+        var micBufferQueue: AudioBufferQueue?
+        var micAudioAssetWriter: AVAssetWriter?
+        var micAudioInput: AVAssetWriterInput?
+        var systemAudioActive = false
+        var cameraEnabled = false
+        var stream: SCStream?
+        var activeSessionID: RecorderSessionID?
+#if RECORDING_TIMELINE_TEST
+        var testCameraClockTime: CMTime?
+        var testMicrophoneClock: AnyObject?
+        var testMicrophoneScreenClock: CMClock?
+#endif
+    }
+
+    private static let movieFragmentInterval = CMTime(seconds: 2, preferredTimescale: 600)
+    private static var audioOutputSettings: [String: Any] {
+        [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 48000,
+            AVNumberOfChannelsKey: 2,
+            AVEncoderBitRateKey: 320000,
+        ]
+    }
+
+    private let stateLock = NSLock()
+    private var shared = SharedState()
+
     private let streamFailures = StreamFailureInbox()
     private var assetWriter: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
@@ -19,39 +59,30 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     private var systemAudioBufferQueue: AudioBufferQueue?
     private var systemAudioSessionStarted = false
     private var systemAudioOutputPath: String?
-    private var systemAudioActive = false
+    private var systemAudioAvailable = false
     private var systemAudioEverActive = false
     private var lastSystemAudioEndTime: CMTime = .zero
     private var systemAudioWrittenEndTime: CMTime = .zero
     private var systemAudioGapRemainder: CMTime = .zero
 
-    private var micAudioAssetWriter: AVAssetWriter?
-    private var micAudioInput: AVAssetWriterInput?
-    private var micBufferQueue: AudioBufferQueue?
-    private var micAudioSessionStarted = false
     private var micAudioOutputPath: String?
     private var micPendingStartTime: CMTime?
     private var micPauseAnchor: CMTime = .zero
     private var lastMicWriteEndTime: CMTime?
 
-    private var acceptingStartupFrames = false
     private var startupFrame: AsyncThrowingStream<Void, Error>.Continuation?
-    private var sessionStarted = false
-    private var firstFrameTime: CMTime?
-    private var lastFrameTime: CMTime = .zero
-    private var pauseStartTime: CMTime?
     private var pausedScreenFrame: CMSampleBuffer?
-    private var totalPauseDuration: CMTime = .zero
 
     private let videoQueue = DispatchQueue(label: "com.porabuild.poratake.screen-recorder.video")
+    private let audioQueue = DispatchQueue(label: "com.porabuild.poratake.screen-recorder.audio")
     private let writerQueue = DispatchQueue(label: "com.porabuild.poratake.screen-recorder.writer")
 
-    private(set) var state: RecorderState = .idle
+    var state: RecorderState {
+        withStateLock { shared.state }
+    }
     private var lifecycle = RecorderLifecycleGuard()
     private var config: RecordingConfig?
-    private var activeSessionID: RecorderSessionID?
     private var streamStopFailure: Error?
-    private var recordingDuration: Double = 0
     private var videoWidth: Int = 1920
     private var videoHeight: Int = 1080
 
@@ -77,14 +108,9 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
 #if RECORDING_TIMELINE_TEST
     private(set) var testMicrophoneWrites: [(CMTime, CMTime)] = []
     @MainActor var testOnStopping: (() -> Void)?
-    private var testCameraClockTime: CMTime?
     private var testVideoBackpressure = false
-    private var testMicrophoneClock: AnyObject?
-    private var testMicrophoneScreenClock: CMClock?
 #endif
 
-    private var videoFrameCount: Int = 0
-    private var lastVideoTime: CMTime = .zero
     private var lastVideoFrame: CVPixelBuffer?
     private var pendingVideoFrame: (frame: CVPixelBuffer, time: CMTime)?
     private var videoFrameDuration = CMTime(value: 1, timescale: 30)
@@ -93,23 +119,72 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     private var keyboardEnabled: Bool = false
     private let keyboardTracker = KeyboardTracker()
 
-    private var cameraEnabled: Bool = false
+    private var cameraEnabled: Bool {
+        get { withStateLock { shared.cameraEnabled } }
+        set { withStateLock { shared.cameraEnabled = newValue } }
+    }
     private let cameraRecorder = CameraRecorder()
     private var cameraVisibleRanges: [(start: Double, end: Double)] = []
     private var cameraRangeOpenStart: Double?
-    
+
     var onFirstFrame: (() -> Void)?
     var onError: (@MainActor (RecorderSessionID, Error) -> Void)?
 
+    private func withStateLock<T>(_ body: () throws -> T) rethrows -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return try body()
+    }
+
+    static func videoBitrate(width: Int, height: Int, frameRate: Int) -> Int {
+        let pixels = Double(max(1, width)) * Double(max(1, height))
+        let fps = Double(max(1, frameRate))
+        let rawBitrate = pixels * 3.9 * pow(fps / 30.0, 0.6)
+        guard rawBitrate.isFinite else { return 50_000_000 }
+        return Int(min(max(rawBitrate.rounded(), 4_000_000), 50_000_000))
+    }
+
+    static func capturePixelFormat(isWindow: Bool) -> OSType {
+        isWindow ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    }
+
+    private static func makeAudioWriter(
+        outputPath: String,
+        label: String
+    ) throws -> (AVAssetWriter, AVAssetWriterInput) {
+        let fileManager = FileManager.default
+        if fileManager.fileExists(atPath: outputPath) {
+            try fileManager.removeItem(atPath: outputPath)
+        }
+        let outputURL = URL(fileURLWithPath: outputPath)
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .m4a)
+        writer.movieFragmentInterval = movieFragmentInterval
+
+        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioOutputSettings)
+        input.expectsMediaDataInRealTime = true
+        guard writer.canAdd(input) else {
+            throw RecorderError.configuration("Cannot add \(label) audio input to writer")
+        }
+        writer.add(input)
+        guard writer.startWriting() else {
+            try? fileManager.removeItem(at: outputURL)
+            throw RecorderError.capture(
+                "Failed to start \(label) audio writer: \(writer.error?.localizedDescription ?? "unknown error")"
+            )
+        }
+        return (writer, input)
+    }
+
     @MainActor
     func start(_ config: RecordingConfig, sessionID: RecorderSessionID) async throws {
-        guard lifecycle.beginStart(state: state) else {
+        let currentState = state
+        guard lifecycle.beginStart(state: currentState) else {
             throw RecorderError.invalidState(
-                "Cannot start: recorder is \(state.rawValue) or a lifecycle transition is in progress"
+                "Cannot start: recorder is \(currentState.rawValue) or a lifecycle transition is in progress"
             )
         }
         self.config = config
-        activeSessionID = sessionID
+        withStateLock { shared.activeSessionID = sessionID }
         defer { lifecycle.finishStart() }
 
         do {
@@ -134,7 +209,6 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     private func startCapture(_ config: RecordingConfig) async throws {
         RecordingCaptureWindowRegistry.shared.beginCaptureStart()
 
-        let fileManager = FileManager.default
         let content = try await SCShareableContent.excludingDesktopWindows(
             false,
             onScreenWindowsOnly: true
@@ -231,10 +305,12 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         videoWidth = (videoWidth / 2) * 2
         videoHeight = (videoHeight / 2) * 2
 
+        let isWindow = capturedWindow != nil
+        let pixelFormat = Self.capturePixelFormat(isWindow: isWindow)
         streamConfig.width = videoWidth
         streamConfig.height = videoHeight
         streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(frameRate))
-        streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
+        streamConfig.pixelFormat = pixelFormat
         streamConfig.showsCursor = false
         streamConfig.queueDepth = 8
 
@@ -243,6 +319,9 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         }
 
         streamConfig.colorSpaceName = CGColorSpace.sRGB
+        if pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+            streamConfig.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        }
 
         if #available(macOS 13.0, *) {
             streamConfig.capturesAudio = true
@@ -250,13 +329,12 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             streamConfig.channelCount = 2
             // The video size is fixed at the size the window started with, so a
             // resized window is letterboxed into it rather than cropped.
-            streamConfig.scalesToFit = capturedWindow != nil
+            streamConfig.scalesToFit = isWindow
         }
 
         let outputURL = URL(fileURLWithPath: config.outputPath)
         let width = videoWidth
         let height = videoHeight
-        let isWindow = capturedWindow != nil
         async let preparedWriter = Self.prepareVideoWriter(
             outputURL: outputURL,
             videoWidth: width,
@@ -267,19 +345,9 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         let preparedStream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
         (assetWriter, videoInput, pixelBufferAdaptor) = try await preparedWriter
 
-        let audioSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: 48000,
-            AVNumberOfChannelsKey: 2,
-            AVEncoderBitRateKey: 320000,
-        ]
-
         let hasSystemAudio = config.includeAudio
         let hasMicAudio = config.micEnabled
         let videoDir = (config.outputPath as NSString).deletingLastPathComponent
-
-        systemAudioActive = hasSystemAudio
-        systemAudioEverActive = hasSystemAudio
 
         let canCaptureSystemAudio: Bool
         if #available(macOS 13.0, *) {
@@ -288,52 +356,28 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             canCaptureSystemAudio = hasSystemAudio
         }
 
-        if canCaptureSystemAudio {
-            systemAudioOutputPath = (videoDir as NSString).appendingPathComponent("system.m4a")
-            let systemAudioURL = URL(fileURLWithPath: systemAudioOutputPath!)
+        systemAudioAvailable = canCaptureSystemAudio
+        systemAudioEverActive = hasSystemAudio
+        withStateLock {
+            shared.systemAudioActive = hasSystemAudio
+        }
 
-            if fileManager.fileExists(atPath: systemAudioOutputPath!) {
-                try fileManager.removeItem(atPath: systemAudioOutputPath!)
-            }
-
-            systemAudioAssetWriter = try AVAssetWriter(outputURL: systemAudioURL, fileType: .m4a)
-
-            systemAudioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
-            systemAudioInput?.expectsMediaDataInRealTime = true
-
-            if let systemAudioInput = systemAudioInput, systemAudioAssetWriter?.canAdd(systemAudioInput) == true {
-                systemAudioAssetWriter?.add(systemAudioInput)
-            }
-
-            guard systemAudioAssetWriter?.startWriting() == true else {
-                throw RecorderError.capture(
-                    "Failed to start system audio writer: \(systemAudioAssetWriter?.error?.localizedDescription ?? "unknown error")"
-                )
-            }
+        if hasSystemAudio {
+            let path = (videoDir as NSString).appendingPathComponent("system.m4a")
+            let (writer, input) = try Self.makeAudioWriter(outputPath: path, label: "system")
+            systemAudioOutputPath = path
+            systemAudioAssetWriter = writer
+            systemAudioInput = input
         }
 
         micEnabled = hasMicAudio
         if hasMicAudio {
-            micAudioOutputPath = (videoDir as NSString).appendingPathComponent("mic.m4a")
-            let micAudioURL = URL(fileURLWithPath: micAudioOutputPath!)
-
-            if fileManager.fileExists(atPath: micAudioOutputPath!) {
-                try fileManager.removeItem(atPath: micAudioOutputPath!)
-            }
-
-            micAudioAssetWriter = try AVAssetWriter(outputURL: micAudioURL, fileType: .m4a)
-
-            micAudioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
-            micAudioInput?.expectsMediaDataInRealTime = true
-
-            if let micAudioInput = micAudioInput, micAudioAssetWriter?.canAdd(micAudioInput) == true {
-                micAudioAssetWriter?.add(micAudioInput)
-            }
-
-            guard micAudioAssetWriter?.startWriting() == true else {
-                throw RecorderError.capture(
-                    "Failed to start mic audio writer: \(micAudioAssetWriter?.error?.localizedDescription ?? "unknown error")"
-                )
+            let path = (videoDir as NSString).appendingPathComponent("mic.m4a")
+            let (writer, input) = try Self.makeAudioWriter(outputPath: path, label: "mic")
+            micAudioOutputPath = path
+            withStateLock {
+                shared.micAudioAssetWriter = writer
+                shared.micAudioInput = input
             }
 
             try setupMicrophoneCapture(config: config)
@@ -393,18 +437,15 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             keyboardTracker.start(videoPath: config.outputPath)
         }
 
-        stream = preparedStream
-        if let stream { streamFailures.activate(ObjectIdentifier(stream)) }
+        withStateLock { shared.stream = preparedStream }
+        streamFailures.activate(ObjectIdentifier(preparedStream))
 
         if capturedWindow == nil {
-            guard let captureStream = stream else {
-                throw RecorderError.capture("Failed to initialize ScreenCaptureKit stream")
-            }
             let requestedWindowIDs = config.excludedWindowIDs
             let captureDisplayID = display.displayID
             RecordingCaptureWindowRegistry.shared.setFilterUpdater(initiallyExcluding: registeredWindowIDs) { windowIDs in
                 try await Self.updateCaptureFilter(
-                    on: captureStream,
+                    on: preparedStream,
                     displayID: captureDisplayID,
                     requestedWindowIDs: requestedWindowIDs,
                     excluding: windowIDs
@@ -412,27 +453,31 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             }
         }
 
-        try stream?.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+        try preparedStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
 
         if #available(macOS 13.0, *) {
-            try stream?.addStreamOutput(self, type: .audio, sampleHandlerQueue: videoQueue)
+            try preparedStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
         }
 
-        sessionStarted = false
-        firstFrameTime = nil
-        lastFrameTime = .zero
-        pauseStartTime = nil
-        totalPauseDuration = .zero
-        recordingDuration = 0
+        withStateLock {
+            shared.sessionStarted = false
+            shared.firstFrameTime = nil
+            shared.lastFrameTime = .zero
+            shared.pauseStartTime = nil
+            shared.totalPauseDuration = .zero
+            shared.recordingDuration = 0
+            shared.videoFrameCount = 0
+            shared.lastVideoTime = .zero
+            shared.micAudioSessionStarted = false
+            shared.micWriterStartClaimed = false
+        }
         micSampleCount = 0
-        videoFrameCount = 0
-        lastVideoTime = .zero
         lastVideoFrame = nil
         pendingVideoFrame = nil
         firstMicTime = nil
 
         try await startScreenStream {
-            try await stream?.startCapture()
+            try await preparedStream.startCapture()
             RecordingCaptureWindowRegistry.shared.finishCaptureStart()
             try await RecordingCaptureWindowRegistry.shared.updateFilterIfNeeded()
         }
@@ -450,11 +495,9 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             try fileManager.removeItem(at: outputURL)
         }
         let assetWriter = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
+        assetWriter.movieFragmentInterval = movieFragmentInterval
 
-        let pixelCount = videoWidth * videoHeight
-        let bitsPerPixel = 12.0
-        let rawBitrate = Int(Double(pixelCount) * bitsPerPixel * Double(frameRate))
-        let bitrate = min(max(rawBitrate, 50_000_000), 200_000_000)
+        let bitrate = Self.videoBitrate(width: videoWidth, height: videoHeight, frameRate: frameRate)
 
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
@@ -471,15 +514,17 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         videoInput.expectsMediaDataInRealTime = true
 
-        var sourcePixelBufferAttributes: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey as String: videoWidth,
-            kCVPixelBufferHeightKey as String: videoHeight,
-        ]
-
+        let sourcePixelBufferAttributes: [String: Any]?
         if isWindow {
-            sourcePixelBufferAttributes[kCVPixelBufferIOSurfacePropertiesKey as String] = [:]
-            sourcePixelBufferAttributes[kCVPixelBufferMetalCompatibilityKey as String] = true
+            sourcePixelBufferAttributes = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: videoWidth,
+                kCVPixelBufferHeightKey as String: videoHeight,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+            ]
+        } else {
+            sourcePixelBufferAttributes = nil
         }
 
         let pixelBufferAdaptor = AVAssetWriterInputPixelBufferAdaptor(
@@ -499,13 +544,13 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         let (frames, signal) = AsyncThrowingStream<Void, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
         videoQueue.sync {
             startupFrame = signal
-            acceptingStartupFrames = true
+            withStateLock { shared.acceptingStartupFrames = true }
         }
         defer {
             videoQueue.sync {
                 startupFrame?.finish()
                 startupFrame = nil
-                acceptingStartupFrames = false
+                withStateLock { shared.acceptingStartupFrames = false }
             }
         }
         try await start()
@@ -521,7 +566,7 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             defer { group.cancelAll() }
             try await group.next()
         }
-        videoQueue.sync { state = .recording }
+        withStateLock { shared.state = .recording }
     }
 
     @MainActor
@@ -552,11 +597,15 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
 
     @MainActor
     private func rollbackFailedStart() async {
-        state = .idle
+        let activeStream = withStateLock { () -> SCStream? in
+            shared.state = .idle
+            let current = shared.stream
+            shared.stream = nil
+            return current
+        }
 
         RecordingCaptureWindowRegistry.shared.finishCaptureStart()
-        try? await stream?.stopCapture()
-        stream = nil
+        try? await activeStream?.stopCapture()
         RecordingCaptureWindowRegistry.shared.setFilterUpdater(nil)
         stopMicrophoneCapture()
         cameraRecorder.abort()
@@ -564,7 +613,10 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         _ = keyboardTracker.stop()
         waitForPendingSamples()
         systemAudioBufferQueue?.cancel()
-        micBufferQueue?.cancel()
+        let (micQueueToCancel, micWriterToCancel) = withStateLock {
+            (shared.micBufferQueue, shared.micAudioAssetWriter)
+        }
+        micQueueToCancel?.cancel()
 
         if assetWriter?.status == .writing {
             assetWriter?.cancelWriting()
@@ -572,8 +624,8 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         if systemAudioAssetWriter?.status == .writing {
             systemAudioAssetWriter?.cancelWriting()
         }
-        if micAudioAssetWriter?.status == .writing {
-            micAudioAssetWriter?.cancelWriting()
+        if micWriterToCancel?.status == .writing {
+            micWriterToCancel?.cancelWriting()
         }
 
         resetRecordingState()
@@ -683,34 +735,12 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             throw RecorderError.configuration("Recording config not set")
         }
 
-        if micAudioAssetWriter == nil {
+        let hasMicWriter = withStateLock { shared.micAudioAssetWriter != nil }
+        if !hasMicWriter {
             let videoDir = (config.outputPath as NSString).deletingLastPathComponent
-            micAudioOutputPath = (videoDir as NSString).appendingPathComponent("mic.m4a")
-            let micAudioURL = URL(fileURLWithPath: micAudioOutputPath!)
-
-            if FileManager.default.fileExists(atPath: micAudioOutputPath!) {
-                try FileManager.default.removeItem(atPath: micAudioOutputPath!)
-            }
-
-            let audioSettings: [String: Any] = [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: 48000,
-                AVNumberOfChannelsKey: 2,
-                AVEncoderBitRateKey: 320000,
-            ]
-
-            let writer = try AVAssetWriter(outputURL: micAudioURL, fileType: .m4a)
-            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
-            input.expectsMediaDataInRealTime = true
-            guard writer.canAdd(input) else {
-                throw RecorderError.configuration("Cannot add microphone input to writer")
-            }
-            writer.add(input)
-            guard writer.startWriting() else {
-                throw RecorderError.capture(
-                    "Failed to start mic audio writer: \(writer.error?.localizedDescription ?? "unknown error")"
-                )
-            }
+            let outputPath = (videoDir as NSString).appendingPathComponent("mic.m4a")
+            let (writer, input) = try Self.makeAudioWriter(outputPath: outputPath, label: "mic")
+            micAudioOutputPath = outputPath
             installMicrophoneWriter(writer, input: input)
         }
 
@@ -721,18 +751,48 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     }
 
     private func installMicrophoneWriter(_ writer: AVAssetWriter, input: AVAssetWriterInput) {
-        videoQueue.sync {
-            micAudioAssetWriter = writer
-            micAudioInput = input
-            startMicrophoneWriterIfReady()
+        withStateLock {
+            shared.micAudioAssetWriter = writer
+            shared.micAudioInput = input
         }
+        startMicrophoneWriterIfReady()
+    }
+
+    private struct MicrophoneTimelineSnapshot {
+        let sessionStarted: Bool
+        let videoFrameCount: Int
+        let firstFrameTime: CMTime?
+        let lastFrameTime: CMTime
+        let lastVideoTime: CMTime
+        let pauseStartTime: CMTime?
+        let totalPauseDuration: CMTime
+        let stream: SCStream?
+        let testClockTime: CMTime?
+        let testScreenClock: CMClock?
     }
 
     private func startMicrophoneWriterIfReady() {
-        guard sessionStarted, !micAudioSessionStarted, let writer = micAudioAssetWriter else { return }
+        let writerAndInput = withStateLock { () -> (AVAssetWriter, AVAssetWriterInput)? in
+            guard shared.sessionStarted, !shared.micWriterStartClaimed,
+                  let writer = shared.micAudioAssetWriter, let input = shared.micAudioInput else {
+                return nil
+            }
+            shared.micWriterStartClaimed = true
+            return (writer, input)
+        }
+        guard let (writer, input) = writerAndInput else { return }
         writer.startSession(atSourceTime: .zero)
-        configureMicrophoneBufferQueue()
-        micAudioSessionStarted = true
+        let queue = makeAudioBufferQueue(writer: writer, input: input) { [weak self] buffer in
+#if RECORDING_TIMELINE_TEST
+            self?.testMicrophoneWrites.append((
+                CMSampleBufferGetPresentationTimeStamp(buffer), CMSampleBufferGetDuration(buffer)
+            ))
+#endif
+        }
+        withStateLock {
+            shared.micBufferQueue = queue
+            shared.micAudioSessionStarted = true
+        }
     }
 
     private func setupMicrophoneCaptureForRecording(at start: CMTime, setup: () throws -> Void) throws {
@@ -751,25 +811,71 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     }
 
     private var microphoneScreenTimeline: (position: CMTime, paused: CMTime, hasVideo: Bool, origin: CMTime?, clock: CMClock?) {
-        videoQueue.sync {
-            let hasVideo = sessionStarted || videoFrameCount > 0
-            let fallback = hasVideo ? latestScreenPresentationTime : .zero
-            var clock: CMClock?
-            if #available(macOS 13.0, *) { clock = stream?.synchronizationClock }
+        let snapshot = withStateLock { () -> MicrophoneTimelineSnapshot in
             #if RECORDING_TIMELINE_TEST
-            if let testMicrophoneScreenClock { clock = testMicrophoneScreenClock }
+            let testClockTime = shared.testCameraClockTime
+            let testScreenClock = shared.testMicrophoneScreenClock
+            #else
+            let testClockTime: CMTime? = nil
+            let testScreenClock: CMClock? = nil
             #endif
-            guard sessionStarted, let origin = firstFrameTime, origin.isNumeric,
-                  let time = screenClockTime, time.isNumeric else {
-                return (fallback, totalPauseDuration, hasVideo, firstFrameTime, clock)
-            }
-            let position = CMTimeSubtract(CMTimeSubtract(pauseStartTime ?? time, origin), totalPauseDuration)
-            guard position.isNumeric else { return (fallback, totalPauseDuration, hasVideo, origin, clock) }
-            return (CMTimeMaximum(fallback, CMTimeMaximum(position, .zero)), totalPauseDuration, hasVideo, origin, clock)
+            return MicrophoneTimelineSnapshot(
+                sessionStarted: shared.sessionStarted,
+                videoFrameCount: shared.videoFrameCount,
+                firstFrameTime: shared.firstFrameTime,
+                lastFrameTime: shared.lastFrameTime,
+                lastVideoTime: shared.lastVideoTime,
+                pauseStartTime: shared.pauseStartTime,
+                totalPauseDuration: shared.totalPauseDuration,
+                stream: shared.stream,
+                testClockTime: testClockTime,
+                testScreenClock: testScreenClock
+            )
         }
+
+        let hasVideo = snapshot.sessionStarted || snapshot.videoFrameCount > 0
+        let fallback = hasVideo
+            ? latestScreenPresentationTime(
+                firstFrameTime: snapshot.firstFrameTime,
+                lastFrameTime: snapshot.lastFrameTime,
+                totalPauseDuration: snapshot.totalPauseDuration,
+                lastVideoTime: snapshot.lastVideoTime
+            )
+            : .zero
+        var clock: CMClock?
+        if #available(macOS 13.0, *) { clock = snapshot.stream?.synchronizationClock }
+        if let testClock = snapshot.testScreenClock { clock = testClock }
+        let time: CMTime?
+        if let testTime = snapshot.testClockTime {
+            time = testTime
+        } else if let clock {
+            time = CMClockGetTime(clock)
+        } else {
+            time = nil
+        }
+        guard snapshot.sessionStarted, let origin = snapshot.firstFrameTime, origin.isNumeric,
+              let time, time.isNumeric else {
+            return (fallback, snapshot.totalPauseDuration, hasVideo, snapshot.firstFrameTime, clock)
+        }
+        let position = CMTimeSubtract(CMTimeSubtract(snapshot.pauseStartTime ?? time, origin), snapshot.totalPauseDuration)
+        guard position.isNumeric else {
+            return (fallback, snapshot.totalPauseDuration, hasVideo, origin, clock)
+        }
+        return (
+            CMTimeMaximum(fallback, CMTimeMaximum(position, .zero)),
+            snapshot.totalPauseDuration,
+            hasVideo,
+            origin,
+            clock
+        )
     }
 
-    private var latestScreenPresentationTime: CMTime {
+    private func latestScreenPresentationTime(
+        firstFrameTime: CMTime?,
+        lastFrameTime: CMTime,
+        totalPauseDuration: CMTime,
+        lastVideoTime: CMTime
+    ) -> CMTime {
         guard let firstFrameTime, firstFrameTime.isNumeric, lastFrameTime.isNumeric else {
             return lastVideoTime
         }
@@ -779,9 +885,10 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     }
 
     func setMicrophone(enabled: Bool, deviceId: String?, deviceName: String?) throws {
-        guard state == .recording || state == .paused else {
+        let currentState = state
+        guard currentState == .recording || currentState == .paused else {
             throw RecorderError.invalidState(
-                "Cannot change the microphone: recorder is \(state.rawValue)"
+                "Cannot change the microphone: recorder is \(currentState.rawValue)"
             )
         }
 
@@ -801,28 +908,61 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     }
 
     func setSystemAudio(enabled: Bool) throws {
-        guard state == .recording || state == .paused else {
+        let currentState = state
+        guard currentState == .recording || currentState == .paused else {
             throw RecorderError.invalidState(
-                "Cannot change system audio: recorder is \(state.rawValue)"
+                "Cannot change system audio: recorder is \(currentState.rawValue)"
             )
         }
 
-        guard systemAudioAssetWriter != nil else {
+        let hasExistingWriter = audioQueue.sync { systemAudioAssetWriter != nil }
+        guard systemAudioAvailable || hasExistingWriter else {
             throw RecorderError.invalidState(
                 "System audio cannot be changed for this recording"
             )
         }
 
-        systemAudioActive = enabled
+        if enabled && !hasExistingWriter {
+            try startSystemAudioDuringRecording()
+        }
+
+        withStateLock {
+            shared.systemAudioActive = enabled
+        }
         if enabled {
             systemAudioEverActive = true
         }
     }
 
+    private func startSystemAudioDuringRecording() throws {
+        guard let config = config else {
+            throw RecorderError.configuration("Recording config not set")
+        }
+
+        let videoDir = (config.outputPath as NSString).deletingLastPathComponent
+        let outputPath = (videoDir as NSString).appendingPathComponent("system.m4a")
+        let (writer, input) = try Self.makeAudioWriter(outputPath: outputPath, label: "system")
+        audioQueue.sync {
+            systemAudioOutputPath = outputPath
+            systemAudioAssetWriter = writer
+            systemAudioInput = input
+            startSystemAudioWriterIfReady()
+        }
+    }
+
+    private func startSystemAudioWriterIfReady() {
+        let isStarted = withStateLock { shared.sessionStarted }
+        guard isStarted, !systemAudioSessionStarted, let writer = systemAudioAssetWriter else { return }
+        writer.startSession(atSourceTime: .zero)
+        configureSystemAudioBufferQueue()
+        systemAudioSessionStarted = true
+    }
+
     func setCamera(enabled: Bool) throws {
-        guard state == .recording || state == .paused else {
+        let currentState = state
+        guard currentState == .recording || currentState == .paused else {
             throw RecorderError.invalidState(
-                "Cannot change the camera: recorder is \(state.rawValue)"
+                "Cannot change the camera: recorder is \(currentState.rawValue)"
             )
         }
 
@@ -854,9 +994,12 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             frameRate: 30,
             outputPath: cameraOutputPath
         )
-        try cameraRecorder.start(paused: state == .paused || pauseStartTime != nil)
+        let (isPaused, isStarted) = withStateLock {
+            (shared.state == .paused || shared.pauseStartTime != nil, shared.sessionStarted)
+        }
+        try cameraRecorder.start(paused: isPaused)
         cameraEnabled = true
-        if sessionStarted && !syncCameraWithScreenTimeline() {
+        if isStarted && !syncCameraWithScreenTimeline() {
             cameraRecorder.abort()
             cameraEnabled = false
             throw RecorderError.capture("Could not synchronize camera and screen clocks")
@@ -864,9 +1007,12 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     }
 
     private func syncCameraWithScreenTimeline() -> Bool {
-        guard #available(macOS 13.0, *), let origin = firstFrameTime,
-              let clock = stream?.synchronizationClock else { return false }
-        return cameraRecorder.syncWithScreenStart(origin: origin, clock: clock, pause: totalPauseDuration)
+        let snapshot = withStateLock {
+            (origin: shared.firstFrameTime, paused: shared.totalPauseDuration, stream: shared.stream)
+        }
+        guard #available(macOS 13.0, *), let origin = snapshot.origin,
+              let clock = snapshot.stream?.synchronizationClock else { return false }
+        return cameraRecorder.syncWithScreenStart(origin: origin, clock: clock, pause: snapshot.paused)
     }
 
     private func openCameraRange() {
@@ -881,28 +1027,34 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     }
 
     private var cameraTimelinePosition: Double {
-        videoQueue.sync {
-            guard let time = screenClockTime else { return recordingDuration }
-            return cameraTimelinePosition(at: time)
+        let clockTime = screenClockTime
+        return withStateLock { () -> Double in
+            guard let time = clockTime else { return shared.recordingDuration }
+            return cameraTimelinePositionLocked(at: time)
         }
     }
 
     private var screenClockTime: CMTime? {
-        #if RECORDING_TIMELINE_TEST
-        if let time = testCameraClockTime { return time }
-        #endif
-        guard #available(macOS 13.0, *), let clock = stream?.synchronizationClock else { return nil }
+        let (activeStream, testTime) = withStateLock { () -> (SCStream?, CMTime?) in
+            #if RECORDING_TIMELINE_TEST
+            return (shared.stream, shared.testCameraClockTime)
+            #else
+            return (shared.stream, nil)
+            #endif
+        }
+        if let testTime { return testTime }
+        guard #available(macOS 13.0, *), let clock = activeStream?.synchronizationClock else { return nil }
         return CMClockGetTime(clock)
     }
 
-    private func cameraTimelinePosition(at time: CMTime) -> Double {
-        guard sessionStarted, let origin = firstFrameTime, origin.isNumeric else {
-            return recordingDuration
+    private func cameraTimelinePositionLocked(at time: CMTime) -> Double {
+        guard shared.sessionStarted, let origin = shared.firstFrameTime, origin.isNumeric else {
+            return shared.recordingDuration
         }
-        let position = CMTimeSubtract(CMTimeSubtract(pauseStartTime ?? time, origin), totalPauseDuration)
-        guard position.isNumeric else { return recordingDuration }
+        let position = CMTimeSubtract(CMTimeSubtract(shared.pauseStartTime ?? time, origin), shared.totalPauseDuration)
+        guard position.isNumeric else { return shared.recordingDuration }
         let seconds = CMTimeGetSeconds(position)
-        guard seconds.isFinite else { return recordingDuration }
+        guard seconds.isFinite else { return shared.recordingDuration }
         return max(0, seconds)
     }
 
@@ -910,8 +1062,10 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         _ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        let acceptsSample = videoQueue.sync {
-            (state == .recording || acceptingStartupFrames) && sessionStarted && micAudioSessionStarted
+        let acceptsSample = withStateLock {
+            (shared.state == .recording || shared.acceptingStartupFrames)
+                && shared.sessionStarted
+                && shared.micAudioSessionStarted
         }
         guard acceptsSample else { return }
 
@@ -920,7 +1074,7 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     }
 
     private func writeMicAudioSample(_ rawSampleBuffer: CMSampleBuffer, clock: CMClock? = nil) {
-        guard let micBufferQueue else { return }
+        guard let micBufferQueue = withStateLock({ shared.micBufferQueue }) else { return }
         let screenTimeline = microphoneScreenTimeline
         guard screenTimeline.hasVideo else { return }
         guard let sampleBuffer = interleavedAudioSampleBuffer(rawSampleBuffer) else {
@@ -931,7 +1085,7 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         let micTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         var sourceClock: AnyObject? = clock
         #if RECORDING_TIMELINE_TEST
-        if let testMicrophoneClock { sourceClock = testMicrophoneClock }
+        if let testClock = withStateLock({ shared.testMicrophoneClock }) { sourceClock = testClock }
         #endif
         var capturedPosition: CMTime?
         if (micPendingStartTime != nil || firstMicTime == nil),
@@ -949,13 +1103,19 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             guard appendMicSilence(
                 from: lastMicWriteEndTime ?? .zero,
                 until: start,
-                like: sampleBuffer
+                like: sampleBuffer,
+                queue: micBufferQueue
             ) else { return }
         } else if firstMicTime == nil {
             let start = CMTimeMaximum(capturedPosition ?? .zero, lastMicWriteEndTime ?? .zero)
             firstMicTime = CMTimeSubtract(micTime, start)
             micPauseAnchor = screenTimeline.paused
-            guard appendMicSilence(from: lastMicWriteEndTime ?? .zero, until: start, like: sampleBuffer) else { return }
+            guard appendMicSilence(
+                from: lastMicWriteEndTime ?? .zero,
+                until: start,
+                like: sampleBuffer,
+                queue: micBufferQueue
+            ) else { return }
         }
 
         guard let firstMic = firstMicTime else { return }
@@ -983,26 +1143,27 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             micBufferQueue.reportFailure(RecorderError.capture("Could not time microphone audio"))
             return
         }
-        _ = appendMicBufferToWriter(adjustedBuffer)
+        _ = appendMicBufferToWriter(adjustedBuffer, queue: micBufferQueue)
     }
 
     private func appendMicSilence(
         from startTime: CMTime,
         until endTime: CMTime,
-        like sampleBuffer: CMSampleBuffer
+        like sampleBuffer: CMSampleBuffer,
+        queue: AudioBufferQueue
     ) -> Bool {
         guard CMTimeCompare(startTime, endTime) < 0 else { return true }
 
         guard let muted = createMutedSampleBuffer(from: sampleBuffer) else {
-            micBufferQueue?.reportFailure(RecorderError.capture("Could not create microphone silence"))
+            queue.reportFailure(RecorderError.capture("Could not create microphone silence"))
             return false
         }
         let step = CMSampleBufferGetDuration(muted)
         guard step.isNumeric, CMTimeCompare(step, .zero) > 0 else {
-            micBufferQueue?.reportFailure(RecorderError.capture("Invalid microphone silence duration"))
+            queue.reportFailure(RecorderError.capture("Invalid microphone silence duration"))
             return false
         }
-        if micBufferQueue?.enqueueSilence(muted, from: startTime, until: endTime) == true {
+        if queue.enqueueSilence(muted, from: startTime, until: endTime) {
             lastMicWriteEndTime = endTime
             return true
         }
@@ -1036,13 +1197,20 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     }
 
     private func configureMicrophoneBufferQueue() {
-        guard let writer = micAudioAssetWriter, let input = micAudioInput else { return }
-        micBufferQueue = makeAudioBufferQueue(writer: writer, input: input) { [weak self] buffer in
+        let writerAndInput = withStateLock { () -> (AVAssetWriter, AVAssetWriterInput)? in
+            guard let writer = shared.micAudioAssetWriter, let input = shared.micAudioInput else { return nil }
+            return (writer, input)
+        }
+        guard let (writer, input) = writerAndInput else { return }
+        let queue = makeAudioBufferQueue(writer: writer, input: input) { [weak self] buffer in
 #if RECORDING_TIMELINE_TEST
             self?.testMicrophoneWrites.append((
                 CMSampleBufferGetPresentationTimeStamp(buffer), CMSampleBufferGetDuration(buffer)
             ))
 #endif
+        }
+        withStateLock {
+            shared.micBufferQueue = queue
         }
     }
 
@@ -1056,7 +1224,7 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         input: AVAssetWriterInput,
         onWrite: @escaping (CMSampleBuffer) -> Void
     ) -> AudioBufferQueue {
-        let sessionID = activeSessionID
+        let sessionID = withStateLock { shared.activeSessionID }
         return AudioBufferQueue(
             writer: writer,
             input: input,
@@ -1065,15 +1233,16 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             onWrite: onWrite,
             onFailure: { [weak self] error in
                 Task { @MainActor [weak self] in
-                    guard let self, let sessionID, self.activeSessionID == sessionID else { return }
+                    guard let self, let sessionID,
+                          self.withStateLock({ self.shared.activeSessionID }) == sessionID else { return }
                     self.onError?(sessionID, error)
                 }
             }
         )
     }
 
-    private func appendMicBufferToWriter(_ sampleBuffer: CMSampleBuffer) -> Bool {
-        guard micBufferQueue?.enqueue(sampleBuffer) == true else { return false }
+    private func appendMicBufferToWriter(_ sampleBuffer: CMSampleBuffer, queue: AudioBufferQueue) -> Bool {
+        guard queue.enqueue(sampleBuffer) else { return false }
         lastMicWriteEndTime = CMTimeAdd(
             CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
             CMSampleBufferGetDuration(sampleBuffer)
@@ -1172,21 +1341,25 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     }
 
     func pause() throws {
-        guard state == .recording else {
-            throw RecorderError.invalidState("Cannot pause: recorder is \(state.rawValue)")
+        let currentState = state
+        guard currentState == .recording else {
+            throw RecorderError.invalidState("Cannot pause: recorder is \(currentState.rawValue)")
         }
 
         videoQueue.sync {
-            if sessionStarted {
-                if let time = screenClockTime, time.isNumeric, CMTimeCompare(time, lastFrameTime) >= 0 {
-                    pauseStartTime = time
+            let clockTime = screenClockTime
+            withStateLock {
+                if shared.sessionStarted {
+                    if let time = clockTime, time.isNumeric, CMTimeCompare(time, shared.lastFrameTime) >= 0 {
+                        shared.pauseStartTime = time
+                    } else {
+                        shared.pauseStartTime = shared.lastFrameTime
+                    }
                 } else {
-                    pauseStartTime = lastFrameTime
+                    shared.pauseStartTime = nil
                 }
-            } else {
-                pauseStartTime = nil
+                shared.state = .paused
             }
-            state = .paused
         }
 
         cursorTracker.pause()
@@ -1201,25 +1374,56 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     }
 
     func resume() throws {
-        guard state == .paused else {
-            throw RecorderError.invalidState("Cannot resume: recorder is \(state.rawValue)")
+        let currentState = state
+        guard currentState == .paused else {
+            throw RecorderError.invalidState("Cannot resume: recorder is \(currentState.rawValue)")
         }
 
         videoQueue.sync {
             defer { pausedScreenFrame = nil }
-            if let start = pauseStartTime, let time = screenClockTime,
-               time.isNumeric, CMTimeCompare(time, start) >= 0 {
-                totalPauseDuration = CMTimeAdd(totalPauseDuration, CMTimeSubtract(time, start))
-                pauseStartTime = nil
-                if cameraEnabled {
-                    cameraRecorder.resumeWithScreenPause(totalPauseDuration)
+            let clockTime = screenClockTime
+            struct ResumedState {
+                let settledPause: Bool
+                let pausedDuration: CMTime
+                let cameraEnabled: Bool
+                let frame: CMSampleBuffer?
+                let position: CMTime?
+            }
+            let resumed = withStateLock { () -> ResumedState in
+                if let start = shared.pauseStartTime, let time = clockTime,
+                   time.isNumeric, CMTimeCompare(time, start) >= 0 {
+                    shared.totalPauseDuration = CMTimeAdd(shared.totalPauseDuration, CMTimeSubtract(time, start))
+                    shared.pauseStartTime = nil
+                    let position = shared.firstFrameTime.map {
+                        CMTimeSubtract(CMTimeSubtract(time, $0), shared.totalPauseDuration)
+                    }
+                    return ResumedState(
+                        settledPause: true,
+                        pausedDuration: shared.totalPauseDuration,
+                        cameraEnabled: shared.cameraEnabled,
+                        frame: pausedScreenFrame,
+                        position: position
+                    )
                 }
-                if let frame = pausedScreenFrame, let origin = firstFrameTime {
-                    let position = CMTimeSubtract(CMTimeSubtract(time, origin), totalPauseDuration)
+                return ResumedState(
+                    settledPause: false,
+                    pausedDuration: shared.totalPauseDuration,
+                    cameraEnabled: shared.cameraEnabled,
+                    frame: nil,
+                    position: nil
+                )
+            }
+            if resumed.settledPause {
+                if resumed.cameraEnabled {
+                    cameraRecorder.resumeWithScreenPause(resumed.pausedDuration)
+                }
+                if let frame = resumed.frame, let position = resumed.position {
                     writeScreenFrame(frame, at: position)
                 }
             }
-            state = .recording
+            withStateLock {
+                shared.state = .recording
+            }
         }
 
         cursorTracker.resume()
@@ -1227,23 +1431,26 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         if keyboardEnabled {
             keyboardTracker.resume()
         }
-
     }
 
     @MainActor
     func stop() async throws -> RecordingResult {
-        guard lifecycle.beginStop(state: state) else {
+        let currentState = state
+        guard lifecycle.beginStop(state: currentState) else {
             throw RecorderError.invalidState(
-                "Cannot stop: recorder is \(state.rawValue) or a lifecycle transition is in progress"
+                "Cannot stop: recorder is \(currentState.rawValue) or a lifecycle transition is in progress"
             )
         }
         streamFailures.markStopping()
 
-        let stoppedPosition = videoQueue.sync {
-            let position = screenClockTime.map { cameraTimelinePosition(at: $0) } ?? recordingDuration
+        let stoppedPosition = videoQueue.sync { () -> Double in
             pausedScreenFrame = nil
-            state = .idle
-            return max(position, recordingDuration)
+            let clockTime = screenClockTime
+            return withStateLock { () -> Double in
+                let position = clockTime.map { cameraTimelinePositionLocked(at: $0) } ?? shared.recordingDuration
+                shared.state = .idle
+                return max(position, shared.recordingDuration)
+            }
         }
         defer {
             resetRecordingState()
@@ -1261,8 +1468,9 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             keysFilePath = keyboardTracker.stop()
         }
 
+        let hadCamera = cameraEnabled
         var cameraFilePath: String? = nil
-        if cameraEnabled {
+        if hadCamera {
             closeCameraRange(at: stoppedPosition)
             cameraRecorder.setVisibleRanges(cameraVisibleRanges)
             if let result = cameraRecorder.stop() {
@@ -1272,12 +1480,16 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
 
         stopMicrophoneCapture()
 
+        let activeStream = withStateLock { () -> SCStream? in
+            let current = shared.stream
+            shared.stream = nil
+            return current
+        }
         do {
-            try await stream?.stopCapture()
+            try await activeStream?.stopCapture()
         } catch {
             // Ignore stop errors
         }
-        stream = nil
         RecordingCaptureWindowRegistry.shared.setFilterUpdater(nil)
 
         waitForPendingSamples()
@@ -1291,8 +1503,10 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
                     let finalizer = VideoFrameFinalizer(writer: writer, input: input, adaptor: adaptor, frame: pending.frame, time: pending.time)
                     try await finalizer.append()
                     lastVideoFrame = pending.frame
-                    lastVideoTime = pending.time
-                    videoFrameCount += 1
+                    withStateLock {
+                        shared.lastVideoTime = pending.time
+                        shared.videoFrameCount += 1
+                    }
                     pendingVideoFrame = nil
                 }
             } catch {
@@ -1302,10 +1516,11 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         if let writer = assetWriter, let input = videoInput, let adaptor = pixelBufferAdaptor,
            let frame = lastVideoFrame, writer.status == .writing, finishingError == nil {
             let stopTime = CMTime(seconds: stoppedPosition, preferredTimescale: 600_000_000)
-            let endTime = CMTimeMaximum(stopTime, CMTimeAdd(lastVideoTime, videoFrameDuration))
+            let currentLastVideoTime = withStateLock { shared.lastVideoTime }
+            let endTime = CMTimeMaximum(stopTime, CMTimeAdd(currentLastVideoTime, videoFrameDuration))
             let frameTime = CMTimeMaximum(
                 CMTimeSubtract(endTime, videoFrameDuration),
-                CMTimeAdd(lastVideoTime, CMTimeMultiplyByRatio(CMTimeSubtract(endTime, lastVideoTime), multiplier: 1, divisor: 2))
+                CMTimeAdd(currentLastVideoTime, CMTimeMultiplyByRatio(CMTimeSubtract(endTime, currentLastVideoTime), multiplier: 1, divisor: 2))
             )
             let finalizer = VideoFrameFinalizer(writer: writer, input: input, adaptor: adaptor, frame: frame, time: frameTime)
             do {
@@ -1329,17 +1544,21 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         } else {
             systemAudioInput?.markAsFinished()
         }
-        if let micBufferQueue {
+
+        let (currentMicBufferQueue, currentMicWriter, currentMicInput) = withStateLock {
+            (shared.micBufferQueue, shared.micAudioAssetWriter, shared.micAudioInput)
+        }
+        if let currentMicBufferQueue {
             do {
-                try await micBufferQueue.finish()
+                try await currentMicBufferQueue.finish()
             } catch {
                 if finishingError == nil { finishingError = error }
-                if micAudioAssetWriter?.status == .writing {
-                    micAudioInput?.markAsFinished()
+                if currentMicWriter?.status == .writing {
+                    currentMicInput?.markAsFinished()
                 }
             }
         } else {
-            micAudioInput?.markAsFinished()
+            currentMicInput?.markAsFinished()
         }
 
         let finalPath = config?.outputPath ?? ""
@@ -1366,11 +1585,11 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             }
         }
 
-        if micAudioAssetWriter?.status == .writing {
-            await micAudioAssetWriter?.finishWriting()
+        if currentMicWriter?.status == .writing {
+            await currentMicWriter?.finishWriting()
         }
 
-        if micAudioAssetWriter?.status == .failed, let error = micAudioAssetWriter?.error {
+        if currentMicWriter?.status == .failed, let error = currentMicWriter?.error {
             if finishingError == nil {
                 finishingError = RecorderError.capture("Mic audio writer error: \(error.localizedDescription)")
             }
@@ -1393,7 +1612,7 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             outputPath: finalPath,
             cursorPath: cursorFilePath,
             cameraPath: cameraFilePath,
-            cameraTrackMissing: cameraEnabled && cameraFilePath == nil,
+            cameraTrackMissing: hadCamera && cameraFilePath == nil,
             keysPath: keysFilePath,
             systemAudioPath: finalSystemAudioPath,
             micAudioPath: finalMicAudioPath,
@@ -1402,11 +1621,14 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     }
 
     func getStatus() -> (state: RecorderState, duration: Double) {
-        return (state, recordingDuration)
+        withStateLock {
+            (shared.state, shared.recordingDuration)
+        }
     }
 
     private func waitForPendingSamples() {
         videoQueue.sync {}
+        audioQueue.sync {}
         micQueue.sync {}
         writerQueue.sync {}
     }
@@ -1424,7 +1646,7 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
 
     @MainActor
     private func handleStreamFailure(_ error: Error, receivedDuringStop: Bool) {
-        guard let sessionID = activeSessionID else { return }
+        guard let sessionID = withStateLock({ shared.activeSessionID }) else { return }
         let classified = RecorderError.streamFailure(error, capturingWindow: config?.windowID != nil)
         if lifecycle.isStopping {
             if case RecorderError.targetClosed = classified { return }
@@ -1435,7 +1657,8 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             }
             return
         }
-        guard state == .recording || state == .paused || lifecycle.isStarting else { return }
+        let currentState = state
+        guard currentState == .recording || currentState == .paused || lifecycle.isStarting else { return }
         if lifecycle.isStarting {
             videoQueue.sync {
                 startupFrame?.finish(throwing: classified)
@@ -1462,30 +1685,23 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         systemAudioBufferQueue = nil
         systemAudioOutputPath = nil
         systemAudioSessionStarted = false
-        systemAudioActive = false
+        systemAudioAvailable = false
         systemAudioEverActive = false
         lastSystemAudioEndTime = .zero
         systemAudioWrittenEndTime = .zero
         systemAudioGapRemainder = .zero
-        micAudioAssetWriter = nil
-        micAudioInput = nil
-        micBufferQueue = nil
         micAudioOutputPath = nil
-        micAudioSessionStarted = false
         micPendingStartTime = nil
         micPauseAnchor = .zero
         lastMicWriteEndTime = nil
         firstMicTime = nil
         cameraVisibleRanges = []
         cameraRangeOpenStart = nil
-        sessionStarted = false
-        firstFrameTime = nil
-        pauseStartTime = nil
         pausedScreenFrame = nil
-        totalPauseDuration = .zero
-        recordingDuration = 0
-        activeSessionID = nil
         streamStopFailure = nil
+        withStateLock {
+            shared = SharedState()
+        }
         _ = streamFailures.close()
     }
 }
@@ -1506,114 +1722,211 @@ extension ScreenCaptureRecorder: SCStreamOutput {
 
     private func handleStreamSample(_ sampleBuffer: CMSampleBuffer, type: SCStreamOutputType) {
         guard CMSampleBufferDataIsReady(sampleBuffer) else { return }
-        if type == .screen && ScreenCaptureFrame.isStopped(sampleBuffer) { return }
+        switch type {
+        case .screen:
+            handleScreenSample(sampleBuffer)
+        case .audio:
+            if #available(macOS 13.0, *) {
+                handleAudioSample(sampleBuffer)
+            }
+        @unknown default:
+            return
+        }
+    }
+
+    private func handleScreenSample(_ sampleBuffer: CMSampleBuffer) {
+        guard !ScreenCaptureFrame.isStopped(sampleBuffer) else { return }
 
         let currentTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
-        if state == .paused {
-            if type == .screen {
-                if pauseStartTime == nil {
-                    pauseStartTime = currentTime
+        enum ScreenAction {
+            case ignore
+            case recordPausedFrame
+            case process(
+                isFirstFrame: Bool,
+                firstTime: CMTime,
+                pausedDuration: CMTime,
+                settledPause: Bool,
+                cameraEnabled: Bool,
+                activeSessionID: RecorderSessionID?
+            )
+        }
+
+        let action = withStateLock { () -> ScreenAction in
+            if shared.state == .paused {
+                if shared.pauseStartTime == nil {
+                    shared.pauseStartTime = currentTime
                 }
-                if CMSampleBufferGetImageBuffer(sampleBuffer) != nil {
-                    pausedScreenFrame = sampleBuffer
+                return .recordPausedFrame
+            }
+
+            guard shared.state == .recording || shared.acceptingStartupFrames else {
+                return .ignore
+            }
+
+            if !shared.sessionStarted {
+                guard ScreenCaptureFrame.canAnchorTimeline(sampleBuffer, type: .screen) else {
+                    return .ignore
                 }
             }
+
+            var settledPause = false
+            if let pauseStart = shared.pauseStartTime {
+                let pauseDuration = CMTimeSubtract(currentTime, pauseStart)
+                shared.totalPauseDuration = CMTimeAdd(shared.totalPauseDuration, pauseDuration)
+                shared.pauseStartTime = nil
+                settledPause = true
+            }
+
+            let isFirstFrame = !shared.sessionStarted
+            if isFirstFrame {
+                shared.firstFrameTime = currentTime
+                shared.sessionStarted = true
+            }
+
+            guard let firstTime = shared.firstFrameTime else { return .ignore }
+            return .process(
+                isFirstFrame: isFirstFrame,
+                firstTime: firstTime,
+                pausedDuration: shared.totalPauseDuration,
+                settledPause: settledPause,
+                cameraEnabled: shared.cameraEnabled,
+                activeSessionID: shared.activeSessionID
+            )
+        }
+
+        switch action {
+        case .ignore:
             return
+        case .recordPausedFrame:
+            if CMSampleBufferGetImageBuffer(sampleBuffer) != nil {
+                pausedScreenFrame = sampleBuffer
+            }
+            return
+        case let .process(isFirstFrame, firstTime, pausedDuration, settledPause, isCameraEnabled, sessionID):
+            if isFirstFrame {
+                assetWriter?.startSession(atSourceTime: .zero)
+                cursorTracker.syncWithVideoStart()
+                if keyboardEnabled {
+                    keyboardTracker.syncWithVideoStart()
+                }
+                if isCameraEnabled {
+                    if !syncCameraWithScreenTimeline(), let sessionID {
+                        Task { @MainActor in
+                            self.onError?(sessionID, RecorderError.capture("Could not synchronize camera and screen clocks"))
+                        }
+                    }
+                }
+                onFirstFrame?()
+                audioQueue.async { [weak self] in
+                    self?.startSystemAudioWriterIfReady()
+                }
+                startMicrophoneWriterIfReady()
+            }
+
+            if settledPause && isCameraEnabled {
+                cameraRecorder.resumeWithScreenPause(pausedDuration)
+            }
+
+            var presentationTime = CMTimeSubtract(currentTime, firstTime)
+            presentationTime = CMTimeSubtract(presentationTime, pausedDuration)
+            if CMTimeCompare(presentationTime, .zero) < 0 {
+                presentationTime = .zero
+            }
+
+            withStateLock {
+                shared.lastFrameTime = currentTime
+                shared.recordingDuration = CMTimeGetSeconds(presentationTime)
+            }
+
+            writeScreenFrame(sampleBuffer, at: presentationTime)
+        }
+    }
+
+    @available(macOS 13.0, *)
+    private func handleAudioSample(_ sampleBuffer: CMSampleBuffer) {
+        let currentTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+
+        enum AudioAction {
+            case ignore
+            case settleOnly(pausedDuration: CMTime, cameraEnabled: Bool)
+            case process(
+                firstTime: CMTime,
+                pausedDuration: CMTime,
+                settledPause: Bool,
+                cameraEnabled: Bool
+            )
         }
 
-        guard state == .recording || acceptingStartupFrames else { return }
+        let action = withStateLock { () -> AudioAction in
+            guard shared.state != .paused else { return .ignore }
+            guard shared.state == .recording || shared.acceptingStartupFrames else { return .ignore }
+            guard shared.sessionStarted, let firstTime = shared.firstFrameTime else { return .ignore }
 
-        if !sessionStarted {
-            guard ScreenCaptureFrame.canAnchorTimeline(sampleBuffer, type: type) else { return }
+            var settledPause = false
+            if let pauseStart = shared.pauseStartTime {
+                let pauseDuration = CMTimeSubtract(currentTime, pauseStart)
+                shared.totalPauseDuration = CMTimeAdd(shared.totalPauseDuration, pauseDuration)
+                shared.pauseStartTime = nil
+                settledPause = true
+            }
+
+            guard shared.systemAudioActive else {
+                return settledPause
+                    ? .settleOnly(pausedDuration: shared.totalPauseDuration, cameraEnabled: shared.cameraEnabled)
+                    : .ignore
+            }
+
+            return .process(
+                firstTime: firstTime,
+                pausedDuration: shared.totalPauseDuration,
+                settledPause: settledPause,
+                cameraEnabled: shared.cameraEnabled
+            )
         }
 
-        let sampleForTimeline: CMSampleBuffer
-        if type == .audio {
+        switch action {
+        case .ignore:
+            return
+        case let .settleOnly(pausedDuration, isCameraEnabled):
+            if isCameraEnabled {
+                cameraRecorder.resumeWithScreenPause(pausedDuration)
+            }
+            return
+        case let .process(firstTime, pausedDuration, settledPause, isCameraEnabled):
+            if settledPause && isCameraEnabled {
+                cameraRecorder.resumeWithScreenPause(pausedDuration)
+            }
+
+            startSystemAudioWriterIfReady()
+            guard let systemAudioBufferQueue else { return }
+
             guard let interleaved = interleavedAudioSampleBuffer(sampleBuffer) else {
-                systemAudioBufferQueue?.reportFailure(
+                systemAudioBufferQueue.reportFailure(
                     RecorderError.capture("Could not normalize non-interleaved system audio")
                 )
                 return
             }
-            sampleForTimeline = interleaved
-        } else {
-            sampleForTimeline = sampleBuffer
-        }
 
-        if let pauseStart = pauseStartTime {
-            let pauseDuration = CMTimeSubtract(currentTime, pauseStart)
-            totalPauseDuration = CMTimeAdd(totalPauseDuration, pauseDuration)
-            pauseStartTime = nil
-        }
+            var presentationTime = CMTimeSubtract(currentTime, firstTime)
+            presentationTime = CMTimeSubtract(presentationTime, pausedDuration)
+            var timedSampleBuffer = interleaved
 
-        if !sessionStarted {
-            firstFrameTime = currentTime
-            assetWriter?.startSession(atSourceTime: .zero)
-            sessionStarted = true
-            cursorTracker.syncWithVideoStart()
-            if keyboardEnabled {
-                keyboardTracker.syncWithVideoStart()
-            }
-            if cameraEnabled {
-                if !syncCameraWithScreenTimeline(), let sessionID = activeSessionID {
-                    Task { @MainActor in
-                        self.onError?(sessionID, RecorderError.capture("Could not synchronize camera and screen clocks"))
-                    }
-                }
-            }
-            onFirstFrame?()
-        }
-
-        if cameraEnabled {
-            cameraRecorder.resumeWithScreenPause(totalPauseDuration)
-        }
-
-        if !systemAudioSessionStarted && systemAudioAssetWriter != nil {
-            systemAudioAssetWriter?.startSession(atSourceTime: .zero)
-            configureSystemAudioBufferQueue()
-            systemAudioSessionStarted = true
-        }
-
-        startMicrophoneWriterIfReady()
-
-        guard let firstTime = firstFrameTime else { return }
-
-        var presentationTime = CMTimeSubtract(currentTime, firstTime)
-        presentationTime = CMTimeSubtract(presentationTime, totalPauseDuration)
-        var timedSampleBuffer = sampleForTimeline
-
-        if CMTimeCompare(presentationTime, .zero) < 0 {
-            if #available(macOS 13.0, *), type == .audio {
-                let timelineStart = CMTimeAdd(firstTime, totalPauseDuration)
+            if CMTimeCompare(presentationTime, .zero) < 0 {
+                let timelineStart = CMTimeAdd(firstTime, pausedDuration)
                 do {
-                    guard let suffix = try audioSuffix(sampleForTimeline, atOrAfter: timelineStart) else { return }
+                    guard let suffix = try audioSuffix(interleaved, atOrAfter: timelineStart) else { return }
                     timedSampleBuffer = suffix
                     presentationTime = CMTimeSubtract(CMSampleBufferGetPresentationTimeStamp(suffix), timelineStart)
                 } catch {
-                    systemAudioBufferQueue?.reportFailure(
+                    systemAudioBufferQueue.reportFailure(
                         RecorderError.capture("Pre-anchor system audio trim failed: \(error.localizedDescription)")
                     )
                     return
                 }
-            } else {
-                presentationTime = .zero
             }
-        }
 
-        if type == .screen {
-            lastFrameTime = currentTime
-            recordingDuration = CMTimeGetSeconds(presentationTime)
-
-            writeScreenFrame(sampleBuffer, at: presentationTime)
-        } else if #available(macOS 13.0, *), type == .audio {
-            if systemAudioActive {
-                appendSystemAudioBuffer(timedSampleBuffer, at: presentationTime)
-            } else if let muted = createMutedSampleBuffer(from: timedSampleBuffer) {
-                appendSystemAudioBuffer(muted, at: presentationTime)
-            } else {
-                systemAudioBufferQueue?.reportFailure(RecorderError.capture("Could not create system audio silence"))
-            }
+            appendSystemAudioBuffer(timedSampleBuffer, at: presentationTime)
         }
     }
 
@@ -1623,7 +1936,10 @@ extension ScreenCaptureRecorder: SCStreamOutput {
             let pixelBufferAdaptor = pixelBufferAdaptor
         else { return }
 
-        if videoFrameCount > 0 && CMTimeCompare(presentationTime, lastVideoTime) <= 0 {
+        let (currentFrameCount, currentLastVideoTime) = withStateLock {
+            (shared.videoFrameCount, shared.lastVideoTime)
+        }
+        if currentFrameCount > 0 && CMTimeCompare(presentationTime, currentLastVideoTime) <= 0 {
             return
         }
 
@@ -1672,8 +1988,10 @@ extension ScreenCaptureRecorder: SCStreamOutput {
                                   adaptor: AVAssetWriterInputPixelBufferAdaptor) -> Bool {
         guard assetWriter?.status == .writing, input.isReadyForMoreMediaData,
               adaptor.append(frame, withPresentationTime: time) else { return false }
-        videoFrameCount += 1
-        lastVideoTime = time
+        withStateLock {
+            shared.videoFrameCount += 1
+            shared.lastVideoTime = time
+        }
         lastVideoFrame = frame
         return true
     }
@@ -1683,7 +2001,7 @@ extension ScreenCaptureRecorder: SCStreamOutput {
     func testBeginStreamStartup(config: RecordingConfig, sessionID: RecorderSessionID) {
         precondition(lifecycle.beginStart(state: state))
         self.config = config
-        activeSessionID = sessionID
+        withStateLock { shared.activeSessionID = sessionID }
     }
 
     @MainActor
@@ -1703,21 +2021,25 @@ extension ScreenCaptureRecorder: SCStreamOutput {
     @MainActor
     func testFinishStreamStartup(recording: Bool) {
         lifecycle.finishStart()
-        state = recording ? .recording : .idle
-        if !recording { activeSessionID = nil }
+        withStateLock {
+            shared.state = recording ? .recording : .idle
+            if !recording { shared.activeSessionID = nil }
+        }
     }
 
     func testStartTimeline() {
-        state = .recording
+        withStateLock { shared.state = .recording }
     }
 
     func testSetCameraClockTime(_ time: CMTime?) {
-        testCameraClockTime = time
+        withStateLock { shared.testCameraClockTime = time }
     }
 
     func testSetMicrophoneClocks(_ microphone: AnyObject?, _ screen: CMClock?) {
-        testMicrophoneClock = microphone
-        testMicrophoneScreenClock = screen
+        withStateLock {
+            shared.testMicrophoneClock = microphone
+            shared.testMicrophoneScreenClock = screen
+        }
     }
 
     func testSetVideoBackpressure(_ enabled: Bool) {
@@ -1729,19 +2051,30 @@ extension ScreenCaptureRecorder: SCStreamOutput {
     var testCameraRanges: [(start: Double, end: Double)] { cameraVisibleRanges }
 
     func testProcessSample(_ sampleBuffer: CMSampleBuffer, type: SCStreamOutputType) {
+        if type == .audio {
+            audioQueue.sync { handleStreamSample(sampleBuffer, type: type) }
+            return
+        }
         handleStreamSample(sampleBuffer, type: type)
     }
 
     func testProcessStreamSample(_ sampleBuffer: CMSampleBuffer, type: SCStreamOutputType, stream: AnyObject) {
-        handleStreamSample(sampleBuffer, type: type, streamID: ObjectIdentifier(stream))
+        let streamID = ObjectIdentifier(stream)
+        if type == .audio {
+            audioQueue.sync { handleStreamSample(sampleBuffer, type: type, streamID: streamID) }
+            return
+        }
+        handleStreamSample(sampleBuffer, type: type, streamID: streamID)
     }
 
     func testBeginResume(from time: CMTime) {
-        pauseStartTime = time
+        withStateLock { shared.pauseStartTime = time }
     }
 
     var testTimeline: (started: Bool, first: CMTime?, pause: CMTime?, pausedDuration: CMTime) {
-        (sessionStarted, firstFrameTime, pauseStartTime, totalPauseDuration)
+        withStateLock {
+            (shared.sessionStarted, shared.firstFrameTime, shared.pauseStartTime, shared.totalPauseDuration)
+        }
     }
 
     func testMutedSample(_ sampleBuffer: CMSampleBuffer) -> CMSampleBuffer? {
@@ -1766,11 +2099,13 @@ extension ScreenCaptureRecorder: SCStreamOutput {
     }
 
     func testConfigureMicrophone(writer: AVAssetWriter, input: AVAssetWriterInput, writtenVideo: Bool = true) {
-        micAudioAssetWriter = writer
-        micAudioInput = input
-        if writtenVideo {
-            videoFrameCount = 1
-            lastVideoTime = CMTime(value: 1, timescale: 1)
+        withStateLock {
+            shared.micAudioAssetWriter = writer
+            shared.micAudioInput = input
+            if writtenVideo {
+                shared.videoFrameCount = 1
+                shared.lastVideoTime = CMTime(value: 1, timescale: 1)
+            }
         }
         configureMicrophoneBufferQueue()
     }
@@ -1779,7 +2114,7 @@ extension ScreenCaptureRecorder: SCStreamOutput {
         installMicrophoneWriter(writer, input: input)
     }
 
-    var testMicrophoneWriterStarted: Bool { videoQueue.sync { micAudioSessionStarted } }
+    var testMicrophoneWriterStarted: Bool { withStateLock { shared.micAudioSessionStarted } }
 
     func testWriteMicrophone(_ sampleBuffer: CMSampleBuffer, pendingStart: CMTime) {
         micPendingStartTime = pendingStart
@@ -1816,33 +2151,80 @@ extension ScreenCaptureRecorder: SCStreamOutput {
     }
 
     func testFinishMicrophone() async throws {
-        try await micBufferQueue?.finish()
+        let queue = withStateLock { shared.micBufferQueue }
+        try await queue?.finish()
     }
 
     func testConfigureSystemAudio(writer: AVAssetWriter, input: AVAssetWriterInput) {
-        systemAudioAssetWriter = writer
-        systemAudioInput = input
-        configureSystemAudioBufferQueue()
+        audioQueue.sync {
+            systemAudioAssetWriter = writer
+            systemAudioInput = input
+            configureSystemAudioBufferQueue()
+        }
     }
 
     func testConfigureSystemAudioForStream(writer: AVAssetWriter, input: AVAssetWriterInput) {
-        testConfigureSystemAudio(writer: writer, input: input)
-        systemAudioSessionStarted = true
-        systemAudioActive = true
+        audioQueue.sync {
+            systemAudioAssetWriter = writer
+            systemAudioInput = input
+            configureSystemAudioBufferQueue()
+            systemAudioSessionStarted = true
+        }
+        withStateLock { shared.systemAudioActive = true }
+    }
+
+    func testConfigureLazySystemAudio(outputDirectory: URL) {
+        config = RecordingConfig(
+            x: nil, y: nil, width: nil, height: nil, displayID: nil, windowID: nil,
+            excludedWindowIDs: [], includeAudio: false, micEnabled: false,
+            micDeviceId: nil, micDeviceName: nil, cameraEnabled: false,
+            cameraDeviceId: nil, cameraDeviceName: nil, keyboardEnabled: false,
+            frameRate: 30, outputPath: outputDirectory.appendingPathComponent("recording.mov").path,
+            iosDeviceId: nil, iosDeviceName: nil
+        )
+        systemAudioAvailable = true
+        systemAudioEverActive = false
+        withStateLock {
+            shared.state = .recording
+            shared.systemAudioActive = false
+        }
+    }
+
+    var testHasSystemAudioWriter: Bool {
+        audioQueue.sync { systemAudioAssetWriter != nil }
+    }
+
+    var testSystemAudioFragmentInterval: CMTime? {
+        audioQueue.sync { systemAudioAssetWriter?.movieFragmentInterval }
+    }
+
+    var testVideoWriterFragmentInterval: CMTime? {
+        assetWriter?.movieFragmentInterval
+    }
+
+    func testFinalizeSystemAudioWriter() async throws {
+        let (queue, writer) = audioQueue.sync { (systemAudioBufferQueue, systemAudioAssetWriter) }
+        try await queue?.finish()
+        if writer?.status == .writing {
+            await writer?.finishWriting()
+        }
     }
 
     func testWriteSystemAudio(_ sampleBuffer: CMSampleBuffer, at time: CMTime) {
-        appendSystemAudioBuffer(sampleBuffer, at: time)
+        audioQueue.sync {
+            appendSystemAudioBuffer(sampleBuffer, at: time)
+        }
     }
 
     func testFinishSystemAudio() async throws {
-        try await systemAudioBufferQueue?.finish()
+        let queue = audioQueue.sync { systemAudioBufferQueue }
+        try await queue?.finish()
     }
 
     func testConfigureStop(writer: AVAssetWriter, input: AVAssetWriterInput) {
         assetWriter = writer
         videoInput = input
-        state = .recording
+        withStateLock { shared.state = .recording }
     }
 
     @MainActor
@@ -1855,6 +2237,14 @@ extension ScreenCaptureRecorder: SCStreamOutput {
             isWindow: false
         )
         precondition(assetWriter?.startWriting() == true)
+    }
+
+    @MainActor
+    func testCancelScreenWriter() {
+        assetWriter?.cancelWriting()
+        assetWriter = nil
+        videoInput = nil
+        pixelBufferAdaptor = nil
     }
 
     @MainActor

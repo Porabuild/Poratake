@@ -106,6 +106,9 @@ pub fn run_with_camera_segments_presence(
                 &request,
                 &request.output,
                 &mut session,
+                EncodeOptions {
+                    include_audio: true,
+                },
                 progress,
                 should_cancel,
             );
@@ -138,20 +141,31 @@ pub(super) struct Session<'a> {
     pub(super) camera_frame: Option<Pixmap>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct EncodeOptions {
+    pub(super) include_audio: bool,
+}
+
 pub(super) fn encode(
     request: &Request,
     output: &Path,
     session: &mut Session<'_>,
+    options: EncodeOptions,
     progress: &mut dyn FnMut(f32),
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let first_frame_duration = session.engine.first_frame_duration();
-    let audio_track = build_audio(
-        &request.project,
-        &request.state,
-        session.source_duration,
-        (session.total_duration - first_frame_duration).max(0.0),
-    );
+    let audio_track = options
+        .include_audio
+        .then(|| {
+            build_audio(
+                &request.project,
+                &request.state,
+                session.source_duration,
+                (session.total_duration - first_frame_duration).max(0.0),
+            )
+        })
+        .flatten();
     let mut encoder = Encoder::create(
         output,
         Settings {

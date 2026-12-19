@@ -328,7 +328,7 @@ impl ScreenRecorderModule {
             // output per frame; Wayland blocks per frame on the portal
             // stream, and opening it waits for the user's consent — exactly
             // why this whole setup runs off the router thread.
-            let mut grab_frame: Box<dyn FnMut() -> anyhow::Result<RgbaImage>>;
+            let mut grab_frame: Box<dyn FnMut() -> anyhow::Result<Arc<RgbaImage>>>;
             let mut window_bounds = None;
             let mut wayland_cursor = None;
             let grab = match backend {
@@ -345,7 +345,7 @@ impl ScreenRecorderModule {
                         let grab = source.bounds();
                         window_bounds = Some(source.bounds_tracker());
                         let target = even_video_dimensions((grab.width as u32, grab.height as u32));
-                        grab_frame = Box::new(move || source.capture_frame(target));
+                        grab_frame = Box::new(move || source.capture_frame(target).map(Arc::new));
                         grab
                     } else {
                         let region = match x11_region_source(capture_rect) {
@@ -377,6 +377,7 @@ impl ScreenRecorderModule {
                                 grab.width as u16,
                                 grab.height as u16,
                             )
+                            .map(Arc::new)
                         });
                         grab
                     }
@@ -534,6 +535,7 @@ impl ScreenRecorderModule {
             if let Some(input) = input.as_ref() {
                 input.sync_origin();
             }
+            *control.pace.lock().unwrap() = Instant::now();
 
             let pump_stdin = stdin.clone();
 
@@ -862,12 +864,16 @@ fn finalize_stop(
     };
     for track in &mut active.tracks {
         track.wait_finalized();
+        if std::fs::metadata(&track.path).is_ok_and(|metadata| metadata.len() == 0) {
+            let _ = std::fs::remove_file(&track.path);
+        }
     }
     let track_path = |kind: TrackKind| {
         active
             .tracks
             .iter()
             .find(|track| track.kind == kind)
+            .filter(|track| std::fs::metadata(&track.path).is_ok_and(|metadata| metadata.len() > 0))
             .map(|track| track.path.to_string_lossy().into_owned())
     };
     let system_audio_path = track_path(TrackKind::System);
@@ -1073,11 +1079,57 @@ fn swap_to_software_encoder(fallback: SoftwareFallback) -> Option<ChildStdin> {
     new_stdin.lock().unwrap().take()
 }
 
+const MAX_CATCHUP_REPEATS: u64 = 5;
+
+enum RepeatOutcome {
+    Continue,
+    Interrupted,
+    Closed,
+    WriteFailed,
+}
+
+fn missed_frame_slots(behind: Duration, frame_interval: Duration) -> u64 {
+    let interval_nanos = frame_interval.as_nanos();
+    if interval_nanos == 0 {
+        return 0;
+    }
+    (behind.as_nanos() / interval_nanos) as u64
+}
+
+fn emit_repeat_frames(
+    repeats: u64,
+    frame: &RgbaImage,
+    stdin: &Mutex<Option<ChildStdin>>,
+    control: &PumpControl,
+    frame_interval: Duration,
+) -> RepeatOutcome {
+    for _ in 0..repeats {
+        if control.stop.load(Ordering::SeqCst)
+            || control.state.load(Ordering::SeqCst) == STATE_PAUSED
+        {
+            return RepeatOutcome::Interrupted;
+        }
+        let wrote = {
+            let mut pipe_guard = stdin.lock().unwrap();
+            match pipe_guard.as_mut() {
+                Some(pipe) => pipe.write_all(frame.as_raw()).is_ok(),
+                None => return RepeatOutcome::Closed,
+            }
+        };
+        if !wrote {
+            return RepeatOutcome::WriteFailed;
+        }
+        control.frames.fetch_add(1, Ordering::SeqCst);
+        *control.pace.lock().unwrap() += frame_interval;
+    }
+    RepeatOutcome::Continue
+}
+
 /// Drives one recording session's frame pump: grabs a frame, feeds it to the
 /// encoder pipe, and paces or pauses on the shared control state. Runs on the
 /// session-setup thread until stop or a fatal error closes the pipe.
 fn run_pump(
-    mut grab_frame: Box<dyn FnMut() -> anyhow::Result<RgbaImage>>,
+    mut grab_frame: Box<dyn FnMut() -> anyhow::Result<Arc<RgbaImage>>>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     control: Arc<PumpControl>,
     frame_rate: u32,
@@ -1085,6 +1137,7 @@ fn run_pump(
     mut fallback: Option<SoftwareFallback>,
 ) {
     let frame_interval = Duration::from_secs_f64(1.0 / f64::from(frame_rate.max(1)));
+    let mut last_frame: Option<Arc<RgbaImage>> = None;
 
     loop {
         if control.stop.load(Ordering::SeqCst) {
@@ -1092,7 +1145,7 @@ fn run_pump(
         }
         // A paused session parks here until it resumes or stops; the pacing
         // deadline restarts afterwards so no stale burst is emitted.
-        {
+        let missed_repeats = {
             let mut next_at = control.pace.lock().unwrap();
             while control.state.load(Ordering::SeqCst) == STATE_PAUSED
                 && !control.stop.load(Ordering::SeqCst)
@@ -1104,16 +1157,38 @@ fn run_pump(
             }
             let now = Instant::now();
             if *next_at < now {
-                *next_at = now;
+                if last_frame.is_some() {
+                    missed_frame_slots(now.saturating_duration_since(*next_at), frame_interval)
+                        .min(MAX_CATCHUP_REPEATS)
+                } else {
+                    *next_at = now;
+                    0
+                }
+            } else {
+                let wait = next_at.saturating_duration_since(now);
+                if !wait.is_zero() {
+                    let _ = control.pace_changed.wait_timeout(next_at, wait).unwrap();
+                    if control.state.load(Ordering::SeqCst) == STATE_PAUSED
+                        || control.stop.load(Ordering::SeqCst)
+                    {
+                        continue;
+                    }
+                }
+                0
             }
-            let wait = next_at.saturating_duration_since(now);
-            if !wait.is_zero() {
-                let (guard, _) = control.pace_changed.wait_timeout(next_at, wait).unwrap();
-                next_at = guard;
-                if control.state.load(Ordering::SeqCst) == STATE_PAUSED
-                    || control.stop.load(Ordering::SeqCst)
-                {
-                    continue;
+        };
+
+        if missed_repeats > 0
+            && let Some(prev) = last_frame.as_ref()
+        {
+            match emit_repeat_frames(missed_repeats, prev, &stdin, &control, frame_interval) {
+                RepeatOutcome::Continue => {}
+                RepeatOutcome::Interrupted => continue,
+                RepeatOutcome::Closed => break,
+                RepeatOutcome::WriteFailed => {
+                    let _ = fatal.send("the encoder stopped before the recording finished".into());
+                    control.first_frame.lock().unwrap().take();
+                    break;
                 }
             }
         }
@@ -1162,6 +1237,7 @@ fn run_pump(
                 {
                     let _ = sender.send(());
                 }
+                last_frame = Some(image);
                 *control.pace.lock().unwrap() += frame_interval;
             }
             Err(error) => {
@@ -1206,7 +1282,7 @@ fn spawn_ffmpeg_with_encoder(
     frame_rate: u32,
     output_path: &std::path::Path,
 ) -> Option<(Child, Arc<Mutex<Option<ChildStdin>>>)> {
-    let args = ffmpeg::linux_h264_encode_args(
+    let args = ffmpeg::linux_h264_recording_args(
         kind,
         "rgba",
         width,
@@ -1322,7 +1398,7 @@ mod tests {
                     return Err(anyhow::anyhow!("transient capture failure"));
                 }
                 frame_control.stop.store(true, Ordering::SeqCst);
-                Ok(RgbaImage::from_pixel(2, 2, Rgba([1, 2, 3, 255])))
+                Ok(Arc::new(RgbaImage::from_pixel(2, 2, Rgba([1, 2, 3, 255]))))
             }),
             stdin.clone(),
             control.clone(),
@@ -1371,7 +1447,7 @@ mod tests {
                     continue_frame_receiver
                         .recv()
                         .expect("allow in-flight frame to finish");
-                    Ok(RgbaImage::from_pixel(2, 2, Rgba([1, 2, 3, 255])))
+                    Ok(Arc::new(RgbaImage::from_pixel(2, 2, Rgba([1, 2, 3, 255]))))
                 }),
                 pump_stdin,
                 pump_control,
@@ -1443,7 +1519,11 @@ mod tests {
             run_pump(
                 Box::new(move || {
                     frame_started_sender.send(()).expect("signal frame start");
-                    Ok(RgbaImage::from_pixel(2048, 512, Rgba([1, 2, 3, 255])))
+                    Ok(Arc::new(RgbaImage::from_pixel(
+                        2048,
+                        512,
+                        Rgba([1, 2, 3, 255]),
+                    )))
                 }),
                 pump_stdin,
                 pump_control,
@@ -1550,7 +1630,11 @@ mod tests {
             run_pump(
                 Box::new(move || {
                     frame_started_sender.send(()).expect("signal frame start");
-                    Ok(RgbaImage::from_pixel(2048, 512, Rgba([1, 2, 3, 255])))
+                    Ok(Arc::new(RgbaImage::from_pixel(
+                        2048,
+                        512,
+                        Rgba([1, 2, 3, 255]),
+                    )))
                 }),
                 pump_stdin,
                 pump_control,
@@ -1647,7 +1731,7 @@ mod tests {
                     continue_frame_receiver
                         .recv()
                         .expect("release blocked frame capture");
-                    Ok(RgbaImage::from_pixel(2, 2, Rgba([1, 2, 3, 255])))
+                    Ok(Arc::new(RgbaImage::from_pixel(2, 2, Rgba([1, 2, 3, 255]))))
                 }),
                 pump_stdin,
                 pump_control,
@@ -1724,7 +1808,7 @@ mod tests {
                     continue_frame_receiver
                         .recv()
                         .expect("release blocked frame capture");
-                    Ok(RgbaImage::from_pixel(2, 2, Rgba([1, 2, 3, 255])))
+                    Ok(Arc::new(RgbaImage::from_pixel(2, 2, Rgba([1, 2, 3, 255]))))
                 }),
                 pump_stdin,
                 pump_control,
@@ -1982,7 +2066,7 @@ mod tests {
             failed_label: "h264_nvenc",
         });
         let frame_control = control.clone();
-        let image = RgbaImage::from_pixel(256, 256, Rgba([9, 8, 7, 255]));
+        let image = Arc::new(RgbaImage::from_pixel(256, 256, Rgba([9, 8, 7, 255])));
         let expected = image.as_raw().clone();
 
         run_pump(
@@ -2005,5 +2089,100 @@ mod tests {
         let actual = std::fs::read(&output).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn missed_frame_slots_computes_exact_overrun_count() {
+        let interval = Duration::from_millis(33);
+        assert_eq!(missed_frame_slots(Duration::ZERO, interval), 0);
+        assert_eq!(missed_frame_slots(Duration::from_millis(32), interval), 0);
+        assert_eq!(missed_frame_slots(Duration::from_millis(33), interval), 1);
+        assert_eq!(missed_frame_slots(Duration::from_millis(100), interval), 3);
+        assert_eq!(
+            missed_frame_slots(Duration::from_millis(100), Duration::ZERO),
+            0
+        );
+    }
+
+    #[test]
+    fn pump_repeats_latest_frame_on_overrun_to_keep_frame_count_aligned_with_elapsed_time() {
+        let frame_rate = 30_u32;
+        let frame_interval = Duration::from_secs_f64(1.0 / f64::from(frame_rate));
+        let control = Arc::new(PumpControl {
+            state: AtomicU8::new(STATE_RECORDING),
+            stop: AtomicBool::new(false),
+            frames: AtomicU64::new(0),
+            failures: AtomicU32::new(0),
+            first_frame: Mutex::new(None),
+            done: Mutex::new(None),
+            pace: Mutex::new(Instant::now()),
+            pace_changed: Condvar::new(),
+        });
+        let (done_sender, done_receiver) = std::sync::mpsc::channel();
+        *control.done.lock().unwrap() = Some(done_sender);
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn raw-frame sink");
+        let stdin = Arc::new(Mutex::new(child.stdin.take()));
+
+        let frame_a = Arc::new(RgbaImage::from_pixel(2, 2, Rgba([10, 20, 30, 255])));
+        let frame_b = Arc::new(RgbaImage::from_pixel(2, 2, Rgba([40, 50, 60, 255])));
+        let frame_c = Arc::new(RgbaImage::from_pixel(2, 2, Rgba([70, 80, 90, 255])));
+        let grab_a = frame_a.clone();
+        let grab_b = frame_b.clone();
+        let grab_c = frame_c.clone();
+        let grab_control = control.clone();
+        let mut grab_index = 0_usize;
+        let (fatal_sender, fatal_receiver) = std::sync::mpsc::channel();
+
+        run_pump(
+            Box::new(move || {
+                let current = grab_index;
+                grab_index += 1;
+                match current {
+                    0 => {
+                        *grab_control.pace.lock().unwrap() =
+                            Instant::now() - (frame_interval * 4 + Duration::from_millis(5));
+                        Ok(grab_a.clone())
+                    }
+                    1 => {
+                        assert_eq!(grab_control.frames.load(Ordering::SeqCst), 4);
+                        *grab_control.pace.lock().unwrap() = Instant::now() - (frame_interval * 12);
+                        Ok(grab_b.clone())
+                    }
+                    2 => {
+                        assert_eq!(grab_control.frames.load(Ordering::SeqCst), 10);
+                        grab_control.stop.store(true, Ordering::SeqCst);
+                        Ok(grab_c.clone())
+                    }
+                    _ => unreachable!("pump should have stopped after grab 2"),
+                }
+            }),
+            stdin.clone(),
+            control.clone(),
+            frame_rate,
+            fatal_sender,
+            None,
+        );
+
+        assert!(fatal_receiver.try_recv().is_err());
+        done_receiver.recv().expect("pump completion");
+        drop(stdin.lock().unwrap().take());
+        let output = child.wait_with_output().expect("collect piped frames");
+        assert!(output.status.success());
+        assert_eq!(control.frames.load(Ordering::SeqCst), 11);
+
+        let mut expected = Vec::new();
+        for _ in 0..4 {
+            expected.extend_from_slice(frame_a.as_raw());
+        }
+        for _ in 0..6 {
+            expected.extend_from_slice(frame_b.as_raw());
+        }
+        expected.extend_from_slice(frame_c.as_raw());
+        assert_eq!(output.stdout, expected);
     }
 }

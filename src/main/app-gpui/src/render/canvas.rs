@@ -139,10 +139,11 @@ impl Canvas {
     }
 
     pub fn is_identity_unclipped(&self) -> bool {
-        self.state.transform == Transform::identity()
-            && self.state.clip.is_none()
-            && self.state.alpha == 1.0
-            && self.state.shadow.is_none()
+        self.state.transform == Transform::identity() && self.is_unclipped_opaque()
+    }
+
+    pub(crate) fn is_unclipped_opaque(&self) -> bool {
+        self.state.clip.is_none() && self.state.alpha == 1.0 && self.state.shadow.is_none()
     }
 
     pub fn pixel_grid_origin(&self) -> (f64, f64) {

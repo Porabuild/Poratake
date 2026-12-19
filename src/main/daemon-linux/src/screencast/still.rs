@@ -91,7 +91,7 @@ pub fn capture_window() -> Result<RgbaImage> {
         target: None,
     })?;
     let frame = screencast.latest_frame(Instant::now() + FRAME_TIMEOUT)?;
-    Ok(frame.image.clone())
+    Ok((*frame.image).clone())
 }
 
 fn portal_screenshot_image() -> Result<RgbaImage> {

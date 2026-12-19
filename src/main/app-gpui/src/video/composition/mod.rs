@@ -82,11 +82,19 @@ pub struct Frames<'a> {
     pub camera: Option<PixmapRef<'a>>,
 }
 
+struct CachedWallpaper {
+    width: u32,
+    height: u32,
+    transform: tiny_skia::Transform,
+    pixmap: Pixmap,
+}
+
 pub struct Engine {
     config: Config,
     zoom_cache: ZoomCache,
     video_shadows: PathShadowCache,
     camera_shadows: PathShadowCache,
+    wallpaper_cache: Option<CachedWallpaper>,
     video_segments: Vec<VideoSegment>,
     cached_dimensions: (u32, u32),
 }
@@ -100,6 +108,7 @@ impl Engine {
             zoom_cache: ZoomCache::default(),
             video_shadows: PathShadowCache::default(),
             camera_shadows: PathShadowCache::default(),
+            wallpaper_cache: None,
             video_segments,
             cached_dimensions,
         }
@@ -112,14 +121,22 @@ impl Engine {
     /// Replaces the editor state. The zoom caches are keyed by segment, so they
     /// are dropped whenever the timeline could have changed.
     pub fn set_state(&mut self, state: VideoEditorState) {
+        if self.config.state.wallpaper != state.wallpaper {
+            self.wallpaper_cache = None;
+        }
         self.video_segments = segments::to_video_segments(&state.segments);
         self.config.state = state;
         self.zoom_cache.clear();
-        self.cached_dimensions = composition_dimensions(&self.config);
+        let next_dimensions = composition_dimensions(&self.config);
+        if self.cached_dimensions != next_dimensions {
+            self.wallpaper_cache = None;
+            self.cached_dimensions = next_dimensions;
+        }
     }
 
     pub fn set_background_image(&mut self, image: Option<Pixmap>) {
         self.config.background_image = image;
+        self.wallpaper_cache = None;
     }
 
     pub fn set_first_frame_image(&mut self, image: Option<Pixmap>) {
@@ -219,6 +236,59 @@ impl Engine {
         redaction::apply(self, canvas.into_pixmap(), timeline_time, frames)
     }
 
+    fn render_wallpaper(
+        &mut self,
+        canvas: &mut Canvas,
+        effective_width: f64,
+        effective_height: f64,
+    ) -> wallpaper::Layout {
+        let wallpaper = Some(&self.config.state.wallpaper);
+        let transform = canvas.transform();
+        let cacheable = canvas.is_unclipped_opaque()
+            && transform.tx == 0.0
+            && transform.ty == 0.0
+            && transform.kx == 0.0
+            && transform.ky == 0.0
+            && wallpaper::has_backdrop(wallpaper, self.config.background_image.is_some());
+
+        if !cacheable {
+            return wallpaper::render(
+                canvas,
+                wallpaper,
+                effective_width,
+                effective_height,
+                self.config.background_image.as_ref().map(Pixmap::as_ref),
+            );
+        }
+
+        let width = canvas.width();
+        let height = canvas.height();
+        if let Some(cached) = self.wallpaper_cache.as_ref().filter(|entry| {
+            entry.width == width && entry.height == height && entry.transform == transform
+        }) {
+            canvas
+                .pixmap_mut()
+                .data_mut()
+                .copy_from_slice(cached.pixmap.data());
+            return wallpaper::layout(wallpaper, effective_width, effective_height);
+        }
+
+        let layout = wallpaper::render(
+            canvas,
+            wallpaper,
+            effective_width,
+            effective_height,
+            self.config.background_image.as_ref().map(Pixmap::as_ref),
+        );
+        self.wallpaper_cache = Some(CachedWallpaper {
+            width,
+            height,
+            transform,
+            pixmap: canvas.pixmap().clone(),
+        });
+        layout
+    }
+
     pub fn render_into(&mut self, canvas: &mut Canvas, timeline_time: f64, frames: Frames<'_>) {
         let first_frame_duration = self.first_frame_duration();
         if first_frame_duration > 0.0 && timeline_time < first_frame_duration {
@@ -238,13 +308,7 @@ impl Engine {
             None => (self.config.video_width, self.config.video_height),
         };
 
-        let layout = wallpaper::render(
-            canvas,
-            Some(&self.config.state.wallpaper),
-            effective_width,
-            effective_height,
-            self.config.background_image.as_ref().map(Pixmap::as_ref),
-        );
+        let layout = self.render_wallpaper(canvas, effective_width, effective_height);
 
         let transform = zoom::calculate_transform(
             &mut self.zoom_cache,
@@ -1082,5 +1146,70 @@ mod tests {
             zoomed_bezel.iter().all(|&channel| channel < 60),
             "zoomed device bezel should appear at the transformed outer edge x=181, got {zoomed_bezel:?}"
         );
+    }
+
+    #[test]
+    fn wallpaper_cache_reuses_and_invalidates_with_pixel_exact_parity() {
+        let mut initial = state();
+        initial.wallpaper = VideoWallpaperSettings {
+            enabled: true,
+            padding: 12.0,
+            gradient: Some(serde_json::json!({
+                "id": "ocean",
+                "colors": ["#0ea5e9", "#2563eb"],
+                "angle": 135
+            })),
+            ..VideoWallpaperSettings::default()
+        };
+        let mut engine = Engine::new(Config::new(40.0, 30.0, initial.clone()));
+        let video = source(40, 30, Color::from_rgba8(200, 40, 20, 255));
+        let frames = Frames {
+            video: Some(video.as_ref()),
+            camera: None,
+        };
+
+        assert!(engine.wallpaper_cache.is_none());
+        let first = engine.render_frame(0.0, frames).expect("first frame");
+        assert!(engine.wallpaper_cache.is_some());
+        let second = engine.render_frame(0.5, frames).expect("second frame");
+        assert_eq!(first.data(), second.data());
+
+        let mut non_wallpaper_change = initial.clone();
+        non_wallpaper_change.segments[0].speed = Some(2.0);
+        engine.set_state(non_wallpaper_change);
+        assert!(engine.wallpaper_cache.is_some());
+
+        let scaled_a = engine
+            .render_frame_at(0.0, frames, 32, 27)
+            .expect("scaled a");
+        let scaled_b = engine
+            .render_frame_at(0.5, frames, 32, 27)
+            .expect("scaled b");
+        let mut fresh = Engine::new(Config::new(40.0, 30.0, initial.clone()));
+        let expected_scaled = fresh
+            .render_frame_at(0.0, frames, 32, 27)
+            .expect("fresh scaled");
+        assert_eq!(scaled_a.data(), expected_scaled.data());
+        assert_eq!(scaled_b.data(), expected_scaled.data());
+
+        let mut changed_wallpaper = initial;
+        changed_wallpaper.wallpaper.gradient = Some(serde_json::json!({
+            "id": "amber",
+            "colors": ["#f59e0b", "#ef4444"],
+            "angle": 45
+        }));
+        engine.set_state(changed_wallpaper.clone());
+        assert!(engine.wallpaper_cache.is_none());
+        let updated = engine.render_frame(0.0, frames).expect("updated");
+        assert_ne!(updated.data(), first.data());
+        let mut fresh_updated = Engine::new(Config::new(40.0, 30.0, changed_wallpaper));
+        assert_eq!(
+            updated.data(),
+            fresh_updated.render_frame(0.0, frames).unwrap().data()
+        );
+
+        let bg = source(16, 16, Color::from_rgba8(10, 220, 30, 255));
+        engine.set_background_image(Some(bg));
+        assert!(engine.wallpaper_cache.is_none());
     }
 }
