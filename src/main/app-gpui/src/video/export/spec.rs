@@ -110,11 +110,8 @@ pub fn frame_rate(state: &VideoEditorState) -> u32 {
 }
 
 pub fn default_output_path(project_or_video: &Path, state: &VideoEditorState) -> PathBuf {
-    let extension = if state.export_settings.format == "gif" {
-        "gif"
-    } else {
-        "mp4"
-    };
+    let extension =
+        crate::windows::video_editor::styles::format_extension(&state.export_settings.format);
     let name = format!(
         "{}-exported",
         crate::windows::video_editor::model::project_display_name(project_or_video)

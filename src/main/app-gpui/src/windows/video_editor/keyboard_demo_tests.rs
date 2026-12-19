@@ -1601,7 +1601,7 @@ fn cancelling_export_destination_clears_dialog_without_starting_worker(
         .update(cx, |editor, _, cx| {
             editor.is_file_dialog_open = true;
             let state = editor.state.clone();
-            editor.finish_export_dialog(None, project, state, false, cx);
+            editor.finish_export_dialog(None, project, state, cx);
             assert!(!editor.is_file_dialog_open);
             assert!(!editor.is_exporting);
         })
@@ -2092,6 +2092,20 @@ fn changing_the_format_renormalizes_the_dependent_fields(cx: &mut gpui::TestAppC
             assert_eq!(settings.quality_preset, "web");
             assert_eq!(settings.frame_rate, "20");
             assert!(styles::GIF_FRAME_RATES.contains(&settings.frame_rate.as_str()));
+
+            editor.update_export(cx, |settings| settings.format = "webp".to_string());
+            let settings = &editor.state.export_settings;
+            assert_eq!(settings.resolution, "720p");
+            assert_eq!(settings.quality_preset, "web");
+            assert_eq!(settings.frame_rate, "20");
+            assert!(styles::GIF_FRAME_RATES.contains(&settings.frame_rate.as_str()));
+
+            editor.update_export(cx, |settings| settings.format = "webm".to_string());
+            let settings = &editor.state.export_settings;
+            assert_eq!(settings.resolution, "1080p");
+            assert_eq!(settings.quality_preset, "social");
+            assert_eq!(settings.frame_rate, "30");
+            assert!(styles::MP4_FRAME_RATES.contains(&settings.frame_rate.as_str()));
 
             editor.update_export(cx, |settings| settings.format = "mp4".to_string());
             let settings = &editor.state.export_settings;

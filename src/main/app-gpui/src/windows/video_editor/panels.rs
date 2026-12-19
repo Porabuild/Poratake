@@ -2421,28 +2421,17 @@ fn export_panel(
     cx: &mut Context<VideoEditorWindow>,
 ) -> AnyElement {
     let settings = state.export_settings.clone();
-    let is_gif = settings.format == "gif";
+    let allowed_resolutions = styles::format_resolutions(&settings.format);
+    let allowed_frame_rates = styles::format_frame_rates(&settings.format);
     let resolutions: Vec<(&'static str, &'static str)> = styles::EXPORT_RESOLUTIONS
         .iter()
         .copied()
-        .filter(|(value, _)| {
-            if is_gif {
-                styles::GIF_RESOLUTIONS.contains(value)
-            } else {
-                styles::MP4_RESOLUTIONS.contains(value)
-            }
-        })
+        .filter(|(value, _)| allowed_resolutions.contains(value))
         .collect();
     let frame_rates: Vec<(&'static str, &'static str)> = styles::EXPORT_FRAME_RATES
         .iter()
         .copied()
-        .filter(|(value, _)| {
-            if is_gif {
-                styles::GIF_FRAME_RATES.contains(value)
-            } else {
-                styles::MP4_FRAME_RATES.contains(value)
-            }
-        })
+        .filter(|(value, _)| allowed_frame_rates.contains(value))
         .collect();
 
     let settings_children = vec![
@@ -2712,7 +2701,7 @@ fn export_panel(
                 Button::new("export-start")
                     .variant(Variant::Tertiary)
                     .recipe("compact")
-                    .label(if is_gif { "Export GIF" } else { "Export Video" })
+                    .label(styles::format_button_label(&settings.format))
                     .full_width(true)
                     .on_press(
                         cx.listener(|this, _event, window, cx| this.start_export(window, cx)),

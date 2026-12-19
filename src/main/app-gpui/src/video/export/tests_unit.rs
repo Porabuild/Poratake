@@ -1101,3 +1101,46 @@ fn an_export_with_no_recording_fails_before_writing_anything() {
     assert!(error.contains("decoded"), "{error}");
     assert!(!output.exists());
 }
+
+#[test]
+fn default_output_path_matches_selected_format() {
+    let project = PathBuf::from("/tmp/sample.poratake");
+    for (format, extension) in [
+        ("mp4", "mp4"),
+        ("webm", "webm"),
+        ("gif", "gif"),
+        ("webp", "webp"),
+    ] {
+        let mut state = VideoEditorState::default();
+        state.export_settings.format = format.into();
+        let output = default_output_path(&project, &state);
+        assert_eq!(
+            output.extension().and_then(|value| value.to_str()),
+            Some(extension)
+        );
+    }
+}
+
+#[test]
+fn webp_and_webm_missing_recording_fail_before_writing() {
+    for (format, extension) in [("webp", "webp"), ("webm", "webm")] {
+        let output = crate::util::test_paths::unique_temp(&format!(
+            "poratake-export-missing-test.{extension}"
+        ));
+        let _ = std::fs::remove_file(&output);
+        let mut state = VideoEditorState::default();
+        state.export_settings.format = format.into();
+        let error = run(
+            Request {
+                project: crate::util::test_paths::unique_temp("poratake-missing.poratake"),
+                output: output.clone(),
+                state,
+            },
+            &mut |_| {},
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(error.contains("decoded"), "{error}");
+        assert!(!output.exists());
+    }
+}

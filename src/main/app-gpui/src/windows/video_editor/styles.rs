@@ -243,7 +243,12 @@ pub const KEYBOARD_SOUND_TYPES: [(&str, &str); 3] = [
     ("cherry-red", "Cherry MX Red"),
 ];
 
-pub const EXPORT_FORMATS: [(&str, &str); 2] = [("mp4", "MP4"), ("gif", "GIF")];
+pub const EXPORT_FORMATS: [(&str, &str); 4] = [
+    ("mp4", "MP4"),
+    ("webm", "WebM"),
+    ("gif", "GIF"),
+    ("webp", "Animated WebP"),
+];
 
 pub const EXPORT_RESOLUTIONS: [(&str, &str); 5] = [
     ("original", "Original"),
@@ -284,7 +289,19 @@ pub const MP4_DEFAULTS: FormatDefaults = FormatDefaults {
     frame_rate: "30",
 };
 
+pub const WEBM_DEFAULTS: FormatDefaults = FormatDefaults {
+    resolution: "1080p",
+    quality_preset: "social",
+    frame_rate: "30",
+};
+
 pub const GIF_DEFAULTS: FormatDefaults = FormatDefaults {
+    resolution: "720p",
+    quality_preset: "web",
+    frame_rate: "20",
+};
+
+pub const WEBP_DEFAULTS: FormatDefaults = FormatDefaults {
     resolution: "720p",
     quality_preset: "web",
     frame_rate: "20",
@@ -292,22 +309,50 @@ pub const GIF_DEFAULTS: FormatDefaults = FormatDefaults {
 
 pub fn format_defaults(format: &str) -> &'static FormatDefaults {
     match format {
+        "webm" => &WEBM_DEFAULTS,
         "gif" => &GIF_DEFAULTS,
+        "webp" => &WEBP_DEFAULTS,
         _ => &MP4_DEFAULTS,
     }
 }
 
 pub fn format_resolutions(format: &str) -> &'static [&'static str] {
     match format {
-        "gif" => GIF_RESOLUTIONS,
+        "gif" | "webp" => GIF_RESOLUTIONS,
         _ => MP4_RESOLUTIONS,
     }
 }
 
 pub fn format_frame_rates(format: &str) -> &'static [&'static str] {
     match format {
-        "gif" => GIF_FRAME_RATES,
+        "gif" | "webp" => GIF_FRAME_RATES,
         _ => MP4_FRAME_RATES,
+    }
+}
+
+pub fn format_extension(format: &str) -> &'static str {
+    match format {
+        "webm" => "webm",
+        "gif" => "gif",
+        "webp" => "webp",
+        _ => "mp4",
+    }
+}
+
+pub fn format_file_filter(format: &str) -> (&'static str, &'static [&'static str]) {
+    match format {
+        "webm" => ("WebM Video", &["webm"]),
+        "gif" => ("GIF Image", &["gif"]),
+        "webp" => ("Animated WebP", &["webp"]),
+        _ => ("MP4 Video", &["mp4"]),
+    }
+}
+
+pub fn format_button_label(format: &str) -> &'static str {
+    match format {
+        "gif" => "Export GIF",
+        "webp" => "Export WebP",
+        _ => "Export Video",
     }
 }
 
@@ -552,7 +597,7 @@ mod tests {
     #[test]
     fn an_unknown_format_falls_back_to_mp4() {
         let mut settings = ExportSettings {
-            format: "webm".to_string(),
+            format: "avi".to_string(),
             resolution: "nope".to_string(),
             quality_preset: "nope".to_string(),
             frame_rate: "999".to_string(),
@@ -563,6 +608,52 @@ mod tests {
         assert_eq!(settings.resolution, "4k");
         assert_eq!(settings.quality_preset, "studio");
         assert_eq!(settings.frame_rate, "30");
+    }
+
+    #[test]
+    fn webm_and_webp_defaults_and_helpers_match_expected_values() {
+        let mut webm = ExportSettings {
+            format: "webm".to_string(),
+            ..ExportSettings::default()
+        };
+        apply_format_defaults(&mut webm);
+        assert_eq!(webm.resolution, "1080p");
+        assert_eq!(webm.quality_preset, "social");
+        assert_eq!(webm.frame_rate, "30");
+        assert_eq!(format_resolutions("webm"), MP4_RESOLUTIONS);
+        assert_eq!(format_frame_rates("webm"), MP4_FRAME_RATES);
+        assert_eq!(format_extension("webm"), "webm");
+        assert_eq!(format_file_filter("webm"), ("WebM Video", &["webm"][..]));
+        assert_eq!(format_button_label("webm"), "Export Video");
+
+        let mut webp = ExportSettings {
+            format: "webp".to_string(),
+            ..ExportSettings::default()
+        };
+        apply_format_defaults(&mut webp);
+        assert_eq!(webp.resolution, "720p");
+        assert_eq!(webp.quality_preset, "web");
+        assert_eq!(webp.frame_rate, "20");
+        assert_eq!(format_resolutions("webp"), GIF_RESOLUTIONS);
+        assert_eq!(format_frame_rates("webp"), GIF_FRAME_RATES);
+        assert_eq!(format_extension("webp"), "webp");
+        assert_eq!(format_file_filter("webp"), ("Animated WebP", &["webp"][..]));
+        assert_eq!(format_button_label("webp"), "Export WebP");
+    }
+
+    #[test]
+    fn webp_never_keeps_an_mp4_only_value() {
+        let mut settings = ExportSettings {
+            format: "webp".to_string(),
+            resolution: "original".to_string(),
+            quality_preset: "studio".to_string(),
+            frame_rate: "60".to_string(),
+            open_in_finder: true,
+        };
+        normalize_export_settings(&mut settings);
+        assert_eq!(settings.resolution, WEBP_DEFAULTS.resolution);
+        assert_eq!(settings.frame_rate, WEBP_DEFAULTS.frame_rate);
+        assert_eq!(settings.quality_preset, "studio");
     }
 
     #[test]
