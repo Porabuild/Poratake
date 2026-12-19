@@ -1,3 +1,4 @@
+use super::recording_codecs::resolve_container;
 use crate::protocol::{Request, params};
 use poratake_daemon_common::contract::{RECORDING_TARGET_CLOSED, ScreenRecorderStartRequest};
 use serde::Serialize;
@@ -54,6 +55,16 @@ pub struct RecordingConfig {
     pub camera_enabled: bool,
     pub camera_device_id: Option<String>,
     pub camera_device_name: Option<String>,
+    pub container: String,
+    pub codec: String,
+    pub rate_control: Option<String>,
+    pub bitrate_kbps: Option<u32>,
+    pub quality_level: Option<u32>,
+    pub output_width: Option<u32>,
+    pub output_height: Option<u32>,
+    pub mux_audio: bool,
+    pub capture_cursor: bool,
+    pub track_cursor: bool,
 }
 
 impl RecordingConfig {
@@ -124,6 +135,13 @@ impl RecordingConfig {
             None
         };
 
+        let is_direct = wire.mode.as_deref() == Some("direct");
+        let container = resolve_container(wire.container.as_deref(), &output_path);
+        let codec = wire.codec.unwrap_or_else(|| "auto".to_string());
+        let mux_audio = wire.mux_audio.unwrap_or(is_direct);
+        let capture_cursor = wire.capture_cursor.unwrap_or(is_direct);
+        let track_cursor = wire.track_cursor.unwrap_or(!is_direct);
+
         Ok(Self {
             capture_rect,
             display_id,
@@ -138,6 +156,16 @@ impl RecordingConfig {
             camera_enabled: wire.camera_enabled,
             camera_device_id: wire.camera_device_id,
             camera_device_name: wire.camera_device_name,
+            container,
+            codec,
+            rate_control: wire.rate_control,
+            bitrate_kbps: wire.bitrate_kbps,
+            quality_level: wire.quality_level,
+            output_width: wire.output_width,
+            output_height: wire.output_height,
+            mux_audio,
+            capture_cursor,
+            track_cursor,
         })
     }
 }
@@ -161,12 +189,15 @@ impl RecorderStatus {
 #[serde(rename_all = "camelCase")]
 pub struct RecordingResult {
     pub output_path: PathBuf,
-    pub cursor_path: PathBuf,
+    pub cursor_path: Option<PathBuf>,
     pub keys_path: Option<PathBuf>,
     pub camera_path: Option<PathBuf>,
     pub system_audio_path: Option<PathBuf>,
     pub mic_audio_path: Option<PathBuf>,
     pub duration: f64,
+    pub codec: String,
+    pub container: String,
+    pub file_size_bytes: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -422,17 +453,117 @@ mod tests {
         let camera_path = PathBuf::from(r"C:\recording\camera.mov");
         let result = RecordingResult {
             output_path: PathBuf::from(r"C:\recording\recording.mov"),
-            cursor_path: PathBuf::from(r"C:\recording\cursor.json"),
+            cursor_path: Some(PathBuf::from(r"C:\recording\cursor.json")),
             keys_path: None,
             camera_path: Some(camera_path.clone()),
             system_audio_path: None,
             mic_audio_path: None,
             duration: 2.5,
+            codec: "h264".to_string(),
+            container: "mov".to_string(),
+            file_size_bytes: 1_024,
         };
         let Ok(value) = serde_json::to_value(result) else {
             panic!("recording result should serialize");
         };
 
         assert_eq!(value["cameraPath"], json!(camera_path));
+        assert_eq!(value["codec"], json!("h264"));
+        assert_eq!(value["container"], json!("mov"));
+        assert_eq!(value["fileSizeBytes"], json!(1_024));
+    }
+
+    #[test]
+    fn defaults_to_studio_mode_when_track_b_fields_are_omitted() {
+        let params = HashMap::from([(
+            "outputPath".to_string(),
+            json!(std::env::temp_dir().join("recording.mov")),
+        )]);
+        let Ok(config) = RecordingConfig::from_request(&start_request(params)) else {
+            panic!("studio recording config should parse");
+        };
+
+        assert_eq!(config.container, "mov");
+        assert_eq!(config.codec, "auto");
+        assert!(!config.mux_audio);
+        assert!(!config.capture_cursor);
+        assert!(config.track_cursor);
+        assert_eq!(config.bitrate_kbps, None);
+        assert_eq!(config.output_width, None);
+        assert_eq!(config.output_height, None);
+    }
+
+    #[test]
+    fn parses_direct_mode_defaults_and_explicit_overrides() {
+        let direct_params = HashMap::from([
+            (
+                "outputPath".to_string(),
+                json!(std::env::temp_dir().join("clip.mp4")),
+            ),
+            ("mode".to_string(), json!("direct")),
+        ]);
+        let Ok(direct) = RecordingConfig::from_request(&start_request(direct_params)) else {
+            panic!("direct recording config should parse");
+        };
+        assert_eq!(direct.container, "mp4");
+        assert_eq!(direct.codec, "auto");
+        assert!(direct.mux_audio);
+        assert!(direct.capture_cursor);
+        assert!(!direct.track_cursor);
+
+        let override_params = HashMap::from([
+            (
+                "outputPath".to_string(),
+                json!(std::env::temp_dir().join("override.mp4")),
+            ),
+            ("mode".to_string(), json!("direct")),
+            ("codec".to_string(), json!("av1")),
+            ("rateControl".to_string(), json!("cq")),
+            ("bitrateKbps".to_string(), json!(18_000)),
+            ("qualityLevel".to_string(), json!(22)),
+            ("outputWidth".to_string(), json!(1920)),
+            ("outputHeight".to_string(), json!(1080)),
+            ("muxAudio".to_string(), json!(false)),
+            ("captureCursor".to_string(), json!(false)),
+            ("trackCursor".to_string(), json!(true)),
+            ("fragmented".to_string(), json!(true)),
+        ]);
+        let Ok(overridden) = RecordingConfig::from_request(&start_request(override_params)) else {
+            panic!("override recording config should parse");
+        };
+        assert_eq!(overridden.container, "mp4");
+        assert_eq!(overridden.codec, "av1");
+        assert_eq!(overridden.rate_control.as_deref(), Some("cq"));
+        assert_eq!(overridden.bitrate_kbps, Some(18_000));
+        assert_eq!(overridden.quality_level, Some(22));
+        assert_eq!(overridden.output_width, Some(1920));
+        assert_eq!(overridden.output_height, Some(1080));
+        assert!(!overridden.mux_audio);
+        assert!(!overridden.capture_cursor);
+        assert!(overridden.track_cursor);
+    }
+
+    #[test]
+    fn serializes_direct_recording_result_without_cursor_sidecar() {
+        let result = RecordingResult {
+            output_path: PathBuf::from(r"C:\Videos\clip.mp4"),
+            cursor_path: None,
+            keys_path: None,
+            camera_path: None,
+            system_audio_path: None,
+            mic_audio_path: None,
+            duration: 4.2,
+            codec: "hevc".to_string(),
+            container: "mp4".to_string(),
+            file_size_bytes: 9_876_543,
+        };
+        let Ok(value) = serde_json::to_value(result) else {
+            panic!("direct recording result should serialize");
+        };
+
+        assert!(value["cursorPath"].is_null());
+        assert_eq!(value["codec"], json!("hevc"));
+        assert_eq!(value["container"], json!("mp4"));
+        assert_eq!(value["fileSizeBytes"], json!(9_876_543));
     }
 }

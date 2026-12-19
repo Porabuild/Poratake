@@ -34,6 +34,27 @@
         "displayOriginY": 0,
         "fullDisplay": false
       }
+    },
+    "encoderCapability": {
+      "fields": [
+        "codec",
+        "backend",
+        "hardware",
+        "canDecodeLocally",
+        "maxWidth",
+        "maxHeight",
+        "maxFps"
+      ],
+      "required": ["codec", "backend", "hardware", "canDecodeLocally"],
+      "types": {
+        "codec": "string",
+        "backend": "string",
+        "hardware": "boolean",
+        "canDecodeLocally": "boolean",
+        "maxWidth": "optional-positive-integer",
+        "maxHeight": "optional-positive-integer",
+        "maxFps": "optional-positive-integer"
+      }
     }
   },
   "modules": {
@@ -285,7 +306,8 @@
         "status",
         "setMicrophone",
         "setSystemAudio",
-        "setCamera"
+        "setCamera",
+        "capabilities"
       ],
       "linux": [],
       "methodRequests": {
@@ -298,7 +320,9 @@
         "start": {
           "invariants": [
             "x-y-width-height-all-or-none",
-            "width-height-positive-when-present"
+            "width-height-positive-when-present",
+            "output-width-height-both-or-neither",
+            "output-width-height-positive-when-present"
           ],
           "fields": [
             "x",
@@ -307,6 +331,7 @@
             "height",
             "displayId",
             "windowId",
+            "excludedWindowIds",
             "includeAudio",
             "micEnabled",
             "micDeviceId",
@@ -318,7 +343,19 @@
             "frameRate",
             "outputPath",
             "iosDeviceId",
-            "iosDeviceName"
+            "iosDeviceName",
+            "mode",
+            "container",
+            "codec",
+            "rateControl",
+            "bitrateKbps",
+            "qualityLevel",
+            "outputWidth",
+            "outputHeight",
+            "muxAudio",
+            "captureCursor",
+            "trackCursor",
+            "fragmented"
           ],
           "required": ["outputPath"],
           "types": {
@@ -328,6 +365,7 @@
             "height": "optional-positive-integer",
             "displayId": "optional-unsigned-integer",
             "windowId": "optional-integer",
+            "excludedWindowIds": "optional-integer-array",
             "includeAudio": "optional-boolean",
             "micEnabled": "optional-boolean",
             "micDeviceId": "optional-string",
@@ -339,7 +377,19 @@
             "frameRate": "optional-integer-1-through-240",
             "outputPath": "path",
             "iosDeviceId": "optional-string",
-            "iosDeviceName": "optional-string"
+            "iosDeviceName": "optional-string",
+            "mode": "optional-direct-or-studio",
+            "container": "optional-mp4-or-mkv-or-mov",
+            "codec": "optional-auto-or-h264-or-hevc-or-av1-or-prores",
+            "rateControl": "optional-vbr-or-cbr-or-cq",
+            "bitrateKbps": "optional-integer-500-through-200000",
+            "qualityLevel": "optional-integer-0-through-51",
+            "outputWidth": "optional-positive-integer",
+            "outputHeight": "optional-positive-integer",
+            "muxAudio": "optional-boolean",
+            "captureCursor": "optional-boolean",
+            "trackCursor": "optional-boolean",
+            "fragmented": "optional-boolean"
           },
           "defaults": {
             "includeAudio": true,
@@ -362,6 +412,32 @@
           "fields": ["enabled"],
           "required": ["enabled"],
           "types": { "enabled": "boolean" }
+        }
+      },
+      "capabilitiesResult": {
+        "fields": [
+          "encoders",
+          "supportsMuxedAudio",
+          "supportsOutputScaling",
+          "supportsCursorCapture",
+          "supportsFragmentedMp4",
+          "supportsMkv"
+        ],
+        "required": [
+          "encoders",
+          "supportsMuxedAudio",
+          "supportsOutputScaling",
+          "supportsCursorCapture",
+          "supportsFragmentedMp4",
+          "supportsMkv"
+        ],
+        "types": {
+          "encoders": "encoder-capability-array",
+          "supportsMuxedAudio": "boolean",
+          "supportsOutputScaling": "boolean",
+          "supportsCursorCapture": "boolean",
+          "supportsFragmentedMp4": "boolean",
+          "supportsMkv": "boolean"
         }
       }
     },

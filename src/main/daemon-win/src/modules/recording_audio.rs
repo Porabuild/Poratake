@@ -43,6 +43,8 @@ const AAC_BITS_PER_SAMPLE: u32 = 16;
 const AAC_BLOCK_ALIGN: u32 = AAC_CHANNELS * AAC_BITS_PER_SAMPLE / 8;
 const CAPTURE_WAIT_MS: u32 = 100;
 const SILENCE_CHUNK_FRAMES: u32 = 4_096;
+const MIX_LATENCY_FRAMES: u64 = 2_880;
+const MAX_MIXER_STAGING_FRAMES: usize = 480_000;
 const MAX_PENDING_AUDIO_BYTES: usize = 16 * 1024 * 1024;
 const SYSTEM_AUDIO_FILE: &str = "system.m4a";
 const MICROPHONE_AUDIO_FILE: &str = "mic.m4a";
@@ -60,6 +62,13 @@ impl AudioKind {
         match self {
             Self::System => "system audio",
             Self::Microphone => "microphone",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::System => 0,
+            Self::Microphone => 1,
         }
     }
 }
@@ -189,8 +198,171 @@ struct AudioSegment {
     timestamp: i64,
 }
 
+pub struct MuxedAudioChunk {
+    pub timestamp_hns: i64,
+    pub frames: u32,
+    pub pcm16: Vec<u8>,
+}
+
+#[derive(Default)]
+struct MixerTrackState {
+    active: bool,
+    last_end_frame: u64,
+}
+
+pub(super) struct MuxedAudioMixer {
+    emitted_frames: u64,
+    staging: VecDeque<(i32, i32)>,
+    tracks: [MixerTrackState; 2],
+}
+
+impl MuxedAudioMixer {
+    pub(super) fn new() -> Self {
+        Self {
+            emitted_frames: 0,
+            staging: VecDeque::new(),
+            tracks: [MixerTrackState::default(), MixerTrackState::default()],
+        }
+    }
+
+    pub(super) fn set_active(&mut self, kind: AudioKind, active: bool) {
+        self.tracks[kind.index()].active = active;
+    }
+
+    pub(super) fn push_silence(&mut self, kind: AudioKind, timestamp_hns: i64, frames: u32) {
+        if frames == 0 {
+            return;
+        }
+        let raw_start = hns_to_frames_round_u64(timestamp_hns, AAC_SAMPLE_RATE);
+        let track = &mut self.tracks[kind.index()];
+        let start_frame =
+            if track.last_end_frame > 0 && raw_start.abs_diff(track.last_end_frame) <= 1 {
+                track.last_end_frame
+            } else {
+                raw_start
+            };
+        track.last_end_frame = track
+            .last_end_frame
+            .max(start_frame.saturating_add(u64::from(frames)));
+    }
+
+    pub(super) fn push_pcm(&mut self, kind: AudioKind, timestamp_hns: i64, pcm16: &[u8]) {
+        let frame_count = (pcm16.len() / AAC_BLOCK_ALIGN as usize) as u64;
+        if frame_count == 0 {
+            return;
+        }
+        let raw_start = hns_to_frames_round_u64(timestamp_hns, AAC_SAMPLE_RATE);
+        let track = &mut self.tracks[kind.index()];
+        let mut start_frame =
+            if track.last_end_frame > 0 && raw_start.abs_diff(track.last_end_frame) <= 1 {
+                track.last_end_frame
+            } else {
+                raw_start
+            };
+        let mut skip_frames = 0_u64;
+        if start_frame < track.last_end_frame {
+            skip_frames = track.last_end_frame - start_frame;
+            start_frame = track.last_end_frame;
+        }
+        if start_frame < self.emitted_frames {
+            let delta = self.emitted_frames - start_frame;
+            skip_frames = skip_frames.saturating_add(delta);
+            start_frame = self.emitted_frames;
+        }
+        if skip_frames >= frame_count {
+            track.last_end_frame = track
+                .last_end_frame
+                .max(raw_start.saturating_add(frame_count));
+            return;
+        }
+
+        let write_frames = frame_count - skip_frames;
+        let start_offset = (start_frame - self.emitted_frames) as usize;
+        if start_offset >= MAX_MIXER_STAGING_FRAMES {
+            return;
+        }
+        let clamped_write = (write_frames as usize).min(MAX_MIXER_STAGING_FRAMES - start_offset);
+        let needed = start_offset + clamped_write;
+        if self.staging.len() < needed {
+            self.staging.resize(needed, (0, 0));
+        }
+
+        for index in 0..clamped_write {
+            let byte_offset = (skip_frames as usize + index) * AAC_BLOCK_ALIGN as usize;
+            let left = i16::from_le_bytes([pcm16[byte_offset], pcm16[byte_offset + 1]]);
+            let right = i16::from_le_bytes([pcm16[byte_offset + 2], pcm16[byte_offset + 3]]);
+            let slot = &mut self.staging[start_offset + index];
+            slot.0 = slot.0.saturating_add(i32::from(left));
+            slot.1 = slot.1.saturating_add(i32::from(right));
+        }
+        track.last_end_frame = track
+            .last_end_frame
+            .max(start_frame.saturating_add(clamped_write as u64));
+    }
+
+    pub(super) fn drain_chunks(
+        &mut self,
+        timeline_hns: i64,
+        flush_all: bool,
+    ) -> Vec<MuxedAudioChunk> {
+        let target_frame = hns_to_frames_round_u64(timeline_hns, AAC_SAMPLE_RATE);
+        let emit_until = if flush_all {
+            target_frame
+        } else {
+            let active_watermark = self
+                .tracks
+                .iter()
+                .filter(|track| track.active)
+                .map(|track| track.last_end_frame)
+                .min();
+            match active_watermark {
+                Some(min_watermark) => min_watermark
+                    .max(target_frame.saturating_sub(MIX_LATENCY_FRAMES))
+                    .min(target_frame),
+                None => target_frame,
+            }
+        };
+
+        let mut chunks = Vec::new();
+        while self.emitted_frames < emit_until {
+            let remaining = emit_until - self.emitted_frames;
+            let chunk_frames = remaining.min(u64::from(SILENCE_CHUNK_FRAMES)) as u32;
+            let mut pcm16 = Vec::with_capacity(chunk_frames as usize * AAC_BLOCK_ALIGN as usize);
+            for _ in 0..chunk_frames {
+                let (left_sum, right_sum) = self.staging.pop_front().unwrap_or((0, 0));
+                let left = left_sum.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                let right = right_sum.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                pcm16.extend_from_slice(&left.to_le_bytes());
+                pcm16.extend_from_slice(&right.to_le_bytes());
+            }
+            let timestamp_hns = u64_frames_to_hns(self.emitted_frames, AAC_SAMPLE_RATE);
+            self.emitted_frames = self.emitted_frames.saturating_add(u64::from(chunk_frames));
+            chunks.push(MuxedAudioChunk {
+                timestamp_hns,
+                frames: chunk_frames,
+                pcm16,
+            });
+        }
+        if flush_all {
+            self.staging.clear();
+        }
+        chunks
+    }
+}
+
+enum AudioOutputMode {
+    SeparateFiles { parent: PathBuf },
+    Muxed(Arc<Mutex<MuxedAudioMixer>>),
+    MuxedDisabled,
+}
+
+enum AudioTrackTarget {
+    File(PathBuf),
+    Muxed(Arc<Mutex<MuxedAudioMixer>>),
+}
+
 pub struct AudioCaptureSet {
-    parent: PathBuf,
+    mode: AudioOutputMode,
     clock: Arc<Mutex<AudioClockState>>,
     system: Option<AudioTrack>,
     microphone: Option<AudioTrack>,
@@ -198,15 +370,22 @@ pub struct AudioCaptureSet {
 
 impl AudioCaptureSet {
     pub fn start(config: &RecordingConfig) -> Result<Self, RecorderError> {
-        let parent = config
-            .output_path
-            .parent()
-            .ok_or_else(|| {
-                RecorderError::configuration("Recording output has no parent directory")
-            })?
-            .to_path_buf();
+        let mode = match (config.mux_audio, config.include_audio || config.mic_enabled) {
+            (false, _) => {
+                let parent = config
+                    .output_path
+                    .parent()
+                    .ok_or_else(|| {
+                        RecorderError::configuration("Recording output has no parent directory")
+                    })?
+                    .to_path_buf();
+                AudioOutputMode::SeparateFiles { parent }
+            }
+            (true, true) => AudioOutputMode::Muxed(Arc::new(Mutex::new(MuxedAudioMixer::new()))),
+            (true, false) => AudioOutputMode::MuxedDisabled,
+        };
         let mut set = Self {
-            parent,
+            mode,
             clock: Arc::new(Mutex::new(AudioClockState::default())),
             system: None,
             microphone: None,
@@ -283,19 +462,39 @@ impl AudioCaptureSet {
         file_name: &str,
         device: AudioDevice,
     ) -> Result<AudioTrack, RecorderError> {
-        AudioTrack::start(
-            kind,
-            self.parent.join(file_name),
-            device,
-            self.clock.clone(),
-        )
+        let target = match &self.mode {
+            AudioOutputMode::SeparateFiles { parent } => {
+                AudioTrackTarget::File(parent.join(file_name))
+            }
+            AudioOutputMode::Muxed(mixer) => AudioTrackTarget::Muxed(mixer.clone()),
+            AudioOutputMode::MuxedDisabled => {
+                return Err(RecorderError::invalid_state(
+                    "Cannot enable audio mid-recording when Direct mode started without audio",
+                ));
+            }
+        };
+        AudioTrack::start(kind, target, device, self.clock.clone())
+    }
+
+    pub fn drain_muxed_chunks(&self, timeline_hns: i64, flush_all: bool) -> Vec<MuxedAudioChunk> {
+        let AudioOutputMode::Muxed(mixer) = &self.mode else {
+            return Vec::new();
+        };
+        let Ok(mut mixer) = mixer.lock() else {
+            return Vec::new();
+        };
+        mixer.drain_chunks(timeline_hns, flush_all)
     }
 
     pub fn try_error(&self) -> Option<RecorderError> {
         self.tracks().find_map(AudioTrack::try_error)
     }
 
-    pub fn finish(mut self, duration: f64) -> Result<AudioAssetPaths, RecorderError> {
+    pub fn finish(
+        mut self,
+        duration: f64,
+        end_timestamp_hns: i64,
+    ) -> Result<AudioAssetPaths, RecorderError> {
         if let Some(track) = &self.system {
             track.request_stop(duration);
         }
@@ -307,10 +506,14 @@ impl AudioCaptureSet {
         let system_audio = transpose_track(system);
         let microphone_audio = transpose_track(microphone);
         match (system_audio, microphone_audio) {
-            (Ok(system_audio), Ok(microphone_audio)) => Ok(AudioAssetPaths {
-                system_audio,
-                microphone_audio,
-            }),
+            (Ok(system_audio), Ok(microphone_audio)) => {
+                let final_muxed_chunks = self.drain_muxed_chunks(end_timestamp_hns, true);
+                Ok(AudioAssetPaths {
+                    system_audio,
+                    microphone_audio,
+                    final_muxed_chunks,
+                })
+            }
             (Err(error), Ok(Some(asset))) => {
                 let _ = std::fs::remove_file(asset.temporary_path);
                 Err(error)
@@ -344,20 +547,21 @@ impl AudioCaptureSet {
 pub struct AudioAssetPaths {
     pub system_audio: Option<StagedAsset>,
     pub microphone_audio: Option<StagedAsset>,
+    pub final_muxed_chunks: Vec<MuxedAudioChunk>,
 }
 
 fn transpose_track(
-    result: Option<Result<StagedAsset, RecorderError>>,
+    result: Option<Result<Option<StagedAsset>, RecorderError>>,
 ) -> Result<Option<StagedAsset>, RecorderError> {
     match result {
-        Some(result) => result.map(Some),
+        Some(result) => result,
         None => Ok(None),
     }
 }
 
 struct AudioTrack {
     commands: Sender<AudioCommand>,
-    completion: Receiver<Result<StagedAsset, RecorderError>>,
+    completion: Receiver<Result<Option<StagedAsset>, RecorderError>>,
     health: Receiver<RecorderError>,
     thread: Option<JoinHandle<()>>,
 }
@@ -365,7 +569,7 @@ struct AudioTrack {
 impl AudioTrack {
     fn start(
         kind: AudioKind,
-        output_path: PathBuf,
+        target: AudioTrackTarget,
         device: AudioDevice,
         clock: Arc<Mutex<AudioClockState>>,
     ) -> Result<Self, RecorderError> {
@@ -376,7 +580,7 @@ impl AudioTrack {
         let thread = std::thread::spawn(move || {
             run_audio_worker(
                 kind,
-                output_path,
+                target,
                 device,
                 command_receiver,
                 ready_sender,
@@ -431,7 +635,7 @@ impl AudioTrack {
         }
     }
 
-    fn wait_for_finish(mut self) -> Result<StagedAsset, RecorderError> {
+    fn wait_for_finish(mut self) -> Result<Option<StagedAsset>, RecorderError> {
         let result = self.completion.recv().map_err(|_| {
             RecorderError::stop("Audio capture worker stopped without finalizing its asset")
         })?;
@@ -463,11 +667,11 @@ impl Drop for AudioTrack {
 
 fn run_audio_worker(
     kind: AudioKind,
-    output_path: PathBuf,
+    target: AudioTrackTarget,
     device: AudioDevice,
     commands: Receiver<AudioCommand>,
     ready: Sender<Result<(), RecorderError>>,
-    completion: Sender<Result<StagedAsset, RecorderError>>,
+    completion: Sender<Result<Option<StagedAsset>, RecorderError>>,
     health: Sender<RecorderError>,
     clock: Arc<Mutex<AudioClockState>>,
 ) {
@@ -492,28 +696,32 @@ fn run_audio_worker(
             return;
         }
     };
-    let encoder = match AudioEncoder::new(&output_path) {
-        Ok(encoder) => encoder,
-        Err(error) => {
-            let _ = ready.send(Err(error.clone()));
-            let _ = completion.send(Err(error));
-            drop(capture);
-            drop(apartment);
-            return;
-        }
+    let sink = match target {
+        AudioTrackTarget::File(output_path) => match AudioEncoder::new(&output_path) {
+            Ok(encoder) => AudioSink::File(encoder),
+            Err(error) => {
+                let _ = ready.send(Err(error.clone()));
+                let _ = completion.send(Err(error));
+                drop(capture);
+                drop(apartment);
+                return;
+            }
+        },
+        AudioTrackTarget::Muxed(mixer) => AudioSink::Muxed { kind, mixer },
     };
 
     if let Err(error) = capture.start() {
         let _ = ready.send(Err(error.clone()));
         let _ = completion.send(Err(error));
-        encoder.abort();
+        sink.abort();
         drop(capture);
         drop(apartment);
         return;
     }
 
     let _ = ready.send(Ok(()));
-    let mut processor = AudioProcessor::new(encoder, capture.format, clock);
+    let mut processor = AudioProcessor::new(sink, capture.format, clock);
+    processor.set_active(true);
     let mut capture = Some(capture);
     let mut fatal = false;
     let result = loop {
@@ -608,6 +816,7 @@ fn reconfigure_capture(
     processor: &mut AudioProcessor,
 ) -> Result<(), RecorderError> {
     *capture = None;
+    processor.set_active(false);
     let Some(device) = device else {
         return Ok(());
     };
@@ -615,6 +824,7 @@ fn reconfigure_capture(
     let mut active = WasapiCapture::new(kind, device.id.as_deref(), device.name.as_deref())?;
     active.start()?;
     processor.switch_format(active.format);
+    processor.set_active(true);
     *capture = Some(active);
     Ok(())
 }
@@ -1043,8 +1253,75 @@ struct BufferedAudioPacket {
     qpc_position: i64,
 }
 
+enum AudioSink {
+    File(AudioEncoder),
+    Muxed {
+        kind: AudioKind,
+        mixer: Arc<Mutex<MuxedAudioMixer>>,
+    },
+}
+
+impl AudioSink {
+    fn set_active(&self, active: bool) {
+        if let Self::Muxed { kind, mixer } = self
+            && let Ok(mut mixer) = mixer.lock()
+        {
+            mixer.set_active(*kind, active);
+        }
+    }
+
+    fn write_silence(&mut self, frames: u32, timestamp: i64) -> Result<(), RecorderError> {
+        match self {
+            Self::File(encoder) => encoder.write_silence(frames, timestamp),
+            Self::Muxed { kind, mixer } => {
+                let mut mixer = mixer
+                    .lock()
+                    .map_err(|_| RecorderError::capture("Audio mixer is unavailable"))?;
+                mixer.push_silence(*kind, timestamp, frames);
+                Ok(())
+            }
+        }
+    }
+
+    fn write(&self, data: &[u8], frames: u32, timestamp: i64) -> Result<(), RecorderError> {
+        match self {
+            Self::File(encoder) => encoder.write(data, frames, timestamp),
+            Self::Muxed { kind, mixer } => {
+                let mut mixer = mixer
+                    .lock()
+                    .map_err(|_| RecorderError::capture("Audio mixer is unavailable"))?;
+                mixer.push_pcm(*kind, timestamp, data);
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(self) -> Result<Option<StagedAsset>, RecorderError> {
+        match self {
+            Self::File(encoder) => encoder.finish().map(Some),
+            Self::Muxed { kind, mixer } => {
+                if let Ok(mut mixer) = mixer.lock() {
+                    mixer.set_active(kind, false);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn abort(self) {
+        match self {
+            Self::File(encoder) => encoder.abort(),
+            Self::Muxed { kind, mixer } => {
+                if let Ok(mut mixer) = mixer.lock() {
+                    mixer.set_active(kind, false);
+                }
+            }
+        }
+    }
+}
+
 struct AudioProcessor {
-    encoder: Option<AudioEncoder>,
+    sink: Option<AudioSink>,
     format: AudioFormat,
     clock: Arc<Mutex<AudioClockState>>,
     next_time: i64,
@@ -1055,9 +1332,9 @@ struct AudioProcessor {
 }
 
 impl AudioProcessor {
-    fn new(encoder: AudioEncoder, format: AudioFormat, clock: Arc<Mutex<AudioClockState>>) -> Self {
+    fn new(sink: AudioSink, format: AudioFormat, clock: Arc<Mutex<AudioClockState>>) -> Self {
         Self {
-            encoder: Some(encoder),
+            sink: Some(sink),
             format,
             clock,
             next_time: 0,
@@ -1065,6 +1342,12 @@ impl AudioProcessor {
             pending: VecDeque::new(),
             pending_bytes: 0,
             pcm_scratch: Vec::new(),
+        }
+    }
+
+    fn set_active(&self, active: bool) {
+        if let Some(sink) = self.sink.as_ref() {
+            sink.set_active(active);
         }
     }
 
@@ -1204,12 +1487,12 @@ impl AudioProcessor {
         if output_frames == 0 {
             return Ok(());
         }
-        let encoder = self
-            .encoder
+        let sink = self
+            .sink
             .as_mut()
             .ok_or_else(|| RecorderError::capture("Audio encoder is unavailable"))?;
         if silent {
-            encoder.write_silence(output_frames, segment.timestamp)?;
+            sink.write_silence(output_frames, segment.timestamp)?;
         } else {
             let byte_offset = usize::try_from(segment.first_frame)
                 .unwrap_or(usize::MAX)
@@ -1229,7 +1512,7 @@ impl AudioProcessor {
                 output_frames,
                 &mut self.pcm_scratch,
             )?;
-            encoder.write(&self.pcm_scratch, output_frames, segment.timestamp)?;
+            sink.write(&self.pcm_scratch, output_frames, segment.timestamp)?;
         }
         self.next_time = segment
             .timestamp
@@ -1244,7 +1527,7 @@ impl AudioProcessor {
             if frames == 0 {
                 break;
             }
-            self.encoder
+            self.sink
                 .as_mut()
                 .ok_or_else(|| RecorderError::capture("Audio encoder is unavailable"))?
                 .write_silence(frames, self.next_time)?;
@@ -1255,22 +1538,150 @@ impl AudioProcessor {
         Ok(())
     }
 
-    fn finish(mut self, duration: f64) -> Result<StagedAsset, RecorderError> {
+    fn finish(mut self, duration: f64) -> Result<Option<StagedAsset>, RecorderError> {
         self.flush_pending()?;
         let target = seconds_to_hns(duration);
         self.fill_until(target)?;
-        let encoder = self
-            .encoder
+        let sink = self
+            .sink
             .take()
             .ok_or_else(|| RecorderError::stop("Audio encoder is unavailable"))?;
-        encoder.finish()
+        sink.finish()
     }
 
     fn abort(mut self) {
-        if let Some(encoder) = self.encoder.take() {
-            encoder.abort();
+        if let Some(sink) = self.sink.take() {
+            sink.abort();
         }
     }
+}
+
+pub(super) fn configure_aac_audio_stream(writer: &IMFSinkWriter) -> Result<u32, RecorderError> {
+    let output_type = unsafe { MFCreateMediaType() }.map_err(|error| {
+        RecorderError::capture(format!("Failed to create AAC media type: {error}"))
+    })?;
+    unsafe {
+        output_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+            .map_err(audio_attribute_error)?;
+        output_type
+            .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)
+            .map_err(audio_attribute_error)?;
+        output_type
+            .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AAC_CHANNELS)
+            .map_err(audio_attribute_error)?;
+        output_type
+            .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AAC_SAMPLE_RATE)
+            .map_err(audio_attribute_error)?;
+        output_type
+            .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AAC_BIT_RATE / 8)
+            .map_err(audio_attribute_error)?;
+        output_type
+            .SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 1)
+            .map_err(audio_attribute_error)?;
+        output_type
+            .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, AAC_BITS_PER_SAMPLE)
+            .map_err(audio_attribute_error)?;
+        output_type
+            .SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)
+            .map_err(audio_attribute_error)?;
+        output_type
+            .SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)
+            .map_err(audio_attribute_error)?;
+    }
+    let stream_index = unsafe { writer.AddStream(&output_type) }.map_err(|error| {
+        RecorderError::capture(format!("Failed to add AAC audio stream: {error}"))
+    })?;
+
+    let input_type = unsafe { MFCreateMediaType() }.map_err(|error| {
+        RecorderError::capture(format!("Failed to create PCM media type: {error}"))
+    })?;
+    unsafe {
+        input_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+            .map_err(audio_attribute_error)?;
+        input_type
+            .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)
+            .map_err(audio_attribute_error)?;
+        input_type
+            .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AAC_CHANNELS)
+            .map_err(audio_attribute_error)?;
+        input_type
+            .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AAC_SAMPLE_RATE)
+            .map_err(audio_attribute_error)?;
+        input_type
+            .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, AAC_BITS_PER_SAMPLE)
+            .map_err(audio_attribute_error)?;
+        input_type
+            .SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, AAC_BLOCK_ALIGN)
+            .map_err(audio_attribute_error)?;
+        input_type
+            .SetUINT32(
+                &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                AAC_SAMPLE_RATE * AAC_BLOCK_ALIGN,
+            )
+            .map_err(audio_attribute_error)?;
+        writer
+            .SetInputMediaType(stream_index, &input_type, None::<&IMFAttributes>)
+            .map_err(|error| {
+                RecorderError::capture(format!("Failed to configure AAC input conversion: {error}"))
+            })?;
+    }
+    Ok(stream_index)
+}
+
+pub(super) fn write_pcm16_audio_sample(
+    writer: &IMFSinkWriter,
+    stream_index: u32,
+    data: &[u8],
+    frames: u32,
+    timestamp: i64,
+) -> Result<(), RecorderError> {
+    let length = u32::try_from(data.len())
+        .map_err(|_| RecorderError::capture("Captured audio packet is too large"))?;
+    let buffer = unsafe { MFCreateMemoryBuffer(length) }.map_err(|error| {
+        RecorderError::capture(format!("Failed to create AAC input buffer: {error}"))
+    })?;
+    let mut destination = std::ptr::null_mut();
+    unsafe { buffer.Lock(&mut destination, None, None) }.map_err(|error| {
+        RecorderError::capture(format!("Failed to lock AAC input buffer: {error}"))
+    })?;
+    if destination.is_null() {
+        unsafe {
+            let _ = buffer.Unlock();
+        }
+        return Err(RecorderError::capture("AAC input buffer is unavailable"));
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(data.as_ptr(), destination, data.len());
+    }
+    unsafe { buffer.Unlock() }.map_err(|error| {
+        RecorderError::capture(format!("Failed to unlock AAC input buffer: {error}"))
+    })?;
+    unsafe { buffer.SetCurrentLength(length) }.map_err(|error| {
+        RecorderError::capture(format!("Failed to size AAC input buffer: {error}"))
+    })?;
+
+    let sample = unsafe { MFCreateSample() }.map_err(|error| {
+        RecorderError::capture(format!("Failed to create AAC input sample: {error}"))
+    })?;
+    unsafe {
+        sample.AddBuffer(&buffer).map_err(|error| {
+            RecorderError::capture(format!("Failed to attach AAC input buffer: {error}"))
+        })?;
+        sample.SetSampleTime(timestamp).map_err(|error| {
+            RecorderError::capture(format!("Failed to set AAC sample time: {error}"))
+        })?;
+        sample
+            .SetSampleDuration(frames_to_hns(frames, AAC_SAMPLE_RATE))
+            .map_err(|error| {
+                RecorderError::capture(format!("Failed to set AAC sample duration: {error}"))
+            })?;
+        writer.WriteSample(stream_index, &sample).map_err(|error| {
+            RecorderError::capture(format!("Failed to encode AAC sample: {error}"))
+        })?;
+    }
+    Ok(())
 }
 
 struct AudioEncoder {
@@ -1279,7 +1690,6 @@ struct AudioEncoder {
     output_path: PathBuf,
     temporary_path: PathBuf,
     block_align: u32,
-    sample_rate: u32,
     silence_scratch: Vec<u8>,
     mf_started: bool,
     committed: bool,
@@ -1341,77 +1751,8 @@ impl AudioEncoder {
             RecorderError::capture(format!("Failed to create AAC sink writer: {error}"))
         })?;
 
-        let output_type = unsafe { MFCreateMediaType() }.map_err(|error| {
-            RecorderError::capture(format!("Failed to create AAC media type: {error}"))
-        })?;
+        let stream_index = configure_aac_audio_stream(&writer)?;
         unsafe {
-            output_type
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
-                .map_err(audio_attribute_error)?;
-            output_type
-                .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)
-                .map_err(audio_attribute_error)?;
-            output_type
-                .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AAC_CHANNELS)
-                .map_err(audio_attribute_error)?;
-            output_type
-                .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AAC_SAMPLE_RATE)
-                .map_err(audio_attribute_error)?;
-            output_type
-                .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AAC_BIT_RATE / 8)
-                .map_err(audio_attribute_error)?;
-            output_type
-                .SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 1)
-                .map_err(audio_attribute_error)?;
-            output_type
-                .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, AAC_BITS_PER_SAMPLE)
-                .map_err(audio_attribute_error)?;
-            output_type
-                .SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)
-                .map_err(audio_attribute_error)?;
-            output_type
-                .SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)
-                .map_err(audio_attribute_error)?;
-        }
-        let stream_index = unsafe { writer.AddStream(&output_type) }.map_err(|error| {
-            RecorderError::capture(format!("Failed to add AAC audio stream: {error}"))
-        })?;
-
-        let input_type = unsafe { MFCreateMediaType() }.map_err(|error| {
-            RecorderError::capture(format!("Failed to create PCM media type: {error}"))
-        })?;
-        unsafe {
-            input_type
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
-                .map_err(audio_attribute_error)?;
-            input_type
-                .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)
-                .map_err(audio_attribute_error)?;
-            input_type
-                .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AAC_CHANNELS)
-                .map_err(audio_attribute_error)?;
-            input_type
-                .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AAC_SAMPLE_RATE)
-                .map_err(audio_attribute_error)?;
-            input_type
-                .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, AAC_BITS_PER_SAMPLE)
-                .map_err(audio_attribute_error)?;
-            input_type
-                .SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, AAC_BLOCK_ALIGN)
-                .map_err(audio_attribute_error)?;
-            input_type
-                .SetUINT32(
-                    &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-                    AAC_SAMPLE_RATE * AAC_BLOCK_ALIGN,
-                )
-                .map_err(audio_attribute_error)?;
-            writer
-                .SetInputMediaType(stream_index, &input_type, None::<&IMFAttributes>)
-                .map_err(|error| {
-                    RecorderError::capture(format!(
-                        "Failed to configure AAC input conversion: {error}"
-                    ))
-                })?;
             writer.BeginWriting().map_err(|error| {
                 RecorderError::capture(format!("Failed to begin AAC encoding: {error}"))
             })?;
@@ -1423,7 +1764,6 @@ impl AudioEncoder {
             output_path: output_path.to_path_buf(),
             temporary_path,
             block_align: AAC_BLOCK_ALIGN,
-            sample_rate: AAC_SAMPLE_RATE,
             silence_scratch: Vec::new(),
             mf_started: true,
             committed: false,
@@ -1442,55 +1782,11 @@ impl AudioEncoder {
     }
 
     fn write(&self, data: &[u8], frames: u32, timestamp: i64) -> Result<(), RecorderError> {
-        let length = u32::try_from(data.len())
-            .map_err(|_| RecorderError::capture("Captured audio packet is too large"))?;
-        let buffer = unsafe { MFCreateMemoryBuffer(length) }.map_err(|error| {
-            RecorderError::capture(format!("Failed to create AAC input buffer: {error}"))
-        })?;
-        let mut destination = std::ptr::null_mut();
-        unsafe { buffer.Lock(&mut destination, None, None) }.map_err(|error| {
-            RecorderError::capture(format!("Failed to lock AAC input buffer: {error}"))
-        })?;
-        if destination.is_null() {
-            unsafe {
-                let _ = buffer.Unlock();
-            }
-            return Err(RecorderError::capture("AAC input buffer is unavailable"));
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), destination, data.len());
-        }
-        unsafe { buffer.Unlock() }.map_err(|error| {
-            RecorderError::capture(format!("Failed to unlock AAC input buffer: {error}"))
-        })?;
-        unsafe { buffer.SetCurrentLength(length) }.map_err(|error| {
-            RecorderError::capture(format!("Failed to size AAC input buffer: {error}"))
-        })?;
-
-        let sample = unsafe { MFCreateSample() }.map_err(|error| {
-            RecorderError::capture(format!("Failed to create AAC input sample: {error}"))
-        })?;
-        unsafe {
-            sample.AddBuffer(&buffer).map_err(|error| {
-                RecorderError::capture(format!("Failed to attach AAC input buffer: {error}"))
-            })?;
-            sample.SetSampleTime(timestamp).map_err(|error| {
-                RecorderError::capture(format!("Failed to set AAC sample time: {error}"))
-            })?;
-            sample
-                .SetSampleDuration(frames_to_hns(frames, self.sample_rate))
-                .map_err(|error| {
-                    RecorderError::capture(format!("Failed to set AAC sample duration: {error}"))
-                })?;
-            self.writer
-                .as_ref()
-                .ok_or_else(|| RecorderError::capture("AAC sink writer is unavailable"))?
-                .WriteSample(self.stream_index, &sample)
-                .map_err(|error| {
-                    RecorderError::capture(format!("Failed to encode AAC sample: {error}"))
-                })?;
-        }
-        Ok(())
+        let writer = self
+            .writer
+            .as_ref()
+            .ok_or_else(|| RecorderError::capture("AAC sink writer is unavailable"))?;
+        write_pcm16_audio_sample(writer, self.stream_index, data, frames, timestamp)
     }
 
     fn finish(mut self) -> Result<StagedAsset, RecorderError> {
@@ -1799,6 +2095,12 @@ fn frames_to_hns(frames: u32, sample_rate: u32) -> i64 {
         .saturating_div(i64::from(sample_rate).max(1))
 }
 
+fn u64_frames_to_hns(frames: u64, sample_rate: u32) -> i64 {
+    let hns =
+        u128::from(frames).saturating_mul(HNS_PER_SECOND as u128) / u128::from(sample_rate.max(1));
+    hns.min(i64::MAX as u128) as i64
+}
+
 fn hns_to_frames_floor(duration: i64, sample_rate: u32) -> u32 {
     if duration <= 0 {
         return 0;
@@ -1807,6 +2109,18 @@ fn hns_to_frames_floor(duration: i64, sample_rate: u32) -> u32 {
         .saturating_mul(i64::from(sample_rate))
         .saturating_div(HNS_PER_SECOND);
     frames.clamp(0, i64::from(u32::MAX)) as u32
+}
+
+fn hns_to_frames_round_u64(duration: i64, sample_rate: u32) -> u64 {
+    if duration <= 0 {
+        return 0;
+    }
+    let half = (HNS_PER_SECOND / 2) as u128;
+    let frames = (duration as u128)
+        .saturating_mul(u128::from(sample_rate))
+        .saturating_add(half)
+        / (HNS_PER_SECOND as u128);
+    frames.min(u128::from(u64::MAX)) as u64
 }
 
 fn hns_to_frames_ceil(duration: i64, sample_rate: u32) -> u32 {
@@ -1873,6 +2187,15 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    fn encode_pcm16_pairs(pairs: &[(i16, i16)]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(pairs.len() * 4);
+        for (left, right) in pairs {
+            bytes.extend_from_slice(&left.to_le_bytes());
+            bytes.extend_from_slice(&right.to_le_bytes());
+        }
+        bytes
     }
 
     #[test]
@@ -1972,6 +2295,151 @@ mod tests {
     }
 
     #[test]
+    fn muxed_audio_mixer_sums_and_clamps_system_and_mic_stereo_pcm() {
+        let mut mixer = MuxedAudioMixer::new();
+        mixer.set_active(AudioKind::System, true);
+        mixer.set_active(AudioKind::Microphone, true);
+
+        let system = encode_pcm16_pairs(&[
+            (10_000, -10_000),
+            (30_000, -30_000),
+            (500, -500),
+            (i16::MAX, i16::MIN),
+        ]);
+        let mic = encode_pcm16_pairs(&[
+            (5_000, 2_000),
+            (20_000, -20_000),
+            (-500, 500),
+            (1_000, -1_000),
+        ]);
+        mixer.push_pcm(AudioKind::System, 0, &system);
+        mixer.push_pcm(AudioKind::Microphone, 0, &mic);
+
+        let chunks = mixer.drain_chunks(frames_to_hns(4, AAC_SAMPLE_RATE), false);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].timestamp_hns, 0);
+        assert_eq!(chunks[0].frames, 4);
+        assert_eq!(
+            pcm16_pairs(&chunks[0].pcm16),
+            vec![
+                (15_000, -8_000),
+                (i16::MAX, i16::MIN),
+                (0, 0),
+                (i16::MAX, i16::MIN),
+            ]
+        );
+    }
+
+    #[test]
+    fn muxed_audio_mixer_drains_mic_when_system_loopback_is_silent() {
+        let mut mixer = MuxedAudioMixer::new();
+        mixer.set_active(AudioKind::System, true);
+        mixer.set_active(AudioKind::Microphone, true);
+
+        let total_frames = (MIX_LATENCY_FRAMES + 480) as usize;
+        let mic_pairs = vec![(1_200_i16, -1_200_i16); total_frames];
+        mixer.push_pcm(AudioKind::Microphone, 0, &encode_pcm16_pairs(&mic_pairs));
+
+        let live_chunks = mixer.drain_chunks(
+            u64_frames_to_hns(total_frames as u64, AAC_SAMPLE_RATE),
+            false,
+        );
+        assert_eq!(live_chunks.len(), 1);
+        assert_eq!(live_chunks[0].timestamp_hns, 0);
+        assert_eq!(live_chunks[0].frames, 480);
+        assert_eq!(pcm16_pairs(&live_chunks[0].pcm16)[0], (1_200, -1_200));
+
+        let flush_chunks = mixer.drain_chunks(
+            u64_frames_to_hns(total_frames as u64, AAC_SAMPLE_RATE),
+            true,
+        );
+        let flushed_frames: u32 = flush_chunks.iter().map(|chunk| chunk.frames).sum();
+        assert_eq!(flushed_frames, MIX_LATENCY_FRAMES as u32);
+        assert_eq!(
+            flush_chunks[0].timestamp_hns,
+            frames_to_hns(480, AAC_SAMPLE_RATE)
+        );
+    }
+
+    #[test]
+    fn muxed_audio_mixer_fills_gaps_and_keeps_chunks_monotonic_on_flush() {
+        let mut mixer = MuxedAudioMixer::new();
+        mixer.set_active(AudioKind::System, true);
+
+        let offset_hns = frames_to_hns(2, AAC_SAMPLE_RATE);
+        mixer.push_silence(AudioKind::System, 0, 2);
+        mixer.push_pcm(
+            AudioKind::System,
+            offset_hns,
+            &encode_pcm16_pairs(&[(4_000, -4_000), (8_000, -8_000)]),
+        );
+
+        let chunks = mixer.drain_chunks(frames_to_hns(6, AAC_SAMPLE_RATE), true);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].timestamp_hns, 0);
+        assert_eq!(chunks[0].frames, 6);
+        assert_eq!(
+            pcm16_pairs(&chunks[0].pcm16),
+            vec![
+                (0, 0),
+                (0, 0),
+                (4_000, -4_000),
+                (8_000, -8_000),
+                (0, 0),
+                (0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn muxed_audio_mixer_handles_mid_recording_mute_and_splits_large_drains() {
+        let mut mixer = MuxedAudioMixer::new();
+        mixer.set_active(AudioKind::System, true);
+        mixer.set_active(AudioKind::Microphone, false);
+
+        let first_end = u64::from(SILENCE_CHUNK_FRAMES) + 500;
+        let system_samples = vec![(2_500_i16, -2_500_i16); first_end as usize];
+        mixer.push_pcm(AudioKind::System, 0, &encode_pcm16_pairs(&system_samples));
+
+        let chunks = mixer.drain_chunks(u64_frames_to_hns(first_end, AAC_SAMPLE_RATE), false);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].frames, SILENCE_CHUNK_FRAMES);
+        assert_eq!(chunks[0].timestamp_hns, 0);
+        assert_eq!(chunks[1].frames, 500);
+        assert_eq!(
+            chunks[1].timestamp_hns,
+            u64_frames_to_hns(u64::from(SILENCE_CHUNK_FRAMES), AAC_SAMPLE_RATE)
+        );
+
+        mixer.set_active(AudioKind::System, false);
+        let muted_end = first_end + 1_000;
+        let muted_chunks = mixer.drain_chunks(u64_frames_to_hns(muted_end, AAC_SAMPLE_RATE), false);
+        assert_eq!(muted_chunks.len(), 1);
+        assert_eq!(muted_chunks[0].frames, 1_000);
+        assert!(
+            pcm16_pairs(&muted_chunks[0].pcm16)
+                .iter()
+                .all(|&p| p == (0, 0))
+        );
+
+        mixer.set_active(AudioKind::Microphone, true);
+        let mic_start_hns = u64_frames_to_hns(muted_end, AAC_SAMPLE_RATE);
+        mixer.push_pcm(
+            AudioKind::Microphone,
+            mic_start_hns,
+            &encode_pcm16_pairs(&[(9_000, -9_000), (3_000, -3_000)]),
+        );
+        let resumed_chunks =
+            mixer.drain_chunks(u64_frames_to_hns(muted_end + 2, AAC_SAMPLE_RATE), true);
+        assert_eq!(resumed_chunks.len(), 1);
+        assert_eq!(resumed_chunks[0].timestamp_hns, mic_start_hns);
+        assert_eq!(
+            pcm16_pairs(&resumed_chunks[0].pcm16),
+            vec![(9_000, -9_000), (3_000, -3_000)]
+        );
+    }
+
+    #[test]
     #[ignore = "requires the hosted two-stage system-audio preview/export fixture"]
     fn writes_a_system_audio_m4a_fixture() {
         assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
@@ -2013,7 +2481,7 @@ mod tests {
             channel_mask: Some(0x3),
             floating_point: false,
         };
-        let mut processor = AudioProcessor::new(encoder, format, clock);
+        let mut processor = AudioProcessor::new(AudioSink::File(encoder), format, clock);
         let duration_frames = AAC_SAMPLE_RATE * 2;
         let chunk_frames = AAC_SAMPLE_RATE / 10;
         for start in (0..duration_frames).step_by(chunk_frames as usize) {
@@ -2073,7 +2541,8 @@ mod tests {
         }
         let staged = processor
             .finish(2.0)
-            .expect("finalize processed audio-only M4A fixture");
+            .expect("finalize processed audio-only M4A fixture")
+            .expect("staged audio-only M4A fixture");
         assert_eq!(staged.output_path, output_path);
         std::fs::rename(&staged.temporary_path, &staged.output_path)
             .expect("publish audio-only M4A fixture");

@@ -2282,3 +2282,63 @@ fn recording_handoff_and_rollback_toggle_every_recording_overlay(cx: &mut TestAp
     assert!(!primary_after_rollback);
     assert!(!secondary_after_rollback);
 }
+
+#[herogpui::test]
+fn all_in_one_record_mode_toggles_video_settings_modal_and_dismisses_on_escape(
+    cx: &mut TestAppContext,
+) {
+    use crate::capture::all_in_one::{Choices, Mode, Target};
+    use herogpui::test::TestWindowExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Arc::new(ConfigStore::load_at(dir.path().join("config.json")).unwrap());
+    cx.update(|cx| {
+        herogpui::init(cx);
+        crate::state::set_test_state(cx, config);
+    });
+    let service = cx.read(crate::state::state);
+    let bounds = gpui::Bounds::new(gpui::point(px(0.), px(0.)), size(px(1200.), px(800.)));
+    let (overlay, visual) = herogpui::test::open_window(cx, |window, cx| {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        super::AreaOverlay::with_focus(
+            bounds,
+            1.0,
+            service,
+            crate::capture::intent::CaptureIntent::Recording,
+            focus,
+        )
+        .with_all_in_one(Choices {
+            mode: Mode::Record,
+            target: Target::Area,
+        })
+    });
+    visual.settle();
+    assert!(visual.debug_bounds("video-settings-modal").is_none());
+
+    visual.update(|window, cx| {
+        overlay.update(cx, |this, cx| this.toggle_video_settings(window, cx));
+    });
+    visual.settle();
+    assert!(visual.debug_bounds("video-settings-modal").is_some());
+
+    overlay.update(visual, |this, cx| {
+        this.set_all_in_one_mode(Mode::Screenshot, cx);
+    });
+    visual.settle();
+    assert!(visual.debug_bounds("video-settings-modal").is_none());
+
+    visual.update(|window, cx| {
+        overlay.update(cx, |this, cx| {
+            this.set_all_in_one_mode(Mode::Record, cx);
+            this.toggle_video_settings(window, cx);
+        });
+    });
+    visual.settle();
+    assert!(visual.debug_bounds("video-settings-modal").is_some());
+
+    visual.press("escape");
+    visual.settle();
+    assert!(visual.debug_bounds("video-settings-modal").is_none());
+    assert!(!overlay.read_with(visual, |this, _| this.video_settings_open));
+}

@@ -24,7 +24,14 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         var micBufferQueue: AudioBufferQueue?
         var micAudioAssetWriter: AVAssetWriter?
         var micAudioInput: AVAssetWriterInput?
+        var muxAudio = false
+        var muxedAudioSessionStarted = false
+        var muxedAudioStartClaimed = false
+        var muxedAudioInput: AVAssetWriterInput?
+        var muxedAudioBufferQueue: AudioBufferQueue?
+        var directAudioMixer: DirectAudioMixer?
         var systemAudioActive = false
+        var micAudioActive = false
         var cameraEnabled = false
         var stream: SCStream?
         var activeSessionID: RecorderSessionID?
@@ -44,6 +51,14 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             AVEncoderBitRateKey: 320000,
         ]
     }
+    private static var directAudioOutputSettings: [String: Any] {
+        [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 48000,
+            AVNumberOfChannelsKey: 2,
+            AVEncoderBitRateKey: 192000,
+        ]
+    }
 
     private let stateLock = NSLock()
     private var shared = SharedState()
@@ -52,6 +67,8 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     private var assetWriter: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
     private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
+    private var activeCodecName: String?
+    private var activeContainerName: String?
     private let windowFrame = WindowRecordingFrame()
 
     private var systemAudioAssetWriter: AVAssetWriter?
@@ -115,6 +132,7 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     private var pendingVideoFrame: (frame: CVPixelBuffer, time: CMTime)?
     private var videoFrameDuration = CMTime(value: 1, timescale: 30)
 
+    private var cursorTrackingEnabled: Bool = false
     private let cursorTracker = CursorTracker()
     private var keyboardEnabled: Bool = false
     private let keyboardTracker = KeyboardTracker()
@@ -137,11 +155,7 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     }
 
     static func videoBitrate(width: Int, height: Int, frameRate: Int) -> Int {
-        let pixels = Double(max(1, width)) * Double(max(1, height))
-        let fps = Double(max(1, frameRate))
-        let rawBitrate = pixels * 3.9 * pow(fps / 30.0, 0.6)
-        guard rawBitrate.isFinite else { return 50_000_000 }
-        return Int(min(max(rawBitrate.rounded(), 4_000_000), 50_000_000))
+        RecordingEncoding.defaultVideoBitrate(width: width, height: height, frameRate: frameRate)
     }
 
     static func capturePixelFormat(isWindow: Bool) -> OSType {
@@ -302,8 +316,18 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             videoHeight = Int(CGFloat(display.height) * scaleFactor)
         }
 
-        videoWidth = (videoWidth / 2) * 2
-        videoHeight = (videoHeight / 2) * 2
+        let nativeWidth = videoWidth
+        let nativeHeight = videoHeight
+        let scaled = RecordingEncoding.resolveScaledDimensions(
+            sourceWidth: nativeWidth,
+            sourceHeight: nativeHeight,
+            maxWidth: config.outputWidth,
+            maxHeight: config.outputHeight
+        )
+        videoWidth = scaled.width
+        videoHeight = scaled.height
+        let isDownscaled = videoWidth < RecordingEncoding.roundEvenAtLeastTwo(nativeWidth)
+            || videoHeight < RecordingEncoding.roundEvenAtLeastTwo(nativeHeight)
 
         let isWindow = capturedWindow != nil
         let pixelFormat = Self.capturePixelFormat(isWindow: isWindow)
@@ -311,7 +335,7 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         streamConfig.height = videoHeight
         streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(frameRate))
         streamConfig.pixelFormat = pixelFormat
-        streamConfig.showsCursor = false
+        streamConfig.showsCursor = config.captureCursor
         streamConfig.queueDepth = 8
 
         if #available(macOS 14.0, *) {
@@ -329,8 +353,12 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             streamConfig.channelCount = 2
             // The video size is fixed at the size the window started with, so a
             // resized window is letterboxed into it rather than cropped.
-            streamConfig.scalesToFit = isWindow
+            streamConfig.scalesToFit = isWindow || isDownscaled
         }
+
+        let hasSystemAudio = config.includeAudio
+        let hasMicAudio = config.micEnabled
+        let needsMuxedAudio = config.muxAudio && (hasSystemAudio || hasMicAudio)
 
         let outputURL = URL(fileURLWithPath: config.outputPath)
         let width = videoWidth
@@ -340,14 +368,21 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             videoWidth: width,
             videoHeight: height,
             frameRate: frameRate,
-            isWindow: isWindow
+            isWindow: isWindow,
+            mode: config.mode,
+            container: config.container,
+            codec: config.codec,
+            bitrateKbps: config.bitrateKbps,
+            fragmented: config.fragmented,
+            muxAudio: needsMuxedAudio
         )
         let preparedStream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
-        (assetWriter, videoInput, pixelBufferAdaptor) = try await preparedWriter
-
-        let hasSystemAudio = config.includeAudio
-        let hasMicAudio = config.micEnabled
-        let videoDir = (config.outputPath as NSString).deletingLastPathComponent
+        let prepared = try await preparedWriter
+        assetWriter = prepared.writer
+        videoInput = prepared.videoInput
+        pixelBufferAdaptor = prepared.pixelBufferAdaptor
+        activeCodecName = prepared.codecName
+        activeContainerName = prepared.containerName
 
         let canCaptureSystemAudio: Bool
         if #available(macOS 13.0, *) {
@@ -356,32 +391,43 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             canCaptureSystemAudio = hasSystemAudio
         }
 
-        systemAudioAvailable = canCaptureSystemAudio
+        systemAudioAvailable = config.muxAudio ? (canCaptureSystemAudio && needsMuxedAudio) : canCaptureSystemAudio
         systemAudioEverActive = hasSystemAudio
-        withStateLock {
-            shared.systemAudioActive = hasSystemAudio
-        }
-
-        if hasSystemAudio {
-            let path = (videoDir as NSString).appendingPathComponent("system.m4a")
-            let (writer, input) = try Self.makeAudioWriter(outputPath: path, label: "system")
-            systemAudioOutputPath = path
-            systemAudioAssetWriter = writer
-            systemAudioInput = input
-        }
-
         micEnabled = hasMicAudio
-        if hasMicAudio {
-            let path = (videoDir as NSString).appendingPathComponent("mic.m4a")
-            let (writer, input) = try Self.makeAudioWriter(outputPath: path, label: "mic")
-            micAudioOutputPath = path
-            withStateLock {
-                shared.micAudioAssetWriter = writer
-                shared.micAudioInput = input
+        withStateLock {
+            shared.muxAudio = config.muxAudio
+            shared.muxedAudioInput = prepared.muxedAudioInput
+            shared.systemAudioActive = hasSystemAudio
+            shared.micAudioActive = hasMicAudio
+        }
+
+        if config.muxAudio {
+            if hasMicAudio {
+                try setupMicrophoneCapture(config: config)
+                micPendingStartTime = .zero
+            }
+        } else {
+            let videoDir = (config.outputPath as NSString).deletingLastPathComponent
+            if hasSystemAudio {
+                let path = (videoDir as NSString).appendingPathComponent("system.m4a")
+                let (writer, input) = try Self.makeAudioWriter(outputPath: path, label: "system")
+                systemAudioOutputPath = path
+                systemAudioAssetWriter = writer
+                systemAudioInput = input
             }
 
-            try setupMicrophoneCapture(config: config)
-            micPendingStartTime = .zero
+            if hasMicAudio {
+                let path = (videoDir as NSString).appendingPathComponent("mic.m4a")
+                let (writer, input) = try Self.makeAudioWriter(outputPath: path, label: "mic")
+                micAudioOutputPath = path
+                withStateLock {
+                    shared.micAudioAssetWriter = writer
+                    shared.micAudioInput = input
+                }
+
+                try setupMicrophoneCapture(config: config)
+                micPendingStartTime = .zero
+            }
         }
 
         guard assetWriter?.startWriting() == true else {
@@ -404,32 +450,13 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             cameraRangeOpenStart = 0
         }
 
-        if let window = capturedWindow {
-            cursorTracker.start(
-                bounds: window.frame,
-                videoPath: config.outputPath,
-                windowID: window.windowID
+        cursorTrackingEnabled = config.trackCursor
+        if config.trackCursor {
+            startCursorTracking(
+                config: config,
+                capturedWindow: capturedWindow,
+                displayID: displayID
             )
-        } else if let rect = config.captureRect {
-            cursorTracker.start(bounds: rect, videoPath: config.outputPath)
-        } else {
-            let screen = NSScreen.screens.first { screen in
-                guard let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
-                    return false
-                }
-                return screenNumber == displayID
-            } ?? NSScreen.main
-
-            if let screen = screen {
-                let mainScreenHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
-                let displayBounds = CGRect(
-                    x: screen.frame.origin.x,
-                    y: mainScreenHeight - screen.frame.origin.y - screen.frame.height,
-                    width: screen.frame.width,
-                    height: screen.frame.height
-                )
-                cursorTracker.start(bounds: displayBounds, videoPath: config.outputPath)
-            }
         }
 
         keyboardEnabled = config.keyboardEnabled
@@ -470,6 +497,8 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             shared.lastVideoTime = .zero
             shared.micAudioSessionStarted = false
             shared.micWriterStartClaimed = false
+            shared.muxedAudioSessionStarted = false
+            shared.muxedAudioStartClaimed = false
         }
         micSampleCount = 0
         lastVideoFrame = nil
@@ -483,33 +512,86 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         }
     }
 
+    @MainActor
+    private func startCursorTracking(
+        config: RecordingConfig,
+        capturedWindow: SCWindow?,
+        displayID: CGDirectDisplayID
+    ) {
+        if let window = capturedWindow {
+            cursorTracker.start(
+                bounds: window.frame,
+                videoPath: config.outputPath,
+                windowID: window.windowID
+            )
+            return
+        }
+        if let rect = config.captureRect {
+            cursorTracker.start(bounds: rect, videoPath: config.outputPath)
+            return
+        }
+        let screen = NSScreen.screens.first { screen in
+            guard let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
+                return false
+            }
+            return screenNumber == displayID
+        } ?? NSScreen.main
+
+        guard let screen else { return }
+        let mainScreenHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
+        let displayBounds = CGRect(
+            x: screen.frame.origin.x,
+            y: mainScreenHeight - screen.frame.origin.y - screen.frame.height,
+            width: screen.frame.width,
+            height: screen.frame.height
+        )
+        cursorTracker.start(bounds: displayBounds, videoPath: config.outputPath)
+    }
+
     private nonisolated static func prepareVideoWriter(
         outputURL: URL,
         videoWidth: Int,
         videoHeight: Int,
         frameRate: Int,
-        isWindow: Bool
-    ) async throws -> sending (AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor) {
+        isWindow: Bool,
+        mode: String = "studio",
+        container: String? = nil,
+        codec: String? = nil,
+        bitrateKbps: Int? = nil,
+        fragmented: Bool = true,
+        muxAudio: Bool = false
+    ) async throws -> sending (
+        writer: AVAssetWriter,
+        videoInput: AVAssetWriterInput,
+        pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor,
+        muxedAudioInput: AVAssetWriterInput?,
+        codecName: String,
+        containerName: String
+    ) {
         let fileManager = FileManager.default
         if fileManager.fileExists(atPath: outputURL.path) {
             try fileManager.removeItem(at: outputURL)
         }
-        let assetWriter = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
-        assetWriter.movieFragmentInterval = movieFragmentInterval
+        let resolvedContainer = RecordingEncoding.resolveContainer(
+            requested: container,
+            outputPath: outputURL.path
+        )
+        let resolvedCodec = RecordingEncoding.resolveCodec(
+            requested: codec,
+            mode: mode,
+            container: resolvedContainer.name,
+            hasHardwareHEVC: RecordingEncoding.hasHardwareHEVC()
+        )
+        let assetWriter = try AVAssetWriter(outputURL: outputURL, fileType: resolvedContainer.fileType)
+        assetWriter.movieFragmentInterval = fragmented ? movieFragmentInterval : .invalid
 
-        let bitrate = Self.videoBitrate(width: videoWidth, height: videoHeight, frameRate: frameRate)
-
-        let videoSettings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: videoWidth,
-            AVVideoHeightKey: videoHeight,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: bitrate,
-                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
-                AVVideoMaxKeyFrameIntervalKey: frameRate,
-                AVVideoAllowFrameReorderingKey: false,
-            ],
-        ]
+        let videoSettings = RecordingEncoding.videoOutputSettings(
+            codec: resolvedCodec.avCodec,
+            width: videoWidth,
+            height: videoHeight,
+            frameRate: frameRate,
+            bitrateKbps: bitrateKbps
+        )
 
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         videoInput.expectsMediaDataInRealTime = true
@@ -536,7 +618,26 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             throw RecorderError.configuration("Cannot configure video input for recording")
         }
         assetWriter.add(videoInput)
-        return (assetWriter, videoInput, pixelBufferAdaptor)
+
+        var muxedAudioInput: AVAssetWriterInput? = nil
+        if muxAudio {
+            let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: directAudioOutputSettings)
+            audioInput.expectsMediaDataInRealTime = true
+            guard assetWriter.canAdd(audioInput) else {
+                throw RecorderError.configuration("Cannot add muxed audio input to writer")
+            }
+            assetWriter.add(audioInput)
+            muxedAudioInput = audioInput
+        }
+
+        return (
+            assetWriter,
+            videoInput,
+            pixelBufferAdaptor,
+            muxedAudioInput,
+            resolvedCodec.name,
+            resolvedContainer.name
+        )
     }
 
     @MainActor
@@ -609,13 +710,17 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         RecordingCaptureWindowRegistry.shared.setFilterUpdater(nil)
         stopMicrophoneCapture()
         cameraRecorder.abort()
-        _ = cursorTracker.stop()
+        if cursorTrackingEnabled {
+            _ = cursorTracker.stop()
+        }
         _ = keyboardTracker.stop()
         waitForPendingSamples()
         systemAudioBufferQueue?.cancel()
-        let (micQueueToCancel, micWriterToCancel) = withStateLock {
-            (shared.micBufferQueue, shared.micAudioAssetWriter)
+        let (micQueueToCancel, micWriterToCancel, directMixerToCancel, muxedQueueToCancel) = withStateLock {
+            (shared.micBufferQueue, shared.micAudioAssetWriter, shared.directAudioMixer, shared.muxedAudioBufferQueue)
         }
+        directMixerToCancel?.cancel()
+        muxedQueueToCancel?.cancel()
         micQueueToCancel?.cancel()
 
         if assetWriter?.status == .writing {
@@ -795,6 +900,42 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         }
     }
 
+    private func startMuxedAudioIfReady() {
+        guard let writer = assetWriter else { return }
+        let claim = withStateLock { () -> (AVAssetWriterInput, Bool, Bool)? in
+            guard shared.sessionStarted,
+                  shared.muxAudio,
+                  !shared.muxedAudioStartClaimed,
+                  let input = shared.muxedAudioInput else {
+                return nil
+            }
+            shared.muxedAudioStartClaimed = true
+            return (input, shared.systemAudioActive, shared.micAudioActive)
+        }
+        guard let (input, systemActive, micActive) = claim else { return }
+        let queue = makeAudioBufferQueue(writer: writer, input: input) { _ in }
+        guard let mixer = DirectAudioMixer(
+            outputQueue: queue,
+            systemActive: systemActive,
+            micActive: micActive
+        ) else {
+            queue.reportFailure(RecorderError.capture("Could not initialize direct audio mixer"))
+            return
+        }
+        let (latestSystem, latestMic) = withStateLock { () -> (Bool, Bool) in
+            shared.muxedAudioBufferQueue = queue
+            shared.directAudioMixer = mixer
+            shared.muxedAudioSessionStarted = true
+            return (shared.systemAudioActive, shared.micAudioActive)
+        }
+        if latestSystem != systemActive {
+            mixer.setSourceActive(.system, latestSystem)
+        }
+        if latestMic != micActive {
+            mixer.setSourceActive(.mic, latestMic)
+        }
+    }
+
     private func setupMicrophoneCaptureForRecording(at start: CMTime, setup: () throws -> Void) throws {
         micQueue.sync { micPendingStartTime = start }
         do {
@@ -895,6 +1036,35 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         if !enabled {
             micEnabled = false
             stopMicrophoneCapture()
+            let mixer = withStateLock { () -> DirectAudioMixer? in
+                shared.micAudioActive = false
+                return shared.directAudioMixer
+            }
+            mixer?.setSourceActive(.mic, false)
+            return
+        }
+
+        let isMuxAudio = withStateLock { shared.muxAudio }
+        if isMuxAudio {
+            let hasMuxedInput = withStateLock { shared.muxedAudioInput != nil }
+            guard hasMuxedInput else {
+                throw RecorderError.invalidState(
+                    "Microphone cannot be changed for this recording"
+                )
+            }
+            if micCaptureSession != nil {
+                try swapMicrophoneDevice(deviceId: deviceId, deviceName: deviceName)
+            } else {
+                try setupMicrophoneCaptureForRecording(at: microphoneStartTime) {
+                    try setupMicrophoneCapture(deviceId: deviceId, deviceName: deviceName)
+                }
+            }
+            micEnabled = true
+            let mixer = withStateLock { () -> DirectAudioMixer? in
+                shared.micAudioActive = true
+                return shared.directAudioMixer
+            }
+            mixer?.setSourceActive(.mic, true)
             return
         }
 
@@ -913,6 +1083,25 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             throw RecorderError.invalidState(
                 "Cannot change system audio: recorder is \(currentState.rawValue)"
             )
+        }
+
+        let isMuxAudio = withStateLock { shared.muxAudio }
+        if isMuxAudio {
+            let hasMuxedInput = withStateLock { shared.muxedAudioInput != nil }
+            guard systemAudioAvailable, hasMuxedInput else {
+                throw RecorderError.invalidState(
+                    "System audio cannot be changed for this recording"
+                )
+            }
+            let mixer = withStateLock { () -> DirectAudioMixer? in
+                shared.systemAudioActive = enabled
+                return shared.directAudioMixer
+            }
+            if enabled {
+                systemAudioEverActive = true
+            }
+            mixer?.setSourceActive(.system, enabled)
+            return
         }
 
         let hasExistingWriter = audioQueue.sync { systemAudioAssetWriter != nil }
@@ -1065,7 +1254,7 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         let acceptsSample = withStateLock {
             (shared.state == .recording || shared.acceptingStartupFrames)
                 && shared.sessionStarted
-                && shared.micAudioSessionStarted
+                && (shared.muxAudio ? shared.muxedAudioSessionStarted : shared.micAudioSessionStarted)
         }
         guard acceptsSample else { return }
 
@@ -1074,11 +1263,27 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     }
 
     private func writeMicAudioSample(_ rawSampleBuffer: CMSampleBuffer, clock: CMClock? = nil) {
-        guard let micBufferQueue = withStateLock({ shared.micBufferQueue }) else { return }
+        let target = withStateLock {
+            (
+                muxAudio: shared.muxAudio,
+                micQueue: shared.micBufferQueue,
+                muxedQueue: shared.muxedAudioBufferQueue,
+                mixer: shared.directAudioMixer
+            )
+        }
+        let errorQueue: AudioBufferQueue
+        if target.muxAudio {
+            guard let muxedQueue = target.muxedQueue, target.mixer != nil else { return }
+            errorQueue = muxedQueue
+        } else {
+            guard let micQueue = target.micQueue else { return }
+            errorQueue = micQueue
+        }
+
         let screenTimeline = microphoneScreenTimeline
         guard screenTimeline.hasVideo else { return }
         guard let sampleBuffer = interleavedAudioSampleBuffer(rawSampleBuffer) else {
-            micBufferQueue.reportFailure(RecorderError.capture("Could not normalize microphone audio"))
+            errorQueue.reportFailure(RecorderError.capture("Could not normalize microphone audio"))
             return
         }
 
@@ -1100,22 +1305,30 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             let start = CMTimeMaximum(CMTimeMaximum(pendingStart, capturedPosition ?? .zero), lastMicWriteEndTime ?? .zero)
             firstMicTime = CMTimeSubtract(micTime, start)
             micPauseAnchor = screenTimeline.paused
-            guard appendMicSilence(
+            if target.muxAudio {
+                lastMicWriteEndTime = start
+            } else if !appendMicSilence(
                 from: lastMicWriteEndTime ?? .zero,
                 until: start,
                 like: sampleBuffer,
-                queue: micBufferQueue
-            ) else { return }
+                queue: errorQueue
+            ) {
+                return
+            }
         } else if firstMicTime == nil {
             let start = CMTimeMaximum(capturedPosition ?? .zero, lastMicWriteEndTime ?? .zero)
             firstMicTime = CMTimeSubtract(micTime, start)
             micPauseAnchor = screenTimeline.paused
-            guard appendMicSilence(
+            if target.muxAudio {
+                lastMicWriteEndTime = start
+            } else if !appendMicSilence(
                 from: lastMicWriteEndTime ?? .zero,
                 until: start,
                 like: sampleBuffer,
-                queue: micBufferQueue
-            ) else { return }
+                queue: errorQueue
+            ) {
+                return
+            }
         }
 
         guard let firstMic = firstMicTime else { return }
@@ -1139,11 +1352,20 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             adjustedTime = endTime
         }
 
-        guard let adjustedBuffer = createAdjustedSampleBuffer(sampleBuffer, newTime: adjustedTime) else {
-            micBufferQueue.reportFailure(RecorderError.capture("Could not time microphone audio"))
+        if target.muxAudio, let mixer = target.mixer {
+            mixer.appendSampleBuffer(sampleBuffer, at: adjustedTime, source: .mic)
+            let duration = CMSampleBufferGetDuration(sampleBuffer)
+            if duration.isNumeric, CMTimeCompare(duration, .zero) > 0 {
+                lastMicWriteEndTime = CMTimeAdd(adjustedTime, duration)
+            }
             return
         }
-        _ = appendMicBufferToWriter(adjustedBuffer, queue: micBufferQueue)
+
+        guard let adjustedBuffer = createAdjustedSampleBuffer(sampleBuffer, newTime: adjustedTime) else {
+            errorQueue.reportFailure(RecorderError.capture("Could not time microphone audio"))
+            return
+        }
+        _ = appendMicBufferToWriter(adjustedBuffer, queue: errorQueue)
     }
 
     private func appendMicSilence(
@@ -1362,7 +1584,9 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             }
         }
 
-        cursorTracker.pause()
+        if cursorTrackingEnabled {
+            cursorTracker.pause()
+        }
 
         if keyboardEnabled {
             keyboardTracker.pause()
@@ -1426,7 +1650,9 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             }
         }
 
-        cursorTracker.resume()
+        if cursorTrackingEnabled {
+            cursorTracker.resume()
+        }
 
         if keyboardEnabled {
             keyboardTracker.resume()
@@ -1461,7 +1687,7 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         testOnStopping?()
         #endif
 
-        let cursorFilePath = cursorTracker.stop()
+        let cursorFilePath = cursorTrackingEnabled ? cursorTracker.stop() : nil
 
         var keysFilePath: String? = nil
         if keyboardEnabled {
@@ -1496,6 +1722,7 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
 
         var finishingError: Error?
         var finalDuration = stoppedPosition
+        var sessionEndTime: CMTime? = nil
         if let writer = assetWriter, let input = videoInput, let adaptor = pixelBufferAdaptor,
            writer.status == .writing {
             do {
@@ -1525,13 +1752,35 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             let finalizer = VideoFrameFinalizer(writer: writer, input: input, adaptor: adaptor, frame: frame, time: frameTime)
             do {
                 try await finalizer.append()
-                writer.endSession(atSourceTime: endTime)
+                sessionEndTime = endTime
                 finalDuration = CMTimeGetSeconds(endTime)
             } catch {
                 finishingError = error
             }
         }
         videoInput?.markAsFinished()
+
+        let (currentDirectMixer, currentMuxedQueue, currentMuxedInput) = withStateLock {
+            (shared.directAudioMixer, shared.muxedAudioBufferQueue, shared.muxedAudioInput)
+        }
+        currentDirectMixer?.flushAll()
+        if let currentMuxedQueue {
+            do {
+                try await currentMuxedQueue.finish()
+            } catch {
+                if finishingError == nil { finishingError = error }
+                if assetWriter?.status == .writing {
+                    currentMuxedInput?.markAsFinished()
+                }
+            }
+        } else {
+            currentMuxedInput?.markAsFinished()
+        }
+
+        if let sessionEndTime, assetWriter?.status == .writing, finishingError == nil {
+            assetWriter?.endSession(atSourceTime: sessionEndTime)
+        }
+
         if let systemAudioBufferQueue {
             do {
                 try await systemAudioBufferQueue.finish()
@@ -1616,7 +1865,10 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             keysPath: keysFilePath,
             systemAudioPath: finalSystemAudioPath,
             micAudioPath: finalMicAudioPath,
-            duration: finalDuration
+            duration: finalDuration,
+            codec: activeCodecName,
+            container: activeContainerName,
+            fileSizeBytes: recordingFileSizeBytes(atPath: finalPath)
         )
     }
 
@@ -1678,6 +1930,9 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         assetWriter = nil
         videoInput = nil
         pixelBufferAdaptor = nil
+        activeCodecName = nil
+        activeContainerName = nil
+        cursorTrackingEnabled = false
         lastVideoFrame = nil
         pendingVideoFrame = nil
         systemAudioAssetWriter = nil
@@ -1806,7 +2061,9 @@ extension ScreenCaptureRecorder: SCStreamOutput {
         case let .process(isFirstFrame, firstTime, pausedDuration, settledPause, isCameraEnabled, sessionID):
             if isFirstFrame {
                 assetWriter?.startSession(atSourceTime: .zero)
-                cursorTracker.syncWithVideoStart()
+                if cursorTrackingEnabled {
+                    cursorTracker.syncWithVideoStart()
+                }
                 if keyboardEnabled {
                     keyboardTracker.syncWithVideoStart()
                 }
@@ -1818,10 +2075,14 @@ extension ScreenCaptureRecorder: SCStreamOutput {
                     }
                 }
                 onFirstFrame?()
-                audioQueue.async { [weak self] in
-                    self?.startSystemAudioWriterIfReady()
+                if withStateLock({ shared.muxAudio }) {
+                    startMuxedAudioIfReady()
+                } else {
+                    audioQueue.async { [weak self] in
+                        self?.startSystemAudioWriterIfReady()
+                    }
+                    startMicrophoneWriterIfReady()
                 }
-                startMicrophoneWriterIfReady()
             }
 
             if settledPause && isCameraEnabled {
@@ -1898,11 +2159,24 @@ extension ScreenCaptureRecorder: SCStreamOutput {
                 cameraRecorder.resumeWithScreenPause(pausedDuration)
             }
 
-            startSystemAudioWriterIfReady()
-            guard let systemAudioBufferQueue else { return }
+            let isMuxAudio = withStateLock { shared.muxAudio }
+            let errorQueue: AudioBufferQueue
+            let directMixer: DirectAudioMixer?
+            if isMuxAudio {
+                startMuxedAudioIfReady()
+                let muxed = withStateLock { (shared.muxedAudioBufferQueue, shared.directAudioMixer) }
+                guard let muxedQueue = muxed.0, let mixer = muxed.1 else { return }
+                errorQueue = muxedQueue
+                directMixer = mixer
+            } else {
+                startSystemAudioWriterIfReady()
+                guard let systemAudioBufferQueue else { return }
+                errorQueue = systemAudioBufferQueue
+                directMixer = nil
+            }
 
             guard let interleaved = interleavedAudioSampleBuffer(sampleBuffer) else {
-                systemAudioBufferQueue.reportFailure(
+                errorQueue.reportFailure(
                     RecorderError.capture("Could not normalize non-interleaved system audio")
                 )
                 return
@@ -1919,11 +2193,21 @@ extension ScreenCaptureRecorder: SCStreamOutput {
                     timedSampleBuffer = suffix
                     presentationTime = CMTimeSubtract(CMSampleBufferGetPresentationTimeStamp(suffix), timelineStart)
                 } catch {
-                    systemAudioBufferQueue.reportFailure(
+                    errorQueue.reportFailure(
                         RecorderError.capture("Pre-anchor system audio trim failed: \(error.localizedDescription)")
                     )
                     return
                 }
+            }
+
+            if let directMixer {
+                appendDirectSystemAudioBuffer(
+                    timedSampleBuffer,
+                    at: presentationTime,
+                    mixer: directMixer,
+                    errorQueue: errorQueue
+                )
+                return
             }
 
             appendSystemAudioBuffer(timedSampleBuffer, at: presentationTime)
@@ -2229,13 +2513,72 @@ extension ScreenCaptureRecorder: SCStreamOutput {
 
     @MainActor
     func testConfigureScreenWriter(outputURL: URL, size: Int) async throws {
-        (assetWriter, videoInput, pixelBufferAdaptor) = try await Self.prepareVideoWriter(
+        let prepared = try await Self.prepareVideoWriter(
             outputURL: outputURL,
             videoWidth: size,
             videoHeight: size,
             frameRate: 30,
             isWindow: false
         )
+        assetWriter = prepared.writer
+        videoInput = prepared.videoInput
+        pixelBufferAdaptor = prepared.pixelBufferAdaptor
+        activeCodecName = prepared.codecName
+        activeContainerName = prepared.containerName
+        precondition(assetWriter?.startWriting() == true)
+    }
+
+    @MainActor
+    func testConfigureDirectScreenWriter(
+        outputURL: URL,
+        size: Int,
+        codec: String? = "h264",
+        container: String? = "mp4",
+        bitrateKbps: Int? = 8_000,
+        fragmented: Bool = true,
+        includeAudio: Bool = true,
+        micEnabled: Bool = true
+    ) async throws {
+        let needsMuxedAudio = includeAudio || micEnabled
+        config = RecordingConfig(
+            x: nil, y: nil, width: nil, height: nil, displayID: nil, windowID: nil,
+            excludedWindowIDs: [], includeAudio: includeAudio, micEnabled: micEnabled,
+            micDeviceId: nil, micDeviceName: nil, cameraEnabled: false,
+            cameraDeviceId: nil, cameraDeviceName: nil, keyboardEnabled: false,
+            frameRate: 30, outputPath: outputURL.path, iosDeviceId: nil, iosDeviceName: nil,
+            mode: "direct", container: container, codec: codec,
+            bitrateKbps: bitrateKbps, muxAudio: true, captureCursor: true,
+            trackCursor: false, fragmented: fragmented
+        )
+        let prepared = try await Self.prepareVideoWriter(
+            outputURL: outputURL,
+            videoWidth: size,
+            videoHeight: size,
+            frameRate: 30,
+            isWindow: false,
+            mode: "direct",
+            container: container,
+            codec: codec,
+            bitrateKbps: bitrateKbps,
+            fragmented: fragmented,
+            muxAudio: needsMuxedAudio
+        )
+        assetWriter = prepared.writer
+        videoInput = prepared.videoInput
+        pixelBufferAdaptor = prepared.pixelBufferAdaptor
+        activeCodecName = prepared.codecName
+        activeContainerName = prepared.containerName
+        cursorTrackingEnabled = false
+        systemAudioAvailable = needsMuxedAudio
+        systemAudioEverActive = includeAudio
+        self.micEnabled = micEnabled
+        withStateLock {
+            shared.state = .recording
+            shared.muxAudio = true
+            shared.muxedAudioInput = prepared.muxedAudioInput
+            shared.systemAudioActive = includeAudio
+            shared.micAudioActive = micEnabled
+        }
         precondition(assetWriter?.startWriting() == true)
     }
 
@@ -2245,6 +2588,16 @@ extension ScreenCaptureRecorder: SCStreamOutput {
         assetWriter = nil
         videoInput = nil
         pixelBufferAdaptor = nil
+        activeCodecName = nil
+        activeContainerName = nil
+        withStateLock {
+            shared.directAudioMixer?.cancel()
+            shared.muxedAudioBufferQueue?.cancel()
+            shared.directAudioMixer = nil
+            shared.muxedAudioBufferQueue = nil
+            shared.muxedAudioInput = nil
+            shared.muxAudio = false
+        }
     }
 
     @MainActor
@@ -2257,6 +2610,60 @@ extension ScreenCaptureRecorder: SCStreamOutput {
         cameraEnabled = true
     }
     #endif
+
+    private func appendDirectSystemAudioBuffer(
+        _ sampleBuffer: CMSampleBuffer,
+        at time: CMTime,
+        mixer: DirectAudioMixer,
+        errorQueue: AudioBufferQueue
+    ) {
+        guard time.isNumeric, CMTimeCompare(time, .zero) >= 0 else {
+            errorQueue.reportFailure(RecorderError.capture("Invalid system audio timestamp"))
+            return
+        }
+        let duration = CMSampleBufferGetDuration(sampleBuffer)
+        guard duration.isNumeric, CMTimeCompare(duration, .zero) > 0 else {
+            errorQueue.reportFailure(RecorderError.capture("Invalid system audio duration"))
+            return
+        }
+        let end = CMTimeAdd(time, duration)
+        guard end.isNumeric else {
+            errorQueue.reportFailure(RecorderError.capture("Invalid system audio end time"))
+            return
+        }
+        guard CMTimeCompare(end, lastSystemAudioEndTime) > 0 else { return }
+
+        let remaining: CMSampleBuffer
+        let effectiveStart: CMTime
+        if CMTimeCompare(time, lastSystemAudioEndTime) < 0 {
+            guard let adjustedBuffer = createAdjustedSampleBuffer(sampleBuffer, newTime: time) else {
+                errorQueue.reportFailure(RecorderError.capture("Could not time system audio"))
+                return
+            }
+            do {
+                guard let suffix = try audioSuffix(adjustedBuffer, atOrAfter: lastSystemAudioEndTime) else { return }
+                remaining = suffix
+                effectiveStart = CMSampleBufferGetPresentationTimeStamp(suffix)
+            } catch {
+                errorQueue.reportFailure(
+                    RecorderError.capture("System audio overlap trim failed: \(error.localizedDescription)")
+                )
+                return
+            }
+        } else {
+            remaining = sampleBuffer
+            effectiveStart = time
+        }
+
+        let remainingDuration = CMSampleBufferGetDuration(remaining)
+        guard effectiveStart.isNumeric, remainingDuration.isNumeric,
+              CMTimeCompare(remainingDuration, .zero) > 0 else {
+            errorQueue.reportFailure(RecorderError.capture("Invalid trimmed system audio timing"))
+            return
+        }
+        mixer.appendSampleBuffer(remaining, at: effectiveStart, source: .system)
+        lastSystemAudioEndTime = CMTimeAdd(effectiveStart, remainingDuration)
+    }
 
     private func appendSystemAudioBuffer(_ sampleBuffer: CMSampleBuffer, at time: CMTime) {
         guard time.isNumeric, CMTimeCompare(time, .zero) >= 0 else {

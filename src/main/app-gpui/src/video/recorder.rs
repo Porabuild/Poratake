@@ -1,11 +1,12 @@
 mod state;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(not(target_os = "macos"))]
 use poratake_daemon_common::contract::ScreenRecorderMicrophoneRequest;
 use poratake_daemon_common::contract::ScreenRecorderStartRequest;
 
+use crate::config::schema::RecordingSettings;
 use crate::config::store::ConfigStore;
 use crate::daemon::DaemonHandle;
 use crate::video::project::PROJECT_EXTENSION;
@@ -36,8 +37,10 @@ pub struct RecordingConfig {
     pub ios_device_id: Option<String>,
     pub ios_device_name: Option<String>,
     pub keyboard_enabled: bool,
+    pub track_cursor: bool,
     pub frame_rate: u32,
     pub output_path: PathBuf,
+    pub settings: RecordingSettings,
 }
 
 pub fn recordings_dir(store: &ConfigStore) -> PathBuf {
@@ -49,20 +52,23 @@ pub fn recordings_dir(store: &ConfigStore) -> PathBuf {
     crate::config::store::default_media_dir(dirs::video_dir())
 }
 
-pub fn project_name(store: &ConfigStore, at: chrono::DateTime<chrono::Local>) -> String {
-    let config = store.get();
-    let pattern = if config.storage.naming_pattern.is_empty() {
+fn project_name_for_pattern(pattern: &str, at: chrono::DateTime<chrono::Local>) -> String {
+    let pattern = if pattern.is_empty() {
         "%type %Y-%m-%d at %H.%M.%S"
     } else {
-        &config.storage.naming_pattern
+        pattern
     };
     let base = crate::editor::filename::generate_filename(pattern, "Recording", "", at);
     let base = base.trim_end_matches('.').to_string();
     format!("{base}{PROJECT_EXTENSION}")
 }
 
-pub fn create_project(store: &ConfigStore) -> std::io::Result<PathBuf> {
-    let directory = recordings_dir(store);
+pub fn project_name(store: &ConfigStore, at: chrono::DateTime<chrono::Local>) -> String {
+    let config = store.get();
+    project_name_for_pattern(&config.storage.naming_pattern, at)
+}
+
+fn create_project_in_directory(directory: &Path, generated: String) -> std::io::Result<PathBuf> {
     let with_directory = |error: std::io::Error| {
         std::io::Error::new(
             error.kind(),
@@ -72,9 +78,8 @@ pub fn create_project(store: &ConfigStore) -> std::io::Result<PathBuf> {
             ),
         )
     };
-    std::fs::create_dir_all(&directory).map_err(with_directory)?;
+    std::fs::create_dir_all(directory).map_err(with_directory)?;
 
-    let generated = project_name(store, chrono::Local::now());
     let stem = generated
         .strip_suffix(PROJECT_EXTENSION)
         .unwrap_or(&generated)
@@ -92,6 +97,51 @@ pub fn create_project(store: &ConfigStore) -> std::io::Result<PathBuf> {
             Err(error) => return Err(with_directory(error)),
         }
     }
+}
+
+pub fn create_project(store: &ConfigStore) -> std::io::Result<PathBuf> {
+    let directory = recordings_dir(store);
+    let generated = project_name(store, chrono::Local::now());
+    create_project_in_directory(&directory, generated)
+}
+
+pub fn create_recording_output(
+    directory: &Path,
+    settings: &RecordingSettings,
+) -> std::io::Result<PathBuf> {
+    let mut normalized = settings.clone();
+    normalized.normalize();
+    if normalized.mode == "studio" {
+        let generated = project_name_for_pattern("", chrono::Local::now());
+        return create_project_in_directory(directory, generated);
+    }
+    crate::video::project::create_direct_recording_path(directory, &normalized.container)
+        .map_err(std::io::Error::other)
+}
+
+pub(crate) fn resolved_direct_container(container: &str, supports_mkv: bool) -> String {
+    if container == "mkv" && !supports_mkv {
+        return "mp4".into();
+    }
+    match container {
+        "mkv" | "mov" => container.into(),
+        _ => "mp4".into(),
+    }
+}
+
+pub fn create_recording_output_for_store(
+    store: &ConfigStore,
+    supports_mkv: bool,
+) -> std::io::Result<PathBuf> {
+    let config = store.get();
+    let mut settings = config.recording;
+    settings.normalize();
+    if settings.mode == "studio" {
+        return create_project(store);
+    }
+    settings.container = resolved_direct_container(&settings.container, supports_mkv);
+    let directory = recordings_dir(store);
+    create_recording_output(&directory, &settings)
 }
 
 pub fn start(
@@ -136,6 +186,29 @@ pub fn confirm_started() {
 }
 
 fn start_request(config: &RecordingConfig) -> ScreenRecorderStartRequest {
+    let mut settings = config.settings.clone();
+    settings.normalize();
+    let is_direct = settings.mode == "direct";
+    let (output_width, output_height) =
+        match poratake_daemon_common::contract::resolution_bounds(&settings.resolution) {
+            Some((width, height)) => (Some(width), Some(height)),
+            None => (None, None),
+        };
+    let bitrate_mbps = if settings.quality_preset == "custom" {
+        settings.bitrate_mbps
+    } else {
+        RecordingSettings::preset_bitrate_mbps(
+            &settings.quality_preset,
+            &settings.resolution,
+            config.frame_rate,
+            &settings.codec,
+        )
+    };
+    let container = if is_direct {
+        settings.container
+    } else {
+        "mov".to_string()
+    };
     ScreenRecorderStartRequest {
         x: Some(config.x),
         y: Some(config.y),
@@ -156,6 +229,18 @@ fn start_request(config: &RecordingConfig) -> ScreenRecorderStartRequest {
         output_path: crate::video::project::recording_video_path(&config.output_path),
         ios_device_id: config.ios_device_id.clone(),
         ios_device_name: config.ios_device_name.clone(),
+        mode: Some(settings.mode),
+        container: Some(container),
+        codec: Some(settings.codec),
+        rate_control: Some("vbr".to_string()),
+        bitrate_kbps: Some(bitrate_mbps.saturating_mul(1_000)),
+        quality_level: None,
+        output_width,
+        output_height,
+        mux_audio: Some(is_direct),
+        capture_cursor: Some(is_direct && settings.capture_cursor),
+        track_cursor: Some(config.track_cursor),
+        fragmented: Some(true),
     }
 }
 
@@ -361,11 +446,159 @@ mod tests {
             ios_device_id: None,
             ios_device_name: None,
             keyboard_enabled: false,
+            track_cursor: false,
             frame_rate: 60,
-            output_path: PathBuf::from("capture.poratake"),
+            output_path: PathBuf::from("capture.mp4"),
+            settings: RecordingSettings::default(),
         };
 
-        assert_eq!(start_request(&config).display_id, Some(73));
+        let request = start_request(&config);
+        assert_eq!(request.display_id, Some(73));
+        assert_eq!(request.mode.as_deref(), Some("direct"));
+        assert_eq!(request.container.as_deref(), Some("mp4"));
+        assert_eq!(request.codec.as_deref(), Some("auto"));
+        assert_eq!(request.rate_control.as_deref(), Some("vbr"));
+        assert_eq!(request.bitrate_kbps, Some(15_000));
+        assert_eq!(request.output_width, None);
+        assert_eq!(request.output_height, None);
+        assert_eq!(request.mux_audio, Some(true));
+        assert_eq!(request.capture_cursor, Some(true));
+        assert_eq!(request.track_cursor, Some(false));
+        assert_eq!(request.fragmented, Some(true));
+        assert_eq!(request.output_path, PathBuf::from("capture.mp4"));
+        assert!(request.validate().is_ok());
+    }
+
+    #[test]
+    fn start_request_forwards_custom_bitrate_scaled_resolution_and_studio_mode() {
+        let custom_direct = RecordingConfig {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            display_id: None,
+            window_id: None,
+            excluded_window_ids: Vec::new(),
+            include_audio: true,
+            mic_enabled: true,
+            mic_device_id: None,
+            camera_enabled: false,
+            camera_device_id: None,
+            ios_device_id: None,
+            ios_device_name: None,
+            keyboard_enabled: false,
+            track_cursor: false,
+            frame_rate: 120,
+            output_path: PathBuf::from("clip.mkv"),
+            settings: RecordingSettings {
+                mode: "direct".into(),
+                quality_preset: "custom".into(),
+                resolution: "1080p".into(),
+                codec: "av1".into(),
+                container: "mkv".into(),
+                bitrate_mbps: 42,
+                capture_cursor: false,
+                ..RecordingSettings::default()
+            },
+        };
+        let request = start_request(&custom_direct);
+        assert_eq!(request.bitrate_kbps, Some(42_000));
+        assert_eq!(request.output_width, Some(1920));
+        assert_eq!(request.output_height, Some(1080));
+        assert_eq!(request.container.as_deref(), Some("mkv"));
+        assert_eq!(request.codec.as_deref(), Some("av1"));
+        assert_eq!(request.capture_cursor, Some(false));
+        assert_eq!(request.mux_audio, Some(true));
+        assert!(request.validate().is_ok());
+
+        let studio = RecordingConfig {
+            keyboard_enabled: true,
+            track_cursor: true,
+            output_path: PathBuf::from("take.poratake"),
+            settings: RecordingSettings {
+                mode: "studio".into(),
+                quality_preset: "high".into(),
+                resolution: "1440p".into(),
+                codec: "hevc".into(),
+                capture_cursor: true,
+                ..RecordingSettings::default()
+            },
+            ..custom_direct
+        };
+        let studio_request = start_request(&studio);
+        assert_eq!(studio_request.mode.as_deref(), Some("studio"));
+        assert_eq!(studio_request.container.as_deref(), Some("mov"));
+        assert_eq!(studio_request.mux_audio, Some(false));
+        assert_eq!(studio_request.capture_cursor, Some(false));
+        assert_eq!(studio_request.track_cursor, Some(true));
+        assert!(studio_request.keyboard_enabled);
+        assert_eq!(studio_request.output_width, Some(2560));
+        assert_eq!(studio_request.output_height, Some(1440));
+        assert_eq!(
+            studio_request.output_path,
+            PathBuf::from("take.poratake").join(crate::video::project::RECORDING)
+        );
+        assert!(studio_request.validate().is_ok());
+    }
+
+    #[test]
+    fn create_recording_output_switches_between_direct_file_and_studio_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let direct_mp4 =
+            create_recording_output(dir.path(), &RecordingSettings::default()).unwrap();
+        assert!(!crate::video::project::is_project(&direct_mp4));
+        assert_eq!(
+            direct_mp4.extension().and_then(|ext| ext.to_str()),
+            Some("mp4")
+        );
+        assert!(!direct_mp4.exists());
+
+        let direct_mkv = create_recording_output(
+            dir.path(),
+            &RecordingSettings {
+                mode: "direct".into(),
+                container: "mkv".into(),
+                ..RecordingSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            direct_mkv.extension().and_then(|ext| ext.to_str()),
+            Some("mkv")
+        );
+
+        let studio = create_recording_output(
+            dir.path(),
+            &RecordingSettings {
+                mode: "studio".into(),
+                ..RecordingSettings::default()
+            },
+        )
+        .unwrap();
+        assert!(crate::video::project::is_project(&studio));
+        assert!(studio.is_dir());
+    }
+
+    #[test]
+    fn direct_container_coercion_gates_mkv_on_platform_support() {
+        assert_eq!(resolved_direct_container("mkv", false), "mp4");
+        assert_eq!(resolved_direct_container("mkv", true), "mkv");
+        assert_eq!(resolved_direct_container("mp4", false), "mp4");
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::load_at(dir.path().join("config.json")).unwrap();
+        store.update(|config| {
+            config.storage.recordings_path = dir.path().to_string_lossy().into_owned();
+            config.recording.mode = "direct".into();
+            config.recording.container = "mkv".into();
+        });
+        let coerced = create_recording_output_for_store(&store, false).unwrap();
+        assert_eq!(
+            coerced.extension().and_then(|ext| ext.to_str()),
+            Some("mp4")
+        );
+        let kept = create_recording_output_for_store(&store, true).unwrap();
+        assert_eq!(kept.extension().and_then(|ext| ext.to_str()), Some("mkv"));
     }
 
     /// The calls need a live daemon, so this is a source-level regression

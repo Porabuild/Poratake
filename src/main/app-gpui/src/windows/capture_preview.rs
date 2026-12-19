@@ -1615,6 +1615,129 @@ fn cancel_video_export(id: u64, cx: &mut App) {
     }
 }
 
+fn is_direct_video_preview(kind: PreviewKind, path: &Path) -> bool {
+    kind == PreviewKind::Video && !crate::video::project::is_project(path)
+}
+
+fn allows_external_file_drag(kind: PreviewKind, path: &Path) -> bool {
+    kind == PreviewKind::Screenshot || is_direct_video_preview(kind, path)
+}
+
+fn allows_cloud_upload(kind: PreviewKind, path: &Path) -> bool {
+    kind == PreviewKind::Screenshot || is_direct_video_preview(kind, path)
+}
+
+fn copy_direct_video(
+    id: u64,
+    path: &Path,
+    preview_entity: &gpui::WeakEntity<CapturePreviewWindow>,
+    window: &Window,
+    cx: &mut App,
+) {
+    let allowed = preview_entity
+        .update(cx, |view, _| {
+            view.previews.iter().any(|preview| {
+                preview.id == id
+                    && is_direct_video_preview(preview.kind, &preview.path)
+                    && !preview.finalizing
+                    && !preview.is_busy()
+                    && preview.completed.is_none()
+                    && preview.dismiss_animation.is_none()
+            })
+        })
+        .unwrap_or(false);
+    if !allowed {
+        return;
+    }
+    if !crate::system::clipboard::ClipboardService::write_file(path) {
+        report_copy_failure(cx, "could not put the recording on the clipboard");
+        return;
+    }
+    let handle = window.window_handle();
+    mark_completed(handle, id, cx);
+    hold_then_dismiss(handle, id, cx);
+}
+
+fn upload_preview_to_cloud(
+    id: u64,
+    path: PathBuf,
+    is_video: bool,
+    preview_entity: &gpui::WeakEntity<CapturePreviewWindow>,
+    window: &Window,
+    cx: &mut App,
+) {
+    let config = crate::state::state(cx).config.get().cloud;
+    let handle = window.window_handle();
+    let dismiss_token = preview_entity
+        .update(cx, |view, cx| {
+            let preview = view.previews.iter_mut().find(|preview| preview.id == id)?;
+            if preview.finalizing || preview.is_busy() || preview.completed.is_some() {
+                return None;
+            }
+            preview.busy = true;
+            preview.dismiss_token.fetch_add(1, Ordering::Relaxed);
+            cx.notify();
+            Some(preview.dismiss_token.clone())
+        })
+        .ok()
+        .flatten();
+    let Some(dismiss_token) = dismiss_token else {
+        return;
+    };
+    let task_entity = preview_entity.clone();
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move { crate::cloud::upload(&config, &path) })
+            .await;
+        let succeeded = result.is_ok();
+        cx.update(|cx| {
+            let _ = task_entity.update(cx, |view, cx| {
+                if let Some(preview) = view.previews.iter_mut().find(|preview| preview.id == id) {
+                    preview.busy = false;
+                    if succeeded {
+                        preview.completed = Some(cx.background_executor().now());
+                    }
+                }
+                cx.notify();
+            });
+            match result {
+                Ok(url) => {
+                    crate::system::clipboard::ClipboardService::write_text(cx, url);
+                    crate::windows::toast::Toast::show_transient(
+                        cx,
+                        if is_video {
+                            "Video Uploaded"
+                        } else {
+                            "Image Uploaded"
+                        },
+                        "Link copied to clipboard",
+                    );
+                }
+                Err(error) => {
+                    crate::windows::toast::Toast::show(cx, "Upload failed", error.to_string())
+                }
+            }
+        });
+        if succeeded {
+            cx.background_executor()
+                .timer(Duration::from_millis(UPLOAD_DONE_DISPLAY_MS))
+                .await;
+            cx.update(|cx| {
+                let Some(preview) = handle.downcast::<CapturePreviewWindow>() else {
+                    return;
+                };
+                let _ = preview.update(cx, |view, window, cx| {
+                    begin_remove_preview(view, id, DismissBehavior::PreserveControls, window, cx)
+                });
+            });
+        } else {
+            cx.update(|cx| schedule_auto_dismiss(handle, id, cx, dismiss_token));
+        }
+    })
+    .detach();
+}
+
 fn selected_display(cx: &mut App) -> Option<(Bounds<gpui::Pixels>, gpui::DisplayId)> {
     let displays = cx.displays();
     let config = crate::state::state(cx).config.get();
@@ -2217,10 +2340,14 @@ impl CapturePreviewWindow {
         let wrap_reveal = |_chip_id: gpui::ElementId, element: gpui::AnyElement| element;
         let preview = &mut self.previews[index];
         let is_video = preview.kind == PreviewKind::Video;
+        let is_direct_video = is_direct_video_preview(preview.kind, &preview.path);
+        let can_drag = allows_external_file_drag(preview.kind, &preview.path);
+        let can_upload = allows_cloud_upload(preview.kind, &preview.path);
         let polish = if is_video { None } else { polish };
         let path = preview.path.clone();
         let dismiss_token = preview.dismiss_token.clone();
         let busy = preview.busy;
+        let exporting = preview.export_cancel.is_some();
         let finished = preview.completed.map(|at| finished_progress(at, now));
         let export_progress = preview.export_progress.clone();
         let deleting = preview.deleting;
@@ -2273,7 +2400,7 @@ impl CapturePreviewWindow {
         } else {
             icon_element(if is_video { "film" } else { "image" }, px(48.0))
         };
-        if !is_video {
+        if can_drag {
             let drag = PreviewDrag {
                 path: path.clone(),
                 image: preview.image.clone(),
@@ -2476,14 +2603,29 @@ impl CapturePreviewWindow {
                                 {
                                     let path = path.clone();
                                     let preview_entity = preview_entity.clone();
-                                    move |_window, cx| {
-                                        start_video_export(id, path.clone(), preview_entity.clone(), cx);
+                                    move |window, cx| {
+                                        if is_direct_video {
+                                            copy_direct_video(
+                                                id,
+                                                &path,
+                                                &preview_entity,
+                                                window,
+                                                cx,
+                                            );
+                                        } else {
+                                            start_video_export(
+                                                id,
+                                                path.clone(),
+                                                preview_entity.clone(),
+                                                cx,
+                                            );
+                                        }
                                         cx.stop_propagation();
                                     }
                                 },
                             ))
                         })
-                        .when(is_video && busy, |el| {
+                        .when(is_video && exporting, |el| {
                             el.child(preview::pill(
                                 &self.tooltip_presenter,
                                 ("preview-exporting", id),
@@ -2505,7 +2647,11 @@ impl CapturePreviewWindow {
                                     .rounded_full()
                                     .bg(theme.popover)
                                     .text_color(theme.popover_foreground)
-                                    .child(if is_video { "Saving recording…" } else { "Saving capture…" }),
+                                    .child(if is_video {
+                                        "Saving recording…"
+                                    } else {
+                                        "Saving capture…"
+                                    }),
                             )
                         })
                         .when_some(polish.filter(|_| !gated && !stack_copying), |el, preset| {
@@ -2519,7 +2665,9 @@ impl CapturePreviewWindow {
                                 theme,
                                 {
                                     let preview_entity = preview_entity.clone();
-                                    move |window, cx| copy_screenshot(&preview_entity, id, true, window, cx)
+                                    move |window, cx| {
+                                        copy_screenshot(&preview_entity, id, true, window, cx)
+                                    }
                                 },
                             ))
                         })
@@ -2542,7 +2690,7 @@ impl CapturePreviewWindow {
                                 ),
                             ))
                         })
-                        .when(is_video && busy, |el| {
+                        .when(is_video && exporting, |el| {
                             el.child(preview::pill(
                                 &self.tooltip_presenter,
                                 ("preview-cancel-export", id),
@@ -2574,16 +2722,16 @@ impl CapturePreviewWindow {
                                 TooltipPlacement::TopStart,
                                 theme,
                                 theme.primary,
-                            {
-                                let preview_entity = preview_entity.clone();
-                                move |window, cx| {
-                                    if !gated && !stack_copying {
-                                        copy_screenshot(&preview_entity, id, false, window, cx);
+                                {
+                                    let preview_entity = preview_entity.clone();
+                                    move |window, cx| {
+                                        if !gated && !stack_copying {
+                                            copy_screenshot(&preview_entity, id, false, window, cx);
+                                        }
+                                        cx.stop_propagation();
                                     }
-                                    cx.stop_propagation();
-                                }
-                            },
-                        )),
+                                },
+                            )),
                     )
                 })
                 .when(is_video, |el| {
@@ -2607,7 +2755,9 @@ impl CapturePreviewWindow {
                                     let path = path.clone();
                                     move |_, cx| {
                                         if !deleting {
-                                            crate::system::desktop::show_capture_in_folder(cx, &path);
+                                            crate::system::desktop::show_capture_in_folder(
+                                                cx, &path,
+                                            );
                                         }
                                         cx.stop_propagation();
                                     }
@@ -2615,7 +2765,7 @@ impl CapturePreviewWindow {
                             )),
                     )
                 })
-                .when(!is_video, |el| {
+                .when(can_upload, |el| {
                     el.child(
                         div()
                             .absolute()
@@ -2627,116 +2777,29 @@ impl CapturePreviewWindow {
                                 &self.tooltip_presenter,
                                 ("preview-upload", id),
                                 "cloud-upload",
-                                busy,
+                                busy && !exporting,
                                 "Upload to Cloud",
                                 TooltipPlacement::TopEnd,
                                 theme,
                                 theme.primary,
-                            {
-                                let path = path.clone();
-                                let preview_entity = preview_entity.clone();
-                                move |window, cx| {
-                                    if gated {
-                                        cx.stop_propagation();
-                                        return;
-                                    }
-                                    let config = crate::state::state(cx).config.get().cloud;
+                                {
                                     let path = path.clone();
-                                    let handle = window.window_handle();
-                                    let dismiss_token = preview_entity
-                                        .update(cx, |view, cx| {
-                                            let preview = view
-                                                .previews
-                                                .iter_mut()
-                                                .find(|preview| preview.id == id)?;
-                                            if preview.is_busy() || preview.completed.is_some() {
-                                                return None;
-                                            }
-                                            preview.busy = true;
-                                            preview.dismiss_token.fetch_add(1, Ordering::Relaxed);
-                                            cx.notify();
-                                            Some(preview.dismiss_token.clone())
-                                        })
-                                        .ok()
-                                        .flatten();
-                                    let Some(dismiss_token) = dismiss_token else {
-                                        return;
-                                    };
-                                    let task_entity = preview_entity.clone();
-                                    cx.spawn(async move |cx| {
-                                        let result = cx
-                                            .background_executor()
-                                            .spawn(
-                                                async move { crate::cloud::upload(&config, &path) },
-                                            )
-                                            .await;
-                                        let succeeded = result.is_ok();
-                                        cx.update(|cx| {
-                                            let _ = task_entity.update(cx, |view, cx| {
-                                                if let Some(preview) = view
-                                                    .previews
-                                                    .iter_mut()
-                                                    .find(|preview| preview.id == id)
-                                                {
-                                                    preview.busy = false;
-                                                    if succeeded {
-                                                        preview.completed =
-                                                            Some(cx.background_executor().now());
-                                                    }
-                                                }
-                                                cx.notify();
-                                            });
-                                            match result {
-                                                Ok(url) => {
-                                                    crate::system::clipboard::ClipboardService::write_text(
-                                                        cx, url,
-                                                    );
-                                                    crate::windows::toast::Toast::show_transient(
-                                                        cx,
-                                                        "Image Uploaded",
-                                                        "Link copied to clipboard",
-                                                    );
-                                                }
-                                                Err(error) => crate::windows::toast::Toast::show(
-                                                    cx,
-                                                    "Upload failed",
-                                                    error.to_string(),
-                                                ),
-                                            }
-                                        });
-                                        if succeeded {
-                                            cx.background_executor()
-                                                .timer(Duration::from_millis(
-                                                    UPLOAD_DONE_DISPLAY_MS,
-                                                ))
-                                                .await;
-                                            cx.update(|cx| {
-                                                let Some(preview) =
-                                                    handle.downcast::<CapturePreviewWindow>()
-                                                else {
-                                                    return;
-                                                };
-                                                let _ = preview.update(cx, |view, window, cx| {
-                                                    begin_remove_preview(
-                                                        view,
-                                                        id,
-                                                        DismissBehavior::PreserveControls,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                });
-                                            });
-                                        } else {
-                                            cx.update(|cx| {
-                                                schedule_auto_dismiss(handle, id, cx, dismiss_token)
-                                            });
+                                    let preview_entity = preview_entity.clone();
+                                    move |window, cx| {
+                                        if !gated {
+                                            upload_preview_to_cloud(
+                                                id,
+                                                path.clone(),
+                                                is_video,
+                                                &preview_entity,
+                                                window,
+                                                cx,
+                                            );
                                         }
-                                    })
-                                    .detach();
-                                    cx.stop_propagation();
-                                }
-                            },
-                        )),
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            )),
                     )
                 });
 

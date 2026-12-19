@@ -48,7 +48,12 @@ fn width_probe(cx: &mut Context<RecordingControl>) -> AnyElement {
 impl Render for RecordingControl {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.pending_device_menu.is_none() && !self.menu.is_present(cx) {
-            self.sync_window_bounds(window, cx, false);
+            let panel = if self.video_settings_open && self.mode == Mode::PreRecording {
+                ExpandedPanel::VideoSettings
+            } else {
+                ExpandedPanel::None
+            };
+            self.sync_window_bounds(window, cx, panel);
         }
         let theme = active_theme(cx);
         let paused = recorder::state() == recorder::RecorderState::Paused;
@@ -122,6 +127,15 @@ impl Render for RecordingControl {
                 .child(toolbar::hairline(&theme))
                 .children(toggles)
                 .child(toolbar::hairline(&theme))
+                .child(overlay_icon(
+                    "recording-video-settings",
+                    "sliders-horizontal",
+                    "Video settings",
+                    self.countdown_active,
+                    |this, window, cx| this.toggle_video_settings(window, cx),
+                    cx,
+                    &self.tooltip_presenter,
+                ))
                 .child(overlay_icon(
                     "recording-cancel",
                     "x",
@@ -219,76 +233,97 @@ fn recording_shell(
     window: &mut Window,
     cx: &mut Context<RecordingControl>,
 ) -> impl IntoElement {
-    let content = crate::ui::font::root()
-        .id("recording-control")
-        .track_focus(&control.focus_handle)
-        .size_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .on_key_down(
-            cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
-                this.tooltip_presenter.dismiss_active(Some(window));
-                if event.keystroke.key != "escape" {
-                    return;
-                }
-                if this.dismiss_device_menu(window, cx) {
-                    return;
-                }
-                if can_cancel_with_escape(this.mode) {
-                    this.cancel(window, cx);
-                }
-            }),
-        )
-        .when(cfg!(target_os = "macos"), |content| {
-            content.capture_any_mouse_down(cx.listener(|_, _, _, cx| cx.notify()))
-        })
-        .pt(px(top_padding))
-        .child(div().relative().child(bar).child(width_probe(cx)))
-        .when_some(countdown, |el, seconds| {
-            el.child(
-                toolbar::surface(&active_theme(cx))
-                    .mt(px(8.0))
-                    .gap(px(12.0))
-                    .px(px(16.0))
-                    .py(px(10.0))
-                    .child(
-                        div()
-                            .text_size(px(30.0))
-                            .line_height(px(30.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(seconds.to_string()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .child("Recording starts soon"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(active_theme(cx).muted_foreground)
-                                    .child("Press Escape to cancel"),
-                            ),
-                    )
-                    .child(overlay_icon(
-                        "recording-countdown-cancel",
-                        "x",
-                        "Cancel countdown",
-                        false,
-                        |this, window, cx| this.cancel(window, cx),
-                        cx,
-                        presenter,
-                    )),
+    let show_video_settings = control.video_settings_open && control.mode == Mode::PreRecording;
+    let modal_max_height = (f32::from(window.viewport_size().height)
+        - top_padding
+        - chrome::OVERLAY_BAR_HEIGHT
+        - video_settings::MODAL_GAP
+        - 12.0)
+        .max(200.0);
+    let theme = active_theme(cx);
+    let content =
+        crate::ui::font::root()
+            .id("recording-control")
+            .track_focus(&control.focus_handle)
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    this.tooltip_presenter.dismiss_active(Some(window));
+                    if event.keystroke.key != "escape" {
+                        return;
+                    }
+                    if this.dismiss_expanded_panel(window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if can_cancel_with_escape(this.mode) {
+                        this.cancel(window, cx);
+                    }
+                }),
             )
-        })
-        .children(menu.render(cx));
+            .when(cfg!(target_os = "macos"), |content| {
+                content.capture_any_mouse_down(cx.listener(|_, _, _, cx| cx.notify()))
+            })
+            .pt(px(top_padding))
+            .child(div().relative().child(bar).child(width_probe(cx)))
+            .when(show_video_settings, |el| {
+                el.child(div().mt(px(video_settings::MODAL_GAP)).child(
+                    video_settings::render_modal(
+                        "recording-video-settings",
+                        &theme,
+                        modal_max_height,
+                        |this, window, cx| this.close_video_settings(window, cx),
+                        cx,
+                    ),
+                ))
+            })
+            .when_some(countdown, |el, seconds| {
+                el.child(
+                    toolbar::surface(&theme)
+                        .mt(px(8.0))
+                        .gap(px(12.0))
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .child(
+                            div()
+                                .text_size(px(30.0))
+                                .line_height(px(30.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(seconds.to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child("Recording starts soon"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.muted_foreground)
+                                        .child("Press Escape to cancel"),
+                                ),
+                        )
+                        .child(overlay_icon(
+                            "recording-countdown-cancel",
+                            "x",
+                            "Cancel countdown",
+                            false,
+                            |this, window, cx| this.cancel(window, cx),
+                            cx,
+                            presenter,
+                        )),
+                )
+            })
+            .children(menu.render(cx));
     #[cfg(target_os = "macos")]
     let content = {
         let control = cx.entity().downgrade();

@@ -430,13 +430,26 @@ impl FitStage {
         texture: (u32, u32),
         frame: (u32, u32),
     ) -> Result<(), String> {
+        self.run_region(context, source, target, (0, 0), content, texture, frame)
+    }
+
+    pub fn run_region(
+        &self,
+        context: &ID3D11DeviceContext,
+        source: &ID3D11ShaderResourceView,
+        target: &ID3D11RenderTargetView,
+        origin: (u32, u32),
+        content: (u32, u32),
+        texture: (u32, u32),
+        frame: (u32, u32),
+    ) -> Result<(), String> {
         let fit = fit_rect(content, frame);
         if fit.width <= 0.0 || fit.height <= 0.0 {
             return Err("The captured window has no visible area".to_string());
         }
 
         let params = FitParams {
-            source_origin: [0.0, 0.0],
+            source_origin: [origin.0 as f32, origin.1 as f32],
             source_extent: [content.0 as f32, content.1 as f32],
             texture_extent: [texture.0 as f32, texture.1 as f32],
             inverse_white_scale: self.inverse_white_scale,

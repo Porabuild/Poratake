@@ -102,6 +102,7 @@ impl ConfigStore {
             Err(_) => (SettingsConfig::default(), false),
         };
 
+        config.recording.normalize();
         let secret_policy = SecretPolicy::for_runtime();
         let needs_secret_upgrade = existed && has_unprotected_cloud_secrets(&config.cloud);
         let mut retained_secrets = reveal_cloud_secrets(&mut config.cloud, secret_policy);

@@ -4,6 +4,7 @@ import AudioToolbox
 import AVFoundation
 import Foundation
 import ScreenCaptureKit
+import VideoToolbox
 
 @main
 struct RecordingTimelineTests {
@@ -1163,6 +1164,7 @@ struct RecordingTimelineTests {
         overflowWriter.cancelWriting()
         print("Microphone queue overflow reported failure")
         await verifyRecordingEncodingDefaults()
+        await verifyDirectModeAndCapabilities()
         verifyCursorTrackerBufferingAndCache()
         print("Recording timeline startup and static-screen resume passed")
     }
@@ -1305,5 +1307,208 @@ struct RecordingTimelineTests {
         precondition(area["width"] as? Int == 800 && area["height"] as? Int == 600)
         precondition(object["meta"] is [String: Any])
         print("CursorTracker buffered batching and window geometry cache passed")
+    }
+
+    static func verifyDirectModeAndCapabilities() async {
+        let codecKey = kVTVideoEncoderList_CodecType as String
+        let hardwareKey = kVTVideoEncoderList_IsHardwareAccelerated as String
+        let syntheticEntries: [[String: Any]] = [
+            [codecKey: kCMVideoCodecType_HEVC, hardwareKey: false],
+            [codecKey: kCMVideoCodecType_HEVC, hardwareKey: true],
+            [codecKey: kCMVideoCodecType_H264, hardwareKey: true],
+            [codecKey: kCMVideoCodecType_AppleProRes422, hardwareKey: false],
+        ]
+        let parsedEncoders = RecordingEncoding.capabilities(from: syntheticEntries)
+        precondition(parsedEncoders.count == 3)
+        precondition(parsedEncoders[0] == EncoderCapabilityEntry(codec: "hevc", backend: "videotoolbox", hardware: true, canDecodeLocally: true))
+        precondition(parsedEncoders[1] == EncoderCapabilityEntry(codec: "h264", backend: "videotoolbox", hardware: true, canDecodeLocally: true))
+        precondition(parsedEncoders[2] == EncoderCapabilityEntry(codec: "prores", backend: "videotoolbox", hardware: false, canDecodeLocally: true))
+
+        let fallbackEncoders = RecordingEncoding.capabilities(from: [])
+        precondition(fallbackEncoders == [EncoderCapabilityEntry(codec: "h264", backend: "videotoolbox", hardware: false, canDecodeLocally: true)])
+
+        let liveCapabilities = ScreenRecorderModule.capabilitiesResult()
+        precondition(liveCapabilities["supportsMuxedAudio"] as? Bool == true)
+        precondition(liveCapabilities["supportsOutputScaling"] as? Bool == true)
+        precondition(liveCapabilities["supportsCursorCapture"] as? Bool == true)
+        precondition(liveCapabilities["supportsFragmentedMp4"] as? Bool == true)
+        precondition(liveCapabilities["supportsMkv"] as? Bool == false)
+        let liveEncoders = liveCapabilities["encoders"] as? [[String: Any]] ?? []
+        precondition(!liveEncoders.isEmpty)
+        for entry in liveEncoders {
+            let codec = entry["codec"] as? String ?? ""
+            precondition(["hevc", "h264", "prores"].contains(codec))
+            precondition(entry["backend"] as? String == "videotoolbox")
+            precondition(entry["hardware"] is Bool)
+            precondition(entry["canDecodeLocally"] as? Bool == true)
+        }
+        let encodedCapabilities = try! JSONEncoder().encode(AnyCodable(liveCapabilities))
+        let decodedCapabilities = try! JSONSerialization.jsonObject(with: encodedCapabilities) as! [String: Any]
+        precondition(decodedCapabilities["supportsMuxedAudio"] as? Bool == true)
+        precondition(decodedCapabilities["supportsMkv"] as? Bool == false)
+
+        let mp4ByParam = RecordingEncoding.resolveContainer(requested: "mp4", outputPath: "/tmp/out.mov")
+        precondition(mp4ByParam.fileType == .mp4 && mp4ByParam.name == "mp4")
+        let movByParam = RecordingEncoding.resolveContainer(requested: "mov", outputPath: "/tmp/out.mov")
+        precondition(movByParam.fileType == .mov && movByParam.name == "mov")
+        let mp4ByPath = RecordingEncoding.resolveContainer(requested: nil, outputPath: "/tmp/out.MP4")
+        precondition(mp4ByPath.fileType == .mp4 && mp4ByPath.name == "mp4")
+        let movByDefault = RecordingEncoding.resolveContainer(requested: nil, outputPath: "/tmp/out.mov")
+        precondition(movByDefault.fileType == .mov && movByDefault.name == "mov")
+
+        let autoHwHevc = RecordingEncoding.resolveCodec(requested: "auto", mode: "direct", container: "mp4", hasHardwareHEVC: true)
+        precondition(autoHwHevc.avCodec == .hevc && autoHwHevc.name == "hevc")
+        let autoNoHwHevc = RecordingEncoding.resolveCodec(requested: "auto", mode: "direct", container: "mp4", hasHardwareHEVC: false)
+        precondition(autoNoHwHevc.avCodec == .h264 && autoNoHwHevc.name == "h264")
+        let explicitHevc = RecordingEncoding.resolveCodec(requested: "hevc", mode: "direct", container: "mp4", hasHardwareHEVC: false)
+        precondition(explicitHevc.avCodec == .hevc && explicitHevc.name == "hevc")
+        let explicitH264 = RecordingEncoding.resolveCodec(requested: "h264", mode: "direct", container: "mp4", hasHardwareHEVC: true)
+        precondition(explicitH264.avCodec == .h264 && explicitH264.name == "h264")
+        let proResMov = RecordingEncoding.resolveCodec(requested: "prores", mode: "direct", container: "mov", hasHardwareHEVC: true)
+        precondition(proResMov.avCodec == .proRes422 && proResMov.name == "prores")
+        let proResMp4Hw = RecordingEncoding.resolveCodec(requested: "prores", mode: "direct", container: "mp4", hasHardwareHEVC: true)
+        precondition(proResMp4Hw.avCodec == .hevc && proResMp4Hw.name == "hevc")
+        let proResMp4Sw = RecordingEncoding.resolveCodec(requested: "prores", mode: "direct", container: "mp4", hasHardwareHEVC: false)
+        precondition(proResMp4Sw.avCodec == .h264 && proResMp4Sw.name == "h264")
+        let studioDefaultCodec = RecordingEncoding.resolveCodec(requested: nil, mode: "studio", container: "mov", hasHardwareHEVC: true)
+        precondition(studioDefaultCodec.avCodec == .h264 && studioDefaultCodec.name == "h264")
+        let directDefaultCodec = RecordingEncoding.resolveCodec(requested: nil, mode: "direct", container: "mp4", hasHardwareHEVC: true)
+        precondition(directDefaultCodec.avCodec == .hevc && directDefaultCodec.name == "hevc")
+
+        let proResSettings = RecordingEncoding.videoOutputSettings(codec: .proRes422, width: 1920, height: 1080, frameRate: 60, bitrateKbps: 20_000)
+        precondition(proResSettings[AVVideoCompressionPropertiesKey] == nil)
+        let hevcSettings = RecordingEncoding.videoOutputSettings(codec: .hevc, width: 1920, height: 1080, frameRate: 60, bitrateKbps: 12_000)
+        let hevcCompression = hevcSettings[AVVideoCompressionPropertiesKey] as! [String: Any]
+        precondition(hevcCompression[AVVideoAverageBitRateKey] as? Int == 12_000_000)
+        precondition(hevcCompression[AVVideoProfileLevelKey] == nil)
+        let h264Settings = RecordingEncoding.videoOutputSettings(codec: .h264, width: 1920, height: 1080, frameRate: 60, bitrateKbps: 15_000)
+        let h264Compression = h264Settings[AVVideoCompressionPropertiesKey] as! [String: Any]
+        precondition(h264Compression[AVVideoAverageBitRateKey] as? Int == 15_000_000)
+        precondition(h264Compression[AVVideoProfileLevelKey] as? String == AVVideoProfileLevelH264HighAutoLevel)
+
+        let downscaled4k = RecordingEncoding.resolveScaledDimensions(sourceWidth: 3840, sourceHeight: 2160, maxWidth: 1920, maxHeight: 1080)
+        precondition(downscaled4k == (1920, 1080))
+        let downscaledRetina = RecordingEncoding.resolveScaledDimensions(sourceWidth: 3456, sourceHeight: 2234, maxWidth: 1920, maxHeight: 1080)
+        precondition(downscaledRetina == (1670, 1080))
+        let noUpscale = RecordingEncoding.resolveScaledDimensions(sourceWidth: 1280, sourceHeight: 720, maxWidth: 1920, maxHeight: 1080)
+        precondition(noUpscale == (1280, 720))
+        let oddRounded = RecordingEncoding.resolveScaledDimensions(sourceWidth: 1921, sourceHeight: 1081, maxWidth: nil, maxHeight: nil)
+        precondition(oddRounded == (1920, 1080))
+        let tinyRounded = RecordingEncoding.resolveScaledDimensions(sourceWidth: 1, sourceHeight: 1, maxWidth: nil, maxHeight: nil)
+        precondition(tinyRounded == (2, 2))
+
+        let studioConfig = ScreenRecorderModule.makeRecordingConfig(
+            from: ["outputPath": AnyCodable("/tmp/studio.mov")],
+            outputPath: "/tmp/studio.mov",
+            frameRate: 60
+        )
+        precondition(studioConfig.mode == "studio")
+        precondition(!studioConfig.muxAudio)
+        precondition(!studioConfig.captureCursor)
+        precondition(studioConfig.trackCursor)
+        precondition(studioConfig.fragmented)
+
+        let directConfig = ScreenRecorderModule.makeRecordingConfig(
+            from: ["outputPath": AnyCodable("/tmp/direct.mp4"), "mode": AnyCodable("direct")],
+            outputPath: "/tmp/direct.mp4",
+            frameRate: 60
+        )
+        precondition(directConfig.mode == "direct")
+        precondition(directConfig.muxAudio)
+        precondition(directConfig.captureCursor)
+        precondition(!directConfig.trackCursor)
+        precondition(directConfig.fragmented)
+
+        let overriddenConfig = ScreenRecorderModule.makeRecordingConfig(
+            from: [
+                "outputPath": AnyCodable("/tmp/override.mp4"),
+                "mode": AnyCodable("direct"),
+                "container": AnyCodable("mp4"),
+                "codec": AnyCodable("hevc"),
+                "rateControl": AnyCodable("vbr"),
+                "bitrateKbps": AnyCodable(10_000),
+                "qualityLevel": AnyCodable(22),
+                "outputWidth": AnyCodable(1920),
+                "outputHeight": AnyCodable(1080),
+                "muxAudio": AnyCodable(false),
+                "captureCursor": AnyCodable(false),
+                "trackCursor": AnyCodable(true),
+                "fragmented": AnyCodable(false),
+            ],
+            outputPath: "/tmp/override.mp4",
+            frameRate: 60
+        )
+        precondition(!overriddenConfig.muxAudio)
+        precondition(!overriddenConfig.captureCursor)
+        precondition(overriddenConfig.trackCursor)
+        precondition(!overriddenConfig.fragmented)
+        precondition(overriddenConfig.codec == "hevc")
+        precondition(overriddenConfig.container == "mp4")
+        precondition(overriddenConfig.bitrateKbps == 10_000)
+        precondition(overriddenConfig.outputWidth == 1920 && overriddenConfig.outputHeight == 1080)
+
+        precondition(ScreenRecorderModule.invalidStartField(in: ["mode": AnyCodable("invalid")]) == "mode")
+        precondition(ScreenRecorderModule.invalidStartField(in: ["codec": AnyCodable("vp9")]) == "codec")
+        precondition(ScreenRecorderModule.invalidStartField(in: ["container": AnyCodable("avi")]) == "container")
+        precondition(ScreenRecorderModule.invalidStartField(in: ["bitrateKbps": AnyCodable(100)]) == "bitrateKbps")
+        precondition(ScreenRecorderModule.invalidStartField(in: ["qualityLevel": AnyCodable(99)]) == "qualityLevel")
+        precondition(ScreenRecorderModule.invalidStartField(in: ["muxAudio": AnyCodable("yes")]) == "muxAudio")
+        precondition(ScreenRecorderModule.invalidStartField(in: ["mode": AnyCodable("direct"), "codec": AnyCodable("hevc"), "bitrateKbps": AnyCodable(15_000)]) == nil)
+
+        let mixed = DirectAudioMixer.mixStereoSamples([0.7, -0.8, 0.25, -0.25], [0.7, -0.5, 0.25, 0.5])
+        precondition(mixed == [1.0, -1.0, 0.5, 0.25])
+        let resampled16k = DirectAudioMixer.resampleStereo([0.0, 0.0, 1.0, -1.0], fromRate: 16_000, toRate: 48_000)
+        precondition(resampled16k.count == 12)
+
+        let directDir = FileManager.default.temporaryDirectory.appendingPathComponent("poratake-direct-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: directDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directDir) }
+        let directURL = directDir.appendingPathComponent("direct.mp4")
+
+        let directRecorder = ScreenCaptureRecorder()
+        try! await directRecorder.testConfigureDirectScreenWriter(
+            outputURL: directURL,
+            size: 64,
+            codec: "h264",
+            container: "mp4",
+            bitrateKbps: 2_000,
+            fragmented: false,
+            includeAudio: true,
+            micEnabled: true
+        )
+        precondition(directRecorder.testVideoWriterFragmentInterval?.isValid == false)
+        directRecorder.testProcessSample(sample(at: 100, size: 64, fill: 0x44), type: .screen)
+        directRecorder.testSetCameraClockTime(CMTime(value: 101, timescale: 1))
+        for tick in 0..<20 {
+            let sysSample = directRecorder.testAdjustedSample(
+                audioSample(fill: 0x22),
+                at: CMTime(value: 10_000 + Int64(tick), timescale: 100)
+            )!
+            directRecorder.testProcessSample(sysSample, type: .audio)
+            let micSample = directRecorder.testAdjustedSample(
+                audioSample(fill: 0x33),
+                at: CMTime(value: Int64(tick), timescale: 100)
+            )!
+            directRecorder.testContinueMicrophone(micSample)
+        }
+        directRecorder.testProcessSample(sample(at: 101, size: 64, fill: 0x44), type: .screen)
+        let directResult = try! await directRecorder.stop()
+        precondition(directResult.codec == "h264")
+        precondition(directResult.container == "mp4")
+        precondition((directResult.fileSizeBytes ?? 0) > 0)
+        precondition(directResult.systemAudioPath == nil)
+        precondition(directResult.micAudioPath == nil)
+        precondition(directResult.cursorPath == nil)
+        precondition(!FileManager.default.fileExists(atPath: directDir.appendingPathComponent("system.m4a").path))
+        precondition(!FileManager.default.fileExists(atPath: directDir.appendingPathComponent("mic.m4a").path))
+        precondition(!FileManager.default.fileExists(atPath: directDir.appendingPathComponent("cursor.json").path))
+
+        let directAsset = AVURLAsset(url: directURL)
+        precondition(directAsset.tracks(withMediaType: .video).count == 1)
+        precondition(directAsset.tracks(withMediaType: .audio).count == 1)
+        let directDecoded = decodedAudio(directURL)
+        let mixedLevel = meanLevel(directDecoded, at: 0.05, samples: 480)
+        precondition(mixedLevel > 0.55 && mixedLevel < 0.80, "Unexpected direct mixed audio level: \(mixedLevel)")
+        print("Direct mode capabilities, codec selection, scaling, defaults, and muxed MP4 passed")
     }
 }

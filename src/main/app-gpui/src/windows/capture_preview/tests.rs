@@ -3124,3 +3124,144 @@ fn mouse_down_with_stationary_move_still_clicks_preview_icon(cx: &mut gpui::Test
 
     assert!(visual.update(|_, cx| preview.read(cx).previews[0].dismiss_animation.is_some()));
 }
+
+#[test]
+fn direct_video_preview_capabilities_differ_from_studio_bundles() {
+    let png = Path::new("/tmp/shot.png");
+    let mp4 = Path::new("/tmp/clip.mp4");
+    let mkv = Path::new("/tmp/clip.mkv");
+    let studio = Path::new("/tmp/take.poratake");
+
+    assert!(!is_direct_video_preview(PreviewKind::Screenshot, png));
+    assert!(allows_external_file_drag(PreviewKind::Screenshot, png));
+    assert!(allows_cloud_upload(PreviewKind::Screenshot, png));
+
+    for direct in [mp4, mkv] {
+        assert!(is_direct_video_preview(PreviewKind::Video, direct));
+        assert!(allows_external_file_drag(PreviewKind::Video, direct));
+        assert!(allows_cloud_upload(PreviewKind::Video, direct));
+    }
+
+    assert!(!is_direct_video_preview(PreviewKind::Video, studio));
+    assert!(!allows_external_file_drag(PreviewKind::Video, studio));
+    assert!(!allows_cloud_upload(PreviewKind::Video, studio));
+}
+
+#[herogpui::test]
+fn direct_video_preview_renders_cloud_upload_and_avoids_export_pills_during_upload(
+    cx: &mut gpui::TestAppContext,
+) {
+    use herogpui::test::TestWindowExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Arc::new(
+        crate::config::store::ConfigStore::load_at(dir.path().join("config.json")).unwrap(),
+    );
+    config.update(|settings| {
+        settings.preview.auto_dismiss = false;
+        settings.preview.corner = "bottom-right".into();
+    });
+    cx.update(|cx| {
+        herogpui::init(cx);
+        crate::state::set_test_state(cx, config);
+    });
+    let direct_path = dir.path().join("direct.mp4");
+    std::fs::write(&direct_path, b"mp4").unwrap();
+    let studio_path = dir.path().join("studio.poratake");
+    std::fs::create_dir(&studio_path).unwrap();
+    let now = Instant::now();
+    let make_video = |path: PathBuf| CapturePreview {
+        id: 1,
+        kind: PreviewKind::Video,
+        path,
+        image: None,
+        thumbnail_loading: false,
+        thumbnail_cancel: None,
+        thumbnail_generation: 0,
+        #[cfg(all(test, feature = "parity"))]
+        thumbnail_ready: None,
+        blurred: None,
+        video: None,
+        export_cancel: None,
+        hover_progress: 0.0,
+        last_frame: None,
+        hovered: false,
+        busy: false,
+        deleting: false,
+        copying: false,
+        finalizing: false,
+        completed: None,
+        export_progress: None,
+        dismiss_token: Arc::new(AtomicU64::new(0)),
+        #[cfg(target_os = "macos")]
+        dismiss_viewport_clipped: Cell::new(false),
+        entered_at: now,
+        layout_y: None,
+        layout_animation: None,
+        dismiss_animation: None,
+    };
+    let preview = cx.update(|cx| {
+        cx.new(|_| CapturePreviewWindow {
+            previews: vec![make_video(direct_path.clone())],
+            revealed: true,
+            layout_generation: 0,
+            #[cfg(target_os = "macos")]
+            pointer_inside: false,
+            #[cfg(target_os = "macos")]
+            keyboard_controls: false,
+            #[cfg(target_os = "macos")]
+            pending_keyboard_tab: None,
+            #[cfg(target_os = "macos")]
+            viewport_scroll: None,
+            display_menu: crate::ui::menu::MenuHandle::new(),
+            tooltip_presenter: crate::ui::tooltip::NativeTooltipPresenter::new("capture-preview"),
+            _display_observer: None,
+            #[cfg(target_os = "macos")]
+            _visibility_observer: None,
+        })
+    });
+    let (_wrapper, visual) = herogpui::test::open_window(cx, |_, _| HoveredPreview {
+        preview: preview.clone(),
+    });
+    visual.simulate_resize(size(px(208.), px(604.)));
+    visual.settle();
+    visual.simulate_mouse_move(
+        gpui::point(px(100.), px(500.)),
+        None,
+        gpui::Modifiers::none(),
+    );
+    visual.executor().advance_clock(Duration::from_millis(250));
+    visual.settle();
+
+    assert!(visual
+        .debug_bounds("preview-upload-1-tooltip-trigger")
+        .is_some());
+    assert!(visual
+        .debug_bounds("preview-copy-video-1-tooltip-trigger")
+        .is_some());
+    assert!(visual
+        .debug_bounds("preview-show-in-folder-1-tooltip-trigger")
+        .is_some());
+
+    preview.update(visual, |view, cx| {
+        view.previews[0].busy = true;
+        cx.notify();
+    });
+    visual.settle();
+    assert!(visual
+        .debug_bounds("preview-exporting-1-tooltip-trigger")
+        .is_none());
+    assert!(visual
+        .debug_bounds("preview-cancel-export-1-tooltip-trigger")
+        .is_none());
+
+    preview.update(visual, |view, cx| {
+        view.previews[0].busy = false;
+        view.previews[0].path = studio_path;
+        cx.notify();
+    });
+    visual.settle();
+    assert!(visual
+        .debug_bounds("preview-upload-1-tooltip-trigger")
+        .is_none());
+}

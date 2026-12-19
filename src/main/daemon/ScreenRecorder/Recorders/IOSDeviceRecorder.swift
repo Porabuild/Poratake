@@ -806,7 +806,10 @@ class IOSDeviceRecorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
             keysPath: nil,
             systemAudioPath: finalSystemAudioPath,
             micAudioPath: finalMicAudioPath,
-            duration: duration
+            duration: duration,
+            codec: "h264",
+            container: "mov",
+            fileSizeBytes: recordingFileSizeBytes(atPath: outputPath)
         )
     }
 

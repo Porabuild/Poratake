@@ -37,6 +37,7 @@ pub fn content_type_for(path: &Path) -> &'static str {
         Some("webp") => "image/webp",
         Some("gif") => "image/gif",
         Some("mp4") => "video/mp4",
+        Some("mkv") => "video/x-matroska",
         Some("mov") => "video/quicktime",
         Some("webm") => "video/webm",
         _ => "image/png",

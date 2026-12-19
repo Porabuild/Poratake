@@ -1,5 +1,6 @@
 use super::recorder_types::{RecorderError, RecordingConfig, RecordingResult};
 use super::recording_audio::AudioDevice;
+use super::recording_codecs::probe_capabilities;
 use super::screen_capture::CaptureController;
 use crate::protocol::{
     Request, params as parse_params, respond_error, respond_success, send_event,
@@ -163,6 +164,9 @@ impl Module for ScreenRecorderModule {
 
     fn handle(&mut self, request: &Request) -> Reply {
         match ScreenRecorderMethod::parse(&request.method) {
+            Some(ScreenRecorderMethod::Capabilities) => {
+                Reply::Now(Ok(Some(json!(probe_capabilities()))))
+            }
             Some(ScreenRecorderMethod::Start) => self.start(request),
             Some(ScreenRecorderMethod::Pause) => self.pause(request),
             Some(ScreenRecorderMethod::Resume) => self.resume(request),
@@ -209,6 +213,9 @@ fn finish_stop(request_id: &str, receiver: Receiver<Result<RecordingResult, Reco
                     "systemAudioPath": data["systemAudioPath"].clone(),
                     "micAudioPath": data["micAudioPath"].clone(),
                     "duration": result.duration,
+                    "codec": result.codec,
+                    "container": result.container,
+                    "fileSizeBytes": result.file_size_bytes,
                 }),
             );
             send_event("screen-recorder:stopped", Some(data));

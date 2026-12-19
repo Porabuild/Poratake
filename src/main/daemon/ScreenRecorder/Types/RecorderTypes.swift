@@ -490,6 +490,18 @@ struct RecordingConfig {
     var outputPath: String
     var iosDeviceId: String?
     var iosDeviceName: String?
+    var mode: String = "studio"
+    var container: String? = nil
+    var codec: String? = nil
+    var rateControl: String? = nil
+    var bitrateKbps: Int? = nil
+    var qualityLevel: Int? = nil
+    var outputWidth: Int? = nil
+    var outputHeight: Int? = nil
+    var muxAudio: Bool = false
+    var captureCursor: Bool = false
+    var trackCursor: Bool = true
+    var fragmented: Bool = true
     
     var captureRect: CGRect? {
         guard let x = x, let y = y, let width = width, let height = height else {
@@ -516,6 +528,44 @@ struct RecordingResult: Sendable {
     let systemAudioPath: String?
     let micAudioPath: String?
     let duration: Double
+    let codec: String?
+    let container: String?
+    let fileSizeBytes: Int?
+
+    init(
+        outputPath: String,
+        cursorPath: String?,
+        cameraPath: String?,
+        cameraTrackMissing: Bool,
+        keysPath: String?,
+        systemAudioPath: String?,
+        micAudioPath: String?,
+        duration: Double,
+        codec: String? = nil,
+        container: String? = nil,
+        fileSizeBytes: Int? = nil
+    ) {
+        self.outputPath = outputPath
+        self.cursorPath = cursorPath
+        self.cameraPath = cameraPath
+        self.cameraTrackMissing = cameraTrackMissing
+        self.keysPath = keysPath
+        self.systemAudioPath = systemAudioPath
+        self.micAudioPath = micAudioPath
+        self.duration = duration
+        self.codec = codec
+        self.container = container
+        self.fileSizeBytes = fileSizeBytes
+    }
+}
+
+func recordingFileSizeBytes(atPath path: String) -> Int? {
+    guard !path.isEmpty,
+          let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+          let size = attributes[.size] as? NSNumber else {
+        return nil
+    }
+    return size.intValue
 }
 
 protocol SyncableTracker {

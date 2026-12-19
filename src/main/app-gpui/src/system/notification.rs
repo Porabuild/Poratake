@@ -67,6 +67,11 @@ const TRANSIENT_DURATION: std::time::Duration = std::time::Duration::from_secs(5
 /// dismissal runs on the main thread — on Windows the history call needs the
 /// COM apartment `show_toast` already runs in.
 pub fn show_transient(cx: &mut gpui::App, title: &str, body: &str) {
+    #[cfg(test)]
+    if let Some(notifications) = TEST_NOTIFICATIONS.with_borrow(|capture| capture.upgrade()) {
+        notifications.borrow_mut().push(title.to_string());
+        return;
+    }
     #[cfg(feature = "parity")]
     if crate::ui::parity::record_notification(title, body, true) {
         return;

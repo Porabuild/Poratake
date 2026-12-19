@@ -307,6 +307,68 @@ pub struct ScreenRecorderStartRequest {
     pub ios_device_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ios_device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_control: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_level: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mux_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_cursor: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_cursor: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragmented: Option<bool>,
+}
+
+impl Default for ScreenRecorderStartRequest {
+    fn default() -> Self {
+        Self {
+            x: None,
+            y: None,
+            width: None,
+            height: None,
+            display_id: None,
+            window_id: None,
+            excluded_window_ids: Vec::new(),
+            include_audio: default_true(),
+            mic_enabled: false,
+            mic_device_id: None,
+            mic_device_name: None,
+            camera_enabled: false,
+            camera_device_id: None,
+            camera_device_name: None,
+            keyboard_enabled: false,
+            frame_rate: default_frame_rate(),
+            output_path: std::path::PathBuf::new(),
+            ios_device_id: None,
+            ios_device_name: None,
+            mode: None,
+            container: None,
+            codec: None,
+            rate_control: None,
+            bitrate_kbps: None,
+            quality_level: None,
+            output_width: None,
+            output_height: None,
+            mux_audio: None,
+            capture_cursor: None,
+            track_cursor: None,
+            fragmented: None,
+        }
+    }
 }
 
 impl ScreenRecorderStartRequest {
@@ -324,8 +386,157 @@ impl ScreenRecorderStartRequest {
         if !(1..=240).contains(&self.frame_rate) {
             return Err("frameRate must be between 1 and 240");
         }
+        if let Some(mode) = self.mode.as_deref()
+            && !matches!(mode, "direct" | "studio")
+        {
+            return Err("mode must be direct or studio");
+        }
+        if let Some(container) = self.container.as_deref()
+            && !matches!(container, "mp4" | "mkv" | "mov")
+        {
+            return Err("container must be mp4, mkv, or mov");
+        }
+        if let Some(codec) = self.codec.as_deref()
+            && !matches!(codec, "auto" | "h264" | "hevc" | "av1" | "prores")
+        {
+            return Err("codec must be auto, h264, hevc, av1, or prores");
+        }
+        if let Some(rate_control) = self.rate_control.as_deref()
+            && !matches!(rate_control, "vbr" | "cbr" | "cq")
+        {
+            return Err("rateControl must be vbr, cbr, or cq");
+        }
+        if let Some(bitrate_kbps) = self.bitrate_kbps
+            && !(500..=200_000).contains(&bitrate_kbps)
+        {
+            return Err("bitrateKbps must be between 500 and 200000");
+        }
+        if let Some(quality_level) = self.quality_level
+            && quality_level > 51
+        {
+            return Err("qualityLevel must be between 0 and 51");
+        }
+        match (self.output_width, self.output_height) {
+            (Some(_), None) | (None, Some(_)) => {
+                return Err("outputWidth and outputHeight must be provided together");
+            }
+            (Some(0), _) | (_, Some(0)) => {
+                return Err("outputWidth and outputHeight must be positive");
+            }
+            (Some(_), Some(_)) | (None, None) => {}
+        }
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EncoderCapability {
+    pub codec: String,
+    pub backend: String,
+    pub hardware: bool,
+    #[serde(default)]
+    pub can_decode_locally: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fps: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenRecorderCapabilities {
+    #[serde(default)]
+    pub encoders: Vec<EncoderCapability>,
+    #[serde(default)]
+    pub supports_muxed_audio: bool,
+    #[serde(default)]
+    pub supports_output_scaling: bool,
+    #[serde(default)]
+    pub supports_cursor_capture: bool,
+    #[serde(default)]
+    pub supports_fragmented_mp4: bool,
+    #[serde(default)]
+    pub supports_mkv: bool,
+}
+
+fn round_even_at_least_two(value: u32) -> u32 {
+    (value & !1).max(2)
+}
+
+pub fn resolve_scaled_dimensions(
+    src_w: u32,
+    src_h: u32,
+    max_w: Option<u32>,
+    max_h: Option<u32>,
+) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 {
+        return (2, 2);
+    }
+    let even_src_w = round_even_at_least_two(src_w);
+    let even_src_h = round_even_at_least_two(src_h);
+    let limit_w = max_w.filter(|&value| value > 0);
+    let limit_h = max_h.filter(|&value| value > 0);
+    let mut scale = 1.0_f64;
+    if let Some(width) = limit_w {
+        scale = scale.min(f64::from(width) / f64::from(src_w));
+    }
+    if let Some(height) = limit_h {
+        scale = scale.min(f64::from(height) / f64::from(src_h));
+    }
+    if scale >= 1.0 {
+        return (even_src_w, even_src_h);
+    }
+    let scale_axis = |src: u32, even_src: u32, limit: Option<u32>| -> u32 {
+        let scaled = f64::from(src) * scale;
+        let rounded = ((scaled / 2.0).round() as u32).saturating_mul(2).max(2);
+        let capped = match limit {
+            Some(max) => rounded.min(round_even_at_least_two(max)),
+            None => rounded,
+        };
+        capped.min(even_src)
+    };
+    (
+        scale_axis(src_w, even_src_w, limit_w),
+        scale_axis(src_h, even_src_h, limit_h),
+    )
+}
+
+pub fn resolution_bounds(resolution: &str) -> Option<(u32, u32)> {
+    match resolution {
+        "2160p" => Some((3840, 2160)),
+        "1440p" => Some((2560, 1440)),
+        "1080p" => Some((1920, 1080)),
+        "720p" => Some((1280, 720)),
+        _ => None,
+    }
+}
+
+pub fn recording_bitrate_kbps(
+    width: u32,
+    height: u32,
+    fps: u32,
+    quality_preset: &str,
+    codec: &str,
+) -> u32 {
+    let pixels = f64::from(width) * f64::from(height);
+    let fps_weight = f64::from(fps.clamp(1, 240)) + 30.0;
+    let base_kbps = (pixels * fps_weight) / 12_500.0;
+    let preset_multiplier = match quality_preset {
+        "low" => 0.55,
+        "high" => 1.60,
+        _ => 1.0,
+    };
+    let codec_multiplier = match codec {
+        "av1" => 0.60,
+        "hevc" => 0.72,
+        "prores" => 4.0,
+        _ => 1.0,
+    };
+    let kbps = (base_kbps * preset_multiplier * codec_multiplier).round();
+    (kbps as u64).clamp(2_000, 100_000) as u32
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -795,6 +1006,7 @@ mod tests {
             output_path: "recording.mp4".into(),
             ios_device_id: None,
             ios_device_name: None,
+            ..ScreenRecorderStartRequest::default()
         };
         assert_eq!(
             serde_json::to_value(start).expect("screen recorder request"),
@@ -1023,6 +1235,248 @@ mod tests {
         assert_eq!(
             normalize_ocr_box(0.0, 0.0, 10.0, 10.0, 100, 100, "   ".into(), None),
             None
+        );
+    }
+
+    #[test]
+    fn screen_recorder_start_request_validates_direct_and_codec_fields() {
+        assert_eq!(
+            ScreenRecorderMethod::parse("capabilities"),
+            Some(ScreenRecorderMethod::Capabilities)
+        );
+        assert_eq!(ScreenRecorderMethod::Capabilities.id(), "capabilities");
+
+        let full = ScreenRecorderStartRequest {
+            output_path: "direct.mp4".into(),
+            mode: Some("direct".into()),
+            container: Some("mp4".into()),
+            codec: Some("hevc".into()),
+            rate_control: Some("vbr".into()),
+            bitrate_kbps: Some(15_000),
+            quality_level: Some(23),
+            output_width: Some(1920),
+            output_height: Some(1080),
+            mux_audio: Some(true),
+            capture_cursor: Some(true),
+            track_cursor: Some(false),
+            fragmented: Some(true),
+            ..ScreenRecorderStartRequest::default()
+        };
+        assert_eq!(full.validate(), Ok(()));
+        let wire = serde_json::to_value(&full).expect("serialize full request");
+        assert_eq!(wire["mode"], "direct");
+        assert_eq!(wire["container"], "mp4");
+        assert_eq!(wire["codec"], "hevc");
+        assert_eq!(wire["rateControl"], "vbr");
+        assert_eq!(wire["bitrateKbps"], 15_000);
+        assert_eq!(wire["qualityLevel"], 23);
+        assert_eq!(wire["outputWidth"], 1920);
+        assert_eq!(wire["outputHeight"], 1080);
+        assert_eq!(wire["muxAudio"], true);
+        assert_eq!(wire["captureCursor"], true);
+        assert_eq!(wire["trackCursor"], false);
+        assert_eq!(wire["fragmented"], true);
+        let round_tripped: ScreenRecorderStartRequest =
+            serde_json::from_value(wire).expect("deserialize full request");
+        assert_eq!(round_tripped, full);
+
+        let mut bad_mode = full.clone();
+        bad_mode.mode = Some("fast".into());
+        assert_eq!(bad_mode.validate(), Err("mode must be direct or studio"));
+
+        let mut bad_container = full.clone();
+        bad_container.container = Some("avi".into());
+        assert_eq!(
+            bad_container.validate(),
+            Err("container must be mp4, mkv, or mov")
+        );
+
+        let mut bad_codec = full.clone();
+        bad_codec.codec = Some("vp9".into());
+        assert_eq!(
+            bad_codec.validate(),
+            Err("codec must be auto, h264, hevc, av1, or prores")
+        );
+
+        let mut bad_rc = full.clone();
+        bad_rc.rate_control = Some("abr".into());
+        assert_eq!(
+            bad_rc.validate(),
+            Err("rateControl must be vbr, cbr, or cq")
+        );
+
+        let mut low_bitrate = full.clone();
+        low_bitrate.bitrate_kbps = Some(499);
+        assert_eq!(
+            low_bitrate.validate(),
+            Err("bitrateKbps must be between 500 and 200000")
+        );
+
+        let mut high_bitrate = full.clone();
+        high_bitrate.bitrate_kbps = Some(200_001);
+        assert_eq!(
+            high_bitrate.validate(),
+            Err("bitrateKbps must be between 500 and 200000")
+        );
+
+        let mut high_quality = full.clone();
+        high_quality.quality_level = Some(52);
+        assert_eq!(
+            high_quality.validate(),
+            Err("qualityLevel must be between 0 and 51")
+        );
+
+        let mut width_only = full.clone();
+        width_only.output_height = None;
+        assert_eq!(
+            width_only.validate(),
+            Err("outputWidth and outputHeight must be provided together")
+        );
+
+        let mut height_only = full.clone();
+        height_only.output_width = None;
+        assert_eq!(
+            height_only.validate(),
+            Err("outputWidth and outputHeight must be provided together")
+        );
+
+        let mut zero_output = full;
+        zero_output.output_width = Some(0);
+        assert_eq!(
+            zero_output.validate(),
+            Err("outputWidth and outputHeight must be positive")
+        );
+
+        assert!(
+            serde_json::from_value::<ScreenRecorderStartRequest>(serde_json::json!({})).is_err()
+        );
+    }
+
+    #[test]
+    fn screen_recorder_capabilities_round_trip_camel_case() {
+        let capabilities = ScreenRecorderCapabilities {
+            encoders: vec![EncoderCapability {
+                codec: "hevc".into(),
+                backend: "nvenc".into(),
+                hardware: true,
+                can_decode_locally: true,
+                max_width: Some(4096),
+                max_height: Some(2160),
+                max_fps: Some(120),
+            }],
+            supports_muxed_audio: true,
+            supports_output_scaling: true,
+            supports_cursor_capture: true,
+            supports_fragmented_mp4: true,
+            supports_mkv: true,
+        };
+        let encoded = serde_json::to_value(&capabilities).expect("serialize capabilities");
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "encoders": [
+                    {
+                        "codec": "hevc",
+                        "backend": "nvenc",
+                        "hardware": true,
+                        "canDecodeLocally": true,
+                        "maxWidth": 4096,
+                        "maxHeight": 2160,
+                        "maxFps": 120
+                    }
+                ],
+                "supportsMuxedAudio": true,
+                "supportsOutputScaling": true,
+                "supportsCursorCapture": true,
+                "supportsFragmentedMp4": true,
+                "supportsMkv": true
+            })
+        );
+        let decoded: ScreenRecorderCapabilities =
+            serde_json::from_value(encoded).expect("deserialize capabilities");
+        assert_eq!(decoded, capabilities);
+
+        let minimal: EncoderCapability = serde_json::from_value(serde_json::json!({
+            "codec": "h264",
+            "backend": "libx264",
+            "hardware": false
+        }))
+        .expect("minimal encoder capability");
+        assert!(!minimal.can_decode_locally);
+        assert_eq!(minimal.max_width, None);
+        assert_eq!(minimal.max_height, None);
+        assert_eq!(minimal.max_fps, None);
+    }
+
+    #[test]
+    fn resolve_scaled_dimensions_preserves_aspect_never_upscales_and_rounds_even() {
+        assert_eq!(
+            resolve_scaled_dimensions(3840, 2160, Some(1920), Some(1080)),
+            (1920, 1080)
+        );
+        assert_eq!(
+            resolve_scaled_dimensions(2560, 1600, Some(1920), Some(1080)),
+            (1728, 1080)
+        );
+        assert_eq!(
+            resolve_scaled_dimensions(3440, 1440, Some(1920), Some(1080)),
+            (1920, 804)
+        );
+        assert_eq!(
+            resolve_scaled_dimensions(1280, 720, Some(1920), Some(1080)),
+            (1280, 720)
+        );
+        assert_eq!(
+            resolve_scaled_dimensions(1920, 1080, None, None),
+            (1920, 1080)
+        );
+        assert_eq!(
+            resolve_scaled_dimensions(1920, 1080, Some(1280), None),
+            (1280, 720)
+        );
+        assert_eq!(
+            resolve_scaled_dimensions(1001, 501, None, None),
+            (1000, 500)
+        );
+        assert_eq!(resolve_scaled_dimensions(1, 1, None, None), (2, 2));
+        assert_eq!(
+            resolve_scaled_dimensions(0, 1080, Some(1920), Some(1080)),
+            (2, 2)
+        );
+        let (w, h) = resolve_scaled_dimensions(1080, 1920, Some(1920), Some(1080));
+        assert_eq!(w % 2, 0);
+        assert_eq!(h % 2, 0);
+        assert_eq!((w, h), (608, 1080));
+    }
+
+    #[test]
+    fn resolution_bounds_maps_named_presets() {
+        assert_eq!(resolution_bounds("2160p"), Some((3840, 2160)));
+        assert_eq!(resolution_bounds("1440p"), Some((2560, 1440)));
+        assert_eq!(resolution_bounds("1080p"), Some((1920, 1080)));
+        assert_eq!(resolution_bounds("720p"), Some((1280, 720)));
+        assert_eq!(resolution_bounds("native"), None);
+        assert_eq!(resolution_bounds("unknown"), None);
+    }
+
+    #[test]
+    fn recording_bitrate_scales_with_preset_codec_and_clamps() {
+        let low = recording_bitrate_kbps(1920, 1080, 60, "low", "h264");
+        let medium = recording_bitrate_kbps(1920, 1080, 60, "medium", "h264");
+        let high = recording_bitrate_kbps(1920, 1080, 60, "high", "h264");
+        assert!(low < medium && medium < high);
+        assert!((14_000..=16_000).contains(&medium));
+
+        let hevc = recording_bitrate_kbps(1920, 1080, 60, "medium", "hevc");
+        let av1 = recording_bitrate_kbps(1920, 1080, 60, "medium", "av1");
+        assert!(av1 < hevc && hevc < medium);
+        assert!(((hevc as f64 / medium as f64) - 0.72).abs() < 0.02);
+        assert!(((av1 as f64 / medium as f64) - 0.60).abs() < 0.02);
+
+        assert_eq!(recording_bitrate_kbps(160, 90, 15, "low", "av1"), 2_000);
+        assert_eq!(
+            recording_bitrate_kbps(7680, 4320, 120, "high", "h264"),
+            100_000
         );
     }
 }

@@ -238,6 +238,7 @@ impl CursorTimeline {
 }
 
 struct Shared {
+    track_cursor: bool,
     keyboard_enabled: bool,
     stop: AtomicBool,
     modifiers: Mutex<Vec<keymap::ModifierKind>>,
@@ -305,9 +306,13 @@ impl InputRecorder {
     pub fn start(
         source_area: CaptureRect,
         frame: CaptureRect,
+        track_cursor: bool,
         keyboard_enabled: bool,
         window_bounds: Option<Arc<Mutex<CaptureRect>>>,
     ) -> Option<Self> {
+        if !track_cursor && !keyboard_enabled {
+            return None;
+        }
         let Ok((control, screen_number)) =
             Connection::connect_with_extensions(None, &[xcb::Extension::Input], &[])
         else {
@@ -320,6 +325,7 @@ impl InputRecorder {
 
         let wake_window = wake_window(&control, root)?;
         let shared = Arc::new(Shared {
+            track_cursor,
             keyboard_enabled,
             stop: AtomicBool::new(false),
             modifiers: Mutex::new(Vec::new()),
@@ -351,13 +357,19 @@ impl InputRecorder {
                 if xi_version.major_version() < 2 {
                     return None;
                 }
+                let mut event_mask = xinput::XiEventMask::empty();
+                if keyboard_enabled {
+                    event_mask |=
+                        xinput::XiEventMask::RAW_KEY_PRESS | xinput::XiEventMask::RAW_KEY_RELEASE;
+                }
+                if track_cursor {
+                    event_mask |= xinput::XiEventMask::RAW_BUTTON_PRESS
+                        | xinput::XiEventMask::RAW_BUTTON_RELEASE
+                        | xinput::XiEventMask::RAW_MOTION;
+                }
                 let masks = [xinput::EventMaskBuf::new(
                     xinput::Device::All,
-                    &[xinput::XiEventMask::RAW_KEY_PRESS
-                        | xinput::XiEventMask::RAW_KEY_RELEASE
-                        | xinput::XiEventMask::RAW_BUTTON_PRESS
-                        | xinput::XiEventMask::RAW_BUTTON_RELEASE
-                        | xinput::XiEventMask::RAW_MOTION],
+                    &[event_mask],
                 )];
                 if connection
                     .send_and_check_request(&xinput::XiSelectEvents {
@@ -441,11 +453,15 @@ impl InputRecorder {
             return Ok((None, None));
         };
         let start_time = format_system_time(SystemTime::now());
-        let cursor_path = self.shared.cursor.write_cursor_file_with_time(
-            duration,
-            &start_time,
-            output_directory,
-        )?;
+        let cursor_path = if self.shared.track_cursor {
+            self.shared.cursor.write_cursor_file_with_time(
+                duration,
+                &start_time,
+                output_directory,
+            )?
+        } else {
+            None
+        };
 
         let keys_path = if self.shared.keyboard_enabled {
             let events: Vec<KeyboardEvent> = self
@@ -804,7 +820,8 @@ mod tests {
             .expect("child client selects XI2 events");
         let source = rect(40, 50, 101, 99);
         let frame = rect(40, 50, 102, 100);
-        let mut input = InputRecorder::start(source, frame, false, None).expect("start input");
+        let mut input =
+            InputRecorder::start(source, frame, true, false, None).expect("start input");
         input.sync_origin();
         let fake_click = || {
             for (event_type, detail) in [(6, 0), (4, 1), (5, 1)] {

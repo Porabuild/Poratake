@@ -413,6 +413,7 @@ fn place_in_frame(relative: (f64, f64), area: CaptureRect, frame: CaptureRect) -
 
 struct TrackerInner {
     bounds: TrackerBounds,
+    track_cursor: bool,
     keyboard_enabled: bool,
     synced_at: Option<Instant>,
     synced_system_time: Option<SystemTime>,
@@ -481,6 +482,7 @@ struct TrackerShared {
 impl TrackerShared {
     fn new(
         bounds: TrackerBounds,
+        track_cursor: bool,
         keyboard_enabled: bool,
         controls: Arc<MouseHookControls>,
     ) -> Self {
@@ -488,6 +490,7 @@ impl TrackerShared {
             controls,
             inner: Mutex::new(TrackerInner {
                 bounds,
+                track_cursor,
                 keyboard_enabled,
                 synced_at: None,
                 synced_system_time: None,
@@ -616,7 +619,10 @@ impl TrackerShared {
         });
     }
 
-    fn files(&self, duration: f64) -> Result<(CursorFile, Option<KeyboardFile>), RecorderError> {
+    fn files(
+        &self,
+        duration: f64,
+    ) -> Result<(Option<CursorFile>, Option<KeyboardFile>), RecorderError> {
         let mut inner = self
             .inner
             .lock()
@@ -639,35 +645,38 @@ impl TrackerShared {
         let cursor_count = inner.cursor_events.len();
         let keyboard_count = inner.keyboard_events.len();
 
-        let cursor_events = inner
-            .cursor_events
-            .iter()
-            .map(|event| CursorEvent {
-                timestamp: event_timestamp(event.wall_time, origin, &inner.pauses),
-                x: event.x,
-                y: event.y,
-                event_type: event.event_type,
-                button: event.button,
-                scroll_delta: event.scroll_delta.as_ref().map(|delta| ScrollDelta {
-                    x: delta.x,
-                    y: delta.y,
-                }),
-                cursor: event.cursor,
+        let cursor_file = if inner.track_cursor {
+            let cursor_events = inner
+                .cursor_events
+                .iter()
+                .map(|event| CursorEvent {
+                    timestamp: event_timestamp(event.wall_time, origin, &inner.pauses),
+                    x: event.x,
+                    y: event.y,
+                    event_type: event.event_type,
+                    button: event.button,
+                    scroll_delta: event.scroll_delta.as_ref().map(|delta| ScrollDelta {
+                        x: delta.x,
+                        y: delta.y,
+                    }),
+                    cursor: event.cursor,
+                })
+                .collect();
+            Some(CursorFile {
+                recording_area: RecordingArea {
+                    width: inner.bounds.frame.width,
+                    height: inner.bounds.frame.height,
+                },
+                events: cursor_events,
+                meta: EventMeta {
+                    start_time: start_time.clone(),
+                    duration,
+                    sample_rate: sample_rate(cursor_count, duration),
+                    platform: None,
+                },
             })
-            .collect();
-
-        let cursor_file = CursorFile {
-            recording_area: RecordingArea {
-                width: inner.bounds.frame.width,
-                height: inner.bounds.frame.height,
-            },
-            events: cursor_events,
-            meta: EventMeta {
-                start_time: start_time.clone(),
-                duration,
-                sample_rate: sample_rate(cursor_count, duration),
-                platform: None,
-            },
+        } else {
+            None
         };
 
         let keyboard_file = if inner.keyboard_enabled {
@@ -708,10 +717,15 @@ pub struct InputTracker {
 }
 
 impl InputTracker {
-    pub fn start(bounds: TrackerBounds, keyboard_enabled: bool) -> Result<Self, RecorderError> {
+    pub fn start(
+        bounds: TrackerBounds,
+        track_cursor: bool,
+        keyboard_enabled: bool,
+    ) -> Result<Self, RecorderError> {
         let controls = Arc::new(MouseHookControls::new(bounds));
         let shared = Arc::new(TrackerShared::new(
             bounds,
+            track_cursor,
             keyboard_enabled,
             controls.clone(),
         ));
@@ -732,14 +746,26 @@ impl InputTracker {
             })?;
         *current = Some(Arc::downgrade(&shared));
         drop(current);
-        let (mouse_tx, mouse_rx) = std::sync::mpsc::sync_channel(MOUSE_EVENT_CHANNEL_CAPACITY);
+        let (mouse_tx, mouse_rx) = if track_cursor {
+            let (tx, rx) = std::sync::mpsc::sync_channel(MOUSE_EVENT_CHANNEL_CAPACITY);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (terminal_tx, terminal_rx) = std::sync::mpsc::channel();
         let stop_event_bits = stop_event.0 as usize;
         let thread = std::thread::spawn(move || {
             let stop_event = HANDLE(stop_event_bits as *mut _);
             let result = std::panic::catch_unwind(|| {
-                run_hook_thread(keyboard_enabled, stop_event, ready_tx, controls, mouse_tx)
+                run_hook_thread(
+                    track_cursor,
+                    keyboard_enabled,
+                    stop_event,
+                    ready_tx,
+                    controls,
+                    mouse_tx,
+                )
             })
             .unwrap_or_else(|_| Err("Input hook thread terminated unexpectedly".to_string()));
             let _ = terminal_tx.send(result.clone());
@@ -769,9 +795,11 @@ impl InputTracker {
             }
         }
 
-        let worker_shared = shared.clone();
-        let mouse_worker = std::thread::spawn(move || {
-            run_mouse_worker(mouse_rx, worker_shared, bounds);
+        let mouse_worker = mouse_rx.map(|receiver| {
+            let worker_shared = shared.clone();
+            std::thread::spawn(move || {
+                run_mouse_worker(receiver, worker_shared, bounds);
+            })
         });
 
         let tracker = Self {
@@ -780,9 +808,11 @@ impl InputTracker {
             stop_event: Some(stop_event),
             terminal: terminal_rx,
             thread: Some(thread),
-            mouse_worker: Some(mouse_worker),
+            mouse_worker,
         };
-        tracker.record_initial_cursor();
+        if track_cursor {
+            tracker.record_initial_cursor();
+        }
         Ok(tracker)
     }
 
@@ -821,15 +851,25 @@ impl InputTracker {
         let parent = output_path
             .parent()
             .ok_or_else(|| RecorderError::capture("Recording output has no parent directory"))?;
-        let cursor_path = parent.join("cursor.json");
-        let cursor_temporary_path = parent.join(".cursor.json.poratake-staged");
-        write_json_atomically(&cursor_temporary_path, &cursor)?;
+        let cursor = if let Some(cursor) = cursor {
+            let cursor_path = parent.join("cursor.json");
+            let cursor_temporary_path = parent.join(".cursor.json.poratake-staged");
+            write_json_atomically(&cursor_temporary_path, &cursor)?;
+            Some(StagedAsset {
+                temporary_path: cursor_temporary_path,
+                output_path: cursor_path,
+            })
+        } else {
+            None
+        };
 
         let keys = if let Some(keyboard) = keyboard {
             let path = parent.join("keys.json");
             let temporary_path = parent.join(".keys.json.poratake-staged");
             if let Err(error) = write_json_atomically(&temporary_path, &keyboard) {
-                let _ = std::fs::remove_file(&cursor_temporary_path);
+                if let Some(asset) = &cursor {
+                    let _ = std::fs::remove_file(&asset.temporary_path);
+                }
                 return Err(error);
             }
             Some(StagedAsset {
@@ -840,13 +880,7 @@ impl InputTracker {
             None
         };
 
-        Ok(InputAssetPaths {
-            cursor: StagedAsset {
-                temporary_path: cursor_temporary_path,
-                output_path: cursor_path,
-            },
-            keys,
-        })
+        Ok(InputAssetPaths { cursor, keys })
     }
 
     pub fn abort(mut self) {
@@ -920,7 +954,7 @@ fn signal_and_take_hook_resources<T>(
 }
 
 pub struct InputAssetPaths {
-    pub cursor: StagedAsset,
+    pub cursor: Option<StagedAsset>,
     pub keys: Option<StagedAsset>,
 }
 
@@ -967,14 +1001,15 @@ fn run_mouse_worker(
 }
 
 fn run_hook_thread(
+    track_cursor: bool,
     keyboard_enabled: bool,
     stop_event: HANDLE,
     ready: std::sync::mpsc::Sender<Result<(), String>>,
     controls: Arc<MouseHookControls>,
-    mouse_sender: SyncSender<HookMouseEvent>,
+    mouse_sender: Option<SyncSender<HookMouseEvent>>,
 ) -> Result<(), String> {
-    let _dispatch_guard =
-        MouseHookDispatchGuard::install(MouseHookDispatch::new(controls, mouse_sender));
+    let _dispatch_guard = mouse_sender
+        .map(|sender| MouseHookDispatchGuard::install(MouseHookDispatch::new(controls, sender)));
     let mut message = MSG::default();
     unsafe {
         let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
@@ -988,14 +1023,17 @@ fn run_hook_thread(
         }
     };
 
-    let mouse_hook =
+    let mouse_hook = if track_cursor {
         match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), Some(module), 0) } {
-            Ok(hook) => hook,
+            Ok(hook) => Some(hook),
             Err(error) => {
                 let _ = ready.send(Err(format!("Failed to install mouse hook: {error}")));
                 return Ok(());
             }
-        };
+        }
+    } else {
+        None
+    };
 
     let keyboard_hook = if keyboard_enabled {
         match unsafe {
@@ -1003,8 +1041,10 @@ fn run_hook_thread(
         } {
             Ok(hook) => Some(hook),
             Err(error) => {
-                unsafe {
-                    let _ = UnhookWindowsHookEx(mouse_hook);
+                if let Some(hook) = mouse_hook {
+                    unsafe {
+                        let _ = UnhookWindowsHookEx(hook);
+                    }
                 }
                 let _ = ready.send(Err(format!("Failed to install keyboard hook: {error}")));
                 return Ok(());
@@ -1016,7 +1056,9 @@ fn run_hook_thread(
 
     if ready.send(Ok(())).is_err() {
         unsafe {
-            let _ = UnhookWindowsHookEx(mouse_hook);
+            if let Some(hook) = mouse_hook {
+                let _ = UnhookWindowsHookEx(hook);
+            }
             if let Some(hook) = keyboard_hook {
                 let _ = UnhookWindowsHookEx(hook);
             }
@@ -1025,8 +1067,12 @@ fn run_hook_thread(
     }
 
     let loop_result = hook_message_loop(stop_event);
-    let mouse_result = unsafe { UnhookWindowsHookEx(mouse_hook) }
-        .map_err(|error| format!("Failed to remove mouse hook: {error}"));
+    let mouse_result = mouse_hook
+        .map(|hook| {
+            unsafe { UnhookWindowsHookEx(hook) }
+                .map_err(|error| format!("Failed to remove mouse hook: {error}"))
+        })
+        .unwrap_or(Ok(()));
     let keyboard_result = keyboard_hook
         .map(|hook| {
             unsafe { UnhookWindowsHookEx(hook) }

@@ -146,6 +146,7 @@ daemon_methods!(ScreenRecorderMethod, {
     SetMicrophone => "setMicrophone",
     SetSystemAudio => "setSystemAudio",
     SetCamera => "setCamera",
+    Capabilities => "capabilities",
 });
 daemon_methods!(ScrollCaptureMethod, {
     Start => "start",

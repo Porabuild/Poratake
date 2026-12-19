@@ -2,14 +2,20 @@ use super::recorder_types::{
     CaptureRect, RecorderError, RecorderState, RecorderStatus, RecordingConfig, RecordingResult,
     StagedAsset, recording_project_dir,
 };
-use super::recording_audio::{AudioCaptureSet, AudioDevice};
+use super::recording_audio::{
+    AudioCaptureSet, AudioDevice, configure_aac_audio_stream, write_pcm16_audio_sample,
+};
 use super::recording_camera::{CameraRecordingConfig, CameraSyncClock, RecordingCamera};
+use super::recording_codecs::{
+    WindowsVideoCodec, probe_encoders_in_mf, quality_level_to_mf_quality, resolve_codec_candidates,
+};
 use super::recording_input::{InputTracker, TrackerBounds, TrackerSource};
 use crate::com::retain_process_mta;
 use crate::display_calibration::transfer_for_blocking;
 use crate::display_color::{DisplayTransfer, capture_pixel_format};
 use crate::mf::{create_attributes, create_video_type};
 use crate::tone_map::{FitStage, ToneMapStage, source_view, target_view};
+use poratake_daemon_common::contract::resolve_scaled_dimensions;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -45,13 +51,15 @@ use windows::Win32::Graphics::Gdi::{
     HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes,
-    IMFByteStream, IMFDXGIDeviceManager, IMFSample, IMFSinkWriter, MF_MT_ALL_SAMPLES_INDEPENDENT,
+    CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode, IMF2DBuffer,
+    IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes, IMFByteStream,
+    IMFDXGIDeviceManager, IMFSample, IMFSinkWriter, MF_MT_ALL_SAMPLES_INDEPENDENT,
     MF_MT_FIXED_SIZE_SAMPLES, MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_SAMPLE_SIZE,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER, MF_VERSION,
     MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateSinkWriterFromURL,
     MFCreateTrackedSample, MFGetSystemTime, MFSTARTUP_FULL, MFShutdown, MFStartup,
-    MFVideoFormat_ARGB32, MFVideoFormat_H264,
+    MFVideoFormat_ARGB32, eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality,
+    eAVEncCommonRateControlMode_UnconstrainedVBR,
 };
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -490,6 +498,17 @@ fn run_worker(
                                 started.store(true, Ordering::Release);
                             }
                         }
+                        if let Err(error) = runtime.drain_live_muxed_audio() {
+                            fail_worker(
+                                error,
+                                &mut runtime,
+                                &shared,
+                                &mut start_sender,
+                                &mut failure_sender,
+                                generation,
+                            );
+                            break;
+                        }
                     }
                     Ok(None) => {
                         if start_sender.is_none() {
@@ -500,6 +519,17 @@ fn run_worker(
                                 generation,
                                 paused,
                             );
+                            if !paused && let Err(error) = runtime.drain_live_muxed_audio() {
+                                fail_worker(
+                                    error,
+                                    &mut runtime,
+                                    &shared,
+                                    &mut start_sender,
+                                    &mut failure_sender,
+                                    generation,
+                                );
+                                break;
+                            }
                         }
                     }
                     Err(error) => {
@@ -562,6 +592,17 @@ fn run_worker(
                         generation,
                         paused,
                     );
+                    if !paused && let Err(error) = runtime.drain_live_muxed_audio() {
+                        fail_worker(
+                            error,
+                            &mut runtime,
+                            &shared,
+                            &mut start_sender,
+                            &mut failure_sender,
+                            generation,
+                        );
+                        break;
+                    }
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -950,6 +991,7 @@ struct RecordingRuntime {
     timeline: VideoTimeline,
     follows_target: bool,
     output_path: PathBuf,
+    container: String,
 }
 
 impl RecordingRuntime {
@@ -960,19 +1002,34 @@ impl RecordingRuntime {
         let tracker_source = target.tracker_source();
         let target_monitor = HMONITOR(target.monitor.handle as *mut c_void);
         let (device, context, winrt_device) = create_d3d_device(Some(target_monitor))?;
-        let (capture, frames, capture_controls, layout) =
-            WindowsCapture::prepare(winrt_device, target)?;
-        let follows_target = layout.fitted;
+        let (capture, frames, capture_controls, layout) = WindowsCapture::prepare(
+            winrt_device,
+            target,
+            config.output_width,
+            config.output_height,
+            config.capture_cursor,
+        )?;
+        let follows_target = layout.follows_target;
+        let mux_audio_stream = config.mux_audio && (config.include_audio || config.mic_enabled);
+        let encoder_config = VideoEncoderConfig {
+            width: layout.width,
+            height: layout.height,
+            frame_rate,
+            codec: config.codec.clone(),
+            rate_control: config.rate_control.clone(),
+            bitrate_kbps: config.bitrate_kbps,
+            quality_level: config.quality_level,
+            mux_audio: mux_audio_stream,
+        };
         let encoder = match MediaFoundationEncoder::new(
             &config.output_path,
-            layout.width,
-            layout.height,
-            frame_rate,
+            &encoder_config,
             device,
             context,
             layout.crop,
             layout.transfer,
-            layout.fitted,
+            layout.follows_target,
+            layout.scaled_crop,
         ) {
             Ok(encoder) => encoder,
             Err(error) => {
@@ -981,23 +1038,30 @@ impl RecordingRuntime {
             }
         };
 
-        let input = match InputTracker::start(
-            TrackerBounds::new(tracker_source, layout.tracker_bounds),
-            config.keyboard_enabled,
-        ) {
-            Ok(input) => input,
-            Err(error) => {
-                capture.close();
-                encoder.abort();
-                return Err(error);
+        let input = if config.track_cursor || config.keyboard_enabled {
+            match InputTracker::start(
+                TrackerBounds::new(tracker_source, layout.tracker_bounds),
+                config.track_cursor,
+                config.keyboard_enabled,
+            ) {
+                Ok(input) => Some(input),
+                Err(error) => {
+                    capture.close();
+                    encoder.abort();
+                    return Err(error);
+                }
             }
+        } else {
+            None
         };
         let audio = match AudioCaptureSet::start(config) {
             Ok(audio) => audio,
             Err(error) => {
                 capture.close();
                 encoder.abort();
-                input.abort();
+                if let Some(input) = input {
+                    input.abort();
+                }
                 return Err(error);
             }
         };
@@ -1013,7 +1077,9 @@ impl RecordingRuntime {
             if let Err(error) = camera.start(camera_config.clone()) {
                 capture.close();
                 encoder.abort();
-                input.abort();
+                if let Some(input) = input {
+                    input.abort();
+                }
                 audio.abort();
                 return Err(error);
             }
@@ -1025,7 +1091,7 @@ impl RecordingRuntime {
         Ok(Self {
             capture: Some(capture),
             encoder: Some(encoder),
-            input: Some(input),
+            input,
             audio: Some(audio),
             camera,
             camera_config,
@@ -1035,6 +1101,7 @@ impl RecordingRuntime {
             timeline: VideoTimeline::new(frame_rate),
             follows_target,
             output_path: config.output_path.clone(),
+            container: config.container.clone(),
         })
     }
 
@@ -1161,11 +1228,29 @@ impl RecordingRuntime {
         Ok(())
     }
 
+    fn drain_live_muxed_audio(&self) -> Result<(), RecorderError> {
+        let Some(audio) = self.audio.as_ref() else {
+            return Ok(());
+        };
+        let Some(encoder) = self.encoder.as_ref() else {
+            return Ok(());
+        };
+        if !encoder.has_audio_stream() {
+            return Ok(());
+        }
+        let chunks = audio.drain_muxed_chunks(self.timeline.end_timestamp(), false);
+        for chunk in chunks {
+            encoder.write_audio(&chunk.pcm16, chunk.frames, chunk.timestamp_hns)?;
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<RecordingResult, RecorderError> {
         self.timeline.observe(unsafe { MFGetSystemTime() });
         if let Some(capture) = self.capture.take() {
             capture.close();
         }
+        let end_timestamp = self.timeline.end_timestamp();
         let duration = self.timeline.duration();
         let camera = self
             .camera
@@ -1175,7 +1260,7 @@ impl RecordingRuntime {
             .audio
             .take()
             .ok_or_else(|| RecorderError::stop("Audio capture lifecycle is unavailable"))
-            .and_then(|audio| audio.finish(duration));
+            .and_then(|audio| audio.finish(duration, end_timestamp));
         let camera_result = camera
             .map(|thread| {
                 thread
@@ -1183,33 +1268,28 @@ impl RecordingRuntime {
                     .map_err(|_| RecorderError::stop("Camera finalizer terminated unexpectedly"))?
             })
             .unwrap_or(Ok(None));
-        let input_result = self
-            .input
-            .take()
-            .ok_or_else(|| RecorderError::stop("Input tracker is unavailable"))
-            .and_then(|input| input.finish(&self.output_path, duration));
-        let encoder_result = self
-            .encoder
-            .take()
-            .ok_or_else(|| RecorderError::stop("Video encoder is unavailable"))
-            .and_then(|encoder| encoder.finish(self.timeline.end_timestamp()));
+        let input_result = match self.input.take() {
+            Some(input) => input.finish(&self.output_path, duration).map(Some),
+            None => Ok(None),
+        };
         let mut staged_assets = Vec::new();
         let mut failure = None;
 
         let (cursor_path, keys_path) = match input_result {
-            Ok(input) => {
-                let cursor_path = input.cursor.output_path.clone();
+            Ok(Some(input)) => {
+                let cursor_path = input.cursor.as_ref().map(|asset| asset.output_path.clone());
                 let keys_path = input.keys.as_ref().map(|asset| asset.output_path.clone());
-                staged_assets.push(input.cursor);
+                staged_assets.extend(input.cursor);
                 staged_assets.extend(input.keys);
                 (cursor_path, keys_path)
             }
+            Ok(None) => (None, None),
             Err(error) => {
                 failure = Some(error);
-                (PathBuf::new(), None)
+                (None, None)
             }
         };
-        let (system_audio_path, mic_audio_path) = match audio_result {
+        let (system_audio_path, mic_audio_path, final_muxed_chunks) = match audio_result {
             Ok(audio) => {
                 let system_audio_path = audio
                     .system_audio
@@ -1221,11 +1301,11 @@ impl RecordingRuntime {
                     .map(|asset| asset.output_path.clone());
                 staged_assets.extend(audio.system_audio);
                 staged_assets.extend(audio.microphone_audio);
-                (system_audio_path, mic_audio_path)
+                (system_audio_path, mic_audio_path, audio.final_muxed_chunks)
             }
             Err(error) => {
                 failure.get_or_insert(error);
-                (None, None)
+                (None, None, Vec::new())
             }
         };
         let camera_path = match camera_result {
@@ -1240,17 +1320,49 @@ impl RecordingRuntime {
                 None
             }
         };
-        match encoder_result {
-            Ok(video) => staged_assets.push(video),
+
+        let active_codec = match self
+            .encoder
+            .take()
+            .ok_or_else(|| RecorderError::stop("Video encoder is unavailable"))
+        {
+            Ok(encoder) => {
+                let codec = encoder.active_codec().as_str().to_string();
+                if failure.is_none() && encoder.has_audio_stream() {
+                    for chunk in final_muxed_chunks {
+                        if let Err(error) =
+                            encoder.write_audio(&chunk.pcm16, chunk.frames, chunk.timestamp_hns)
+                        {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
+                }
+                if failure.is_some() {
+                    encoder.abort();
+                } else {
+                    match encoder.finish(end_timestamp) {
+                        Ok(video) => staged_assets.push(video),
+                        Err(error) => {
+                            failure = Some(error);
+                        }
+                    }
+                }
+                codec
+            }
             Err(error) => {
                 failure.get_or_insert(error);
+                String::new()
             }
-        }
+        };
         if let Some(error) = failure {
             cleanup_staged_assets(&staged_assets);
             return Err(error);
         }
         publish_staged_assets(&staged_assets)?;
+        let file_size_bytes = std::fs::metadata(&self.output_path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
         Ok(RecordingResult {
             output_path: self.output_path.clone(),
             cursor_path,
@@ -1259,6 +1371,9 @@ impl RecordingRuntime {
             system_audio_path,
             mic_audio_path,
             duration,
+            codec: active_codec,
+            container: self.container.clone(),
+            file_size_bytes,
         })
     }
 
@@ -1626,7 +1741,12 @@ impl CaptureTarget {
         }
     }
 
-    fn layout(&self, content: SizeInt32) -> Result<CaptureLayout, RecorderError> {
+    fn layout(
+        &self,
+        content: SizeInt32,
+        output_width: Option<u32>,
+        output_height: Option<u32>,
+    ) -> Result<CaptureLayout, RecorderError> {
         if content.Width < 2 || content.Height < 2 {
             return Err(RecorderError::capture(
                 "Captured display has invalid dimensions",
@@ -1636,27 +1756,30 @@ impl CaptureTarget {
         let transfer = transfer_for_blocking(&self.monitor.device);
 
         if self.window.is_some() {
-            let width = content.Width & !1;
-            let height = content.Height & !1;
+            let source_width = (content.Width & !1) as u32;
+            let source_height = (content.Height & !1) as u32;
+            let (width, height) =
+                resolve_scaled_dimensions(source_width, source_height, output_width, output_height);
             return Ok(CaptureLayout {
-                width: width as u32,
-                height: height as u32,
+                width,
+                height,
                 crop: D3D11_BOX {
                     left: 0,
                     top: 0,
                     front: 0,
-                    right: width as u32,
-                    bottom: height as u32,
+                    right: source_width,
+                    bottom: source_height,
                     back: 1,
                 },
                 tracker_bounds: CaptureRect {
                     x: 0,
                     y: 0,
-                    width,
-                    height,
+                    width: width as i32,
+                    height: height as i32,
                 },
                 transfer,
-                fitted: true,
+                follows_target: true,
+                scaled_crop: false,
             });
         }
 
@@ -1710,9 +1833,15 @@ impl CaptureTarget {
             ));
         }
 
+        let source_width = width as u32;
+        let source_height = height as u32;
+        let (out_width, out_height) =
+            resolve_scaled_dimensions(source_width, source_height, output_width, output_height);
+        let scaled_crop = out_width != source_width || out_height != source_height;
+
         Ok(CaptureLayout {
-            width: width as u32,
-            height: height as u32,
+            width: out_width,
+            height: out_height,
             crop: D3D11_BOX {
                 left: left as u32,
                 top: top as u32,
@@ -1723,7 +1852,8 @@ impl CaptureTarget {
             },
             tracker_bounds,
             transfer,
-            fitted: false,
+            follows_target: false,
+            scaled_crop,
         })
     }
 }
@@ -1734,7 +1864,8 @@ struct CaptureLayout {
     crop: D3D11_BOX,
     tracker_bounds: CaptureRect,
     transfer: Option<Arc<DisplayTransfer>>,
-    fitted: bool,
+    follows_target: bool,
+    scaled_crop: bool,
 }
 
 fn monitor_contains(rect: RECT, area: CaptureRect) -> bool {
@@ -1833,6 +1964,9 @@ impl WindowsCapture {
     fn prepare(
         device: IDirect3DDevice,
         target: CaptureTarget,
+        output_width: Option<u32>,
+        output_height: Option<u32>,
+        capture_cursor: bool,
     ) -> Result<
         (
             Self,
@@ -1867,7 +2001,7 @@ impl WindowsCapture {
         let content_size = item.Size().map_err(|error| {
             RecorderError::capture(format!("Failed to read capture size: {error}"))
         })?;
-        let layout = target.layout(content_size)?;
+        let layout = target.layout(content_size, output_width, output_height)?;
         let target_window = target.window;
         let monitor_handle = target.monitor.handle;
         let transfer = layout.transfer.clone();
@@ -1879,11 +2013,14 @@ impl WindowsCapture {
         let session = pool.CreateCaptureSession(&item).map_err(|error| {
             RecorderError::capture(format!("Failed to create capture session: {error}"))
         })?;
-        session.SetIsCursorCaptureEnabled(false).map_err(|error| {
-            RecorderError::configuration(format!(
-                "This Windows version cannot disable the captured cursor: {error}"
-            ))
-        })?;
+        session
+            .SetIsCursorCaptureEnabled(capture_cursor)
+            .map_err(|error| {
+                let action = if capture_cursor { "enable" } else { "disable" };
+                RecorderError::configuration(format!(
+                    "This Windows version cannot {action} the captured cursor: {error}"
+                ))
+            })?;
         let _ = session.SetIsBorderRequired(false);
 
         let (frame_sender, frame_receiver) = latest_frame_channel();
@@ -2183,14 +2320,29 @@ impl<K: Clone + Eq, V: Clone> BoundedViewCache<K, V> {
     }
 }
 
+struct VideoEncoderConfig {
+    width: u32,
+    height: u32,
+    frame_rate: u32,
+    codec: String,
+    rate_control: Option<String>,
+    bitrate_kbps: Option<u32>,
+    quality_level: Option<u32>,
+    mux_audio: bool,
+}
+
 struct MediaFoundationEncoder {
     writer: Option<IMFSinkWriter>,
     pending_sample: Option<IMFSample>,
     stream_index: u32,
+    audio_stream_index: Option<u32>,
+    active_codec: WindowsVideoCodec,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     tone_map: Option<ToneMapStage>,
     fit: Option<FitStage>,
+    follows_target: bool,
+    scaled_crop: bool,
     frame_size: (u32, u32),
     target_views: Vec<ID3D11RenderTargetView>,
     source_views: BoundedViewCache<ID3D11Texture2D, ID3D11ShaderResourceView>,
@@ -2259,14 +2411,13 @@ impl IMFAsyncCallback_Impl for TextureReleaseCallback_Impl {
 impl MediaFoundationEncoder {
     fn new(
         output_path: &Path,
-        width: u32,
-        height: u32,
-        frame_rate: u32,
+        config: &VideoEncoderConfig,
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         crop: D3D11_BOX,
         transfer: Option<Arc<DisplayTransfer>>,
-        fitted: bool,
+        follows_target: bool,
+        scaled_crop: bool,
     ) -> Result<Self, RecorderError> {
         unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|error| {
@@ -2283,23 +2434,27 @@ impl MediaFoundationEncoder {
                 return Err(error);
             }
         };
-        if temporary_path.exists() {
-            std::fs::remove_file(&temporary_path).map_err(|error| {
-                RecorderError::capture(format!("Failed to replace temporary video: {error}"))
-            })?;
+        if temporary_path.exists()
+            && let Err(error) = std::fs::remove_file(&temporary_path)
+        {
+            unsafe {
+                let _ = MFShutdown();
+            }
+            return Err(RecorderError::capture(format!(
+                "Failed to replace temporary video: {error}"
+            )));
         }
 
         let result = Self::create(
             output_path,
             temporary_path.clone(),
-            width,
-            height,
-            frame_rate,
+            config,
             device,
             context,
             crop,
             transfer,
-            fitted,
+            follows_target,
+            scaled_crop,
         );
         if result.is_err() {
             unsafe {
@@ -2313,17 +2468,22 @@ impl MediaFoundationEncoder {
     fn create(
         output_path: &Path,
         temporary_path: PathBuf,
-        width: u32,
-        height: u32,
-        frame_rate: u32,
+        config: &VideoEncoderConfig,
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         crop: D3D11_BOX,
         transfer: Option<Arc<DisplayTransfer>>,
-        fitted: bool,
+        follows_target: bool,
+        scaled_crop: bool,
     ) -> Result<Self, RecorderError> {
-        let bitrate = video_bitrate(width, height, frame_rate);
-        let level = h264_level_override(width, height, frame_rate, bitrate)?;
+        let bitrate = effective_video_bitrate(
+            config.width,
+            config.height,
+            config.frame_rate,
+            config.bitrate_kbps,
+        );
+        let capabilities = probe_encoders_in_mf();
+        let candidates = resolve_codec_candidates(&config.codec, &capabilities);
 
         let mut manager = None;
         let mut reset_token = 0;
@@ -2343,82 +2503,32 @@ impl MediaFoundationEncoder {
             })?;
         }
 
-        let attributes = create_attributes(2)?;
-        unsafe {
-            attributes
-                .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
-                .map_err(mf_attribute_error)?;
-            attributes
-                .SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &manager)
-                .map_err(mf_attribute_error)?;
-        }
-
-        let wide_path: Vec<u16> = temporary_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let writer = unsafe {
-            MFCreateSinkWriterFromURL(
-                PCWSTR(wide_path.as_ptr()),
-                None::<&IMFByteStream>,
-                Some(&attributes),
-            )
-        }
-        .map_err(|error| {
-            RecorderError::capture(format!("Failed to create H.264 sink writer: {error}"))
-        })?;
-
-        let output_type = create_video_type(
-            MFVideoFormat_H264,
-            width,
-            height,
-            frame_rate,
-            1,
-            Some(bitrate),
-        )?;
-        unsafe {
-            output_type
-                .SetUINT32(&MF_MT_MPEG2_PROFILE, 100)
-                .map_err(mf_attribute_error)?;
-            if let Some(level) = level {
-                output_type
-                    .SetUINT32(&MF_MT_MPEG2_LEVEL, level)
-                    .map_err(mf_attribute_error)?;
+        let mut opened = None;
+        let mut last_error = None;
+        for candidate in candidates {
+            if temporary_path.exists() {
+                let _ = std::fs::remove_file(&temporary_path);
+            }
+            match open_sink_writer_for_codec(&temporary_path, &manager, candidate, config, bitrate)
+            {
+                Ok((writer, stream_index, audio_stream_index)) => {
+                    opened = Some((writer, stream_index, audio_stream_index, candidate));
+                    break;
+                }
+                Err(error) => {
+                    let _ = std::fs::remove_file(&temporary_path);
+                    last_error = Some(error);
+                }
             }
         }
-        let stream_index = unsafe { writer.AddStream(&output_type) }.map_err(|error| {
-            RecorderError::capture(format!("Failed to add H.264 stream: {error}"))
+        let (writer, stream_index, audio_stream_index, active_codec) = opened.ok_or_else(|| {
+            last_error
+                .unwrap_or_else(|| RecorderError::capture("No video encoder could be initialized"))
         })?;
 
-        let input_type =
-            create_video_type(MFVideoFormat_ARGB32, width, height, frame_rate, 1, None)?;
-        unsafe {
-            input_type
-                .SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1)
-                .map_err(mf_attribute_error)?;
-            input_type
-                .SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)
-                .map_err(mf_attribute_error)?;
-            input_type
-                .SetUINT32(
-                    &MF_MT_SAMPLE_SIZE,
-                    width.saturating_mul(height).saturating_mul(4),
-                )
-                .map_err(mf_attribute_error)?;
-            writer
-                .SetInputMediaType(stream_index, &input_type, None::<&IMFAttributes>)
-                .map_err(|error| {
-                    RecorderError::capture(format!("Failed to configure BGRA video input: {error}"))
-                })?;
-            writer.BeginWriting().map_err(|error| {
-                RecorderError::capture(format!("Failed to begin H.264 encoding: {error}"))
-            })?;
-        }
-
         let descriptor = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
+            Width: config.width,
+            Height: config.height,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -2457,13 +2567,14 @@ impl MediaFoundationEncoder {
             })
             .collect();
 
-        let fit = match fitted {
+        let uses_fit = follows_target || scaled_crop;
+        let fit = match uses_fit {
             true => {
                 Some(FitStage::new(&device, transfer.as_deref()).map_err(RecorderError::capture)?)
             }
             false => None,
         };
-        let tone_map = match (fitted, transfer.as_deref()) {
+        let tone_map = match (uses_fit, transfer.as_deref()) {
             (false, Some(transfer)) => {
                 Some(ToneMapStage::new(&device, transfer).map_err(RecorderError::capture)?)
             }
@@ -2480,11 +2591,15 @@ impl MediaFoundationEncoder {
             writer: Some(writer),
             pending_sample: None,
             stream_index,
+            audio_stream_index,
+            active_codec,
             device,
             context,
             tone_map,
             fit,
-            frame_size: (width, height),
+            follows_target,
+            scaled_crop,
+            frame_size: (config.width, config.height),
             target_views,
             source_views: BoundedViewCache::new(MAX_SOURCE_VIEWS),
             textures,
@@ -2497,6 +2612,25 @@ impl MediaFoundationEncoder {
             mf_started: true,
             committed: false,
         })
+    }
+
+    fn has_audio_stream(&self) -> bool {
+        self.audio_stream_index.is_some()
+    }
+
+    fn active_codec(&self) -> WindowsVideoCodec {
+        self.active_codec
+    }
+
+    fn write_audio(&self, data: &[u8], frames: u32, timestamp: i64) -> Result<(), RecorderError> {
+        let Some(stream_index) = self.audio_stream_index else {
+            return Ok(());
+        };
+        let writer = self
+            .writer
+            .as_ref()
+            .ok_or_else(|| RecorderError::capture("Video sink writer is unavailable"))?;
+        write_pcm16_audio_sample(writer, stream_index, data, frames, timestamp)
     }
 
     fn forget_source_views(&mut self) {
@@ -2586,6 +2720,37 @@ impl MediaFoundationEncoder {
             .map_err(RecorderError::capture)
     }
 
+    fn fit_crop_frame(
+        &mut self,
+        source: &ID3D11Texture2D,
+        slot: usize,
+    ) -> Result<(), RecorderError> {
+        let mut descriptor = D3D11_TEXTURE2D_DESC::default();
+        unsafe { source.GetDesc(&mut descriptor) };
+
+        let view = self.cached_source_view(source)?;
+        let target = self.shaded_target_view(slot)?;
+        let stage = self
+            .fit
+            .as_ref()
+            .ok_or_else(|| RecorderError::capture("Output scaling is not enabled"))?;
+
+        stage
+            .run_region(
+                &self.context,
+                &view,
+                &target,
+                (self.crop.left, self.crop.top),
+                (
+                    self.crop.right - self.crop.left,
+                    self.crop.bottom - self.crop.top,
+                ),
+                (descriptor.Width, descriptor.Height),
+                self.frame_size,
+            )
+            .map_err(RecorderError::capture)
+    }
+
     fn write(
         &mut self,
         frame: &Direct3D11CaptureFrame,
@@ -2593,7 +2758,7 @@ impl MediaFoundationEncoder {
         timestamp: i64,
         duration: i64,
     ) -> Result<(), RecorderError> {
-        if self.fit.is_none()
+        if !self.follows_target
             && (content.Width < self.crop.right as i32 || content.Height < self.crop.bottom as i32)
         {
             return Err(RecorderError::capture(
@@ -2612,32 +2777,37 @@ impl MediaFoundationEncoder {
         let source: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(|error| {
             RecorderError::capture(format!("Failed to access captured D3D11 texture: {error}"))
         })?;
-        if self.fit.is_some() {
-            self.fit_frame(&source, content, slot)?;
-        } else if self.tone_map.is_some() {
-            self.tone_map_frame(&source, slot)?;
-        } else {
-            let source_resource: ID3D11Resource = source.cast().map_err(|error| {
-                RecorderError::capture(format!(
-                    "Failed to access captured texture resource: {error}"
-                ))
-            })?;
-            let target_resource: ID3D11Resource = texture.cast().map_err(|error| {
-                RecorderError::capture(format!(
-                    "Failed to access encoder texture resource: {error}"
-                ))
-            })?;
-            unsafe {
-                self.context.CopySubresourceRegion(
-                    &target_resource,
-                    0,
-                    0,
-                    0,
-                    0,
-                    &source_resource,
-                    0,
-                    Some(&self.crop),
-                );
+        match (
+            self.follows_target,
+            self.scaled_crop,
+            self.tone_map.is_some(),
+        ) {
+            (true, _, _) => self.fit_frame(&source, content, slot)?,
+            (false, true, _) => self.fit_crop_frame(&source, slot)?,
+            (false, false, true) => self.tone_map_frame(&source, slot)?,
+            (false, false, false) => {
+                let source_resource: ID3D11Resource = source.cast().map_err(|error| {
+                    RecorderError::capture(format!(
+                        "Failed to access captured texture resource: {error}"
+                    ))
+                })?;
+                let target_resource: ID3D11Resource = texture.cast().map_err(|error| {
+                    RecorderError::capture(format!(
+                        "Failed to access encoder texture resource: {error}"
+                    ))
+                })?;
+                unsafe {
+                    self.context.CopySubresourceRegion(
+                        &target_resource,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &source_resource,
+                        0,
+                        Some(&self.crop),
+                    );
+                }
             }
         }
 
@@ -2702,7 +2872,7 @@ impl MediaFoundationEncoder {
                 .map_err(mf_attribute_error)?;
             self.writer
                 .as_ref()
-                .ok_or_else(|| RecorderError::capture("H.264 sink writer is unavailable"))?
+                .ok_or_else(|| RecorderError::capture("Video sink writer is unavailable"))?
                 .WriteSample(self.stream_index, &sample)
                 .map_err(|error| {
                     RecorderError::capture(format!("Failed to encode video frame: {error}"))
@@ -2736,10 +2906,13 @@ impl MediaFoundationEncoder {
         let writer = self
             .writer
             .take()
-            .ok_or_else(|| RecorderError::stop("H.264 sink writer is unavailable"))?;
+            .ok_or_else(|| RecorderError::stop("Video sink writer is unavailable"))?;
         unsafe {
             writer.Finalize().map_err(|error| {
-                RecorderError::stop(format!("Failed to finalize H.264 recording: {error}"))
+                RecorderError::stop(format!(
+                    "Failed to finalize {} recording: {error}",
+                    self.active_codec.display_name()
+                ))
             })?;
         }
         drop(writer);
@@ -2784,10 +2957,170 @@ impl Drop for MediaFoundationEncoder {
     }
 }
 
+fn open_sink_writer_for_codec(
+    temporary_path: &Path,
+    manager: &IMFDXGIDeviceManager,
+    codec: WindowsVideoCodec,
+    config: &VideoEncoderConfig,
+    bitrate: u32,
+) -> Result<(IMFSinkWriter, u32, Option<u32>), RecorderError> {
+    let attributes = create_attributes(2)?;
+    unsafe {
+        attributes
+            .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
+            .map_err(mf_attribute_error)?;
+        attributes
+            .SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, manager)
+            .map_err(mf_attribute_error)?;
+    }
+
+    let wide_path: Vec<u16> = temporary_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let writer = unsafe {
+        MFCreateSinkWriterFromURL(
+            PCWSTR(wide_path.as_ptr()),
+            None::<&IMFByteStream>,
+            Some(&attributes),
+        )
+    }
+    .map_err(|error| {
+        RecorderError::capture(format!(
+            "Failed to create {} sink writer: {error}",
+            codec.display_name()
+        ))
+    })?;
+
+    let output_type = create_video_type(
+        codec.subtype(),
+        config.width,
+        config.height,
+        config.frame_rate,
+        1,
+        Some(bitrate),
+    )?;
+    if codec == WindowsVideoCodec::H264 {
+        let level = h264_level_override(config.width, config.height, config.frame_rate, bitrate)?;
+        unsafe {
+            output_type
+                .SetUINT32(&MF_MT_MPEG2_PROFILE, 100)
+                .map_err(mf_attribute_error)?;
+            if let Some(level) = level {
+                output_type
+                    .SetUINT32(&MF_MT_MPEG2_LEVEL, level)
+                    .map_err(mf_attribute_error)?;
+            }
+        }
+    }
+    let stream_index = unsafe { writer.AddStream(&output_type) }.map_err(|error| {
+        RecorderError::capture(format!(
+            "Failed to add {} stream: {error}",
+            codec.display_name()
+        ))
+    })?;
+
+    let input_type = create_video_type(
+        MFVideoFormat_ARGB32,
+        config.width,
+        config.height,
+        config.frame_rate,
+        1,
+        None,
+    )?;
+    unsafe {
+        input_type
+            .SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1)
+            .map_err(mf_attribute_error)?;
+        input_type
+            .SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)
+            .map_err(mf_attribute_error)?;
+        input_type
+            .SetUINT32(
+                &MF_MT_SAMPLE_SIZE,
+                config.width.saturating_mul(config.height).saturating_mul(4),
+            )
+            .map_err(mf_attribute_error)?;
+    }
+    let encoding_params =
+        build_encoding_parameters(config.rate_control.as_deref(), config.quality_level)?;
+    let input_result = match encoding_params.as_ref() {
+        Some(params) => unsafe { writer.SetInputMediaType(stream_index, &input_type, params) }
+            .or_else(|_| unsafe {
+                writer.SetInputMediaType(stream_index, &input_type, None::<&IMFAttributes>)
+            }),
+        None => unsafe {
+            writer.SetInputMediaType(stream_index, &input_type, None::<&IMFAttributes>)
+        },
+    };
+    input_result.map_err(|error| {
+        RecorderError::capture(format!("Failed to configure BGRA video input: {error}"))
+    })?;
+
+    let audio_stream_index = if config.mux_audio {
+        Some(configure_aac_audio_stream(&writer)?)
+    } else {
+        None
+    };
+
+    unsafe {
+        writer.BeginWriting().map_err(|error| {
+            RecorderError::capture(format!(
+                "Failed to begin {} encoding: {error}",
+                codec.display_name()
+            ))
+        })?;
+    }
+
+    Ok((writer, stream_index, audio_stream_index))
+}
+
+fn build_encoding_parameters(
+    rate_control: Option<&str>,
+    quality_level: Option<u32>,
+) -> Result<Option<IMFAttributes>, RecorderError> {
+    let mode = match rate_control {
+        Some("cbr") => eAVEncCommonRateControlMode_CBR.0 as u32,
+        Some("vbr") => eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
+        Some("cq") => eAVEncCommonRateControlMode_Quality.0 as u32,
+        _ => return Ok(None),
+    };
+    let attributes = create_attributes(2)?;
+    unsafe {
+        attributes
+            .SetUINT32(&CODECAPI_AVEncCommonRateControlMode, mode)
+            .map_err(mf_attribute_error)?;
+        if rate_control == Some("cq")
+            && let Some(level) = quality_level
+        {
+            attributes
+                .SetUINT32(
+                    &CODECAPI_AVEncCommonQuality,
+                    quality_level_to_mf_quality(level),
+                )
+                .map_err(mf_attribute_error)?;
+        }
+    }
+    Ok(Some(attributes))
+}
+
 fn mf_attribute_error(error: windows::core::Error) -> RecorderError {
     RecorderError::capture(format!(
         "Failed to configure Media Foundation media type: {error}"
     ))
+}
+
+fn effective_video_bitrate(
+    width: u32,
+    height: u32,
+    frame_rate: u32,
+    bitrate_kbps: Option<u32>,
+) -> u32 {
+    match bitrate_kbps {
+        Some(kbps) => kbps.saturating_mul(1_000),
+        None => video_bitrate(width, height, frame_rate),
+    }
 }
 
 fn video_bitrate(width: u32, height: u32, frame_rate: u32) -> u32 {
@@ -2947,6 +3280,28 @@ mod tests {
         assert!((35_000_000..=50_000_000).contains(&uhd_60));
 
         assert_eq!(video_bitrate(7680, 4320, 60), 50_000_000);
+    }
+
+    #[test]
+    fn effective_video_bitrate_honors_explicit_kbps_override() {
+        assert_eq!(
+            effective_video_bitrate(1920, 1080, 60, Some(15_000)),
+            15_000_000
+        );
+        assert_eq!(
+            effective_video_bitrate(1920, 1080, 60, None),
+            video_bitrate(1920, 1080, 60)
+        );
+    }
+
+    #[test]
+    fn temporary_video_path_preserves_direct_mp4_directory_and_mp4_extension() {
+        let output = Path::new("Recording.mp4");
+        let temporary = temporary_video_path(output).expect("temporary video path");
+        assert_eq!(
+            temporary.file_name().and_then(|name| name.to_str()),
+            Some(".Recording.mp4.poratake-partial.mp4")
+        );
     }
 
     #[test]
