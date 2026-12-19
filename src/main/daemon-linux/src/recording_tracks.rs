@@ -19,15 +19,14 @@ use std::time::Duration;
 
 use poratake_daemon_common::ffmpeg;
 
-/// Audio encoding parameters, matching the Windows module's constants.
+use crate::camera_source::{CameraHub, CameraTrackHandle};
+
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: u32 = 2;
 const BIT_RATE: u32 = 192_000;
 const SYSTEM_AUDIO_FILE: &str = "system.m4a";
 const MICROPHONE_AUDIO_FILE: &str = "mic.m4a";
 const CAMERA_FILE: &str = "camera.mov";
-/// The first V4L2 capture device, used when the start request names none.
-const DEFAULT_CAMERA_DEVICE: &str = "/dev/video0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TrackKind {
@@ -54,65 +53,92 @@ impl TrackKind {
     }
 }
 
-/// One running track encoder process and the file it is writing.
+enum TrackBackend {
+    Process(Child),
+    Camera(CameraTrackHandle),
+}
+
 pub(super) struct Track {
     pub kind: TrackKind,
     pub path: PathBuf,
-    child: Child,
+    backend: TrackBackend,
 }
 
 impl Track {
     #[cfg(test)]
     pub(super) fn for_test(kind: TrackKind, path: PathBuf, child: Child) -> Self {
-        Self { kind, path, child }
+        Self {
+            kind,
+            path,
+            backend: TrackBackend::Process(child),
+        }
     }
 
     pub fn pause(&mut self) {
-        self.signal(libc::SIGSTOP);
+        match &mut self.backend {
+            TrackBackend::Process(child) => signal_child(child, libc::SIGSTOP),
+            TrackBackend::Camera(handle) => handle.pause(),
+        }
     }
 
     pub fn resume(&mut self) {
-        self.signal(libc::SIGCONT);
+        match &mut self.backend {
+            TrackBackend::Process(child) => signal_child(child, libc::SIGCONT),
+            TrackBackend::Camera(handle) => handle.resume(),
+        }
     }
 
-    /// Asks FFmpeg to finalize the file; the matching [`Self::wait_finalized`]
-    /// happens after every track is signalled so the trailers are written
-    /// concurrently. A track left SIGSTOPped by a pause cannot act on
-    /// SIGTERM, so it is continued first.
     pub fn request_finalize(&mut self) {
-        self.signal(libc::SIGCONT);
-        self.signal(libc::SIGTERM);
+        match &mut self.backend {
+            TrackBackend::Process(child) => {
+                signal_child(child, libc::SIGCONT);
+                signal_child(child, libc::SIGTERM);
+            }
+            TrackBackend::Camera(handle) => handle.request_finalize(),
+        }
     }
 
-    /// Waits for a signalled track to exit, falling back to a hard kill so
-    /// `stop` never hangs on a wedged encoder.
     pub fn wait_finalized(&mut self) {
-        ffmpeg::wait_for_exit(&mut self.child, Duration::from_secs(2));
+        match &mut self.backend {
+            TrackBackend::Process(child) => {
+                ffmpeg::wait_for_exit(child, Duration::from_secs(2));
+            }
+            TrackBackend::Camera(handle) => handle.wait_finalized(),
+        }
     }
 
-    /// Best-effort teardown for a session that never produced video; no
-    /// finalize wait is owed to a recording the user never sees.
     pub fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        match &mut self.backend {
+            TrackBackend::Process(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            TrackBackend::Camera(handle) => handle.kill(),
+        }
     }
+}
 
-    fn signal(&mut self, sig: i32) {
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        unsafe {
-            libc::kill(self.child.id() as i32, sig);
-        }
+fn signal_child(child: &mut Child, sig: i32) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    unsafe {
+        libc::kill(child.id() as i32, sig);
     }
 }
 
 impl Drop for Track {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
-            return;
+        match &mut self.backend {
+            TrackBackend::Process(child) => {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            TrackBackend::Camera(handle) => handle.kill(),
         }
-        self.kill();
     }
 }
 
@@ -179,6 +205,7 @@ impl TrackPrefs {
 /// recording continues without it.
 pub(super) fn spawn_tracks(
     ffmpeg_binary: &Path,
+    camera_hub: &CameraHub,
     kinds: &[TrackKind],
     microphone_device: Option<&str>,
     camera_device: Option<&str>,
@@ -186,7 +213,21 @@ pub(super) fn spawn_tracks(
     output_directory: &Path,
 ) -> Vec<Track> {
     let mut spawned = Vec::new();
+    let mut camera_tracks = Vec::new();
     for kind in kinds {
+        let path = output_directory.join(kind.file_name());
+        if *kind == TrackKind::Camera {
+            if let Some(handle) =
+                camera_hub.attach_recorder(ffmpeg_binary, camera_device, frame_rate, path.clone())
+            {
+                camera_tracks.push(Track {
+                    kind: TrackKind::Camera,
+                    path,
+                    backend: TrackBackend::Camera(handle),
+                });
+            }
+            continue;
+        }
         let mut command = Command::new(ffmpeg_binary);
         command.args(ffmpeg::quiet_args());
         match kind {
@@ -205,19 +246,8 @@ pub(super) fn spawn_tracks(
                     .args(["-f", "pulse", "-i", &source])
                     .args(aac_args());
             }
-            TrackKind::Camera => {
-                let device = camera_device.unwrap_or(DEFAULT_CAMERA_DEVICE).to_string();
-                if !Path::new(&device).exists() {
-                    eprintln!("[recorder] no camera device at {device}");
-                    continue;
-                }
-                command
-                    .args(["-f", "v4l2", "-framerate", &frame_rate.to_string()])
-                    .args(["-i", &device])
-                    .args(ffmpeg::h264_encode_args(ffmpeg::VideoRate::Crf(23)));
-            }
+            TrackKind::Camera => unreachable!(),
         }
-        let path = output_directory.join(kind.file_name());
         let child = command
             .arg("-y")
             .arg(&path)
@@ -229,7 +259,7 @@ pub(super) fn spawn_tracks(
             Ok(child) => spawned.push(Track {
                 kind: *kind,
                 path,
-                child,
+                backend: TrackBackend::Process(child),
             }),
             Err(error) => eprintln!(
                 "[recorder] could not spawn the {} track encoder: {error}",
@@ -238,7 +268,7 @@ pub(super) fn spawn_tracks(
         }
     }
     if spawned.is_empty() {
-        return Vec::new();
+        return camera_tracks;
     }
     // A source that does not exist fails within the first samples; a healthy
     // encoder is still running after this grace period.
@@ -247,10 +277,13 @@ pub(super) fn spawn_tracks(
         reason = "an encoder with a missing source exits within its first samples and FFmpeg reports no readiness to wait on"
     )]
     std::thread::sleep(Duration::from_millis(250));
-    spawned
+    let mut ready: Vec<Track> = spawned
         .into_iter()
         .filter_map(|mut track| {
-            if let Ok(Some(_)) = track.child.try_wait() {
+            let TrackBackend::Process(child) = &mut track.backend else {
+                return Some(track);
+            };
+            if let Ok(Some(_)) = child.try_wait() {
                 eprintln!(
                     "[recorder] the {} track encoder exited immediately; recording without it",
                     track.kind.label()
@@ -259,7 +292,9 @@ pub(super) fn spawn_tracks(
             }
             Some(track)
         })
-        .collect()
+        .collect();
+    ready.extend(camera_tracks);
+    ready
 }
 
 /// The AAC encoding parameters, matching the Windows module's audio track.
@@ -334,7 +369,7 @@ mod tests {
             let mut track = Track {
                 kind: TrackKind::Microphone,
                 path: PathBuf::from("/tmp/mic.m4a"),
-                child,
+                backend: TrackBackend::Process(child),
             };
             if pause {
                 track.pause();

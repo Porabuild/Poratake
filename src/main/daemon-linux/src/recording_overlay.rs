@@ -47,16 +47,30 @@ thread_local! {
 pub struct RecordingOverlayModule {
     backend: Backend,
     runtime: GtkRuntime,
+    #[cfg(feature = "wayland")]
+    wayland: crate::wayland_overlay::WaylandOverlay,
 }
 
 impl RecordingOverlayModule {
     pub fn new(backend: Backend, runtime: GtkRuntime) -> Self {
-        Self { backend, runtime }
+        Self {
+            backend,
+            runtime,
+            #[cfg(feature = "wayland")]
+            wayland: crate::wayland_overlay::WaylandOverlay::default(),
+        }
     }
 
-    fn clear_overlay(&self) {
-        if self.backend == Backend::X11 {
-            let _ = self.runtime.dispatch(clear_active_overlay);
+    fn clear_overlay(&mut self) {
+        match self.backend {
+            Backend::X11 => {
+                let _ = self.runtime.dispatch(clear_active_overlay);
+            }
+            Backend::Wayland => {
+                #[cfg(feature = "wayland")]
+                self.wayland.hide();
+            }
+            Backend::Headless => {}
         }
     }
 }
@@ -90,19 +104,31 @@ impl Module for RecordingOverlayModule {
                         "show requires positive width and height".into(),
                     )));
                 }
-                if self.backend != Backend::X11 {
-                    return Reply::Now(Ok(Some(json!({ "visible": false }))));
-                }
-                let id = request.id.clone();
                 let color = DEFAULT_ACCENT;
                 let frame = highlight_frame(rect, BORDER_THICKNESS + BORDER_GAP);
-                let result = self.runtime.dispatch(move || {
-                    let visible = show_frame(frame, color, None).is_ok();
-                    send_response(Response::success(&id, Some(json!({ "visible": visible }))));
-                });
-                match result {
-                    Ok(()) => Reply::Deferred,
-                    Err(_) => Reply::Now(Ok(Some(json!({ "visible": false })))),
+                match self.backend {
+                    Backend::X11 => {
+                        let id = request.id.clone();
+                        let result = self.runtime.dispatch(move || {
+                            let visible = show_frame(frame, color, None).is_ok();
+                            send_response(Response::success(
+                                &id,
+                                Some(json!({ "visible": visible })),
+                            ));
+                        });
+                        match result {
+                            Ok(()) => Reply::Deferred,
+                            Err(_) => Reply::Now(Ok(Some(json!({ "visible": false })))),
+                        }
+                    }
+                    Backend::Wayland => {
+                        #[cfg(feature = "wayland")]
+                        let visible = self.wayland.show(frame, color);
+                        #[cfg(not(feature = "wayland"))]
+                        let visible = false;
+                        Reply::Now(Ok(Some(json!({ "visible": visible }))))
+                    }
+                    Backend::Headless => Reply::Now(Ok(Some(json!({ "visible": false })))),
                 }
             }
             Some(RecordingOverlayMethod::ShowWindow) => {
@@ -115,46 +141,68 @@ impl Module for RecordingOverlayModule {
                         )));
                     }
                 };
-                let Ok(window_id) = u32::try_from(parsed.window_id) else {
-                    return Reply::Now(Err((
-                        "INVALID_PARAMS".into(),
-                        "showWindow requires valid X11 windowId".into(),
-                    )));
-                };
-                if self.backend != Backend::X11 {
-                    return Reply::Now(Ok(Some(json!({ "visible": false }))));
-                }
                 let color = parse_hex_color(parsed.color.as_deref()).unwrap_or(DEFAULT_ACCENT);
-                let id = request.id.clone();
-                let result = self.runtime.dispatch(move || {
-                    let Some(bounds) = crate::capture::x11_window_bounds_opt(window_id) else {
-                        clear_active_overlay();
-                        send_response(Response::success(&id, Some(json!({ "visible": false }))));
-                        return;
-                    };
-                    let frame = highlight_frame(bounds, BORDER_THICKNESS + BORDER_GAP);
-                    let visible = show_frame(frame, color, Some(window_id)).is_ok();
-                    send_response(Response::success(&id, Some(json!({ "visible": visible }))));
-                });
-                match result {
-                    Ok(()) => Reply::Deferred,
-                    Err(_) => Reply::Now(Ok(Some(json!({ "visible": false })))),
+                match self.backend {
+                    Backend::X11 => {
+                        let Ok(window_id) = u32::try_from(parsed.window_id) else {
+                            return Reply::Now(Err((
+                                "INVALID_PARAMS".into(),
+                                "showWindow requires valid X11 windowId".into(),
+                            )));
+                        };
+                        let id = request.id.clone();
+                        let result = self.runtime.dispatch(move || {
+                            let Some(bounds) = crate::capture::x11_window_bounds_opt(window_id)
+                            else {
+                                clear_active_overlay();
+                                send_response(Response::success(
+                                    &id,
+                                    Some(json!({ "visible": false })),
+                                ));
+                                return;
+                            };
+                            let frame = highlight_frame(bounds, BORDER_THICKNESS + BORDER_GAP);
+                            let visible = show_frame(frame, color, Some(window_id)).is_ok();
+                            send_response(Response::success(
+                                &id,
+                                Some(json!({ "visible": visible })),
+                            ));
+                        });
+                        match result {
+                            Ok(()) => Reply::Deferred,
+                            Err(_) => Reply::Now(Ok(Some(json!({ "visible": false })))),
+                        }
+                    }
+                    Backend::Wayland => {
+                        #[cfg(feature = "wayland")]
+                        let visible = self.wayland.show_window(parsed.window_id, color);
+                        #[cfg(not(feature = "wayland"))]
+                        let visible = false;
+                        Reply::Now(Ok(Some(json!({ "visible": visible }))))
+                    }
+                    Backend::Headless => Reply::Now(Ok(Some(json!({ "visible": false })))),
                 }
             }
             Some(RecordingOverlayMethod::Hide) => {
-                if self.backend != Backend::X11 {
-                    return Reply::Now(Ok(Some(json!({ "visible": false }))));
-                }
-                let (done_tx, done_rx) = sync_channel(1);
-                if self
-                    .runtime
-                    .dispatch(move || {
-                        clear_active_overlay();
-                        let _ = done_tx.send(());
-                    })
-                    .is_ok()
-                {
-                    let _ = done_rx.recv_timeout(Duration::from_secs(1));
+                match self.backend {
+                    Backend::X11 => {
+                        let (done_tx, done_rx) = sync_channel(1);
+                        if self
+                            .runtime
+                            .dispatch(move || {
+                                clear_active_overlay();
+                                let _ = done_tx.send(());
+                            })
+                            .is_ok()
+                        {
+                            let _ = done_rx.recv_timeout(Duration::from_secs(1));
+                        }
+                    }
+                    Backend::Wayland => {
+                        #[cfg(feature = "wayland")]
+                        self.wayland.hide();
+                    }
+                    Backend::Headless => {}
                 }
                 Reply::Now(Ok(Some(json!({ "visible": false }))))
             }

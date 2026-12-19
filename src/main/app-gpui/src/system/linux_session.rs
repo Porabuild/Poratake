@@ -123,6 +123,7 @@ pub struct LinuxCapabilities {
     pub ffmpeg_encoder: bool,
     pub ocr_engine: bool,
     pub global_shortcuts: bool,
+    pub wayland_window_capture: bool,
 }
 
 pub struct DisplayEnvironment {
@@ -202,7 +203,19 @@ pub fn capabilities() -> LinuxCapabilities {
         } else {
             false
         },
+        wayland_window_capture: if session == Some(&LinuxSession::Wayland) {
+            has_wayland_window_ipc(
+                std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").as_deref(),
+                std::env::var_os("SWAYSOCK").as_deref(),
+            )
+        } else {
+            false
+        },
     }
+}
+
+fn has_wayland_window_ipc(hyprland: Option<&OsStr>, sway: Option<&OsStr>) -> bool {
+    hyprland.is_some_and(|value| !value.is_empty()) || sway.is_some_and(|value| !value.is_empty())
 }
 
 fn desktop_portal_property<T>(interface: &str, property: &str) -> Option<T>
@@ -292,6 +305,21 @@ mod tests {
         assert!(!capabilities.ffmpeg_encoder);
         assert!(!capabilities.ocr_engine);
         assert!(!capabilities.global_shortcuts);
+        assert!(!capabilities.wayland_window_capture);
+    }
+
+    #[test]
+    fn detects_wayland_window_ipc_from_env_values() {
+        assert!(has_wayland_window_ipc(Some(OsStr::new("sig")), None));
+        assert!(has_wayland_window_ipc(
+            None,
+            Some(OsStr::new("/run/user/1000/sway-ipc.sock"))
+        ));
+        assert!(!has_wayland_window_ipc(None, None));
+        assert!(!has_wayland_window_ipc(
+            Some(OsStr::new("")),
+            Some(OsStr::new(""))
+        ));
     }
 
     #[test]

@@ -35,6 +35,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::Backend;
+use crate::camera_source::CameraHub;
 use crate::capture::{
     X11WindowClosed, X11WindowSource, capture_x11_drawable, even_video_dimensions, pad_video_frame,
     x11_region_source,
@@ -119,6 +120,7 @@ pub struct ScreenRecorderModule {
     /// Settings-surface track toggles, scoped to the running session.
     track_prefs: Arc<TrackPrefs>,
     setup_pending: Arc<Mutex<Option<u64>>>,
+    camera_hub: Arc<CameraHub>,
 }
 
 impl Drop for ScreenRecorderModule {
@@ -179,7 +181,7 @@ struct PumpControl {
 }
 
 impl ScreenRecorderModule {
-    pub fn new(backend: Backend) -> Self {
+    pub fn new(backend: Backend, camera_hub: Arc<CameraHub>) -> Self {
         Self {
             backend,
             recording: Arc::new(Mutex::new(None)),
@@ -187,6 +189,7 @@ impl ScreenRecorderModule {
             fatal: Mutex::new(None),
             track_prefs: Arc::new(TrackPrefs::default()),
             setup_pending: Arc::new(Mutex::new(None)),
+            camera_hub,
         }
     }
 
@@ -309,6 +312,7 @@ impl ScreenRecorderModule {
         let recording_slot = self.recording.clone();
         let track_prefs = self.track_prefs.clone();
         let setup_pending = self.setup_pending.clone();
+        let camera_hub = self.camera_hub.clone();
         let backend = self.backend;
         let frame_rate = wire.frame_rate;
         let keyboard_enabled = wire.keyboard_enabled;
@@ -452,6 +456,7 @@ impl ScreenRecorderModule {
             // of a failed start.
             let tracks = spawn_tracks(
                 &ffmpeg_binary,
+                &camera_hub,
                 &kinds,
                 microphone_device.as_deref(),
                 camera_device.as_deref(),
@@ -1655,7 +1660,7 @@ mod tests {
 
     #[test]
     fn dropping_module_terminates_live_recording_and_tracks_with_arc_clones_held() {
-        let module = ScreenRecorderModule::new(Backend::X11);
+        let module = ScreenRecorderModule::new(Backend::X11, Arc::new(CameraHub::new()));
         let held_arc = module.recording.clone();
         let video_child = Command::new("sleep")
             .arg("60")

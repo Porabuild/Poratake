@@ -36,7 +36,13 @@ fn wayland_supported(
         return true;
     }
     let capabilities = probes();
-    capabilities.screen_cast && runtime_dependency(feature).is_none_or(|met| met(&capabilities))
+    if !capabilities.screen_cast {
+        return false;
+    }
+    if feature == Feature::ScreenshotWindow && !capabilities.wayland_window_capture {
+        return false;
+    }
+    runtime_dependency(feature).is_none_or(|met| met(&capabilities))
 }
 
 /// X11 capture reaches the daemon's native X11 paths, but recording also
@@ -101,6 +107,20 @@ mod tests {
             ffmpeg_encoder,
             ocr_engine,
             global_shortcuts: false,
+            wayland_window_capture: false,
+        }
+    }
+
+    fn window_probes(
+        screen_cast: bool,
+        wayland_window_capture: bool,
+    ) -> impl FnOnce() -> LinuxCapabilities {
+        move || LinuxCapabilities {
+            screen_cast,
+            ffmpeg_encoder: false,
+            ocr_engine: false,
+            global_shortcuts: false,
+            wayland_window_capture,
         }
     }
 
@@ -111,7 +131,19 @@ mod tests {
     #[test]
     fn linux_capabilities_match_the_session_backends() {
         assert!(LINUX_X11_FEATURES.contains(&Feature::ScreenshotWindow));
-        assert!(!LINUX_WAYLAND_FEATURES.contains(&Feature::ScreenshotWindow));
+        assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::ScreenshotWindow));
+        assert!(wayland_supported(
+            Feature::ScreenshotWindow,
+            window_probes(true, true)
+        ));
+        assert!(!wayland_supported(
+            Feature::ScreenshotWindow,
+            window_probes(true, false)
+        ));
+        assert!(!wayland_supported(
+            Feature::ScreenshotWindow,
+            window_probes(false, true)
+        ));
         assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::ScreenshotScreen));
         assert!(LINUX_X11_FEATURES.contains(&Feature::QrCode));
         assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::QrCode));

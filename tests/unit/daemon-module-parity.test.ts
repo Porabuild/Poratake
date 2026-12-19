@@ -75,6 +75,7 @@ describe('native daemon contract', () => {
         .map(([name]) => name)
         .toSorted()
     ).toEqual([
+      'camera-preview',
       'desktop-wallpaper',
       'freeze-screen',
       'media-devices',

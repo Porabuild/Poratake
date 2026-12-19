@@ -83,6 +83,17 @@ pub fn capture_display_frames() -> Result<Vec<(RgbaImage, DisplayOrigin, (u32, u
     Ok(ScreencastCapture::capture_all_monitors(STILL_FRAME_RATE)?)
 }
 
+pub fn capture_window() -> Result<RgbaImage> {
+    let screencast = ScreencastCapture::open(SourceRequest {
+        kind: SourceKind::Window,
+        cursor: CaptureCursor::Hidden,
+        frame_rate: STILL_FRAME_RATE,
+        target: None,
+    })?;
+    let frame = screencast.latest_frame(Instant::now() + FRAME_TIMEOUT)?;
+    Ok(frame.image.clone())
+}
+
 fn portal_screenshot_image() -> Result<RgbaImage> {
     let response = async_io::block_on(async {
         let request = ashpd::desktop::screenshot::Screenshot::request()
