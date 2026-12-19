@@ -34,11 +34,21 @@ esac
 
 BUILD_ID="$(shasum -a 256 "$SCRIPT_DIR/build-whisper.sh" | awk '{print $1}'):$BUILD_TARGET"
 
+has_spirv_headers() {
+    pkg-config --exists SPIRV-Headers 2>/dev/null && return 0
+    [ -f /usr/share/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake ] && return 0
+    [ -f /usr/local/share/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake ] && return 0
+    [ -f /usr/lib/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake ] && return 0
+    [ -f /usr/lib64/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake ] && return 0
+    [ -n "${VULKAN_SDK:-}" ] && [ -f "$VULKAN_SDK/share/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake" ]
+}
+
 has_linux_vulkan() {
     [ "$HOST_OS" = "Linux" ] || return 1
     [ -z "${PORATAKE_SKIP_WHISPER_VULKAN:-}" ] || return 1
     command -v glslc >/dev/null 2>&1 || return 1
-    [ -f /usr/include/vulkan/vulkan.h ] || pkg-config --exists vulkan 2>/dev/null
+    { [ -f /usr/include/vulkan/vulkan.h ] || pkg-config --exists vulkan 2>/dev/null; } || return 1
+    has_spirv_headers
 }
 
 if [ -n "${PORATAKE_SKIP_WHISPER_VULKAN:-}" ]; then

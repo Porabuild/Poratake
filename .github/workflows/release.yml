@@ -327,7 +327,7 @@ jobs:
         uses: ./.github/actions/linux-capture-deps
 
       - name: Install Vulkan build dependencies for optional Whisper GPU sidecar
-        run: sudo apt-get install -y --no-install-recommends libvulkan-dev glslc
+        run: sudo apt-get install -y --no-install-recommends libvulkan-dev spirv-headers glslc
 
       - name: Cache Whisper binary
         if: ${{ !inputs.skip_cache }}
@@ -353,7 +353,7 @@ jobs:
         run: |
           bun run build:gpui:linux
           WHISPER_BINS=(src/main/binaries/whisper/whisper)
-          if command -v glslc >/dev/null 2>&1 && { [ -f /usr/include/vulkan/vulkan.h ] || pkg-config --exists vulkan 2>/dev/null; }; then
+          if command -v glslc >/dev/null 2>&1 && { [ -f /usr/include/vulkan/vulkan.h ] || pkg-config --exists vulkan 2>/dev/null; } && { pkg-config --exists SPIRV-Headers 2>/dev/null || [ -f /usr/share/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake ]; }; then
             WHISPER_BINS+=(src/main/binaries/whisper/whisper-vulkan)
           fi
           for WHISPER in "${WHISPER_BINS[@]}"; do
@@ -376,7 +376,7 @@ jobs:
           test -f "$RELEASE_DIR/Poratake-$VERSION-linux-${{ matrix.arch }}.deb"
           dpkg-deb --info "$RELEASE_DIR/Poratake-$VERSION-linux-${{ matrix.arch }}.deb" >/dev/null
           HAS_VULKAN=0
-          if command -v glslc >/dev/null 2>&1 && { [ -f /usr/include/vulkan/vulkan.h ] || pkg-config --exists vulkan 2>/dev/null; }; then
+          if command -v glslc >/dev/null 2>&1 && { [ -f /usr/include/vulkan/vulkan.h ] || pkg-config --exists vulkan 2>/dev/null; } && { pkg-config --exists SPIRV-Headers 2>/dev/null || [ -f /usr/share/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake ]; }; then
             HAS_VULKAN=1
           fi
           DEB_CONTENTS="$(dpkg-deb --contents "$RELEASE_DIR/Poratake-$VERSION-linux-${{ matrix.arch }}.deb")"
