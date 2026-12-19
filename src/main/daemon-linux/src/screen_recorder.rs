@@ -41,10 +41,11 @@ use crate::capture::{
     X11WindowClosed, X11WindowSource, capture_x11_drawable, even_video_dimensions, pad_video_frame,
     x11_region_source,
 };
+use crate::pipewire_audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, DirectAudioPipeline};
 use crate::recording_input::{CursorTimeline, InputRecorder};
 use crate::recording_tracks::{
     MuxAudioSources, Track, TrackKind, TrackPrefs, resolve_mux_audio_sources, signal_child,
-    spawn_tracks,
+    spawn_track, spawn_tracks,
 };
 
 enum RecorderInput {
@@ -145,6 +146,7 @@ struct ActiveRecording {
     /// write fails, and a fatally broken pump closes it so FFmpeg finalizes.
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     output_path: std::path::PathBuf,
+    ffmpeg_binary: std::path::PathBuf,
     frame_rate: u32,
     generation: u64,
     /// Signalled when the pump — which runs on the session-setup thread —
@@ -154,7 +156,132 @@ struct ActiveRecording {
     input: Option<RecorderInput>,
     codec: Arc<Mutex<ffmpeg::LinuxVideoCodec>>,
     container: &'static str,
-    has_muxed_audio: bool,
+    is_direct: bool,
+    mux_audio: bool,
+    camera_device: Option<String>,
+    direct_audio: Option<DirectAudioPipeline>,
+    has_pulse_muxed_audio: bool,
+}
+
+impl ActiveRecording {
+    fn is_paused(&self) -> bool {
+        self.control.state.load(Ordering::SeqCst) == STATE_PAUSED
+    }
+
+    fn output_directory(&self) -> std::path::PathBuf {
+        self.output_path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+    }
+
+    fn elapsed_audio_frames(&self) -> u64 {
+        (elapsed_seconds(self) * f64::from(AUDIO_SAMPLE_RATE)).round() as u64
+    }
+
+    fn apply_system_audio(&mut self, enabled: bool) {
+        if let Some(direct) = self.direct_audio.as_mut() {
+            direct.set_system_audio(enabled);
+            return;
+        }
+        if self.mux_audio {
+            return;
+        }
+        if let Some(track) = self
+            .tracks
+            .iter_mut()
+            .find(|track| track.kind == TrackKind::System)
+        {
+            track.set_muted(!enabled);
+            return;
+        }
+        if !enabled {
+            return;
+        }
+        let output_directory = self.output_directory();
+        if let Some(track) = spawn_track(
+            &self.ffmpeg_binary,
+            &CameraHub::new(),
+            TrackKind::System,
+            None,
+            None,
+            self.frame_rate,
+            &output_directory,
+            self.is_paused(),
+            self.elapsed_audio_frames(),
+        ) {
+            self.tracks.push(track);
+        }
+    }
+
+    fn apply_microphone(&mut self, enabled: bool, device_id: Option<&str>) {
+        if let Some(direct) = self.direct_audio.as_mut() {
+            direct.set_microphone(enabled, device_id);
+            return;
+        }
+        if self.mux_audio {
+            return;
+        }
+        if let Some(track) = self
+            .tracks
+            .iter_mut()
+            .find(|track| track.kind == TrackKind::Microphone)
+        {
+            if enabled && device_id.is_some() {
+                let _ = track.replace_device(device_id);
+            }
+            track.set_muted(!enabled);
+            return;
+        }
+        if !enabled {
+            return;
+        }
+        let output_directory = self.output_directory();
+        if let Some(track) = spawn_track(
+            &self.ffmpeg_binary,
+            &CameraHub::new(),
+            TrackKind::Microphone,
+            device_id,
+            None,
+            self.frame_rate,
+            &output_directory,
+            self.is_paused(),
+            self.elapsed_audio_frames(),
+        ) {
+            self.tracks.push(track);
+        }
+    }
+
+    fn apply_camera(&mut self, enabled: bool, camera_hub: &CameraHub) {
+        if self.is_direct {
+            return;
+        }
+        if let Some(track) = self
+            .tracks
+            .iter_mut()
+            .find(|track| track.kind == TrackKind::Camera)
+        {
+            track.set_muted(!enabled);
+            return;
+        }
+        if !enabled {
+            return;
+        }
+        let output_directory = self.output_directory();
+        if let Some(track) = spawn_track(
+            &self.ffmpeg_binary,
+            camera_hub,
+            TrackKind::Camera,
+            None,
+            self.camera_device.as_deref(),
+            self.frame_rate,
+            &output_directory,
+            self.is_paused(),
+            0,
+        ) {
+            self.tracks.push(track);
+        }
+    }
 }
 
 impl Drop for ActiveRecording {
@@ -169,6 +296,9 @@ impl Drop for ActiveRecording {
             let _ = child.wait();
         }
         drop(child);
+        if let Some(direct) = self.direct_audio.as_mut() {
+            direct.abort();
+        }
         if let Ok(mut stdin) = self.stdin.try_lock() {
             stdin.take();
         }
@@ -238,20 +368,8 @@ impl ScreenRecorderModule {
             Ok(wire) => wire,
             Err((code, message)) => return Reply::Now(Err((code, message))),
         };
-        if let Err(message) = wire.validate() {
-            return reply_error("INVALID_PARAMS", message);
-        }
-        if wire.window_id.is_some() && self.backend != Backend::X11 {
-            return reply_error(
-                "CONFIGURATION_ERROR",
-                "window recording is only available in X11 sessions",
-            );
-        }
-        if self.backend == Backend::Headless {
-            return reply_error(
-                "CONFIGURATION_ERROR",
-                "recording needs an X11 or Wayland graphical session",
-            );
+        if let Err((code, message)) = validate_start_request(self.backend, &wire) {
+            return reply_error(code, message);
         }
         if wire.ios_device_id.is_some() {
             eprintln!("[recorder] iOS device overlays are not implemented on Linux; ignoring");
@@ -296,8 +414,9 @@ impl ScreenRecorderModule {
         };
         let camera_enabled =
             !options.is_direct && self.track_prefs.camera_enabled(wire.camera_enabled);
+        let configured_camera_device = wire.camera_device_id.clone();
         let camera_device = if camera_enabled {
-            wire.camera_device_id.clone()
+            configured_camera_device.clone()
         } else {
             None
         };
@@ -348,7 +467,10 @@ impl ScreenRecorderModule {
             // why this whole setup runs off the router thread.
             let mut grab_frame: Box<dyn FnMut() -> anyhow::Result<Arc<RgbaImage>>>;
             let mut window_bounds = None;
+            #[cfg(feature = "wayland")]
             let mut wayland_cursor = None;
+            #[cfg(not(feature = "wayland"))]
+            let wayland_cursor: Option<Arc<CursorTimeline>> = None;
             let grab = match backend {
                 Backend::X11 => {
                     if let Some(window_id) = window_id {
@@ -408,6 +530,7 @@ impl ScreenRecorderModule {
                             frame_rate,
                             options.capture_cursor,
                             options.track_cursor,
+                            window_id.is_some(),
                         ) {
                             Ok(source) => source,
                             Err(error) => {
@@ -480,12 +603,42 @@ impl ScreenRecorderModule {
             let x264_available = ffmpeg::probe_linux_video_capabilities(&ffmpeg_binary)
                 .iter()
                 .any(|cap| cap.backend == "libx264");
-            let audio_sources = if options.mux_audio {
-                resolve_mux_audio_sources(system_enabled, mic_enabled, microphone_device.as_deref())
+            let (direct_audio, audio_sources, pcm_audio_input, has_pulse_muxed_audio) = if options
+                .mux_audio
+                && (system_enabled || mic_enabled)
+            {
+                let fifo_path = direct_audio_fifo_path(generation);
+                match DirectAudioPipeline::start(
+                    system_enabled,
+                    mic_enabled,
+                    microphone_device.as_deref(),
+                    fifo_path,
+                ) {
+                    Ok(pipeline) => {
+                        let input_path = pipeline.fifo_path().to_path_buf();
+                        (
+                            Some(pipeline),
+                            MuxAudioSources::default(),
+                            Some(input_path),
+                            false,
+                        )
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "[recorder] PipeWire muxed audio unavailable ({error}); falling back to Pulse"
+                        );
+                        let sources = resolve_mux_audio_sources(
+                            system_enabled,
+                            mic_enabled,
+                            microphone_device.as_deref(),
+                        );
+                        let has_pulse = !sources.is_empty();
+                        (None, sources, None, has_pulse)
+                    }
+                }
             } else {
-                MuxAudioSources::default()
+                (None, MuxAudioSources::default(), None, false)
             };
-            let has_muxed_audio = !audio_sources.is_empty();
             let encode_config = FfmpegRecordingConfig {
                 src_width: encoded_size.0,
                 src_height: encoded_size.1,
@@ -496,6 +649,7 @@ impl ScreenRecorderModule {
                 container: options.container,
                 fragmented: options.fragmented,
                 audio_sources,
+                pcm_audio_input,
             };
             let (child, stdin, active_encoder) = match spawn_ffmpeg_with_encoder(
                 &ffmpeg_binary,
@@ -601,6 +755,7 @@ impl ScreenRecorderModule {
                 child,
                 stdin,
                 output_path: output_path.clone(),
+                ffmpeg_binary,
                 frame_rate,
                 generation,
                 pump_done: Some(done_rx),
@@ -608,7 +763,11 @@ impl ScreenRecorderModule {
                 input,
                 codec: active_codec,
                 container: options.container,
-                has_muxed_audio,
+                is_direct: options.is_direct,
+                mux_audio: options.mux_audio,
+                camera_device: configured_camera_device,
+                direct_audio,
+                has_pulse_muxed_audio,
             });
             clear_setup_pending(&setup_pending, generation);
             drop(recording);
@@ -714,7 +873,9 @@ impl ScreenRecorderModule {
         for track in &mut active.tracks {
             track.pause();
         }
-        if active.has_muxed_audio {
+        if let Some(direct) = active.direct_audio.as_mut() {
+            direct.set_paused(true);
+        } else if active.has_pulse_muxed_audio {
             signal_child(
                 &mut active
                     .child
@@ -767,7 +928,9 @@ impl ScreenRecorderModule {
         for track in &mut active.tracks {
             track.resume();
         }
-        if active.has_muxed_audio {
+        if let Some(direct) = active.direct_audio.as_mut() {
+            direct.set_paused(false);
+        } else if active.has_pulse_muxed_audio {
             signal_child(
                 &mut active
                     .child
@@ -840,27 +1003,43 @@ impl ScreenRecorderModule {
     }
 
     fn set_microphone(&self, request: &Request) -> Reply {
+        self.reap_if_dead();
         let Ok(params) = params::<ScreenRecorderMicrophoneRequest>(request) else {
             return reply_error("INVALID_PARAMS", "invalid microphone params");
         };
+        let device_id = params.device_id.clone();
         self.track_prefs
             .set_microphone(params.enabled, params.device_id);
+        let mut slot = self.recording.lock().unwrap();
+        if let Some(active) = slot.as_mut() {
+            active.apply_microphone(params.enabled, device_id.as_deref());
+        }
         toggle_reply(params.enabled)
     }
 
     fn set_system_audio(&self, request: &Request) -> Reply {
+        self.reap_if_dead();
         let Ok(params) = params::<ScreenRecorderToggleRequest>(request) else {
             return reply_error("INVALID_PARAMS", "invalid toggle params");
         };
         self.track_prefs.set_system(params.enabled);
+        let mut slot = self.recording.lock().unwrap();
+        if let Some(active) = slot.as_mut() {
+            active.apply_system_audio(params.enabled);
+        }
         toggle_reply(params.enabled)
     }
 
     fn set_camera(&self, request: &Request) -> Reply {
+        self.reap_if_dead();
         let Ok(params) = params::<ScreenRecorderToggleRequest>(request) else {
             return reply_error("INVALID_PARAMS", "invalid toggle params");
         };
         self.track_prefs.set_camera(params.enabled);
+        let mut slot = self.recording.lock().unwrap();
+        if let Some(active) = slot.as_mut() {
+            active.apply_camera(params.enabled, &self.camera_hub);
+        }
         toggle_reply(params.enabled)
     }
 }
@@ -921,13 +1100,42 @@ fn clear_setup_pending(setup_pending: &Mutex<Option<u64>>, generation: u64) {
     }
 }
 
+fn validate_start_request(
+    backend: Backend,
+    wire: &ScreenRecorderStartRequest,
+) -> Result<(), (&'static str, &'static str)> {
+    if let Err(message) = wire.validate() {
+        return Err(("INVALID_PARAMS", message));
+    }
+    if backend == Backend::Headless {
+        return Err((
+            "CONFIGURATION_ERROR",
+            "recording needs an X11 or Wayland graphical session",
+        ));
+    }
+    Ok(())
+}
+
+fn direct_audio_fifo_path(generation: u64) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "poratake-direct-audio-{}-{generation}-{nanos}.pcm",
+        std::process::id()
+    ))
+}
+
 fn finalize_stop(
     mut active: ActiveRecording,
     request_id: String,
     setup_pending: Arc<Mutex<Option<u64>>>,
 ) {
     signal_pump_stop(&active.control);
-    if active.has_muxed_audio {
+    if let Some(direct) = active.direct_audio.as_mut() {
+        direct.request_finalize();
+    } else if active.has_pulse_muxed_audio {
         signal_child(
             &mut active
                 .child
@@ -958,6 +1166,9 @@ fn finalize_stop(
             ),
         ),
     };
+    if let Some(direct) = active.direct_audio.as_mut() {
+        direct.wait_finalized();
+    }
     for track in &mut active.tracks {
         track.wait_finalized();
         if std::fs::metadata(&track.path).is_ok_and(|metadata| metadata.len() == 0) {
@@ -976,11 +1187,7 @@ fn finalize_stop(
     let mic_audio_path = track_path(TrackKind::Microphone);
     let camera_path = track_path(TrackKind::Camera);
     let duration = elapsed_seconds(&active);
-    let output_directory = active
-        .output_path
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let output_directory = active.output_directory();
     let input_files = match active.input.as_mut() {
         Some(input) => input.finish(duration, &output_directory).ok(),
         None => Some((None, None)),
@@ -1049,6 +1256,9 @@ fn cleanup_failed_start(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .kill();
+    if let Some(direct) = active.direct_audio.as_mut() {
+        direct.abort();
+    }
     if let Some(input) = active.input.as_mut() {
         input.shutdown();
     }
@@ -1424,6 +1634,7 @@ struct FfmpegRecordingConfig {
     container: &'static str,
     fragmented: bool,
     audio_sources: MuxAudioSources,
+    pcm_audio_input: Option<std::path::PathBuf>,
 }
 
 struct StopSummary {
@@ -1587,6 +1798,30 @@ fn build_recording_ffmpeg_args(
         config.container,
         config.fragmented,
     );
+    if let Some(pcm_path) = config.pcm_audio_input.as_deref() {
+        let (input_prefix, output_video) = split_video_input_and_output(&video_args);
+        let mut args = Vec::with_capacity(video_args.len() + 24);
+        args.extend_from_slice(input_prefix);
+        args.extend([
+            "-f".into(),
+            "s16le".into(),
+            "-ar".into(),
+            AUDIO_SAMPLE_RATE.to_string(),
+            "-ac".into(),
+            AUDIO_CHANNELS.to_string(),
+            "-i".into(),
+            pcm_path.to_string_lossy().into_owned(),
+            "-map".into(),
+            "0:v".into(),
+            "-map".into(),
+            "1:a".into(),
+        ]);
+        args.extend_from_slice(output_video);
+        args.extend(muxed_audio_codec_args(config.container).map(String::from));
+        args.push("-shortest".into());
+        args.push("-y".into());
+        return args;
+    }
     let audio_inputs = config.audio_sources.inputs();
     if audio_inputs.is_empty() {
         return video_args;
@@ -1688,6 +1923,7 @@ mod tests {
             child: Arc::new(Mutex::new(ffmpeg_placeholder_child())),
             stdin: Arc::new(Mutex::new(None)),
             output_path: std::path::PathBuf::from("/tmp/recording.mov"),
+            ffmpeg_binary: std::path::PathBuf::from("ffmpeg"),
             frame_rate: 30,
             generation: 0,
             pump_done: Some(std::sync::mpsc::channel().1),
@@ -1695,7 +1931,11 @@ mod tests {
             input: None,
             codec: Arc::new(Mutex::new(ffmpeg::LinuxVideoCodec::H264)),
             container: "mov",
-            has_muxed_audio: false,
+            is_direct: false,
+            mux_audio: false,
+            camera_device: None,
+            direct_audio: None,
+            has_pulse_muxed_audio: false,
         };
         assert_eq!(elapsed_seconds(&active), 5.0);
     }
@@ -1999,6 +2239,7 @@ mod tests {
             child: Arc::new(Mutex::new(child)),
             stdin,
             output_path: std::path::PathBuf::from("/tmp/failed-start.mp4"),
+            ffmpeg_binary: std::path::PathBuf::from("ffmpeg"),
             frame_rate: 30,
             generation: 0,
             pump_done: Some(done_receiver),
@@ -2006,7 +2247,11 @@ mod tests {
             input: None,
             codec: Arc::new(Mutex::new(ffmpeg::LinuxVideoCodec::H264)),
             container: "mp4",
-            has_muxed_audio: false,
+            is_direct: false,
+            mux_audio: false,
+            camera_device: None,
+            direct_audio: None,
+            has_pulse_muxed_audio: false,
         };
         let pending_for_cleanup = setup_pending.clone();
         let (cleanup_done_sender, cleanup_done_receiver) = std::sync::mpsc::channel();
@@ -2088,6 +2333,7 @@ mod tests {
                 child: Arc::new(Mutex::new(child)),
                 stdin,
                 output_path: std::path::PathBuf::from("/tmp/stuck-start.mp4"),
+                ffmpeg_binary: std::path::PathBuf::from("ffmpeg"),
                 frame_rate: 30,
                 generation: 0,
                 pump_done: Some(done_receiver),
@@ -2095,7 +2341,11 @@ mod tests {
                 input: None,
                 codec: Arc::new(Mutex::new(ffmpeg::LinuxVideoCodec::H264)),
                 container: "mp4",
-                has_muxed_audio: false,
+                is_direct: false,
+                mux_audio: false,
+                camera_device: None,
+                direct_audio: None,
+                has_pulse_muxed_audio: false,
             },
             setup_pending.clone(),
             Duration::from_millis(50),
@@ -2205,6 +2455,7 @@ mod tests {
             child: Arc::new(Mutex::new(ffmpeg_placeholder_child())),
             stdin: Arc::new(Mutex::new(None)),
             output_path: std::path::PathBuf::from("/tmp/same-output.mp4"),
+            ffmpeg_binary: std::path::PathBuf::from("ffmpeg"),
             frame_rate: 30,
             generation: 1,
             pump_done: Some(std::sync::mpsc::channel().1),
@@ -2212,7 +2463,11 @@ mod tests {
             input: None,
             codec: Arc::new(Mutex::new(ffmpeg::LinuxVideoCodec::H264)),
             container: "mp4",
-            has_muxed_audio: false,
+            is_direct: false,
+            mux_audio: false,
+            camera_device: None,
+            direct_audio: None,
+            has_pulse_muxed_audio: false,
         })));
         let setup_pending = Arc::new(Mutex::new(None));
         let (taken_sender, taken_receiver) = std::sync::mpsc::channel();
@@ -2283,6 +2538,7 @@ mod tests {
             child: Arc::new(Mutex::new(video_child)),
             stdin: Arc::new(Mutex::new(None)),
             output_path: std::path::PathBuf::from("/tmp/drop-module.mp4"),
+            ffmpeg_binary: std::path::PathBuf::from("ffmpeg"),
             frame_rate: 30,
             generation: 1,
             pump_done: Some(std::sync::mpsc::channel().1),
@@ -2294,7 +2550,11 @@ mod tests {
             input: None,
             codec: Arc::new(Mutex::new(ffmpeg::LinuxVideoCodec::H264)),
             container: "mp4",
-            has_muxed_audio: false,
+            is_direct: false,
+            mux_audio: false,
+            camera_device: None,
+            direct_audio: None,
+            has_pulse_muxed_audio: false,
         });
         drop(module);
         assert!(held_arc.lock().unwrap().is_none());
@@ -2329,6 +2589,7 @@ mod tests {
             child: Arc::new(Mutex::new(child)),
             stdin: stdin.clone(),
             output_path: std::path::PathBuf::from("/tmp/drop-deadlock.mp4"),
+            ffmpeg_binary: std::path::PathBuf::from("ffmpeg"),
             frame_rate: 30,
             generation: 1,
             pump_done: Some(std::sync::mpsc::channel().1),
@@ -2336,7 +2597,11 @@ mod tests {
             input: None,
             codec: Arc::new(Mutex::new(ffmpeg::LinuxVideoCodec::H264)),
             container: "mp4",
-            has_muxed_audio: false,
+            is_direct: false,
+            mux_audio: false,
+            camera_device: None,
+            direct_audio: None,
+            has_pulse_muxed_audio: false,
         };
         let guard = stdin.lock().unwrap();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -2457,6 +2722,7 @@ mod tests {
             container: "mp4",
             fragmented: true,
             audio_sources: MuxAudioSources::default(),
+            pcm_audio_input: None,
         };
         assert_first_frame_fallback_to_libx264(
             ffmpeg::LinuxVideoEncoder {
@@ -2752,6 +3018,7 @@ mod tests {
                 container: "mp4",
                 fragmented: true,
                 audio_sources: MuxAudioSources::default(),
+                pcm_audio_input: None,
             },
         );
         assert!(!no_audio.contains(&"pulse".to_string()));
@@ -2776,6 +3043,7 @@ mod tests {
                     system: Some("alsa_output.pci.monitor".into()),
                     microphone: None,
                 },
+                pcm_audio_input: None,
             },
         );
         let pipe_idx = system_only_mp4
@@ -2830,6 +3098,7 @@ mod tests {
                     system: None,
                     microphone: Some("alsa_input.usb-mic".into()),
                 },
+                pcm_audio_input: None,
             },
         );
         assert!(
@@ -2867,6 +3136,7 @@ mod tests {
                     system: Some("sink.monitor".into()),
                     microphone: Some("default".into()),
                 },
+                pcm_audio_input: None,
             },
         );
         assert!(
@@ -2900,6 +3170,63 @@ mod tests {
                 .any(|w| w == ["-movflags", "+faststart"])
         );
         assert!(both_audio_mp4.contains(&"-shortest".to_string()));
+    }
+
+    #[test]
+    fn build_recording_ffmpeg_args_supports_pipewire_pcm_fifo_muxed_input() {
+        let h264_x264 = x264_encoder();
+        let mp4_args = build_recording_ffmpeg_args(
+            &h264_x264,
+            &FfmpegRecordingConfig {
+                src_width: 1920,
+                src_height: 1080,
+                out_width: 1920,
+                out_height: 1080,
+                frame_rate: 60,
+                rate: ffmpeg::VideoRate::Crf(23),
+                container: "mp4",
+                fragmented: true,
+                audio_sources: MuxAudioSources::default(),
+                pcm_audio_input: Some(std::path::PathBuf::from("/tmp/poratake-direct.pcm")),
+            },
+        );
+        assert!(!mp4_args.contains(&"pulse".to_string()));
+        assert!(!mp4_args.contains(&"-filter_complex".to_string()));
+        assert!(mp4_args.windows(8).any(|w| {
+            w == [
+                "-f",
+                "s16le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-i",
+                "/tmp/poratake-direct.pcm",
+            ]
+        }));
+        assert!(mp4_args.windows(2).any(|w| w == ["-map", "0:v"]));
+        assert!(mp4_args.windows(2).any(|w| w == ["-map", "1:a"]));
+        assert!(mp4_args.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(mp4_args.windows(2).any(|w| w == ["-b:a", "192k"]));
+        assert!(mp4_args.contains(&"-shortest".to_string()));
+
+        let mkv_args = build_recording_ffmpeg_args(
+            &h264_x264,
+            &FfmpegRecordingConfig {
+                src_width: 1920,
+                src_height: 1080,
+                out_width: 1920,
+                out_height: 1080,
+                frame_rate: 60,
+                rate: ffmpeg::VideoRate::Crf(23),
+                container: "mkv",
+                fragmented: true,
+                audio_sources: MuxAudioSources::default(),
+                pcm_audio_input: Some(std::path::PathBuf::from("/tmp/poratake-direct.pcm")),
+            },
+        );
+        assert!(mkv_args.windows(2).any(|w| w == ["-c:a", "libopus"]));
+        assert!(mkv_args.windows(2).any(|w| w == ["-b:a", "128k"]));
     }
 
     #[test]
@@ -2941,5 +3268,501 @@ mod tests {
             height: 1080,
         };
         assert!(InputRecorder::start(rect, rect, false, false, None).is_none());
+    }
+
+    fn json_params(
+        value: serde_json::Value,
+    ) -> Option<std::collections::HashMap<String, serde_json::Value>> {
+        serde_json::from_value(value).ok()
+    }
+
+    #[test]
+    fn wayland_start_accepts_window_id_validation() {
+        let wire = ScreenRecorderStartRequest {
+            window_id: Some(42),
+            output_path: std::path::PathBuf::from("/tmp/wayland-window.mov"),
+            ..ScreenRecorderStartRequest::default()
+        };
+        assert_eq!(validate_start_request(Backend::Wayland, &wire), Ok(()));
+        assert_eq!(validate_start_request(Backend::X11, &wire), Ok(()));
+        assert!(matches!(
+            validate_start_request(Backend::Headless, &wire),
+            Err(("CONFIGURATION_ERROR", _))
+        ));
+
+        let mut module = ScreenRecorderModule::new(Backend::Wayland, Arc::new(CameraHub::new()));
+        *module.setup_pending.lock().unwrap() = Some(1);
+        let request = Request {
+            id: "wayland-window-1".into(),
+            module: SCREEN_RECORDER_MODULE.into(),
+            method: ScreenRecorderMethod::Start.id().into(),
+            params: json_params(serde_json::to_value(&wire).unwrap()),
+        };
+        let reply = module.handle(&request);
+        match reply {
+            Reply::Now(Err((_, message))) => {
+                assert_ne!(
+                    message,
+                    "window recording is only available in X11 sessions"
+                );
+            }
+            _ => panic!("expected synchronous error while setup_pending is reserved"),
+        }
+    }
+
+    fn make_test_control() -> Arc<PumpControl> {
+        Arc::new(PumpControl {
+            state: AtomicU8::new(STATE_RECORDING),
+            stop: AtomicBool::new(false),
+            frames: AtomicU64::new(30),
+            failures: AtomicU32::new(0),
+            first_frame: Mutex::new(None),
+            done: Mutex::new(None),
+            pace: Mutex::new(Instant::now()),
+            pace_changed: Condvar::new(),
+        })
+    }
+
+    fn spawn_fake_side_track_ffmpeg(dir: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fake = dir.join("ffmpeg");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-encoders\" ]; then\n    echo \" V..... libx264 x264\"\n    exit 0\n  fi\ndone\ncase \"$*\" in\n  *\"-f v4l2\"*|*\"-f pulse\"*) exec sleep 30 ;;\n  *) exec cat >/dev/null ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fake
+    }
+
+    #[test]
+    fn live_mid_recording_toggles_update_studio_audio_and_camera_tracks_immediately() {
+        use crate::pipewire_audio::{AudioCaptureTarget, PipeWireAudioTrack};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "poratake-live-studio-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_ffmpeg = spawn_fake_side_track_ffmpeg(&dir);
+        let camera_hub = Arc::new(CameraHub::new());
+        let mut module = ScreenRecorderModule::new(Backend::Wayland, camera_hub.clone());
+
+        let sys_child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn system cat");
+        let (sys_pw, _) = PipeWireAudioTrack::for_test_writer(
+            AudioCaptureTarget::SystemLoopback,
+            sys_child,
+            false,
+            false,
+            0,
+        );
+        let mic_child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mic cat");
+        let (mic_pw, _) = PipeWireAudioTrack::for_test_writer(
+            AudioCaptureTarget::Microphone {
+                device: Some("usb-mic".into()),
+            },
+            mic_child,
+            false,
+            false,
+            0,
+        );
+        let cam_track = spawn_track(
+            &fake_ffmpeg,
+            &camera_hub,
+            TrackKind::Camera,
+            None,
+            Some("/dev/null"),
+            30,
+            &dir,
+            false,
+            0,
+        )
+        .expect("attach test camera track");
+
+        *module.recording.lock().unwrap() = Some(ActiveRecording {
+            control: make_test_control(),
+            child: Arc::new(Mutex::new(ffmpeg_placeholder_child())),
+            stdin: Arc::new(Mutex::new(None)),
+            output_path: dir.join("recording.mov"),
+            ffmpeg_binary: fake_ffmpeg.clone(),
+            frame_rate: 30,
+            generation: 1,
+            pump_done: Some(std::sync::mpsc::channel().1),
+            tracks: vec![
+                Track::for_test_pipewire(TrackKind::System, dir.join("system.m4a"), sys_pw, None),
+                Track::for_test_pipewire(
+                    TrackKind::Microphone,
+                    dir.join("mic.m4a"),
+                    mic_pw,
+                    Some("usb-mic".into()),
+                ),
+                cam_track,
+            ],
+            input: None,
+            codec: Arc::new(Mutex::new(ffmpeg::LinuxVideoCodec::H264)),
+            container: "mov",
+            is_direct: false,
+            mux_audio: false,
+            camera_device: Some("/dev/null".into()),
+            direct_audio: None,
+            has_pulse_muxed_audio: false,
+        });
+
+        let toggle_system = |enabled: bool| Request {
+            id: "sys".into(),
+            module: SCREEN_RECORDER_MODULE.into(),
+            method: ScreenRecorderMethod::SetSystemAudio.id().into(),
+            params: json_params(json!({ "enabled": enabled })),
+        };
+        let toggle_mic = |enabled: bool, device_id: Option<&str>| Request {
+            id: "mic".into(),
+            module: SCREEN_RECORDER_MODULE.into(),
+            method: ScreenRecorderMethod::SetMicrophone.id().into(),
+            params: json_params(json!({ "enabled": enabled, "deviceId": device_id })),
+        };
+        let toggle_cam = |enabled: bool| Request {
+            id: "cam".into(),
+            module: SCREEN_RECORDER_MODULE.into(),
+            method: ScreenRecorderMethod::SetCamera.id().into(),
+            params: json_params(json!({ "enabled": enabled })),
+        };
+
+        let _ = module.handle(&toggle_system(false));
+        assert!(!module.track_prefs.system_enabled(true));
+        assert!(
+            module
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .tracks
+                .iter()
+                .find(|t| t.kind == TrackKind::System)
+                .unwrap()
+                .is_muted()
+        );
+        let _ = module.handle(&toggle_system(true));
+        assert!(
+            !module
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .tracks
+                .iter()
+                .find(|t| t.kind == TrackKind::System)
+                .unwrap()
+                .is_muted()
+        );
+
+        let _ = module.handle(&toggle_mic(false, None));
+        assert!(!module.track_prefs.microphone_enabled(true));
+        assert!(
+            module
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .tracks
+                .iter()
+                .find(|t| t.kind == TrackKind::Microphone)
+                .unwrap()
+                .is_muted()
+        );
+        let _ = module.handle(&toggle_mic(true, Some("usb-mic")));
+        assert!(
+            !module
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .tracks
+                .iter()
+                .find(|t| t.kind == TrackKind::Microphone)
+                .unwrap()
+                .is_muted()
+        );
+
+        let _ = module.handle(&toggle_cam(false));
+        assert!(!module.track_prefs.camera_enabled(true));
+        assert!(
+            module
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .tracks
+                .iter()
+                .find(|t| t.kind == TrackKind::Camera)
+                .unwrap()
+                .is_muted()
+        );
+        let _ = module.handle(&toggle_cam(true));
+        assert!(
+            !module
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .tracks
+                .iter()
+                .find(|t| t.kind == TrackKind::Camera)
+                .unwrap()
+                .is_muted()
+        );
+
+        module.recording.lock().unwrap().take();
+
+        *module.recording.lock().unwrap() = Some(ActiveRecording {
+            control: make_test_control(),
+            child: Arc::new(Mutex::new(ffmpeg_placeholder_child())),
+            stdin: Arc::new(Mutex::new(None)),
+            output_path: dir.join("lazy.mov"),
+            ffmpeg_binary: fake_ffmpeg,
+            frame_rate: 30,
+            generation: 2,
+            pump_done: Some(std::sync::mpsc::channel().1),
+            tracks: Vec::new(),
+            input: None,
+            codec: Arc::new(Mutex::new(ffmpeg::LinuxVideoCodec::H264)),
+            container: "mov",
+            is_direct: false,
+            mux_audio: false,
+            camera_device: Some("/dev/null".into()),
+            direct_audio: None,
+            has_pulse_muxed_audio: false,
+        });
+
+        let _ = module.handle(&toggle_cam(true));
+        assert!(
+            module
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .tracks
+                .iter()
+                .any(|t| t.kind == TrackKind::Camera && !t.is_muted())
+        );
+        let _ = module.handle(&toggle_cam(false));
+        assert!(
+            module
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .tracks
+                .iter()
+                .any(|t| t.kind == TrackKind::Camera && t.is_muted())
+        );
+
+        let _ = module.handle(&toggle_mic(true, Some("default")));
+        assert!(
+            module
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .tracks
+                .iter()
+                .any(|t| t.kind == TrackKind::Microphone && !t.is_muted())
+        );
+        let _ = module.handle(&toggle_mic(false, None));
+        assert!(
+            module
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .tracks
+                .iter()
+                .any(|t| t.kind == TrackKind::Microphone && t.is_muted())
+        );
+
+        drop(module);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_mid_recording_toggles_update_direct_mode_audio_mixer_immediately() {
+        use crate::pipewire_audio::PcmStreamMixer;
+
+        let fifo_path = direct_audio_fifo_path(99);
+        let mixer = Arc::new(PcmStreamMixer::new());
+        let direct =
+            DirectAudioPipeline::for_test_fifo(fifo_path.clone(), mixer).expect("test fifo");
+        let mut module = ScreenRecorderModule::new(Backend::Wayland, Arc::new(CameraHub::new()));
+        *module.recording.lock().unwrap() = Some(ActiveRecording {
+            control: make_test_control(),
+            child: Arc::new(Mutex::new(ffmpeg_placeholder_child())),
+            stdin: Arc::new(Mutex::new(None)),
+            output_path: std::path::PathBuf::from("/tmp/direct-live.mp4"),
+            ffmpeg_binary: std::path::PathBuf::from("ffmpeg"),
+            frame_rate: 60,
+            generation: 99,
+            pump_done: Some(std::sync::mpsc::channel().1),
+            tracks: Vec::new(),
+            input: None,
+            codec: Arc::new(Mutex::new(ffmpeg::LinuxVideoCodec::H264)),
+            container: "mp4",
+            is_direct: true,
+            mux_audio: true,
+            camera_device: Some("/dev/null".into()),
+            direct_audio: Some(direct),
+            has_pulse_muxed_audio: false,
+        });
+
+        let _ = module.handle(&Request {
+            id: "sys-off".into(),
+            module: SCREEN_RECORDER_MODULE.into(),
+            method: ScreenRecorderMethod::SetSystemAudio.id().into(),
+            params: json_params(json!({ "enabled": false })),
+        });
+        assert!(
+            module
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .direct_audio
+                .as_ref()
+                .unwrap()
+                .is_system_muted()
+        );
+
+        let _ = module.handle(&Request {
+            id: "sys-on".into(),
+            module: SCREEN_RECORDER_MODULE.into(),
+            method: ScreenRecorderMethod::SetSystemAudio.id().into(),
+            params: json_params(json!({ "enabled": true })),
+        });
+        assert!(
+            !module
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .direct_audio
+                .as_ref()
+                .unwrap()
+                .is_system_muted()
+        );
+
+        let _ = module.handle(&Request {
+            id: "mic-off".into(),
+            module: SCREEN_RECORDER_MODULE.into(),
+            method: ScreenRecorderMethod::SetMicrophone.id().into(),
+            params: json_params(json!({ "enabled": false })),
+        });
+        assert!(
+            module
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .direct_audio
+                .as_ref()
+                .unwrap()
+                .is_microphone_muted()
+        );
+
+        let _ = module.handle(&Request {
+            id: "mic-on".into(),
+            module: SCREEN_RECORDER_MODULE.into(),
+            method: ScreenRecorderMethod::SetMicrophone.id().into(),
+            params: json_params(json!({ "enabled": true, "deviceId": "alsa_input.usb-mic" })),
+        });
+        {
+            let guard = module.recording.lock().unwrap();
+            let direct = guard.as_ref().unwrap().direct_audio.as_ref().unwrap();
+            assert!(!direct.is_microphone_muted());
+            assert_eq!(direct.microphone_device(), Some("alsa_input.usb-mic"));
+        }
+
+        let _ = module.handle(&Request {
+            id: "pause".into(),
+            module: SCREEN_RECORDER_MODULE.into(),
+            method: ScreenRecorderMethod::Pause.id().into(),
+            params: None,
+        });
+        assert!(
+            module
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .direct_audio
+                .as_ref()
+                .unwrap()
+                .is_paused()
+        );
+
+        let _ = module.handle(&Request {
+            id: "resume".into(),
+            module: SCREEN_RECORDER_MODULE.into(),
+            method: ScreenRecorderMethod::Resume.id().into(),
+            params: None,
+        });
+        assert!(
+            !module
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .direct_audio
+                .as_ref()
+                .unwrap()
+                .is_paused()
+        );
+
+        let _ = module.handle(&Request {
+            id: "cam-on-direct".into(),
+            module: SCREEN_RECORDER_MODULE.into(),
+            method: ScreenRecorderMethod::SetCamera.id().into(),
+            params: json_params(json!({ "enabled": true })),
+        });
+        assert!(
+            module
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .tracks
+                .is_empty()
+        );
+
+        drop(module);
+        assert!(!fifo_path.exists());
     }
 }

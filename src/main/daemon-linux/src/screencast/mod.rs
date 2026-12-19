@@ -1,3 +1,4 @@
+mod dmabuf;
 mod error;
 mod frames;
 mod geometry;

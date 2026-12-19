@@ -198,8 +198,10 @@ async fn start(
     if infos.is_empty() {
         return Err(ScreencastError::Portal("no source was shared".into()));
     }
-    let outputs: Vec<WaylandOutput> = list_outputs();
-    enrich_streams_with_outputs(&mut infos, &outputs);
+    if should_enrich_with_outputs(kind) {
+        let outputs: Vec<WaylandOutput> = list_outputs();
+        enrich_streams_with_outputs(&mut infos, &outputs);
+    }
     let selected_index = select_stream_index(&infos, target);
     let remote = bounded(
         "opening the PipeWire remote",
@@ -294,6 +296,10 @@ fn bus_unreachable(error: &zbus::Error) -> bool {
         | zbus::Error::Connection(_, _) => true,
         _ => false,
     }
+}
+
+fn should_enrich_with_outputs(kind: SourceKind) -> bool {
+    kind == SourceKind::Monitor
 }
 
 fn portal_source(kind: SourceKind) -> SourceType {
@@ -433,5 +439,12 @@ mod tests {
             std::future::ready(Ok::<_, ashpd::Error>(7)),
         ));
         assert_eq!(outcome, Ok(7));
+    }
+
+    #[test]
+    fn enriches_only_monitor_streams_with_wayland_outputs() {
+        assert!(should_enrich_with_outputs(SourceKind::Monitor));
+        assert!(!should_enrich_with_outputs(SourceKind::Window));
+        assert!(!should_enrich_with_outputs(SourceKind::Virtual));
     }
 }

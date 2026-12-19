@@ -48,6 +48,7 @@ wayland-protocols-wlr = { version = "0.3.12", optional = true, features = [
 xcb = { version = "1.7.1", features = [
   "composite",
   "randr",
+  "shm",
   "xinput",
   "xtest",
 ] }

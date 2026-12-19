@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::Result;
-use image::RgbaImage;
-use poratake_daemon_common::geometry::{CaptureRect, DisplayOrigin, PixelFitRect};
+use image::{Rgba, RgbaImage};
+use poratake_daemon_common::geometry::{CaptureRect, DisplayOrigin, PixelFitRect, fit_rect_pixels};
 
 use crate::recording_input::{CursorTimeline, area_cursor_position};
 
@@ -18,6 +18,7 @@ pub struct RecordingSource {
     screencast: ScreencastCapture,
     region: Option<CaptureRect>,
     size: (u32, u32),
+    window_mode: bool,
     crop_slot: Arc<Mutex<Option<PixelFitRect>>>,
     cursor_timeline: Option<Arc<CursorTimeline>>,
     cached_frame: Mutex<Option<(u64, Arc<RgbaImage>)>>,
@@ -31,14 +32,23 @@ fn recording_cursor_mode(capture_cursor: bool) -> CaptureCursor {
     }
 }
 
+fn recording_region(region: CaptureRect, window_mode: bool) -> Option<CaptureRect> {
+    if window_mode {
+        return None;
+    }
+    region.has_positive_size().then_some(region)
+}
+
 impl RecordingSource {
     pub fn open(
         region: CaptureRect,
         frame_rate: u32,
         capture_cursor: bool,
         track_cursor: bool,
+        window_mode: bool,
     ) -> Result<Self> {
-        let region = region.has_positive_size().then_some(region);
+        let kind = SourceKind::for_recording(window_mode);
+        let region = recording_region(region, window_mode);
         let crop_slot: Arc<Mutex<Option<PixelFitRect>>> = Arc::new(Mutex::new(None));
         let (cursor_timeline, cursor_sink) = if track_cursor {
             let timeline = Arc::new(CursorTimeline::new(CaptureRect {
@@ -80,7 +90,7 @@ impl RecordingSource {
 
         let screencast = ScreencastCapture::open_with_cursor(
             SourceRequest {
-                kind: SourceKind::Monitor,
+                kind,
                 cursor: recording_cursor_mode(capture_cursor),
                 frame_rate,
                 target: region,
@@ -104,6 +114,7 @@ impl RecordingSource {
             screencast,
             region,
             size,
+            window_mode,
             crop_slot,
             cursor_timeline,
             cached_frame: Mutex::new(Some((first.sequence, cropped))),
@@ -122,7 +133,8 @@ impl RecordingSource {
         let frame = self
             .screencast
             .latest_frame(Instant::now() + FRAME_TIMEOUT)?;
-        resolve_cached_frame(&self.cached_frame, &frame, || {
+        let fit_target = self.window_mode.then_some(self.size);
+        resolve_cached_frame(&self.cached_frame, &frame, fit_target, || {
             let crop = frame_crop(&self.screencast, self.region, &frame)?;
             *self.crop_slot.lock().unwrap() = Some(crop);
             Ok(crop)
@@ -130,9 +142,38 @@ impl RecordingSource {
     }
 }
 
+fn fit_window_frame_shared(image: Arc<RgbaImage>, target: (u32, u32)) -> Arc<RgbaImage> {
+    if image.dimensions() == target {
+        return image;
+    }
+    let fit = fit_rect_pixels(image.dimensions(), target);
+    let mut canvas = RgbaImage::from_pixel(target.0, target.1, Rgba([0, 0, 0, 255]));
+    if fit.width == 0 || fit.height == 0 {
+        return Arc::new(canvas);
+    }
+    if fit.width == image.width() && fit.height == image.height() {
+        image::imageops::overlay(
+            &mut canvas,
+            image.as_ref(),
+            i64::from(fit.x),
+            i64::from(fit.y),
+        );
+        return Arc::new(canvas);
+    }
+    let resized = image::imageops::resize(
+        image.as_ref(),
+        fit.width,
+        fit.height,
+        image::imageops::FilterType::Triangle,
+    );
+    image::imageops::overlay(&mut canvas, &resized, i64::from(fit.x), i64::from(fit.y));
+    Arc::new(canvas)
+}
+
 fn resolve_cached_frame(
     cache: &Mutex<Option<(u64, Arc<RgbaImage>)>>,
     frame: &CapturedFrame,
+    fit_target: Option<(u32, u32)>,
     compute_crop: impl FnOnce() -> Result<PixelFitRect>,
 ) -> Result<Arc<RgbaImage>> {
     if let Some((sequence, cached)) = cache.lock().unwrap().as_ref()
@@ -142,8 +183,12 @@ fn resolve_cached_frame(
     }
     let crop = compute_crop()?;
     let cropped = frame.crop_shared(crop);
-    *cache.lock().unwrap() = Some((frame.sequence, cropped.clone()));
-    Ok(cropped)
+    let resolved = match fit_target {
+        Some(target) => fit_window_frame_shared(cropped, target),
+        None => cropped,
+    };
+    *cache.lock().unwrap() = Some((frame.sequence, resolved.clone()));
+    Ok(resolved)
 }
 
 fn frame_crop(
@@ -255,7 +300,7 @@ mod tests {
             sequence: 1,
         };
         let mut crop_calls = 0_usize;
-        let first = resolve_cached_frame(&cache, &frame1, || {
+        let first = resolve_cached_frame(&cache, &frame1, None, || {
             crop_calls += 1;
             Ok(PixelFitRect {
                 x: 0,
@@ -268,7 +313,7 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &full_image));
         assert_eq!(crop_calls, 1);
 
-        let repeated = resolve_cached_frame(&cache, &frame1, || {
+        let repeated = resolve_cached_frame(&cache, &frame1, None, || {
             crop_calls += 1;
             Ok(PixelFitRect {
                 x: 0,
@@ -285,7 +330,7 @@ mod tests {
             image: full_image,
             sequence: 2,
         };
-        let sub = resolve_cached_frame(&cache, &frame2, || {
+        let sub = resolve_cached_frame(&cache, &frame2, None, || {
             crop_calls += 1;
             Ok(PixelFitRect {
                 x: 1,
@@ -299,7 +344,7 @@ mod tests {
         assert_eq!(sub.as_raw(), &vec![4, 5, 6, 255, 10, 11, 12, 255]);
         assert_eq!(crop_calls, 2);
 
-        let sub_repeated = resolve_cached_frame(&cache, &frame2, || {
+        let sub_repeated = resolve_cached_frame(&cache, &frame2, None, || {
             crop_calls += 1;
             unreachable!("cache hit must not recompute crop")
         })
@@ -312,5 +357,43 @@ mod tests {
     fn recording_cursor_mode_maps_capture_cursor_to_embedded_or_metadata() {
         assert_eq!(recording_cursor_mode(true), CaptureCursor::Embedded);
         assert_eq!(recording_cursor_mode(false), CaptureCursor::Metadata);
+    }
+
+    #[test]
+    fn recording_region_clears_monitor_rect_in_window_mode() {
+        let rect = CaptureRect {
+            x: 100,
+            y: 50,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(recording_region(rect, true), None);
+        assert_eq!(recording_region(rect, false), Some(rect));
+        assert_eq!(
+            recording_region(
+                CaptureRect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 600,
+                },
+                false,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn window_mode_letterboxes_resized_frames_to_initial_dimensions() {
+        let matching = Arc::new(RgbaImage::from_pixel(4, 4, Rgba([10, 20, 30, 255])));
+        let same = fit_window_frame_shared(matching.clone(), (4, 4));
+        assert!(Arc::ptr_eq(&matching, &same));
+
+        let wider = Arc::new(RgbaImage::from_pixel(8, 4, Rgba([200, 100, 50, 255])));
+        let fitted = fit_window_frame_shared(wider, (4, 4));
+        assert_eq!(fitted.dimensions(), (4, 4));
+        assert_eq!(fitted.get_pixel(0, 0).0, [0, 0, 0, 255]);
+        assert_eq!(fitted.get_pixel(2, 2).0, [200, 100, 50, 255]);
+        assert_eq!(fitted.get_pixel(0, 3).0, [0, 0, 0, 255]);
     }
 }

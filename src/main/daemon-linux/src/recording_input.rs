@@ -129,6 +129,7 @@ impl CursorTimeline {
         }
     }
 
+    #[cfg(feature = "wayland")]
     pub(crate) fn set_frame(&self, frame: CaptureRect) {
         *self.frame.lock().unwrap() = frame;
     }
@@ -154,6 +155,7 @@ impl CursorTimeline {
         }
     }
 
+    #[cfg(any(feature = "wayland", test))]
     pub(crate) fn record_move(&self, x: f64, y: f64) {
         self.push_event(RawCursorEvent {
             wall_time: Instant::now(),
