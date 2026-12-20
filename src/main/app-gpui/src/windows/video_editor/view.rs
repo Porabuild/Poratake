@@ -310,7 +310,7 @@ impl Render for VideoEditorWindow {
             .items_start()
             .flex_shrink_0()
             .h_full()
-            .pt(px(6.0))
+            .pt(px(crate::ui::chrome::PANEL_INSET))
             .pr(px(crate::ui::chrome::PANEL_INSET))
             .pb(px(crate::ui::chrome::PANEL_INSET))
             .child(sidebar)

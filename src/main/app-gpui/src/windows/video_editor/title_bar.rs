@@ -374,8 +374,8 @@ pub fn render(
     cx: &mut Context<VideoEditorWindow>,
 ) -> AnyElement {
     let mut primary_pill = crate::ui::primitives::inset_panel(theme)
-        .h(px(32.0))
-        .px(px(6.0))
+        .h(px(36.0))
+        .px(px(3.0))
         .flex()
         .flex_row()
         .flex_shrink_0()
@@ -452,8 +452,8 @@ pub fn render(
         ));
 
     let sidebar_pill = crate::ui::primitives::inset_panel(theme)
-        .h(px(32.0))
-        .px(px(4.0))
+        .h(px(36.0))
+        .px(px(3.0))
         .flex()
         .flex_shrink_0()
         .items_center()
@@ -480,9 +480,9 @@ pub fn render(
         .flex_shrink_0()
         .items_center()
         .justify_end()
-        .gap(px(8.0))
+        .gap(px(10.0))
         .mr(px(chrome::PANEL_INSET))
-        .pt(px(10.0))
+        .pt(px(chrome::PANEL_INSET))
         .child(primary_pill)
         .child(sidebar_pill);
 
@@ -493,8 +493,7 @@ pub fn render(
         .flex_1()
         .min_w_0()
         .h_full()
-        .pt(px(10.0))
-        .pb(px(6.0))
+        .pt(px(chrome::PANEL_INSET))
         .pl(px(chrome::PANEL_INSET + 2.0))
         .text_color(theme.muted_foreground);
     if chrome::is_macos() {

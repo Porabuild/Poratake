@@ -169,7 +169,7 @@ pub fn tab_rail(
         .gap(px(chrome::TITLE_BAR_GAP))
         .w(px(TAB_RAIL_WIDTH))
         .flex_shrink_0()
-        .py(px(6.0));
+        .py(px(4.0));
 
     for tab in SidebarTab::ALL {
         let shortcut = tab.shortcut(shortcuts);

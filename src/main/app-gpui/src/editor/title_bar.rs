@@ -58,7 +58,7 @@ fn group_divider(theme: &crate::theme::vars::ThemeVars) -> gpui::Div {
 fn toolbar_pill(theme: &crate::theme::vars::ThemeVars) -> gpui::Div {
     crate::ui::primitives::inset_panel(theme)
         .h(px(36.0))
-        .px(px(6.0))
+        .px(px(4.0))
         .flex()
         .flex_row()
         .flex_shrink_0()
@@ -480,7 +480,7 @@ impl RenderOnce for TitleBar {
             .id("editor-title-cluster")
             .min_w_0()
             .flex_shrink_1()
-            .pt(px(8.0))
+            .pt(px(chrome::PANEL_INSET))
             .overflow_x_scroll()
             .track_scroll(&reveal.scroll);
 
