@@ -2986,12 +2986,12 @@ fn title_reserves_native_window_controls(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     let title = cx.debug_bounds("video-title").unwrap();
     let expected = if cfg!(target_os = "macos") {
-        chrome::MACOS_TITLE_LEADING_INSET + chrome::TITLE_BAR_PADDING_X
+        chrome::MACOS_TITLE_LEADING_INSET + chrome::PANEL_INSET
     } else {
-        chrome::TITLE_BAR_PADDING_X + crate::ui::window_controls::drag_area_leading_inset()
+        chrome::PANEL_INSET + 2.0 + crate::ui::window_controls::drag_area_leading_inset()
     };
     assert_eq!(title.left(), px(expected));
-    assert!(title.bottom() <= px(chrome::TITLE_BAR_HEIGHT));
+    assert!(title.bottom() <= px(chrome::EDITOR_TITLE_BAR_HEIGHT));
 }
 
 #[herogpui::test]

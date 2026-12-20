@@ -6,9 +6,7 @@ pub const MAX_FIT_ZOOM: f32 = 2.0;
 
 /// `const viewportPadding = 80`.
 const VIEWPORT_PADDING: f32 = 80.0;
-/// `window.innerHeight - 40` -- the editor's own toolbar.
-const TOOLBAR_HEIGHT: f32 = 40.0;
-/// `window.innerWidth - 320` while the wallpaper sheet is open.
+const TOOLBAR_HEIGHT: f32 = crate::ui::chrome::EDITOR_TITLE_BAR_HEIGHT;
 const SHEET_WIDTH: f32 = 320.0;
 
 pub fn optimal_zoom(
@@ -33,7 +31,6 @@ pub fn optimal_zoom(
 
     let zoom_x = available_width / canvas_width;
     let zoom_y = available_height / canvas_height;
-    // `Math.round(Math.min(zoomX, zoomY) * 100) / 100`.
     let fitted = (zoom_x.min(zoom_y) * 100.0).round() / 100.0;
 
     fitted.clamp(crate::editor::options::MIN_ZOOM, MAX_FIT_ZOOM)
@@ -47,10 +44,8 @@ mod tests {
 
     #[test]
     fn a_capture_larger_than_the_window_is_scaled_down_to_fit() {
-        // 1280x738 viewport, 1200x800 capture: available 1200x618, so the
-        // height binds at 618/800 = 0.7725 -> 0.77.
         let zoom = optimal_zoom(size(px(1280.0), px(738.0)), 1200.0, 800.0, false);
-        assert_eq!(zoom, 0.77);
+        assert_eq!(zoom, 0.76);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::ui::icon_button;
 use crate::windows::video_editor::VideoEditorWindow;
 use herogpui::components::{Button, Size, Tooltip, TooltipPlacement, Variant};
 
-pub const TITLE_BAR_HEIGHT: f32 = chrome::TITLE_BAR_HEIGHT;
+pub const TITLE_BAR_HEIGHT: f32 = chrome::EDITOR_TITLE_BAR_HEIGHT;
 const RING_SIZE: f32 = 16.0;
 const RING_STROKE: f32 = 2.0;
 const EXPORT_POPOVER_WIDTH: f32 = 256.0;
@@ -375,7 +375,7 @@ pub fn render(
 ) -> AnyElement {
     let mut primary_pill = crate::ui::primitives::inset_panel(theme)
         .h(px(32.0))
-        .px(px(4.0))
+        .px(px(6.0))
         .flex()
         .flex_row()
         .flex_shrink_0()
@@ -453,7 +453,7 @@ pub fn render(
 
     let sidebar_pill = crate::ui::primitives::inset_panel(theme)
         .h(px(32.0))
-        .px(px(3.0))
+        .px(px(4.0))
         .flex()
         .flex_shrink_0()
         .items_center()
@@ -480,8 +480,9 @@ pub fn render(
         .flex_shrink_0()
         .items_center()
         .justify_end()
-        .gap(px(6.0))
-        .mr(px(chrome::TITLE_BAR_PADDING_X))
+        .gap(px(8.0))
+        .mr(px(chrome::PANEL_INSET))
+        .pt(px(10.0))
         .child(primary_pill)
         .child(sidebar_pill);
 
@@ -491,12 +492,13 @@ pub fn render(
         .items_center()
         .flex_1()
         .min_w_0()
-        .pl(px(chrome::TITLE_BAR_PADDING_X))
+        .h_full()
+        .pt(px(10.0))
+        .pb(px(6.0))
+        .pl(px(chrome::PANEL_INSET + 2.0))
         .text_color(theme.muted_foreground);
     if chrome::is_macos() {
-        name = name.pl(px(
-            chrome::MACOS_TITLE_LEADING_INSET + chrome::TITLE_BAR_PADDING_X
-        ));
+        name = name.pl(px(chrome::MACOS_TITLE_LEADING_INSET + chrome::PANEL_INSET));
     }
     name = name.child(
         div()
@@ -517,7 +519,7 @@ pub fn render(
     let mut bar = div()
         .flex()
         .flex_row()
-        .items_center()
+        .items_start()
         .h(px(TITLE_BAR_HEIGHT))
         .w_full()
         .flex_none()

@@ -18,11 +18,11 @@ pub const CONTENT_SURFACE_RADIUS: f32 = RADIUS_4XL;
 pub const POPOVER_RADIUS: f32 = RADIUS_4XL;
 pub const MODAL_RADIUS: f32 = 11.2;
 pub const SECTION_GAP: f32 = 20.0;
-pub const PANEL_INSET: f32 = 8.0;
+pub const PANEL_INSET: f32 = 12.0;
 pub const EYEBROW_TEXT_SIZE: f32 = 11.0;
 
 pub const TITLE_BAR_HEIGHT: f32 = 40.0;
-pub const TITLE_BAR_PADDING_X: f32 = 8.0;
+pub const EDITOR_TITLE_BAR_HEIGHT: f32 = 48.0;
 pub const TITLE_BAR_GAP: f32 = 4.0;
 pub const TOOL_BUTTON_ICON: f32 = 16.0;
 pub const TOOL_OPTION_HEIGHT: f32 = 28.0;
@@ -292,13 +292,13 @@ pub fn editor_window_size(
     let min_width = EDITOR_MIN_WIDTH.min(max_width);
     let min_height = EDITOR_MIN_HEIGHT.min(max_height);
     let mut width = image_width;
-    let mut height = image_height + TITLE_BAR_HEIGHT;
+    let mut height = image_height + EDITOR_TITLE_BAR_HEIGHT;
     if width > max_width || height > max_height {
         let scale_x = max_width / image_width.max(1.0);
-        let scale_y = (max_height - TITLE_BAR_HEIGHT).max(0.0) / image_height.max(1.0);
+        let scale_y = (max_height - EDITOR_TITLE_BAR_HEIGHT).max(0.0) / image_height.max(1.0);
         let scale = scale_x.min(scale_y);
         width = (image_width * scale).floor();
-        height = (image_height * scale).floor() + TITLE_BAR_HEIGHT;
+        height = (image_height * scale).floor() + EDITOR_TITLE_BAR_HEIGHT;
     }
     if let Some((stored_width, stored_height)) = stored {
         width = stored_width.min(max_width);
@@ -446,12 +446,12 @@ mod tests {
             editor_window_size(200.0, 140.0, 1920.0, 1080.0, Some((1656.0, 976.0))),
             (1656.0, 976.0)
         );
-        let scale = (1840.0_f32 / 4000.0).min((1000.0 - 40.0) / 3000.0);
+        let scale = (1840.0_f32 / 4000.0).min((1000.0 - EDITOR_TITLE_BAR_HEIGHT) / 3000.0);
         assert_eq!(
             editor_window_size(4000.0, 3000.0, 1920.0, 1080.0, None),
             (
                 (4000.0 * scale).floor().max(EDITOR_MIN_WIDTH),
-                ((3000.0 * scale).floor() + TITLE_BAR_HEIGHT).max(EDITOR_MIN_HEIGHT)
+                ((3000.0 * scale).floor() + EDITOR_TITLE_BAR_HEIGHT).max(EDITOR_MIN_HEIGHT)
             )
         );
     }

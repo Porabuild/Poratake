@@ -13,7 +13,7 @@ use crate::ui::icon::{icon_element, spinner_element};
 use crate::ui::icon_button;
 use herogpui::components::{Button, Size, Variant};
 
-pub const TITLE_BAR_HEIGHT: f32 = chrome::TITLE_BAR_HEIGHT;
+pub const TITLE_BAR_HEIGHT: f32 = chrome::EDITOR_TITLE_BAR_HEIGHT;
 
 const TOOLS: [Tool; 10] = [
     Tool::Pen,
@@ -58,7 +58,7 @@ fn group_divider(theme: &crate::theme::vars::ThemeVars) -> gpui::Div {
 fn toolbar_pill(theme: &crate::theme::vars::ThemeVars) -> gpui::Div {
     crate::ui::primitives::inset_panel(theme)
         .h(px(36.0))
-        .px(px(4.0))
+        .px(px(6.0))
         .flex()
         .flex_row()
         .flex_shrink_0()
@@ -460,7 +460,7 @@ impl RenderOnce for TitleBar {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(10.0))
                 .flex_shrink_0()
                 .child(options)
                 .child(tools)
@@ -470,7 +470,7 @@ impl RenderOnce for TitleBar {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(10.0))
                 .flex_shrink_0()
                 .child(tools)
                 .child(options)
@@ -480,6 +480,7 @@ impl RenderOnce for TitleBar {
             .id("editor-title-cluster")
             .min_w_0()
             .flex_shrink_1()
+            .pt(px(8.0))
             .overflow_x_scroll()
             .track_scroll(&reveal.scroll);
 
@@ -491,16 +492,14 @@ impl RenderOnce for TitleBar {
         let mut bar = div()
             .flex()
             .flex_row()
-            .items_center()
+            .items_start()
             .h(px(TITLE_BAR_HEIGHT))
             .w_full()
             .flex_none()
             .overflow_x_hidden()
             .bg(theme.background)
-            .pl(px(chrome::TITLE_BAR_PADDING_X))
-            .when(!cfg!(windows), |bar| {
-                bar.pr(px(chrome::TITLE_BAR_PADDING_X))
-            });
+            .pl(px(chrome::PANEL_INSET))
+            .when(!cfg!(windows), |bar| bar.pr(px(chrome::PANEL_INSET)));
         if macos {
             bar = bar
                 .child(crate::ui::window_controls::leading_inset())

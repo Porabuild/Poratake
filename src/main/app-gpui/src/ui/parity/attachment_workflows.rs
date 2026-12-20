@@ -338,7 +338,7 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path) {
             let top = primary.top() - px(base_y as f32 * zoom);
             let right = left + px(width as f32 * zoom);
             let bottom = top + px(height as f32 * zoom);
-            assert!(left >= px(0.) && right <= viewport.width && top >= px(crate::ui::chrome::TITLE_BAR_HEIGHT) && bottom <= viewport.height,
+            assert!(left >= px(0.) && right <= viewport.width && top >= px(crate::ui::chrome::EDITOR_TITLE_BAR_HEIGHT) && bottom <= viewport.height,
                 "attach-{name}: the expanded composition must fit the editor viewport; ({left:?}, {top:?})..({right:?}, {bottom:?}), {viewport:?}");
             hover(cx, window, 20., 700.);
             if matches!(name, "left" | "retry") {

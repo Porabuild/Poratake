@@ -148,7 +148,7 @@ fn windows_captions(window: &mut Window, cx: &mut App, theme: &ThemeVars) -> Any
         .flex()
         .flex_row()
         .flex_none()
-        .h_full()
+        .h(px(chrome::TITLE_BAR_HEIGHT))
         .child(caption(
             "win-min",
             WindowControlArea::Min,

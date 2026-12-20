@@ -296,7 +296,6 @@ impl Render for VideoEditorWindow {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .h_full()
             .overflow_hidden()
             .child(sidebar::tab_rail(
                 self.state.ui.sidebar_open.then(|| self.active_tab()),
@@ -308,8 +307,10 @@ impl Render for VideoEditorWindow {
         let right_dock = div()
             .flex()
             .flex_row()
+            .items_start()
             .flex_shrink_0()
             .h_full()
+            .pt(px(6.0))
             .pr(px(crate::ui::chrome::PANEL_INSET))
             .pb(px(crate::ui::chrome::PANEL_INSET))
             .child(sidebar)
