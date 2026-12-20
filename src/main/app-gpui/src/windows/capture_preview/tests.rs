@@ -1544,7 +1544,8 @@ fn a_short_preview_viewport_scrolls_to_the_clipped_card_controls(cx: &mut gpui::
     assert!(scroll_offset(&mut visual) < px(0.));
     assert!(
         visual.update(|window, cx| {
-            let overlay = gpui::Background::from(crate::theme::vars::active_theme(cx).overlay);
+            let overlay =
+                gpui::Background::from(crate::theme::vars::active_theme(cx).popover_surface);
             let scale = window.scale_factor();
             window.painted_quads().into_iter().any(|quad| {
                 quad.background == overlay

@@ -248,8 +248,9 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path, sc
             #[cfg(any(windows, target_os = "macos"))]
             let focus_tips = |cx: &mut HeadlessAppContext| {
                 cx.update_window(window, |_, window, cx| {
-                    let background =
-                        gpui::Background::from(crate::theme::vars::active_theme(cx).overlay);
+                    let background = gpui::Background::from(
+                        crate::theme::vars::active_theme(cx).popover_surface,
+                    );
                     window
                         .painted_quads()
                         .into_iter()

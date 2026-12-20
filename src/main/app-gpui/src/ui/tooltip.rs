@@ -359,7 +359,8 @@ mod tests {
         assert!(visual.update(|window, cx| window.focused(cx).is_some()));
         settle(visual);
         assert!(visual.update(|window, cx| {
-            let background = gpui::Background::from(crate::theme::vars::active_theme(cx).overlay);
+            let background =
+                gpui::Background::from(crate::theme::vars::active_theme(cx).popover_surface);
             window
                 .painted_quads()
                 .into_iter()
