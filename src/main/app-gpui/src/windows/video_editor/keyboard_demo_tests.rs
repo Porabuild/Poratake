@@ -1813,9 +1813,7 @@ fn editor_shortcuts_work_when_a_button_is_focused(cx: &mut gpui::TestAppContext)
     assert!(!cx.update(|_, cx| editor.read(cx).is_cut_tool_active));
 }
 
-#[cfg(target_os = "macos")]
-#[herogpui::test]
-fn tab_reveals_wallpaper_padding_below_the_aspect_ratio_grid(cx: &mut gpui::TestAppContext) {
+fn run_wallpaper_padding_tab_flow(cx: &mut gpui::TestAppContext, assert_focus_reveal: bool) {
     use herogpui::test::TestWindowExt;
 
     let directory = tempfile::tempdir().unwrap();
@@ -1831,22 +1829,41 @@ fn tab_reveals_wallpaper_padding_below_the_aspect_ratio_grid(cx: &mut gpui::Test
     cx.simulate_resize(size(px(950.), px(520.)));
     cx.settle();
     let scroll = cx.update(|_, cx| editor.read(cx).panel_scroll.clone());
-    let padding_bounds = || scroll.bounds_for_item(5).unwrap() + scroll.offset();
+    let aspect_bounds = scroll.bounds_for_item(5).unwrap();
+    let reveal_aspect = (scroll.bounds().bottom() - aspect_bounds.bottom() - px(8.)).min(px(0.));
+    scroll.set_offset(gpui::point(px(0.), reveal_aspect));
+    cx.settle();
+    let padding_bounds = || scroll.bounds_for_item(7).unwrap() + scroll.offset();
     assert!(padding_bounds().bottom() > scroll.bounds().bottom());
     let ratio = cx.expect("aspect-label-3:2").center();
+    assert!(scroll.bounds().contains(&ratio));
     cx.simulate_mouse_move(ratio, None, gpui::Modifiers::none());
     cx.simulate_mouse_down(ratio, gpui::MouseButton::Left, gpui::Modifiers::none());
     cx.simulate_mouse_up(ratio, gpui::MouseButton::Left, gpui::Modifiers::none());
     cx.settle();
     cx.press("tab");
-    assert!(
-        padding_bounds().bottom() <= scroll.bounds().bottom(),
-        "Tab left Padding clipped: {:?}, viewport {:?}",
-        padding_bounds(),
-        scroll.bounds()
-    );
+    if assert_focus_reveal {
+        assert!(
+            padding_bounds().bottom() <= scroll.bounds().bottom(),
+            "Tab left Padding clipped: {:?}, viewport {:?}",
+            padding_bounds(),
+            scroll.bounds()
+        );
+    }
     cx.press("right");
     assert!(cx.update(|_, cx| editor.read(cx).state.wallpaper.padding) > 12.);
+}
+
+#[cfg(target_os = "macos")]
+#[herogpui::test]
+fn tab_reveals_wallpaper_padding_below_the_aspect_ratio_grid(cx: &mut gpui::TestAppContext) {
+    run_wallpaper_padding_tab_flow(cx, true);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[herogpui::test]
+fn tab_moves_from_wallpaper_aspect_grid_to_padding_slider(cx: &mut gpui::TestAppContext) {
+    run_wallpaper_padding_tab_flow(cx, false);
 }
 
 #[cfg(target_os = "macos")]

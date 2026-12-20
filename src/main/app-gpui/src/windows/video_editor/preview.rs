@@ -19,6 +19,33 @@ use crate::video::decoder::{
 use crate::video::{project, sidecars};
 use crate::windows::video_editor::model::VideoEditorState;
 
+const MIN_PREVIEW_DECODE_WIDTH: u32 = 1280;
+const MIN_PREVIEW_DECODE_HEIGHT: u32 = 720;
+const INITIAL_PREVIEW_DECODE_SIZE: (u32, u32) = (1920, 1080);
+
+pub(super) fn needs_native_decode(state: &VideoEditorState) -> bool {
+    !state.zoom_segments.is_empty()
+        || state.drawing_segments.iter().any(|segment| {
+            segment.annotations.iter().any(|annotation| {
+                matches!(
+                    annotation,
+                    crate::editor::annotations::Annotation::Redact { .. }
+                )
+            })
+        })
+}
+
+pub(super) fn viewport_decode_ceiling(viewport: (u32, u32)) -> (u32, u32) {
+    (
+        viewport.0.max(MIN_PREVIEW_DECODE_WIDTH),
+        viewport.1.max(MIN_PREVIEW_DECODE_HEIGHT),
+    )
+}
+
+pub(super) fn initial_preview_decode_ceiling(viewport: Option<(u32, u32)>) -> (u32, u32) {
+    viewport.map_or(INITIAL_PREVIEW_DECODE_SIZE, viewport_decode_ceiling)
+}
+
 /// The decoders and the composition engine for one open project. Everything
 /// here is touched only from the background executor, so it lives behind one
 /// mutex rather than being split across several.
@@ -33,6 +60,8 @@ pub struct Source {
     camera_warmup: Option<CameraWarmup>,
     camera_decode_active: bool,
     has_decoded_camera: bool,
+    preview_max_size: Option<(u32, u32)>,
+    applied_max_decode_size: Option<(u32, u32)>,
 }
 
 struct CameraWarmup {
@@ -50,8 +79,21 @@ struct CachedFrame {
 impl Source {
     /// Opens a project's recording and sidecars. Blocking, so callers run it on
     /// the background executor.
+    #[cfg(any(test, all(feature = "parity", any(windows, target_os = "macos"))))]
     pub fn open(path: &Path, state: VideoEditorState) -> Option<Self> {
-        let video = VideoDecoder::open(&project::recording_video_path(path));
+        Self::open_with_max_size(path, state, None)
+    }
+
+    pub fn open_with_max_size(
+        path: &Path,
+        state: VideoEditorState,
+        preview_max_size: Option<(u32, u32)>,
+    ) -> Option<Self> {
+        let effective_max = (!needs_native_decode(&state))
+            .then_some(preview_max_size)
+            .flatten();
+        let video =
+            VideoDecoder::open_with_max_size(&project::recording_video_path(path), effective_max);
         let info = video.as_ref().map(VideoDecoder::info).unwrap_or_default();
         if !info.is_valid() {
             return None;
@@ -94,7 +136,30 @@ impl Source {
             camera_warmup: None,
             camera_decode_active: false,
             has_decoded_camera: false,
+            preview_max_size,
+            applied_max_decode_size: effective_max,
         })
+    }
+
+    pub(super) fn set_preview_max_size(&mut self, max_size: Option<(u32, u32)>) {
+        self.preview_max_size = max_size;
+        self.sync_decoder_max_size();
+    }
+
+    fn sync_decoder_max_size(&mut self) {
+        let effective = if needs_native_decode(&self.engine.config().state) {
+            None
+        } else {
+            self.preview_max_size
+        };
+        if self.applied_max_decode_size == effective {
+            return;
+        }
+        self.applied_max_decode_size = effective;
+        self.video_frame = None;
+        if let Some(video) = &self.video {
+            video.set_preview_max_size(effective);
+        }
     }
 
     pub fn composition_size(&self) -> (f64, f64) {
@@ -134,6 +199,7 @@ impl Source {
         self.video_segments = segments::to_video_segments(&state.segments);
         self.engine.set_state(state);
         self.engine.set_frame_rate(frame_rate);
+        self.sync_decoder_max_size();
 
         if previous_background != next_background {
             self.engine.set_background_image(
@@ -235,7 +301,16 @@ impl Source {
                 viewport,
             )
         });
-        if let Some(expected_size) = decode_size.or(native_size) {
+        let expected_size = decode_size.or_else(|| {
+            native_size.map(|(width, height)| {
+                crate::video::decoder::resolve_decode_dimensions(
+                    width,
+                    height,
+                    self.applied_max_decode_size,
+                )
+            })
+        });
+        if let Some(expected_size) = expected_size {
             drop(
                 self.video_frame.take_if(|frame| {
                     (frame.pixmap.width(), frame.pixmap.height()) != expected_size
@@ -374,17 +449,7 @@ fn screen_decode_size(
     composition: (u32, u32),
     viewport: Option<(u32, u32)>,
 ) -> Option<(u32, u32)> {
-    if !cfg!(any(target_os = "macos", target_os = "linux"))
-        || !state.zoom_segments.is_empty()
-        || state.drawing_segments.iter().any(|segment| {
-            segment.annotations.iter().any(|annotation| {
-                matches!(
-                    annotation,
-                    crate::editor::annotations::Annotation::Redact { .. }
-                )
-            })
-        })
-    {
+    if !cfg!(any(target_os = "macos", target_os = "linux")) || needs_native_decode(state) {
         return None;
     }
     crate::video::preview_budget::preview_decode_size(native_size, composition, viewport?)
@@ -635,6 +700,8 @@ mod tests {
             camera_warmup: None,
             camera_decode_active: false,
             has_decoded_camera: false,
+            preview_max_size: None,
+            applied_max_decode_size: None,
         };
         let video_time = 0.5;
         let decoded = DecodedFrame {
@@ -723,6 +790,8 @@ mod tests {
             camera_warmup: None,
             camera_decode_active: false,
             has_decoded_camera: false,
+            preview_max_size: None,
+            applied_max_decode_size: None,
         };
         let screen = DecodedFrame {
             width: 320,
@@ -777,6 +846,44 @@ mod tests {
         })
         .unwrap();
         assert!(!has_camera_pixels(&source.compose(1.25, None).unwrap()));
+    }
+
+    #[test]
+    fn preview_decode_ceiling_floors_small_viewports_and_respects_native_edits() {
+        use crate::windows::video_editor::model::ZoomSegment;
+
+        assert_eq!(viewport_decode_ceiling((640, 400)), (1280, 720));
+        assert_eq!(viewport_decode_ceiling((2560, 1440)), (2560, 1440));
+        assert_eq!(initial_preview_decode_ceiling(None), (1920, 1080));
+        assert_eq!(
+            initial_preview_decode_ceiling(Some((1600, 900))),
+            (1600, 900)
+        );
+
+        let mut source = Source {
+            engine: Engine::new(Config::new(3840., 2160., VideoEditorState::default())),
+            video: None,
+            camera: None,
+            camera_opening: None,
+            video_segments: Vec::new(),
+            video_frame: None,
+            camera_frame: None,
+            camera_warmup: None,
+            camera_decode_active: false,
+            has_decoded_camera: false,
+            preview_max_size: None,
+            applied_max_decode_size: None,
+        };
+        source.set_preview_max_size(Some((1600, 900)));
+        assert_eq!(source.applied_max_decode_size, Some((1600, 900)));
+
+        let mut zoomed = VideoEditorState::default();
+        zoomed.zoom_segments.push(ZoomSegment::default());
+        source.set_state(zoomed);
+        assert_eq!(source.applied_max_decode_size, None);
+
+        source.set_state(VideoEditorState::default());
+        assert_eq!(source.applied_max_decode_size, Some((1600, 900)));
     }
 
     #[test]

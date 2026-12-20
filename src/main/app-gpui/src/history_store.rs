@@ -1,6 +1,11 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, OnceLock};
+use std::thread;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,6 +13,177 @@ use serde_json::Value;
 use crate::config::store::config_dir;
 
 static HISTORY_MUTATION_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+static HISTORY_WRITER: OnceLock<HistoryWriter> = OnceLock::new();
+
+enum WriteCommand {
+    Save {
+        target: PathBuf,
+        revision: u64,
+        items: Vec<HistoryItem>,
+    },
+    Flush(Sender<()>),
+}
+
+struct HistoryWriter {
+    pending: Arc<parking_lot::Mutex<HashMap<PathBuf, (u64, Vec<HistoryItem>)>>>,
+    next_revision: AtomicU64,
+    tx: Option<Sender<WriteCommand>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl HistoryWriter {
+    fn new() -> Self {
+        Self::with_saver(save_history_to)
+    }
+
+    fn with_saver(
+        saver: impl Fn(&Path, &[HistoryItem]) -> io::Result<Option<String>> + Send + 'static,
+    ) -> Self {
+        let pending = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let worker_pending = pending.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("history-writer".into())
+            .spawn(move || run_history_writer(rx, worker_pending, saver))
+            .ok();
+        let tx = worker.as_ref().map(|_| tx);
+        Self {
+            pending,
+            next_revision: AtomicU64::new(0),
+            tx,
+            worker,
+        }
+    }
+
+    fn enqueue(&self, path: &Path, items: &[HistoryItem]) -> io::Result<Option<String>> {
+        let target = normalize_history_target(path)?;
+        let revision = self.next_revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let snapshot = items.to_vec();
+        self.pending
+            .lock()
+            .insert(target.clone(), (revision, snapshot.clone()));
+        if let Some(tx) = &self.tx {
+            if tx
+                .send(WriteCommand::Save {
+                    target: target.clone(),
+                    revision,
+                    items: snapshot,
+                })
+                .is_ok()
+            {
+                return Ok(None);
+            }
+        }
+        let result = save_history_to(&target, items);
+        clear_pending_if_current(&self.pending, &target, revision);
+        result
+    }
+
+    fn pending_snapshot(&self, path: &Path) -> io::Result<Option<Vec<HistoryItem>>> {
+        let target = normalize_history_target(path)?;
+        Ok(self
+            .pending
+            .lock()
+            .get(&target)
+            .map(|(_, items)| items.clone()))
+    }
+
+    fn flush(&self) {
+        self.flush_pending();
+    }
+
+    fn flush_pending(&self) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if tx.send(WriteCommand::Flush(reply_tx)).is_ok() {
+            let _ = reply_rx.recv();
+        }
+    }
+}
+
+impl Drop for HistoryWriter {
+    fn drop(&mut self) {
+        self.flush();
+        self.tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn clear_pending_if_current(
+    pending: &parking_lot::Mutex<HashMap<PathBuf, (u64, Vec<HistoryItem>)>>,
+    target: &Path,
+    revision: u64,
+) {
+    let mut guard = pending.lock();
+    if guard
+        .get(target)
+        .is_some_and(|(current, _)| *current == revision)
+    {
+        guard.remove(target);
+    }
+}
+
+fn run_history_writer(
+    rx: mpsc::Receiver<WriteCommand>,
+    pending: Arc<parking_lot::Mutex<HashMap<PathBuf, (u64, Vec<HistoryItem>)>>>,
+    saver: impl Fn(&Path, &[HistoryItem]) -> io::Result<Option<String>>,
+) {
+    let mut batch: HashMap<PathBuf, (u64, Vec<HistoryItem>)> = HashMap::new();
+    let mut waiters: Vec<Sender<()>> = Vec::new();
+
+    let apply = |command: WriteCommand,
+                 batch: &mut HashMap<PathBuf, (u64, Vec<HistoryItem>)>,
+                 waiters: &mut Vec<Sender<()>>| match command {
+        WriteCommand::Save {
+            target,
+            revision,
+            items,
+        } => {
+            batch.insert(target, (revision, items));
+        }
+        WriteCommand::Flush(reply) => waiters.push(reply),
+    };
+
+    while let Ok(first) = rx.recv() {
+        apply(first, &mut batch, &mut waiters);
+        while let Ok(next) = rx.try_recv() {
+            apply(next, &mut batch, &mut waiters);
+        }
+        for (target, (revision, items)) in batch.drain() {
+            match saver(&target, &items) {
+                Ok(warning) => log_backup_warning(warning.as_deref()),
+                Err(error) => eprintln!("[history] failed to save {}: {error}", target.display()),
+            }
+            clear_pending_if_current(&pending, &target, revision);
+        }
+        for reply in waiters.drain(..) {
+            let _ = reply.send(());
+        }
+    }
+}
+
+fn history_writer() -> &'static HistoryWriter {
+    HISTORY_WRITER.get_or_init(HistoryWriter::new)
+}
+
+pub fn flush_pending() {
+    if let Some(writer) = HISTORY_WRITER.get() {
+        writer.flush_pending();
+    }
+}
+
+fn enqueue_history_save(path: &Path, items: &[HistoryItem]) -> io::Result<Option<String>> {
+    history_writer().enqueue(path, items)
+}
+
+fn persist_history_sync(path: &Path, items: &[HistoryItem]) -> io::Result<Option<String>> {
+    flush_pending();
+    save_history_to(path, items)
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -182,6 +358,11 @@ fn load_history_from_locked(path: &Path) -> Vec<HistoryItem> {
 }
 
 fn load_history_from(path: &Path) -> io::Result<Vec<HistoryItem>> {
+    if let Some(writer) = HISTORY_WRITER.get() {
+        if let Some(items) = writer.pending_snapshot(path)? {
+            return Ok(items);
+        }
+    }
     let path = resolve_history_target(path)?;
     let content = match fs::read_to_string(&path) {
         Ok(content) => content,
@@ -196,7 +377,7 @@ fn load_history_from(path: &Path) -> io::Result<Vec<HistoryItem>> {
 #[cfg(feature = "parity")]
 pub fn save_history(items: &[HistoryItem]) -> bool {
     let _lock = HISTORY_MUTATION_LOCK.lock();
-    match save_history_to(&history_file_path(), items) {
+    match enqueue_history_save(&history_file_path(), items) {
         Ok(warning) => {
             log_backup_warning(warning.as_deref());
             true
@@ -227,6 +408,16 @@ fn save_history_to_with(
     let content = serde_json::to_vec_pretty(items)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     write_content(&path, &content)
+}
+
+fn normalize_history_target(path: &Path) -> io::Result<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => fs::canonicalize(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(comparison_path(path).unwrap_or_else(|| path.to_path_buf()))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn resolve_history_target(path: &Path) -> io::Result<PathBuf> {
@@ -390,7 +581,7 @@ pub fn add_item(item: HistoryItem, max_items: usize, enabled: bool) -> AddOutcom
         item,
         max_items,
         delete_files_on_evict,
-        save_history_to,
+        enqueue_history_save,
     )
 }
 
@@ -491,7 +682,7 @@ fn add_item_with(
 
 pub fn delete_item(id: &str) -> DeleteOutcome {
     let _lock = HISTORY_MUTATION_LOCK.lock();
-    delete_item_with(&history_file_path(), id, save_history_to)
+    delete_item_with(&history_file_path(), id, persist_history_sync)
 }
 
 fn delete_item_with(
@@ -525,7 +716,7 @@ fn delete_item_with(
 
 pub fn delete_path(path: &Path, kind: HistoryItemType) -> DeleteOutcome {
     let _lock = HISTORY_MUTATION_LOCK.lock();
-    delete_path_with(&history_file_path(), path, kind, save_history_to)
+    delete_path_with(&history_file_path(), path, kind, persist_history_sync)
 }
 
 fn delete_path_with(
@@ -568,7 +759,7 @@ fn delete_path_with(
 
 pub fn clear_history() -> io::Result<ClearOutcome> {
     let _lock = HISTORY_MUTATION_LOCK.lock();
-    clear_history_with(&history_file_path(), save_history_to)
+    clear_history_with(&history_file_path(), persist_history_sync)
 }
 
 fn clear_history_with(
@@ -601,7 +792,7 @@ fn clear_history_with(
 
 pub fn set_pinned_at(history_path: &Path, id: &str, pinned: bool) -> PinOutcome {
     let _lock = HISTORY_MUTATION_LOCK.lock();
-    set_pinned_with(history_path, id, pinned, save_history_to)
+    set_pinned_with(history_path, id, pinned, enqueue_history_save)
 }
 
 fn set_pinned_with(
@@ -660,7 +851,7 @@ pub fn update_editor_state_by_path(path: &Path, state: Value) -> bool {
         return false;
     };
     item.editor_state = Some(state);
-    match save_history_to(&history_path, &items) {
+    match enqueue_history_save(&history_path, &items) {
         Ok(warning) => {
             log_backup_warning(warning.as_deref());
             true
@@ -674,7 +865,12 @@ pub fn update_editor_state_by_path(path: &Path, state: Value) -> bool {
 
 pub fn update_item_path(old_path: &Path, new_path: &Path) -> UpdatePathOutcome {
     let _lock = HISTORY_MUTATION_LOCK.lock();
-    update_item_path_with(&history_file_path(), old_path, new_path, save_history_to)
+    update_item_path_with(
+        &history_file_path(),
+        old_path,
+        new_path,
+        enqueue_history_save,
+    )
 }
 
 fn update_item_path_with(
@@ -1682,5 +1878,136 @@ mod tests {
             load_history_from(&history_path).unwrap(),
             [item("a", &path)]
         );
+    }
+
+    #[test]
+    fn coalescing_writer_persists_latest_snapshot_atomically_via_flush_pending() {
+        let directory = tempfile::tempdir().unwrap();
+        let history_path = directory.path().join("history.json");
+        let writer = HistoryWriter::new();
+
+        for step in 1..=25 {
+            let capture = directory.path().join(format!("capture-{step}.png"));
+            writer
+                .enqueue(&history_path, &[item(&format!("item-{step}"), &capture)])
+                .unwrap();
+        }
+        writer.flush_pending();
+
+        let expected_path = directory.path().join("capture-25.png");
+        let saved: Vec<HistoryItem> =
+            serde_json::from_slice(&fs::read(&history_path).unwrap()).unwrap();
+        assert_eq!(saved, vec![item("item-25", &expected_path)]);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn dropping_writer_flushes_pending_writes_synchronously() {
+        let directory = tempfile::tempdir().unwrap();
+        let history_path = directory.path().join("history.json");
+        let capture = directory.path().join("drop-durable.png");
+        let expected = vec![item("drop-durable", &capture)];
+
+        {
+            let writer = HistoryWriter::new();
+            writer.enqueue(&history_path, &expected).unwrap();
+        }
+
+        let saved: Vec<HistoryItem> =
+            serde_json::from_slice(&fs::read(&history_path).unwrap()).unwrap();
+        assert_eq!(saved, expected);
+    }
+
+    #[test]
+    fn pending_snapshot_is_visible_while_background_write_is_in_flight() {
+        let directory = tempfile::tempdir().unwrap();
+        let history_path = directory.path().join("history.json");
+        let capture_a = directory.path().join("a.png");
+        let capture_b = directory.path().join("b.png");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(parking_lot::Mutex::new(release_rx));
+        let writes = Arc::new(AtomicU64::new(0));
+        let writes_for_worker = writes.clone();
+
+        let writer = HistoryWriter::with_saver(move |path, items| {
+            let count = writes_for_worker.fetch_add(1, Ordering::SeqCst);
+            if count == 0 {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().recv();
+            }
+            save_history_to(path, items)
+        });
+
+        let first = vec![item("a", &capture_a)];
+        let second = vec![item("b", &capture_b), item("a", &capture_a)];
+        writer.enqueue(&history_path, &first).unwrap();
+        entered_rx.recv().unwrap();
+
+        writer.enqueue(&history_path, &second).unwrap();
+        assert_eq!(
+            writer.pending_snapshot(&history_path).unwrap(),
+            Some(second.clone())
+        );
+
+        let _ = release_tx.send(());
+        writer.flush_pending();
+        assert_eq!(writer.pending_snapshot(&history_path).unwrap(), None);
+        let saved: Vec<HistoryItem> =
+            serde_json::from_slice(&fs::read(&history_path).unwrap()).unwrap();
+        assert_eq!(saved, second);
+    }
+
+    #[test]
+    fn delete_path_propagates_unwritable_history_persistence_failure() {
+        let history_dir = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let history_path = history_dir.path().join("history.json");
+        let source = source_dir.path().join("capture.png");
+        fs::write(&source, b"image").unwrap();
+        let previous = vec![item("capture", &source)];
+        enqueue_history_save(&history_path, &previous).unwrap();
+        flush_pending();
+        let original = fs::read(&history_path).unwrap();
+
+        #[cfg(unix)]
+        let _restore = {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = history_dir.path().to_path_buf();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+            struct RestorePermissions(PathBuf);
+            impl Drop for RestorePermissions {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+                }
+            }
+            RestorePermissions(dir)
+        };
+
+        #[cfg(windows)]
+        let _history_lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ.0)
+                .open(&history_path)
+                .unwrap()
+        };
+
+        let outcome = delete_path_with(
+            &history_path,
+            &source,
+            HistoryItemType::Screenshot,
+            persist_history_sync,
+        );
+
+        assert!(
+            matches!(outcome, DeleteOutcome::HistoryPersistenceFailed(_)),
+            "expected HistoryPersistenceFailed, got {outcome:?}"
+        );
+        assert!(!source.exists());
+        assert_eq!(fs::read(&history_path).unwrap(), original);
+        assert_eq!(load_history_from(&history_path).unwrap(), previous);
     }
 }

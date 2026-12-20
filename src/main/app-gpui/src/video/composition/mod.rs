@@ -82,6 +82,61 @@ pub struct Frames<'a> {
     pub camera: Option<PixmapRef<'a>>,
 }
 
+const MAX_SCRATCH_PIXMAPS: usize = 4;
+const MAX_SCRATCH_PIXMAP_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct CompositionScratch {
+    buffers: Vec<Vec<u8>>,
+}
+
+impl CompositionScratch {
+    pub fn take_pixmap(&mut self, width: u32, height: u32) -> Option<Pixmap> {
+        let size = tiny_skia::IntSize::from_wh(width.max(1), height.max(1))?;
+        let byte_len = (size.width() as usize)
+            .checked_mul(size.height() as usize)?
+            .checked_mul(4)?;
+        let best_index = self
+            .buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, buffer)| buffer.capacity() >= byte_len)
+            .min_by_key(|(_, buffer)| buffer.capacity())
+            .map(|(index, _)| index);
+        if let Some(index) = best_index {
+            let mut buffer = self.buffers.swap_remove(index);
+            buffer.resize(byte_len, 0);
+            buffer.fill(0);
+            return Pixmap::from_vec(buffer, size);
+        }
+        Pixmap::new(size.width(), size.height())
+    }
+
+    pub fn recycle_pixmap(&mut self, pixmap: Pixmap) {
+        let buffer = pixmap.take();
+        if buffer.capacity() == 0 || buffer.capacity() > MAX_SCRATCH_PIXMAP_BYTES {
+            return;
+        }
+        if self.buffers.len() >= MAX_SCRATCH_PIXMAPS {
+            self.buffers.remove(0);
+        }
+        self.buffers.push(buffer);
+    }
+}
+
+thread_local! {
+    static PIXMAP_SCRATCH: std::cell::RefCell<CompositionScratch> =
+        std::cell::RefCell::new(CompositionScratch::default());
+}
+
+pub fn take_scratch_pixmap(width: u32, height: u32) -> Option<Pixmap> {
+    PIXMAP_SCRATCH.with(|scratch| scratch.borrow_mut().take_pixmap(width, height))
+}
+
+pub fn recycle_scratch_pixmap(pixmap: Pixmap) {
+    PIXMAP_SCRATCH.with(|scratch| scratch.borrow_mut().recycle_pixmap(pixmap));
+}
+
 struct CachedWallpaper {
     width: u32,
     height: u32,
@@ -99,6 +154,12 @@ pub struct Engine {
     cached_dimensions: (u32, u32),
 }
 
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.clear_wallpaper_cache();
+    }
+}
+
 impl Engine {
     pub fn new(config: Config) -> Self {
         let video_segments = segments::to_video_segments(&config.state.segments);
@@ -114,29 +175,33 @@ impl Engine {
         }
     }
 
+    fn clear_wallpaper_cache(&mut self) {
+        if let Some(cached) = self.wallpaper_cache.take() {
+            recycle_scratch_pixmap(cached.pixmap);
+        }
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
 
-    /// Replaces the editor state. The zoom caches are keyed by segment, so they
-    /// are dropped whenever the timeline could have changed.
     pub fn set_state(&mut self, state: VideoEditorState) {
         if self.config.state.wallpaper != state.wallpaper {
-            self.wallpaper_cache = None;
+            self.clear_wallpaper_cache();
         }
         self.video_segments = segments::to_video_segments(&state.segments);
         self.config.state = state;
         self.zoom_cache.clear();
         let next_dimensions = composition_dimensions(&self.config);
         if self.cached_dimensions != next_dimensions {
-            self.wallpaper_cache = None;
+            self.clear_wallpaper_cache();
             self.cached_dimensions = next_dimensions;
         }
     }
 
     pub fn set_background_image(&mut self, image: Option<Pixmap>) {
         self.config.background_image = image;
-        self.wallpaper_cache = None;
+        self.clear_wallpaper_cache();
     }
 
     pub fn set_first_frame_image(&mut self, image: Option<Pixmap>) {
@@ -152,7 +217,6 @@ impl Engine {
         wallpaper.enabled && wallpaper.device_frame
     }
 
-    /// `getFirstFrameDuration` — the still holds for exactly one frame.
     pub fn first_frame_duration(&self) -> f64 {
         let first_frame = &self.config.state.first_frame;
         if !first_frame.enabled || first_frame.image_data.is_none() {
@@ -162,6 +226,9 @@ impl Engine {
     }
 
     pub(crate) fn camera_visible_at(&self, timeline_time: f64) -> bool {
+        if self.config.state.camera_style.normalized_layout_mode() == "screen-only" {
+            return false;
+        }
         crate::video::sidecars::editor_camera_visible_at(
             &self.config.state,
             timeline_time,
@@ -186,7 +253,7 @@ impl Engine {
     /// Composes a frame at `timeline_time` onto a fresh surface.
     pub fn render_frame(&mut self, timeline_time: f64, frames: Frames<'_>) -> Option<Pixmap> {
         let (width, height) = self.dimensions();
-        let mut canvas = Canvas::new(width, height)?;
+        let mut canvas = Canvas::from_pixmap(take_scratch_pixmap(width, height)?);
         self.render_into(&mut canvas, timeline_time, frames);
         Some(canvas.into_pixmap())
     }
@@ -226,7 +293,7 @@ impl Engine {
         }
         let scale_x = width as f32 / composition_width as f32;
         let scale_y = height as f32 / composition_height as f32;
-        let mut canvas = Canvas::new(width, height)?;
+        let mut canvas = Canvas::from_pixmap(take_scratch_pixmap(width, height)?);
         canvas.set_shadow_scale((scale_x + scale_y) / 2.0);
         canvas.scale(scale_x, scale_y);
         self.render_into(&mut canvas, timeline_time, frames);
@@ -280,12 +347,18 @@ impl Engine {
             effective_height,
             self.config.background_image.as_ref().map(Pixmap::as_ref),
         );
-        self.wallpaper_cache = Some(CachedWallpaper {
-            width,
-            height,
-            transform,
-            pixmap: canvas.pixmap().clone(),
-        });
+        self.clear_wallpaper_cache();
+        if let Some(mut cached_pixmap) = take_scratch_pixmap(width, height) {
+            cached_pixmap
+                .data_mut()
+                .copy_from_slice(canvas.pixmap().data());
+            self.wallpaper_cache = Some(CachedWallpaper {
+                width,
+                height,
+                transform,
+                pixmap: cached_pixmap,
+            });
+        }
         layout
     }
 
@@ -332,34 +405,195 @@ impl Engine {
             _ => transform,
         };
 
-        if let Some(video) = frames.video {
-            match device_layout {
-                Some(device) => {
-                    self.render_video_with_device_frame(canvas, video, &layout, transform, device)
+        let active_camera = frames
+            .camera
+            .filter(|source| source.width() > 0 && source.height() > 0)
+            .filter(|_| self.camera_visible_at(timeline_time));
+        let scene_layout = camera::calculate_scene_layout(
+            &self.config.state.camera_style,
+            &layout,
+            effective_width,
+            effective_height,
+            active_camera.is_some(),
+        );
+
+        match (scene_layout, active_camera) {
+            (Some(scene), Some(camera)) => {
+                let has_backdrop = wallpaper::has_backdrop(
+                    Some(&self.config.state.wallpaper),
+                    self.config.background_image.is_some(),
+                );
+                if !has_backdrop {
+                    canvas.fill_all(Color::from_rgba8(15, 17, 22, 255));
                 }
-                None => self.render_video_with_zoom(canvas, video, &layout, transform),
+                if scene.camera_on_top {
+                    self.render_screen_in_rect(
+                        canvas,
+                        adjusted_time,
+                        frames.video,
+                        scene.screen,
+                        layout.shadow,
+                        device_layout,
+                        transform,
+                        cursor_transform,
+                        effective_width,
+                        effective_height,
+                    );
+                    if let Some(camera_rect) = scene.camera {
+                        camera::render_in_layout(
+                            canvas,
+                            camera,
+                            camera_rect,
+                            0.0,
+                            0.0,
+                            1.0,
+                            &self.config.state.camera_style,
+                            &mut self.camera_shadows,
+                        );
+                    }
+                } else {
+                    if let Some(camera_rect) = scene.camera {
+                        camera::render_in_layout(
+                            canvas,
+                            camera,
+                            camera_rect,
+                            0.0,
+                            0.0,
+                            1.0,
+                            &self.config.state.camera_style,
+                            &mut self.camera_shadows,
+                        );
+                    }
+                    let inset_shadow =
+                        wallpaper::shadow_config(self.config.state.camera_style.shadow)
+                            .or(layout.shadow);
+                    self.render_screen_in_rect(
+                        canvas,
+                        adjusted_time,
+                        frames.video,
+                        scene.screen,
+                        inset_shadow,
+                        device_layout,
+                        transform,
+                        cursor_transform,
+                        effective_width,
+                        effective_height,
+                    );
+                }
             }
-        }
+            _ => {
+                if let Some(video) = frames.video {
+                    match device_layout {
+                        Some(device) => self.render_video_with_device_frame(
+                            canvas, video, &layout, transform, device,
+                        ),
+                        None => self.render_video_with_zoom(canvas, video, &layout, transform),
+                    }
+                }
 
-        let cursor_layout = match device_layout {
-            Some(device) => wallpaper::Layout {
-                video_x: layout.video_x + device.screen_x,
-                video_y: layout.video_y + device.screen_y,
-                video_clip_radius: 0.0,
-                ..layout
-            },
-            None => layout,
-        };
-        self.render_cursor(canvas, adjusted_time, &cursor_layout, cursor_transform);
+                let cursor_layout = match device_layout {
+                    Some(device) => wallpaper::Layout {
+                        video_x: layout.video_x + device.screen_x,
+                        video_y: layout.video_y + device.screen_y,
+                        video_clip_radius: 0.0,
+                        ..layout
+                    },
+                    None => layout,
+                };
+                self.render_cursor(canvas, adjusted_time, &cursor_layout, cursor_transform);
 
-        if let Some(camera) = frames.camera {
-            self.render_camera(canvas, adjusted_time, camera, transform);
+                if self.config.state.camera_style.normalized_layout_mode() != "screen-only" {
+                    if let Some(camera) = frames.camera {
+                        self.render_camera(canvas, adjusted_time, camera, transform);
+                    }
+                }
+            }
         }
 
         let subtitle_bounds = self.active_subtitle_bounds();
         self.render_subtitle(canvas, adjusted_time);
         self.render_keyboard(canvas, adjusted_time, subtitle_bounds);
         self.render_drawings(canvas, timeline_time);
+    }
+
+    fn render_screen_in_rect(
+        &mut self,
+        canvas: &mut Canvas,
+        adjusted_time: f64,
+        video: Option<PixmapRef<'_>>,
+        target: camera::Layout,
+        shadow: Option<crate::render::canvas::Shadow>,
+        device_layout: Option<device_frame::Layout>,
+        transform: Transform,
+        cursor_transform: Transform,
+        effective_width: f64,
+        effective_height: f64,
+    ) {
+        if target.width <= 0.0
+            || target.height <= 0.0
+            || effective_width <= 0.0
+            || effective_height <= 0.0
+        {
+            return;
+        }
+        let clip = rounded_rect_path(
+            target.left as f32,
+            target.top as f32,
+            target.width as f32,
+            target.height as f32,
+            target.border_radius as f32,
+        );
+        canvas.save();
+        if let (Some(shadow), Some(path)) = (shadow, clip.as_ref()) {
+            canvas.set_shadow(Some(shadow));
+            canvas.fill_path_with_shadow_cache(
+                path,
+                Color::TRANSPARENT,
+                FillRule::Winding,
+                BlendMode::SourceOver,
+                Some(&mut self.video_shadows),
+            );
+            canvas.set_shadow(None);
+        }
+        if let Some(path) = clip.as_ref() {
+            canvas.clip_path(path, FillRule::Winding);
+        }
+        canvas.translate(target.left as f32, target.top as f32);
+        canvas.scale(
+            (target.width / effective_width) as f32,
+            (target.height / effective_height) as f32,
+        );
+        let inner_layout = wallpaper::Layout {
+            composition_width: effective_width,
+            composition_height: effective_height,
+            video_x: 0.0,
+            video_y: 0.0,
+            video_clip_radius: 0.0,
+            shadow: None,
+        };
+        if let Some(video) = video {
+            match device_layout {
+                Some(device) => self.render_video_with_device_frame(
+                    canvas,
+                    video,
+                    &inner_layout,
+                    transform,
+                    device,
+                ),
+                None => self.render_video_with_zoom(canvas, video, &inner_layout, transform),
+            }
+        }
+        let cursor_layout = match device_layout {
+            Some(device) => wallpaper::Layout {
+                video_x: device.screen_x,
+                video_y: device.screen_y,
+                video_clip_radius: 0.0,
+                ..inner_layout
+            },
+            None => inner_layout,
+        };
+        self.render_cursor(canvas, adjusted_time, &cursor_layout, cursor_transform);
+        canvas.restore();
     }
 
     /// `renderFirstFrame` — an intro still, fitted or stretched.
@@ -1211,5 +1445,185 @@ mod tests {
         let bg = source(16, 16, Color::from_rgba8(10, 220, 30, 255));
         engine.set_background_image(Some(bg));
         assert!(engine.wallpaper_cache.is_none());
+    }
+
+    fn pixel_rgb(pixmap: &Pixmap, x: u32, y: u32) -> [u8; 3] {
+        let index = ((y * pixmap.width() + x) * 4) as usize;
+        let data = pixmap.data();
+        [data[index], data[index + 1], data[index + 2]]
+    }
+
+    #[test]
+    fn camera_layout_modes_render_pip_split_camera_focus_and_screen_only() {
+        let video = source(200, 100, Color::from_rgba8(220, 30, 30, 255));
+        let camera = source(100, 100, Color::from_rgba8(30, 220, 40, 255));
+        let frames = Frames {
+            video: Some(video.as_ref()),
+            camera: Some(camera.as_ref()),
+        };
+
+        let make_engine = |mode: &str| {
+            let mut config = Config::new(200.0, 100.0, state());
+            config.state.camera_style.visible = true;
+            config.state.camera_style.shadow = 0.0;
+            config.state.camera_style.layout_mode = mode.into();
+            config.state.camera_segments = vec![camera_segment(0.0, 4.0)];
+            Engine::new(config)
+        };
+
+        let pip = make_engine("pip").render_frame(1.0, frames).expect("pip");
+        let top_left = pixel_rgb(&pip, 20, 20);
+        let bottom_right = pixel_rgb(&pip, 180, 80);
+        assert!(
+            top_left[0] > 180 && top_left[1] < 80,
+            "pip screen {top_left:?}"
+        );
+        assert!(
+            bottom_right[1] > 180 && bottom_right[0] < 80,
+            "pip camera {bottom_right:?}"
+        );
+
+        let mut split_engine = make_engine("split");
+        let split = split_engine.render_frame(1.0, frames).expect("split");
+        let split_left = pixel_rgb(&split, 60, 50);
+        let split_right = pixel_rgb(&split, 165, 50);
+        assert!(
+            split_left[0] > 180 && split_left[1] < 80,
+            "split left screen {split_left:?}"
+        );
+        assert!(
+            split_right[1] > 180 && split_right[0] < 80,
+            "split right camera {split_right:?}"
+        );
+        let split_preview = split_engine
+            .render_frame_scaled(1.0, frames, 100, 50)
+            .expect("split preview");
+        let split_export = split_engine
+            .render_frame_at(1.0, frames, 100, 50)
+            .expect("split export");
+        assert_eq!(split_preview.data(), split_export.data());
+
+        let mut focus_engine = make_engine("camera-focus");
+        let focus = focus_engine
+            .render_frame(1.0, frames)
+            .expect("camera-focus");
+        let focus_stage = pixel_rgb(&focus, 60, 50);
+        let focus_inset = pixel_rgb(&focus, 170, 78);
+        assert!(
+            focus_stage[1] > 180 && focus_stage[0] < 80,
+            "camera-focus main camera {focus_stage:?}"
+        );
+        assert!(
+            focus_inset[0] > 180 && focus_inset[1] < 80,
+            "camera-focus screen inset {focus_inset:?}"
+        );
+        let focus_preview = focus_engine
+            .render_frame_scaled(1.0, frames, 100, 50)
+            .expect("focus preview");
+        let focus_export = focus_engine
+            .render_frame_at(1.0, frames, 100, 50)
+            .expect("focus export");
+        assert_eq!(focus_preview.data(), focus_export.data());
+
+        let mut screen_only_engine = make_engine("screen-only");
+        assert!(!screen_only_engine.camera_visible_at(1.0));
+        let screen_only = screen_only_engine
+            .render_frame(1.0, frames)
+            .expect("screen-only");
+        assert!(screen_only
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[0] > 180 && pixel[1] < 80));
+    }
+
+    #[test]
+    fn split_and_camera_focus_fall_back_to_full_screen_when_camera_is_absent() {
+        let video = source(200, 100, Color::from_rgba8(220, 30, 30, 255));
+        let camera = source(100, 100, Color::from_rgba8(30, 220, 40, 255));
+
+        let mut baseline_config = Config::new(200.0, 100.0, state());
+        baseline_config.state.camera_style.visible = false;
+        let baseline = Engine::new(baseline_config)
+            .render_frame(
+                1.0,
+                Frames {
+                    video: Some(video.as_ref()),
+                    camera: None,
+                },
+            )
+            .expect("baseline");
+
+        for mode in ["split", "camera-focus"] {
+            let mut config = Config::new(200.0, 100.0, state());
+            config.state.camera_style.visible = true;
+            config.state.camera_style.shadow = 0.0;
+            config.state.camera_style.layout_mode = mode.into();
+            config.state.camera_segments = vec![camera_segment(2.0, 4.0)];
+            let mut engine = Engine::new(config);
+
+            let no_track = engine
+                .render_frame(
+                    2.5,
+                    Frames {
+                        video: Some(video.as_ref()),
+                        camera: None,
+                    },
+                )
+                .expect("no camera track fallback");
+            assert_eq!(
+                no_track.data(),
+                baseline.data(),
+                "{mode} without camera track"
+            );
+
+            let outside_segment = engine
+                .render_frame(
+                    1.0,
+                    Frames {
+                        video: Some(video.as_ref()),
+                        camera: Some(camera.as_ref()),
+                    },
+                )
+                .expect("outside camera segment fallback");
+            assert_eq!(
+                outside_segment.data(),
+                baseline.data(),
+                "{mode} outside camera_segments"
+            );
+        }
+    }
+
+    #[test]
+    fn composition_scratch_reuses_pixmap_storage_without_stale_pixels() {
+        let mut scratch = CompositionScratch::default();
+        let mut first = scratch.take_pixmap(64, 32).expect("first pixmap");
+        first.fill(Color::from_rgba8(255, 128, 64, 255));
+        let original_ptr = first.data().as_ptr();
+
+        scratch.recycle_pixmap(first);
+        let reused = scratch.take_pixmap(64, 32).expect("reused pixmap");
+        assert_eq!(reused.data().as_ptr(), original_ptr);
+        assert!(reused.data().iter().all(|&byte| byte == 0));
+
+        scratch.recycle_pixmap(reused);
+        let smaller = scratch.take_pixmap(32, 16).expect("smaller pixmap");
+        assert_eq!(smaller.data().as_ptr(), original_ptr);
+        assert_eq!((smaller.width(), smaller.height()), (32, 16));
+        assert!(smaller.data().iter().all(|&byte| byte == 0));
+
+        let mut engine = Engine::new(Config::new(80.0, 60.0, state()));
+        let video = source(80, 60, Color::from_rgba8(40, 120, 200, 255));
+        let frames = Frames {
+            video: Some(video.as_ref()),
+            camera: None,
+        };
+        let frame_a = engine.render_frame(0.0, frames).expect("frame a");
+        let expected = frame_a.data().to_vec();
+        recycle_scratch_pixmap(frame_a);
+        let frame_b = engine.render_frame(0.5, frames).expect("frame b");
+        assert_eq!(frame_b.data(), expected.as_slice());
+        recycle_scratch_pixmap(frame_b);
     }
 }

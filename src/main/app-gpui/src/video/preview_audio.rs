@@ -146,6 +146,8 @@ impl Source for PcmSource {
 pub struct RebuildInputs {
     project: PathBuf,
     stems: Vec<audio_tracks::Stem>,
+    mic_path: Option<PathBuf>,
+    mic_noise_reduction: bool,
     keyboard: Option<KeyboardRequest>,
     cache: HashMap<PathBuf, Arc<Vec<i16>>>,
     signature: StemSignature,
@@ -181,6 +183,8 @@ impl RebuildInputs {
         Self {
             project: project.to_path_buf(),
             stems: audio_tracks::stems(&sources, state, state.source_duration.unwrap_or(0.0)),
+            mic_path: sources.mic,
+            mic_noise_reduction: state.audio_style.mic_noise_reduction,
             keyboard,
             cache: cache.clone(),
             signature: StemSignature::capture(state),
@@ -201,7 +205,6 @@ pub struct BuiltStem {
     pub samples: SharedPcm,
 }
 
-/// Decoded stems ready to install, plus the source cache the next rebuild reuses.
 pub struct BuiltStems {
     pub stems: Vec<BuiltStem>,
     pub cache: HashMap<PathBuf, Arc<Vec<i16>>>,
@@ -215,6 +218,7 @@ pub struct StemSignature {
     source_duration: Option<f64>,
     system_audio_enabled: bool,
     mic_audio_enabled: bool,
+    mic_noise_reduction: bool,
     keyboard_sound_enabled: bool,
     keyboard_sound_type: String,
 }
@@ -227,6 +231,7 @@ impl StemSignature {
             source_duration: state.source_duration,
             system_audio_enabled: state.audio_style.system_audio_enabled,
             mic_audio_enabled: state.audio_style.mic_audio_enabled,
+            mic_noise_reduction: state.audio_style.mic_noise_reduction,
             keyboard_sound_enabled: state.audio_style.keyboard_sound_enabled,
             keyboard_sound_type: state.audio_style.keyboard_sound_type.clone(),
         }
@@ -245,15 +250,31 @@ fn decode_cached(
     Some(samples)
 }
 
-/// Renders every audible stem on a background thread. Mirrors
-/// `export::build_audio` stem for stem, minus the final mixdown.
 pub fn build_stems(inputs: RebuildInputs) -> BuiltStems {
     let signature = inputs.signature;
     let mut cache = inputs.cache;
     let mut stems = Vec::new();
+    let mut processed_mic: Option<Arc<audio::Pcm>> = None;
     for stem in inputs.stems {
-        let Some(samples) = decode_cached(&stem.path, &mut cache) else {
+        let Some(raw) = decode_cached(&stem.path, &mut cache) else {
             continue;
+        };
+        let is_mic = matches!(stem.volume, VolumeSource::MicAudio)
+            || inputs.mic_path.as_deref() == Some(stem.path.as_path());
+        let samples = if inputs.mic_noise_reduction && is_mic {
+            processed_mic
+                .get_or_insert_with(|| {
+                    let mut cleaned = (*raw).clone();
+                    audio::apply_voice_clarity_i16(
+                        &mut cleaned,
+                        AUDIO_SAMPLE_RATE,
+                        AUDIO_CHANNELS as usize,
+                    );
+                    Arc::new(cleaned)
+                })
+                .clone()
+        } else {
+            raw
         };
         stems.push(BuiltStem {
             volume: stem.volume,
@@ -941,5 +962,81 @@ mod tests {
             StemSignature::capture(&first),
             StemSignature::capture(&second)
         );
+    }
+
+    #[test]
+    fn stem_signature_tracks_mic_noise_reduction_toggle() {
+        let first = VideoEditorState {
+            segments: vec![Segment::spanning(4.0)],
+            ..VideoEditorState::default()
+        };
+        let mut second = first.clone();
+        second.audio_style.mic_noise_reduction = true;
+        assert_ne!(
+            StemSignature::capture(&first),
+            StemSignature::capture(&second)
+        );
+    }
+
+    #[test]
+    fn mic_noise_reduction_filters_only_mic_stem_and_matches_export_dsp() {
+        let (_directory, project, mut state) = project_with_every_source();
+        state.music_tracks.clear();
+        state.source_duration = Some(0.5);
+        state.segments = vec![Segment::spanning(0.5)];
+        state.audio_style.mic_noise_reduction = true;
+
+        let frames = AUDIO_SAMPLE_RATE as usize / 2;
+        let raw_mic: audio::Pcm = (0..frames)
+            .flat_map(|frame| {
+                let phase =
+                    frame as f64 * 40.0 * std::f64::consts::TAU / f64::from(AUDIO_SAMPLE_RATE);
+                let sample = (phase.sin() * 10_000.0) as i16;
+                [sample, sample]
+            })
+            .collect();
+        let raw_system: audio::Pcm = (0..frames)
+            .flat_map(|frame| {
+                let phase =
+                    frame as f64 * 440.0 * std::f64::consts::TAU / f64::from(AUDIO_SAMPLE_RATE);
+                let sample = (phase.sin() * 8_000.0) as i16;
+                [sample, sample]
+            })
+            .collect();
+
+        let mic_path = project.join("mic.m4a");
+        let system_path = project.join("system.m4a");
+        let mut cache = HashMap::new();
+        cache.insert(mic_path.clone(), Arc::new(raw_mic.clone()));
+        cache.insert(system_path.clone(), Arc::new(raw_system.clone()));
+
+        let inputs = RebuildInputs::capture(&project, &state, &cache, true);
+        let built = build_stems(inputs);
+
+        assert_eq!(built.cache.get(&mic_path).unwrap().as_ref(), &raw_mic);
+
+        let system_stem = built
+            .stems
+            .iter()
+            .find(|stem| stem.volume == VolumeSource::SystemAudio)
+            .expect("system stem");
+        let mic_stem = built
+            .stems
+            .iter()
+            .find(|stem| stem.volume == VolumeSource::MicAudio)
+            .expect("mic stem");
+
+        let system_rendered: Vec<i16> = system_stem.samples.iter().collect();
+        assert_eq!(system_rendered, raw_system);
+
+        let mut expected_mic = raw_mic.clone();
+        audio::apply_voice_clarity_i16(
+            &mut expected_mic,
+            AUDIO_SAMPLE_RATE,
+            AUDIO_CHANNELS as usize,
+        );
+        let mic_rendered: Vec<i16> = mic_stem.samples.iter().collect();
+        assert_eq!(mic_rendered, expected_mic);
+        assert_ne!(mic_rendered, raw_mic);
     }
 }

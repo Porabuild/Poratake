@@ -14,9 +14,7 @@ impl Render for VideoEditorWindow {
             .as_deref()
             .map(model::project_display_name)
             .unwrap_or_else(|| "Untitled".to_string());
-        let has_cursor_data = self.sidecars.cursor;
         let has_camera = self.sidecars.camera;
-        let has_keyboard = self.sidecars.keyboard;
         let has_mic = self.sidecars.mic;
 
         let title = title_bar::render(
@@ -46,32 +44,13 @@ impl Render for VideoEditorWindow {
             cx,
         );
 
-        let stage_content = match (&self.preview_image, self.preview_status) {
-            (Some(image), _) => img(image.clone())
-                .size_full()
-                .object_fit(gpui::ObjectFit::Contain)
-                .into_any_element(),
-            (None, PreviewStatus::Unavailable) => empty_preview(
-                "Could not read this recording",
-                "The video file could not be decoded. Make sure FFmpeg is installed and the recording is not damaged.",
-                self.path
-                    .as_deref()
-                    .map(|path| SharedString::from(path.to_string_lossy().to_string())),
-                &theme,
-            ),
-            (None, status) => match self.path.as_deref().and_then(model::poster_frame) {
-                Some(path) => img(path)
-                    .size_full()
-                    .object_fit(gpui::ObjectFit::Contain)
-                    .into_any_element(),
-                None if status == PreviewStatus::Loading => loading_preview(&theme),
-                None => empty_preview(
-                    "No video loaded",
-                    "Open a .poratake project to begin editing.",
-                    None,
-                    &theme,
-                ),
-            },
+        let stage_content: gpui::AnyElement = if self.preview_image.is_some() {
+            self.preview_stage
+                .clone()
+                .cached(gpui::StyleRefinement::default().size_full())
+                .into_any_element()
+        } else {
+            self.preview_stage.clone().into_any_element()
         };
 
         let mut stage_box = div()
@@ -108,11 +87,7 @@ impl Render for VideoEditorWindow {
                     return;
                 };
                 owner.update(cx, |editor, cx| {
-                    if editor.is_playing || editor.is_scrubbing || editor.gesture_snapshot.is_some()
-                    {
-                        return;
-                    }
-                    editor.request_frame(cx);
+                    editor.on_preview_viewport_resized((width, height), cx);
                 });
             });
         });
@@ -261,21 +236,15 @@ impl Render for VideoEditorWindow {
             .border_color(theme.border)
             .bg(theme.card);
         if sidebar_open || self.sidebar_closing {
-            sidebar_panel = sidebar_panel.child(panels::render(
-                active_tab,
-                self,
-                &self.state,
-                has_cursor_data,
-                has_camera,
-                has_keyboard,
-                has_mic,
-                self.is_exporting,
-                self.displayed_progress,
-                &self.menu,
-                &theme,
-                window,
-                cx,
-            ));
+            let panel: gpui::AnyElement = if self.can_cache_inspector_sidebar(window, cx) {
+                self.inspector_sidebar
+                    .clone()
+                    .cached(gpui::StyleRefinement::default().size_full())
+                    .into_any_element()
+            } else {
+                self.inspector_sidebar.clone().into_any_element()
+            };
+            sidebar_panel = sidebar_panel.child(panel);
         }
         let sidebar = div()
             .flex()
@@ -398,6 +367,42 @@ impl Render for VideoEditorWindow {
 }
 
 impl VideoEditorWindow {
+    fn can_cache_inspector_sidebar(&self, window: &Window, cx: &App) -> bool {
+        self.is_playing
+            && !self.is_exporting
+            && !self.is_transcribing()
+            && !self.is_keyboard_demo_playing()
+            && !self.sidebar_closing
+            && self.sidebar_resize.is_none()
+            && window
+                .focused(cx)
+                .is_none_or(|focused| focused == self.focus_handle)
+    }
+
+    pub(super) fn render_sidebar_panel_contents(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = active_theme(cx);
+        let active_tab = self.active_tab();
+        panels::render(
+            active_tab,
+            self,
+            &self.state,
+            self.sidecars.cursor,
+            self.sidecars.camera,
+            self.sidecars.keyboard,
+            self.sidecars.mic,
+            self.is_exporting,
+            self.displayed_progress,
+            &self.menu,
+            &theme,
+            window,
+            cx,
+        )
+    }
+
     pub(super) fn title_popover_body(&self, owner: &'static str, cx: &Context<Self>) -> gpui::Div {
         let editor = cx.entity();
         let theme = active_theme(cx);
@@ -458,49 +463,4 @@ impl VideoEditorWindow {
         };
         body
     }
-}
-
-fn empty_preview(
-    title: &'static str,
-    subtitle: &'static str,
-    detail: Option<SharedString>,
-    theme: &crate::theme::vars::ThemeVars,
-) -> gpui::AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(8.0))
-        .text_color(theme.muted_foreground)
-        .child(icon_element("alert-circle", px(32.0)))
-        .child(
-            div()
-                .text_size(px(14.0))
-                .text_color(theme.foreground)
-                .child(title),
-        )
-        .child(div().text_size(px(12.0)).text_center().child(subtitle))
-        .children(detail.map(|detail| {
-            div()
-                .text_size(px(12.0))
-                .font_family(crate::ui::colors::MONO_FONT)
-                .child(detail)
-        }))
-        .into_any_element()
-}
-
-fn loading_preview(theme: &crate::theme::vars::ThemeVars) -> gpui::AnyElement {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .text_color(theme.muted_foreground)
-        .text_size(px(12.0))
-        .child(crate::ui::icon::spinner_element(
-            "video-preview-loading",
-            px(32.0),
-        ))
-        .child("Loading recording...")
-        .into_any_element()
 }

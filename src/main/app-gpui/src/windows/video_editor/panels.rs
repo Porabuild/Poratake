@@ -1,4 +1,7 @@
-use gpui::{div, prelude::*, px, AnyElement, Context, SharedString, Styled};
+use gpui::{
+    div, linear_color_stop, linear_gradient, prelude::*, px, AnyElement, Context, SharedString,
+    Styled,
+};
 use herogpui::gpui;
 
 use crate::editor::annotations::Annotation;
@@ -9,6 +12,7 @@ use crate::ui::menu::MenuHandle;
 use crate::ui::toolbar;
 use crate::windows::video_editor::data_editor;
 use crate::windows::video_editor::drawing_overlay;
+use crate::windows::video_editor::looks::{self, VisualLook};
 use crate::windows::video_editor::model::{self, FocusPoint, MusicTrack, VideoEditorState};
 use crate::windows::video_editor::panel_kit as kit;
 use crate::windows::video_editor::sidebar::SidebarTab;
@@ -41,7 +45,9 @@ pub fn render(
         SidebarTab::Zoom => zoom_panel(view, state, has_cursor_data, theme, window, cx),
         SidebarTab::Drawing => drawing_panel(view, state, theme, window, cx),
         SidebarTab::Camera => camera_panel(view, state, has_camera, theme, window, cx),
-        SidebarTab::Audio => audio_panel(view, state, has_keyboard, menu, theme, window, cx),
+        SidebarTab::Audio => {
+            audio_panel(view, state, has_keyboard, has_mic, menu, theme, window, cx)
+        }
         SidebarTab::Wallpaper => wallpaper_panel(view, state, theme, window, cx),
         SidebarTab::Keyboard => keyboard_panel(view, state, has_keyboard, theme, window, cx),
         SidebarTab::Subtitle => subtitle_panel(view, state, has_mic, theme, window, cx),
@@ -1147,8 +1153,29 @@ fn camera_panel(
         return kit::panel(SidebarTab::Camera, &view.panel_scroll, children, window, cx);
     }
 
-    children.extend([
-        kit::switch_row(
+    let layout_mode = style.normalized_layout_mode();
+    children.push(
+        div()
+            .debug_selector(|| "camera-layout-mode".into())
+            .child(kit::tab_row(
+                "camera-layout-mode",
+                "Layout",
+                layout_mode,
+                &CAMERA_LAYOUT_MODES,
+                theme,
+                cx,
+                |this, value, cx| this.update_camera(cx, move |style| style.layout_mode = value),
+            ))
+            .into_any_element(),
+    );
+
+    if layout_mode == "screen-only" {
+        children.push(kit::note(
+            "Camera overlay is hidden in Screen layout.",
+            theme,
+        ));
+    } else {
+        children.push(kit::switch_row(
             "camera-mirrored",
             "Mirror",
             None,
@@ -1156,75 +1183,95 @@ fn camera_panel(
             theme,
             cx,
             |this, value, cx| this.update_camera(cx, move |style| style.mirrored = value),
-        ),
-        kit::field(
-            "Position",
-            camera_position_grid(&style.position, theme, cx),
-            theme,
-        ),
-        kit::tab_row(
-            "camera-size",
-            "Size",
-            &style.size,
-            &styles::SIZE_OPTIONS,
-            theme,
-            cx,
-            |this, value, cx| this.update_camera(cx, move |style| style.size = value.clone()),
-        ),
-        kit::tab_row(
-            "camera-shape",
-            "Shape",
-            &style.shape,
-            &styles::CAMERA_SHAPES,
-            theme,
-            cx,
-            |this, value, cx| this.update_camera(cx, move |style| style.shape = value.clone()),
-        ),
-        kit::slider_row(
-            "camera-padding",
-            None,
-            "Edge Padding",
-            style.padding,
-            0.0,
-            styles::CAMERA_PADDING_MAX,
-            format!("{}", style.padding.round() as i32),
-            theme,
-            cx,
-            |this, value, cx| this.update_camera(cx, move |style| style.padding = value.round()),
-        ),
-        kit::slider_row(
-            "camera-corners",
-            None,
-            "Radius",
-            style.border_radius,
-            0.0,
-            styles::CAMERA_RADIUS_MAX,
-            format!("{}", style.border_radius.round() as i32),
-            theme,
-            cx,
-            |this, value, cx| {
-                this.update_camera(cx, move |style| style.border_radius = value.round())
-            },
-        ),
-        kit::slider_row(
-            "camera-shadow",
-            None,
-            "Shadow",
-            style.shadow,
-            0.0,
-            styles::CAMERA_SHADOW_MAX,
-            format!("{}", style.shadow.round() as i32),
-            theme,
-            cx,
-            |this, value, cx| this.update_camera(cx, move |style| style.shadow = value.round()),
-        ),
-        kit::reset_button("camera-reset", theme, cx, |this, cx| {
-            this.update_camera(cx, |style| *style = CameraStyle::default());
-        }),
-    ]);
+        ));
+        if layout_mode == "pip" {
+            children.extend([
+                kit::field(
+                    "Position",
+                    camera_position_grid(&style.position, theme, cx),
+                    theme,
+                ),
+                kit::tab_row(
+                    "camera-size",
+                    "Size",
+                    &style.size,
+                    &styles::SIZE_OPTIONS,
+                    theme,
+                    cx,
+                    |this, value, cx| {
+                        this.update_camera(cx, move |style| style.size = value.clone())
+                    },
+                ),
+                kit::tab_row(
+                    "camera-shape",
+                    "Shape",
+                    &style.shape,
+                    &styles::CAMERA_SHAPES,
+                    theme,
+                    cx,
+                    |this, value, cx| {
+                        this.update_camera(cx, move |style| style.shape = value.clone())
+                    },
+                ),
+            ]);
+        }
+        children.extend([
+            kit::slider_row(
+                "camera-padding",
+                None,
+                "Edge Padding",
+                style.padding,
+                0.0,
+                styles::CAMERA_PADDING_MAX,
+                format!("{}", style.padding.round() as i32),
+                theme,
+                cx,
+                |this, value, cx| {
+                    this.update_camera(cx, move |style| style.padding = value.round())
+                },
+            ),
+            kit::slider_row(
+                "camera-corners",
+                None,
+                "Radius",
+                style.border_radius,
+                0.0,
+                styles::CAMERA_RADIUS_MAX,
+                format!("{}", style.border_radius.round() as i32),
+                theme,
+                cx,
+                |this, value, cx| {
+                    this.update_camera(cx, move |style| style.border_radius = value.round())
+                },
+            ),
+            kit::slider_row(
+                "camera-shadow",
+                None,
+                "Shadow",
+                style.shadow,
+                0.0,
+                styles::CAMERA_SHADOW_MAX,
+                format!("{}", style.shadow.round() as i32),
+                theme,
+                cx,
+                |this, value, cx| this.update_camera(cx, move |style| style.shadow = value.round()),
+            ),
+        ]);
+    }
+
+    children.push(kit::reset_button("camera-reset", theme, cx, |this, cx| {
+        this.update_camera(cx, |style| *style = CameraStyle::default());
+    }));
 
     kit::panel(SidebarTab::Camera, &view.panel_scroll, children, window, cx)
 }
+
+const CAMERA_LAYOUT_MODES: [(&str, &str); 4] = [
+    ("pip", "PiP"),
+    ("split", "Split"),
+    ("camera-focus", "Focus"),
+    ("screen-only", "Screen"),
+];
 
 fn camera_position_grid(
     value: &str,
@@ -1289,6 +1336,7 @@ fn audio_panel(
     view: &VideoEditorWindow,
     state: &VideoEditorState,
     has_keyboard: bool,
+    has_mic: bool,
     menu: &MenuHandle,
     theme: &ThemeVars,
     window: &mut gpui::Window,
@@ -1331,12 +1379,31 @@ fn audio_panel(
         .into_any_element()];
 
     let groups = model::music_groups(view.available_music_tracks());
+    let has_mic_group = groups
+        .iter()
+        .any(|group| group[0].source == crate::video::audio_tracks::MIC_SOURCE);
+    let mut rendered_mic_clarity = false;
     if groups.is_empty() {
         children.push(kit::hint("No audio tracks.", theme));
     }
     for group in groups {
         let enabled = group.iter().any(|track| track.enabled);
-        children.push(music_row(group[0], enabled, theme, cx));
+        let show_voice_clarity = !rendered_mic_clarity
+            && enabled
+            && group[0].source == crate::video::audio_tracks::MIC_SOURCE;
+        if show_voice_clarity {
+            rendered_mic_clarity = true;
+        }
+        children.push(music_row(
+            group[0],
+            enabled,
+            show_voice_clarity.then_some(style.mic_noise_reduction),
+            theme,
+            cx,
+        ));
+    }
+    if !has_mic_group && has_mic {
+        children.push(voice_clarity_row(style.mic_noise_reduction, theme, cx));
     }
 
     if has_keyboard {
@@ -1437,9 +1504,29 @@ fn audio_panel(
     kit::panel(SidebarTab::Audio, &view.panel_scroll, children, window, cx)
 }
 
+fn voice_clarity_row(
+    checked: bool,
+    theme: &ThemeVars,
+    cx: &mut Context<VideoEditorWindow>,
+) -> AnyElement {
+    div()
+        .debug_selector(|| "audio-mic-noise-reduction".into())
+        .child(kit::switch_row(
+            "audio-mic-noise-reduction",
+            "Voice clarity",
+            Some("Reduces background hum and fan noise"),
+            checked,
+            theme,
+            cx,
+            |this, value, cx| this.update_audio(cx, move |style| style.mic_noise_reduction = value),
+        ))
+        .into_any_element()
+}
+
 fn music_row(
     track: &MusicTrack,
     enabled: bool,
+    voice_clarity: Option<bool>,
     theme: &ThemeVars,
     cx: &mut Context<VideoEditorWindow>,
 ) -> AnyElement {
@@ -1577,6 +1664,14 @@ fn music_row(
             ));
     }
 
+    if let Some(mic_noise_reduction) = voice_clarity {
+        body = body.child(kit::separator(theme)).child(voice_clarity_row(
+            mic_noise_reduction,
+            theme,
+            cx,
+        ));
+    }
+
     body.into_any_element()
 }
 
@@ -1615,6 +1710,8 @@ fn wallpaper_panel(
             cx,
             |_, _, _| {},
         ),
+        looks_grid(&wallpaper, theme, cx),
+        kit::separator(theme),
         video_backgrounds(view, &wallpaper, theme, cx),
     ];
 
@@ -1718,6 +1815,161 @@ fn wallpaper_panel(
         window,
         cx,
     )
+}
+
+fn looks_grid(
+    wallpaper: &styles::VideoWallpaperSettings,
+    theme: &ThemeVars,
+    cx: &mut Context<VideoEditorWindow>,
+) -> AnyElement {
+    let active = looks::active_look_id(wallpaper);
+    let rows: Vec<AnyElement> = looks::VISUAL_LOOKS
+        .chunks(3)
+        .map(|chunk| {
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .children(
+                    chunk
+                        .iter()
+                        .map(|look| look_card(look, active == Some(look.id), theme, cx)),
+                )
+                .into_any_element()
+        })
+        .collect();
+    kit::field(
+        "Looks",
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .children(rows)
+            .into_any_element(),
+        theme,
+    )
+}
+
+fn look_card(
+    look: &'static VisualLook,
+    selected: bool,
+    theme: &ThemeVars,
+    cx: &mut Context<VideoEditorWindow>,
+) -> AnyElement {
+    let selector = format!("video-look-{}", look.id);
+    let swatch = if look.enabled {
+        let from =
+            crate::theme::color::Srgba::parse(look.colors.first().copied().unwrap_or("#1e293b"))
+                .to_hsla();
+        let to =
+            crate::theme::color::Srgba::parse(look.colors.last().copied().unwrap_or("#0f172a"))
+                .to_hsla();
+        let inset = if look.padding >= 110.0 { 5.0 } else { 4.0 };
+        let frame_radius = if look.corners >= 16.0 { 3.0 } else { 2.0 };
+        div()
+            .w_full()
+            .h(px(26.0))
+            .rounded(px(5.0))
+            .overflow_hidden()
+            .p(px(inset))
+            .bg(linear_gradient(
+                look.angle as f32,
+                linear_color_stop(from, 0.0),
+                linear_color_stop(to, 1.0),
+            ))
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(frame_radius))
+                    .border_1()
+                    .border_color(crate::ui::colors::white(0.35))
+                    .bg(crate::ui::colors::black(0.28)),
+            )
+    } else {
+        div()
+            .w_full()
+            .h(px(26.0))
+            .rounded(px(5.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(theme.muted_foreground)
+            .child(crate::ui::icon::icon_element("maximize-2", px(12.0)))
+    };
+
+    let card_content = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .p(px(5.0))
+        .rounded(px(crate::ui::chrome::RADIUS_MD))
+        .border_1()
+        .border_color(if selected { theme.accent } else { theme.border })
+        .bg(if selected {
+            theme.accent.opacity(0.12)
+        } else {
+            theme.muted_background.opacity(0.45)
+        })
+        .child(swatch)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .font_weight(if selected {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::MEDIUM
+                        })
+                        .text_color(if selected {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(look.name),
+                )
+                .when(selected, |el| {
+                    el.child(
+                        div()
+                            .size(px(6.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(theme.accent),
+                    )
+                }),
+        );
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .debug_selector(move || selector.clone())
+        .child(
+            Button::new(SharedString::from(format!("video-look-{}", look.id)))
+                .aria_label(SharedString::from(format!("{} look", look.name)))
+                .variant(Variant::Ghost)
+                .full_width(true)
+                .radius(px(crate::ui::chrome::RADIUS_MD))
+                .sx(|el| el.h_auto().p(px(0.0)))
+                .on_press(cx.listener(move |this, _event, _window, cx| {
+                    this.update_wallpaper(cx, |wallpaper| look.apply(wallpaper));
+                }))
+                .child(card_content),
+        )
+        .into_any_element()
 }
 
 fn video_backgrounds(
@@ -2777,4 +3029,185 @@ fn export_panel(
         .id("video-export-panel")
         .debug_selector(|| "video-export-panel".to_string())
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use gpui::{px, size};
+    use herogpui::gpui;
+    use herogpui::test::TestWindowExt;
+
+    use crate::video::audio_tracks::MIC_SOURCE;
+    use crate::video::project;
+    use crate::windows::video_editor::looks;
+    use crate::windows::video_editor::model::{self, MusicTrack, Segment, VideoEditorState};
+    use crate::windows::video_editor::sidebar::SidebarTab;
+    use crate::windows::video_editor::VideoEditorWindow;
+
+    fn test_state(cx: &mut gpui::TestAppContext, dir: &Path) {
+        let config = Arc::new(
+            crate::config::store::ConfigStore::load_at(dir.join("config.json"))
+                .expect("load config"),
+        );
+        cx.update(|cx| crate::state::set_test_state(cx, config));
+    }
+
+    #[herogpui::test]
+    fn wallpaper_looks_apply_with_single_step_undo_and_redo(cx: &mut gpui::TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        test_state(cx, directory.path());
+        let (editor, cx) = cx.add_window_view(|_, cx| {
+            let mut editor = VideoEditorWindow::new_for_test(None, cx);
+            editor.open_tab_for_test(SidebarTab::Wallpaper, cx);
+            editor
+        });
+        cx.simulate_resize(size(px(1200.0), px(900.0)));
+        cx.settle();
+
+        for look in &looks::VISUAL_LOOKS {
+            cx.expect(&format!("video-look-{}", look.id));
+        }
+        cx.read(|cx| {
+            assert_eq!(
+                looks::active_look_id(&editor.read(cx).state.wallpaper),
+                Some("minimal")
+            );
+        });
+
+        let studio = cx.expect("video-look-studio-dark").center();
+        cx.simulate_click(studio, gpui::Modifiers::none());
+        cx.settle();
+        cx.read(|cx| {
+            let wallpaper = &editor.read(cx).state.wallpaper;
+            assert_eq!(looks::active_look_id(wallpaper), Some("studio-dark"));
+            assert!(wallpaper.enabled);
+            assert_eq!(wallpaper.padding, 100.0);
+            assert_eq!(wallpaper.corners, 16.0);
+            assert_eq!(wallpaper.shadow, 150.0);
+        });
+
+        cx.update(|_, cx| editor.update(cx, |editor, cx| editor.undo(cx)));
+        cx.settle();
+        cx.read(|cx| {
+            assert_eq!(
+                looks::active_look_id(&editor.read(cx).state.wallpaper),
+                Some("minimal")
+            );
+        });
+
+        cx.update(|_, cx| editor.update(cx, |editor, cx| editor.redo(cx)));
+        cx.settle();
+        cx.read(|cx| {
+            assert_eq!(
+                looks::active_look_id(&editor.read(cx).state.wallpaper),
+                Some("studio-dark")
+            );
+        });
+    }
+
+    #[herogpui::test]
+    fn camera_panel_renders_layout_selector_and_updates_layout_mode_with_undo(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        test_state(cx, directory.path());
+        let project_dir = directory.path().join("CameraLayout.poratake");
+        std::fs::create_dir(&project_dir).unwrap();
+        std::fs::write(project::camera_video_path(&project_dir), b"camera").unwrap();
+        let mut state = VideoEditorState {
+            source_duration: Some(4.0),
+            segments: vec![Segment::spanning(4.0)],
+            ..Default::default()
+        };
+        state.ui.sidebar_open = true;
+        state.ui.sidebar_tab = SidebarTab::Camera.id().into();
+        model::save_state(&project_dir, &state);
+
+        let (editor, cx) =
+            cx.add_window_view(|_, cx| VideoEditorWindow::new_for_test(Some(project_dir), cx));
+        cx.simulate_resize(size(px(1200.0), px(900.0)));
+        cx.settle();
+
+        cx.expect("camera-layout-mode");
+        cx.read(|cx| {
+            assert_eq!(
+                editor.read(cx).state.camera_style.normalized_layout_mode(),
+                "pip"
+            );
+        });
+
+        for mode in ["split", "camera-focus", "screen-only", "pip"] {
+            cx.update(|_, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.update_camera(cx, |style| style.layout_mode = mode.into());
+                });
+            });
+            cx.settle();
+            cx.expect("camera-layout-mode");
+            cx.read(|cx| {
+                assert_eq!(
+                    editor.read(cx).state.camera_style.normalized_layout_mode(),
+                    mode
+                );
+            });
+        }
+
+        cx.update(|_, cx| editor.update(cx, |editor, cx| editor.undo(cx)));
+        cx.settle();
+        cx.read(|cx| {
+            assert_eq!(
+                editor.read(cx).state.camera_style.normalized_layout_mode(),
+                "screen-only"
+            );
+        });
+    }
+
+    #[herogpui::test]
+    fn audio_panel_voice_clarity_switch_toggles_mic_noise_reduction_with_undo(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        test_state(cx, directory.path());
+        let project_dir = directory.path().join("VoiceClarity.poratake");
+        std::fs::create_dir(&project_dir).unwrap();
+        let mut state = VideoEditorState {
+            source_duration: Some(4.0),
+            segments: vec![Segment::spanning(4.0)],
+            music_tracks: vec![MusicTrack {
+                id: "mic".into(),
+                name: "Microphone".into(),
+                source: MIC_SOURCE.into(),
+                end_time: 4.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        state.ui.sidebar_open = true;
+        state.ui.sidebar_tab = SidebarTab::Audio.id().into();
+        model::save_state(&project_dir, &state);
+
+        let (editor, cx) =
+            cx.add_window_view(|_, cx| VideoEditorWindow::new_for_test(Some(project_dir), cx));
+        cx.simulate_resize(size(px(1200.0), px(900.0)));
+        cx.settle();
+
+        let row = cx.expect("audio-mic-noise-reduction");
+        cx.read(|cx| assert!(!editor.read(cx).state.audio_style.mic_noise_reduction));
+
+        let switch_target = gpui::point(row.right() - px(14.0), row.center().y);
+        cx.simulate_click(switch_target, gpui::Modifiers::none());
+        cx.settle();
+        cx.read(|cx| assert!(editor.read(cx).state.audio_style.mic_noise_reduction));
+
+        cx.update(|_, cx| editor.update(cx, |editor, cx| editor.undo(cx)));
+        cx.settle();
+        cx.read(|cx| assert!(!editor.read(cx).state.audio_style.mic_noise_reduction));
+
+        cx.update(|_, cx| editor.update(cx, |editor, cx| editor.redo(cx)));
+        cx.settle();
+        cx.read(|cx| assert!(editor.read(cx).state.audio_style.mic_noise_reduction));
+    }
 }

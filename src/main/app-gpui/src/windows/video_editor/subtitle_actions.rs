@@ -235,11 +235,25 @@ impl VideoEditorWindow {
         format: subtitle_editor::SubtitleExportFormat,
         destination: &Path,
     ) -> Result<(), String> {
-        let Some(data) = self.subtitles.as_ref() else {
+        let Some(data) = self
+            .subtitles
+            .as_ref()
+            .filter(|data| !data.segments.is_empty())
+        else {
             return Err("No subtitles to export".to_string());
         };
+        if let Some(transcription_format) = format.transcription_format() {
+            return crate::video::transcription::export_subtitles_file(
+                &data.segments,
+                destination,
+                transcription_format,
+            );
+        }
         let content = format.serialize(data);
-        if let Some(parent) = destination.parent() {
+        if let Some(parent) = destination
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("Could not create directory: {error}"))?;
         }
@@ -253,7 +267,7 @@ impl VideoEditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.subtitles.is_none() || self.is_file_dialog_open {
+        if !self.has_subtitles() || self.is_file_dialog_open {
             return;
         }
         let stem = self

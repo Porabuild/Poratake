@@ -200,6 +200,7 @@ pub(super) fn encode(
         let frame = compose_pixmap(session, first_frame_duration, timeline_time)?;
         let mut buffer = encoder.take_reusable_buffer();
         bgra_into(&frame, &mut buffer);
+        crate::video::composition::recycle_scratch_pixmap(frame);
         encoder.write_frame(buffer)?;
         progress((index + 1) as f32 / session.total_frames as f32);
     }
@@ -264,17 +265,34 @@ pub(super) fn build_audio(
 ) -> Option<audio::Pcm> {
     let sources = audio_tracks::Sources::resolve(project_path);
     let mut tracks: Vec<audio::Track> = Vec::new();
+    let mut decoded_cache: std::collections::HashMap<PathBuf, audio::Pcm> =
+        std::collections::HashMap::new();
 
     for stem in audio_tracks::stems(&sources, state, source_duration) {
         let volume = stem.volume.resolve(state);
         if volume <= 0.0 {
             continue;
         }
-        let Some(samples) = audio::decode(&stem.path) else {
+        if !decoded_cache.contains_key(&stem.path) {
+            let Some(mut samples) = audio::decode(&stem.path) else {
+                continue;
+            };
+            let is_mic = matches!(stem.volume, audio_tracks::VolumeSource::MicAudio)
+                || sources.mic.as_deref() == Some(stem.path.as_path());
+            if state.audio_style.mic_noise_reduction && is_mic {
+                audio::apply_voice_clarity_i16(
+                    &mut samples,
+                    AUDIO_SAMPLE_RATE,
+                    AUDIO_CHANNELS as usize,
+                );
+            }
+            decoded_cache.insert(stem.path.clone(), samples);
+        }
+        let Some(samples) = decoded_cache.get(&stem.path) else {
             continue;
         };
         tracks.push(audio::Track {
-            samples: audio::place(&samples, &stem.placement),
+            samples: audio::place(samples, &stem.placement),
             volume,
         });
     }

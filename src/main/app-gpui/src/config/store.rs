@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender, TryRecvError};
+use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
 
@@ -15,9 +15,6 @@ use crate::config::schema::SettingsConfig;
 
 const CONFIG_WRITE_DEBOUNCE_MS: u64 = 150;
 
-/// Overrides the profile directory. A parity or smoke run can point the app at
-/// a scratch profile instead of the developer's real config, history and
-/// thumbnails.
 pub const CONFIG_DIR_ENV: &str = poratake_daemon_common::platform::CONFIG_DIR_ENV;
 
 pub(crate) fn config_dir_override() -> Option<PathBuf> {
@@ -79,6 +76,8 @@ struct StoreState {
 pub struct ConfigStore {
     state: std::sync::Arc<RwLock<StoreState>>,
     write_lock: std::sync::Arc<parking_lot::Mutex<()>>,
+    write_signal: std::sync::Arc<parking_lot::Mutex<Option<Sender<()>>>>,
+    persisted: std::sync::Arc<(parking_lot::Mutex<u64>, parking_lot::Condvar)>,
     path: PathBuf,
 }
 
@@ -125,6 +124,11 @@ impl ConfigStore {
         let store = Self {
             state,
             write_lock: std::sync::Arc::new(parking_lot::Mutex::new(())),
+            write_signal: std::sync::Arc::new(parking_lot::Mutex::new(None)),
+            persisted: std::sync::Arc::new((
+                parking_lot::Mutex::new(0),
+                parking_lot::Condvar::new(),
+            )),
             path,
         };
         store.spawn_writer();
@@ -134,33 +138,21 @@ impl ConfigStore {
 
     fn spawn_writer(&self) {
         let (tx, rx) = mpsc::channel::<()>();
-        *WRITE_SIGNAL.lock() = Some(tx);
+        *self.write_signal.lock() = Some(tx);
 
         let shared = self.state.clone();
         let write_lock = self.write_lock.clone();
+        let persisted = self.persisted.clone();
         let path = self.path.clone();
         thread::Builder::new()
             .name("config-writer".into())
             .spawn(move || {
+                let debounce = Duration::from_millis(CONFIG_WRITE_DEBOUNCE_MS);
                 loop {
-                    // Wait until an update is requested; exit when the sender is
-                    // dropped at process shutdown.
                     if rx.recv().is_err() {
                         break;
                     }
-                    // Debounce: keep extending while updates keep arriving so a
-                    // burst collapses into one write.
-                    loop {
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "debounces a burst of config writes into one"
-                        )]
-                        thread::sleep(Duration::from_millis(CONFIG_WRITE_DEBOUNCE_MS));
-                        match rx.try_recv() {
-                            Ok(()) => continue,
-                            Err(TryRecvError::Disconnected | TryRecvError::Empty) => break,
-                        }
-                    }
+                    while rx.recv_timeout(debounce).is_ok() {}
                     loop {
                         let _write = write_lock.lock();
                         let (snapshot, mut retained, policy, revision) = {
@@ -181,6 +173,9 @@ impl ConfigStore {
                         let mut state = shared.write();
                         state.retained_secrets = retained;
                         state.persisted_revision = state.persisted_revision.max(revision);
+                        let mut persisted_rev = persisted.0.lock();
+                        *persisted_rev = (*persisted_rev).max(revision);
+                        persisted.1.notify_all();
                     }
                 }
             })
@@ -208,8 +203,6 @@ impl ConfigStore {
         read(&self.state.read().config)
     }
 
-    /// Applies a mutation to the whole config and schedules the debounced
-    /// save, mirroring `updateConfig`.
     pub fn update<F>(&self, mutate: F)
     where
         F: FnOnce(&mut SettingsConfig),
@@ -219,12 +212,11 @@ impl ConfigStore {
             mutate(&mut guard.config);
             guard.revision = guard.revision.wrapping_add(1);
         }
-        if let Some(tx) = WRITE_SIGNAL.lock().as_ref() {
+        if let Some(tx) = self.write_signal.lock().as_ref() {
             let _ = tx.send(());
         }
     }
 
-    /// Writes any pending change immediately (used on quit).
     pub fn flush(&self) {
         let _write = self.write_lock.lock();
         let (snapshot, mut retained, policy, revision) = {
@@ -243,11 +235,21 @@ impl ConfigStore {
             let mut state = self.state.write();
             state.retained_secrets = retained;
             state.persisted_revision = state.persisted_revision.max(revision);
+            let mut persisted_rev = self.persisted.0.lock();
+            *persisted_rev = (*persisted_rev).max(revision);
+            self.persisted.1.notify_all();
         }
     }
-}
 
-static WRITE_SIGNAL: parking_lot::Mutex<Option<Sender<()>>> = parking_lot::Mutex::new(None);
+    #[cfg(test)]
+    fn wait_for_persisted(&self, revision: u64, timeout: Duration) -> bool {
+        let mut persisted_rev = self.persisted.0.lock();
+        self.persisted
+            .1
+            .wait_while_for(&mut persisted_rev, |current| *current < revision, timeout);
+        *persisted_rev >= revision
+    }
+}
 
 fn write_sync(
     config: &SettingsConfig,
@@ -472,6 +474,39 @@ mod dir_tests {
             .unwrap()
             .starts_with(super::super::cloud_secrets::GPUI_SECRET_PREFIX));
         let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn separate_config_stores_persist_independently_without_overwriting_signals() {
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let path_a = dir_a.path().join("config.json");
+        let path_b = dir_b.path().join("config.json");
+
+        let store_a = super::ConfigStore::load_at(path_a.clone()).expect("store a");
+        let store_b = super::ConfigStore::load_at(path_b.clone()).expect("store b");
+
+        let initial_login = store_a.get().general.start_on_login;
+        let initial_hide = store_b.get().general.hide_menu_bar_icon;
+
+        store_a.update(|config| config.general.start_on_login = !initial_login);
+        store_b.update(|config| config.general.hide_menu_bar_icon = !initial_hide);
+
+        let timeout = std::time::Duration::from_secs(2);
+        assert!(store_a.wait_for_persisted(1, timeout));
+        assert!(store_b.wait_for_persisted(1, timeout));
+
+        let saved_a: super::SettingsConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path_a).expect("saved config a"))
+                .expect("valid config a");
+        let saved_b: super::SettingsConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path_b).expect("saved config b"))
+                .expect("valid config b");
+
+        assert_eq!(saved_a.general.start_on_login, !initial_login);
+        assert_eq!(saved_a.general.hide_menu_bar_icon, initial_hide);
+        assert_eq!(saved_b.general.start_on_login, initial_login);
+        assert_eq!(saved_b.general.hide_menu_bar_icon, !initial_hide);
     }
 }
 

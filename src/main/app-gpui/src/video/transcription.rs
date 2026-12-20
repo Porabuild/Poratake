@@ -460,6 +460,133 @@ pub fn delete(project: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtitleExportFormat {
+    Srt,
+    Vtt,
+}
+
+impl SubtitleExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Srt => "srt",
+            Self::Vtt => "vtt",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Srt => "SRT",
+            Self::Vtt => "VTT",
+        }
+    }
+}
+
+fn prepare_export_cues(segments: &[SubtitleSegment]) -> Vec<(f64, f64, String)> {
+    const MIN_EXPORT_CUE_DURATION: f64 = 0.1;
+
+    let mut cues: Vec<(f64, f64, String)> = segments
+        .iter()
+        .filter_map(|segment| {
+            if !segment.start.is_finite()
+                || !segment.end.is_finite()
+                || segment.end < segment.start
+                || segment.end < 0.0
+            {
+                return None;
+            }
+            let lines: Vec<&str> = segment
+                .text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            if lines.is_empty() {
+                return None;
+            }
+            let start = segment.start.max(0.0);
+            let end = segment.end.max(start);
+            Some((start, end, lines.join("\n")))
+        })
+        .collect();
+
+    cues.sort_by(|left, right| left.0.total_cmp(&right.0));
+
+    let count = cues.len();
+    for index in 0..count {
+        let next_start = (index + 1 < count).then(|| cues[index + 1].0);
+        let (start, end, _) = &mut cues[index];
+        if *end <= *start {
+            *end = *start + MIN_EXPORT_CUE_DURATION;
+        }
+        if let Some(clamped_end) = next_start.filter(|&next| *end > next && next > *start) {
+            *end = clamped_end;
+        }
+    }
+
+    cues
+}
+
+pub fn format_srt(segments: &[SubtitleSegment]) -> String {
+    let cues = prepare_export_cues(segments);
+    if cues.is_empty() {
+        return String::new();
+    }
+    let blocks: Vec<String> = cues
+        .into_iter()
+        .enumerate()
+        .map(|(index, (start, end, text))| {
+            format!(
+                "{}\n{} --> {}\n{}",
+                index + 1,
+                crate::video::sidecars::format_caption_timestamp(start, ',', true),
+                crate::video::sidecars::format_caption_timestamp(end, ',', true),
+                text
+            )
+        })
+        .collect();
+    format!("{}\n", blocks.join("\n\n"))
+}
+
+pub fn format_vtt(segments: &[SubtitleSegment]) -> String {
+    let cues = prepare_export_cues(segments);
+    if cues.is_empty() {
+        return "WEBVTT\n\n".to_string();
+    }
+    let blocks: Vec<String> = cues
+        .into_iter()
+        .map(|(start, end, text)| {
+            format!(
+                "{} --> {}\n{}",
+                crate::video::sidecars::format_caption_timestamp(start, '.', true),
+                crate::video::sidecars::format_caption_timestamp(end, '.', true),
+                text
+            )
+        })
+        .collect();
+    format!("WEBVTT\n\n{}\n", blocks.join("\n\n"))
+}
+
+pub fn export_subtitles_file(
+    segments: &[SubtitleSegment],
+    path: &Path,
+    format: SubtitleExportFormat,
+) -> Result<(), String> {
+    let content = match format {
+        SubtitleExportFormat::Srt => format_srt(segments),
+        SubtitleExportFormat::Vtt => format_vtt(segments),
+    };
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+    }
+    crate::util::atomic_file::write(path, content.as_bytes())
+        .map_err(|error| format!("could not write {}: {error}", path.display()))
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub model: String,
@@ -920,5 +1047,118 @@ mod tests {
         );
         assert!(progress.lock().expect("lock").contains(&15));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subtitle_export_format_metadata_matches_srt_and_vtt() {
+        assert_eq!(SubtitleExportFormat::Srt.extension(), "srt");
+        assert_eq!(SubtitleExportFormat::Srt.label(), "SRT");
+        assert_eq!(SubtitleExportFormat::Vtt.extension(), "vtt");
+        assert_eq!(SubtitleExportFormat::Vtt.label(), "VTT");
+    }
+
+    #[test]
+    fn format_srt_and_vtt_sort_trim_filter_and_clamp_cues() {
+        let segments = vec![
+            SubtitleSegment {
+                start: 7322.05,
+                end: 7325.5,
+                text: "  Two hours in  ".into(),
+                words: None,
+            },
+            SubtitleSegment {
+                start: 1.0,
+                end: 1.0,
+                text: "Instant cue".into(),
+                words: None,
+            },
+            SubtitleSegment {
+                start: 0.0,
+                end: 3.0,
+                text: "  First line \n\n Second line  ".into(),
+                words: None,
+            },
+            SubtitleSegment {
+                start: 2.0,
+                end: 1.5,
+                text: "Negative duration".into(),
+                words: None,
+            },
+            SubtitleSegment {
+                start: 4.0,
+                end: 5.0,
+                text: "   \n  ".into(),
+                words: None,
+            },
+            SubtitleSegment {
+                start: 3661.25,
+                end: 3664.0,
+                text: "Over an hour".into(),
+                words: None,
+            },
+        ];
+
+        let srt = format_srt(&segments);
+        assert_eq!(
+            srt,
+            concat!(
+                "1\n00:00:00,000 --> 00:00:01,000\nFirst line\nSecond line\n\n",
+                "2\n00:00:01,000 --> 00:00:01,100\nInstant cue\n\n",
+                "3\n01:01:01,250 --> 01:01:04,000\nOver an hour\n\n",
+                "4\n02:02:02,050 --> 02:02:05,500\nTwo hours in\n"
+            )
+        );
+
+        let vtt = format_vtt(&segments);
+        assert_eq!(
+            vtt,
+            concat!(
+                "WEBVTT\n\n",
+                "00:00:00.000 --> 00:00:01.000\nFirst line\nSecond line\n\n",
+                "00:00:01.000 --> 00:00:01.100\nInstant cue\n\n",
+                "01:01:01.250 --> 01:01:04.000\nOver an hour\n\n",
+                "02:02:02.050 --> 02:02:05.500\nTwo hours in\n"
+            )
+        );
+
+        assert_eq!(format_srt(&[]), "");
+        assert_eq!(format_vtt(&[]), "WEBVTT\n\n");
+    }
+
+    #[test]
+    fn export_subtitles_file_writes_srt_and_vtt_and_round_trips_srt() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let segments = vec![
+            SubtitleSegment {
+                start: 0.5,
+                end: 2.25,
+                text: "Hello world".into(),
+                words: None,
+            },
+            SubtitleSegment {
+                start: 3600.0,
+                end: 3602.75,
+                text: "One hour mark".into(),
+                words: None,
+            },
+        ];
+
+        let srt_path = dir.path().join("nested").join("captions.srt");
+        export_subtitles_file(&segments, &srt_path, SubtitleExportFormat::Srt).expect("export srt");
+        let srt_content = std::fs::read_to_string(&srt_path).expect("read srt");
+        let parsed = parse_srt(&srt_content);
+        assert_eq!(parsed.segments.len(), 2);
+        assert!((parsed.segments[0].start - 0.5).abs() < 0.001);
+        assert!((parsed.segments[0].end - 2.25).abs() < 0.001);
+        assert_eq!(parsed.segments[0].text, "Hello world");
+        assert!((parsed.segments[1].start - 3600.0).abs() < 0.001);
+        assert!((parsed.segments[1].end - 3602.75).abs() < 0.001);
+        assert_eq!(parsed.segments[1].text, "One hour mark");
+
+        let vtt_path = dir.path().join("captions.vtt");
+        export_subtitles_file(&segments, &vtt_path, SubtitleExportFormat::Vtt).expect("export vtt");
+        let vtt_content = std::fs::read_to_string(&vtt_path).expect("read vtt");
+        assert!(vtt_content.starts_with("WEBVTT\n\n"));
+        assert!(vtt_content.contains("01:00:00.000 --> 01:00:02.750\nOne hour mark"));
     }
 }

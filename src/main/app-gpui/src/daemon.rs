@@ -85,10 +85,11 @@ impl ExitSignal {
         self.notify.notify_all();
     }
 
-    fn wait(&self, grace: Duration) {
+    fn wait(&self, grace: Duration) -> bool {
         let mut exited = self.exited.lock();
         self.notify
             .wait_while_for(&mut exited, |done| !*done, grace);
+        *exited
     }
 }
 
@@ -117,6 +118,7 @@ struct DaemonInner {
     pending: Mutex<HashMap<String, Pending>>,
     next_id: AtomicU64,
     shutting_down: AtomicBool,
+    shutdown_signal: ExitSignal,
     restart_attempts: AtomicU32,
     event_handlers: Mutex<HashMap<u64, EventHandler>>,
     next_event_handler: AtomicU64,
@@ -175,7 +177,7 @@ fn find_daemon_binary() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(format!("src/main/daemon/{BINARY}")))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn wait_for_child_exit(pid: u32) -> std::io::Result<bool> {
     let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
     loop {
@@ -195,6 +197,56 @@ fn wait_for_child_exit(pid: u32) -> std::io::Result<bool> {
             Some(libc::EINTR) => continue,
             Some(libc::ECHILD) => return Ok(false),
             _ => return Err(error),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_child_exit(process: std::os::windows::io::OwnedHandle) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+
+    let result = unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), INFINITE) };
+    if result == WAIT_OBJECT_0 {
+        return Ok(true);
+    }
+    if result == WAIT_FAILED {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(false)
+}
+
+struct ChildExitWatcher {
+    #[cfg(unix)]
+    pid: u32,
+    #[cfg(windows)]
+    process: std::os::windows::io::OwnedHandle,
+}
+
+impl ChildExitWatcher {
+    fn new(child: &Child) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self { pid: child.id() })
+        }
+        #[cfg(windows)]
+        {
+            let process = std::os::windows::io::AsHandle::as_handle(child)
+                .try_clone_to_owned()
+                .map_err(|error| anyhow!("failed to duplicate daemon process handle: {error}"))?;
+            Ok(Self { process })
+        }
+    }
+
+    fn wait(self) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        {
+            wait_for_child_exit(self.pid)
+        }
+        #[cfg(windows)]
+        {
+            wait_for_child_exit(self.process)
         }
     }
 }
@@ -267,6 +319,7 @@ impl DaemonHandle {
                 pending: Mutex::new(HashMap::new()),
                 next_id: AtomicU64::new(1),
                 shutting_down: AtomicBool::new(false),
+                shutdown_signal: ExitSignal::default(),
                 restart_attempts: AtomicU32::new(0),
                 event_handlers: Mutex::new(HashMap::new()),
                 next_event_handler: AtomicU64::new(1),
@@ -320,7 +373,6 @@ impl DaemonHandle {
         Ok(())
     }
 
-    /// Starts the daemon and waits for its `system:ready` event.
     pub fn start(&self) -> Result<()> {
         let _lifecycle = self.inner.lifecycle.lock();
         if self.inner.shutting_down.load(Ordering::SeqCst) {
@@ -341,9 +393,6 @@ impl DaemonHandle {
                     crate::config::store::CONFIG_DIR_ENV,
                     crate::config::store::config_dir(),
                 );
-            // The shell resolves FFmpeg with bundle-aware fallbacks the
-            // standalone daemon cannot see; hand the answer over so both
-            // processes agree on one binary.
             let ffmpeg = crate::video::ffmpeg_path();
             if ffmpeg.is_file() {
                 command.env("PORATAKE_FFMPEG_PATH", &ffmpeg);
@@ -362,6 +411,14 @@ impl DaemonHandle {
             .map_err(|error| anyhow!("failed to spawn daemon: {error}"))?;
 
         let pid = child.id();
+        let watcher = match ChildExitWatcher::new(&child) {
+            Ok(watcher) => watcher,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
         let stdin = child.stdin.take().expect("daemon stdin");
         let stdout = child.stdout.take().expect("daemon stdout");
 
@@ -383,7 +440,7 @@ impl DaemonHandle {
             let exit_signal = Arc::new(ExitSignal::default());
             *self.inner.exit_signal.lock() = Some(exit_signal.clone());
             self.spawn_reader(stdout, startup_tx.clone())
-                .and_then(|()| self.watch_child_by_pid(pid, startup_tx, exit_signal))
+                .and_then(|()| self.watch_child(pid, watcher, startup_tx, exit_signal))
                 .and_then(|()| {
                     startup_rx
                         .recv_timeout(Duration::from_secs(10))
@@ -443,45 +500,20 @@ impl DaemonHandle {
             .map_err(|error| anyhow!("failed to spawn daemon reader: {error}"))
     }
 
-    fn watch_child_by_pid(
+    fn watch_child(
         &self,
         pid: u32,
+        watcher: ChildExitWatcher,
         startup: SyncSender<DaemonStartup>,
         exit_signal: Arc<ExitSignal>,
     ) -> Result<()> {
         let inner = self.inner.clone();
         thread::Builder::new()
             .name("daemon-watchdog".into())
-            .spawn(move || {
-                #[cfg(target_os = "macos")]
-                match wait_for_child_exit(pid) {
-                    Ok(true) => {
-                        inner.handle_exit(pid, &startup, &exit_signal);
-                        return;
-                    }
-                    Ok(false) => return,
-                    Err(error) => eprintln!("[daemon] failed to watch child exit: {error}"),
-                }
-                loop {
-                    #[expect(clippy::disallowed_methods, reason = "polls the shared child handle for exit where no exit watcher is available")]
-                    thread::sleep(Duration::from_millis(250));
-                    let status = {
-                        let mut guard = inner.child.lock();
-                        match guard.as_mut() {
-                            Some(child) if child.id() == pid => {
-                                Some(matches!(child.try_wait(), Ok(Some(_))))
-                            }
-                            _ => None,
-                        }
-                    };
-                    let Some(exited) = status else {
-                        break;
-                    };
-                    if exited {
-                        inner.handle_exit(pid, &startup, &exit_signal);
-                        break;
-                    }
-                }
+            .spawn(move || match watcher.wait() {
+                Ok(true) => inner.handle_exit(pid, &startup, &exit_signal),
+                Ok(false) => {}
+                Err(error) => eprintln!("[daemon] failed to watch child exit: {error}"),
             })
             .map(|_| ())
             .map_err(|error| anyhow!("failed to spawn daemon watcher: {error}"))
@@ -489,6 +521,7 @@ impl DaemonHandle {
 
     pub fn stop(&self) {
         self.inner.shutting_down.store(true, Ordering::SeqCst);
+        self.inner.shutdown_signal.signal();
         if let Some(startup) = self.inner.startup.lock().take() {
             let _ = startup.try_send(DaemonStartup::Cancelled);
         }
@@ -518,14 +551,13 @@ impl DaemonHandle {
         self.inner.reject_all_pending("Daemon stopped");
     }
 
-    /// Calls `module.method`, returning the parsed `result`.
-    fn call(&self, module: &str, method: &str, params: Option<Value>) -> Result<Value> {
-        self.call_with_timeout(
-            module,
-            method,
-            params,
-            Duration::from_millis(REQUEST_TIMEOUT_MS),
-        )
+    fn call(
+        &self,
+        module: &'static str,
+        method: &'static str,
+        params: Option<Value>,
+    ) -> Result<Value> {
+        self.begin_request(module, method, params)?()
     }
 
     pub fn screenshot(&self) -> ScreenshotClient<'_> {
@@ -600,13 +632,12 @@ impl DaemonHandle {
 
     fn call_with_timeout(
         &self,
-        module: &str,
-        method: &str,
+        module: &'static str,
+        method: &'static str,
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<Value> {
-        let (id, rx) = self.begin_call(module, method, params)?;
-        self.wait_for_call(module, method, id, rx, timeout)
+        self.begin_request_with_timeout(module, method, params, timeout)?()
     }
 
     fn wait_for_call(
@@ -645,24 +676,30 @@ impl DaemonHandle {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    fn begin_timed_call(
+    pub fn begin_request(
         &self,
         module: &'static str,
         method: &'static str,
         params: Option<Value>,
     ) -> Result<impl FnOnce() -> Result<Value> + Send + 'static> {
+        self.begin_request_with_timeout(
+            module,
+            method,
+            params,
+            Duration::from_millis(REQUEST_TIMEOUT_MS),
+        )
+    }
+
+    pub fn begin_request_with_timeout(
+        &self,
+        module: &'static str,
+        method: &'static str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<impl FnOnce() -> Result<Value> + Send + 'static> {
         let (id, response) = self.begin_call(module, method, params)?;
         let daemon = self.clone();
-        Ok(move || {
-            daemon.wait_for_call(
-                module,
-                method,
-                id,
-                response,
-                Duration::from_millis(REQUEST_TIMEOUT_MS),
-            )
-        })
+        Ok(move || daemon.wait_for_call(module, method, id, response, timeout))
     }
 
     fn begin_call(
@@ -780,25 +817,21 @@ pub struct CameraPreviewClient<'a> {
 impl CameraPreviewClient<'_> {
     pub fn show(&self, request: &CameraPreviewRequest) -> Result<()> {
         self.daemon.ensure_running()?;
-        self.call(
-            CameraPreviewMethod::Show,
-            Some(serde_json::to_value(request)?),
-        )
+        self.begin_show(request)?()
     }
 
     pub fn hide(&self) -> Result<()> {
         if !self.daemon.is_running() {
             return Ok(());
         }
-        self.call(CameraPreviewMethod::Hide, None)
+        self.begin_hide()?()
     }
 
-    #[cfg(target_os = "macos")]
     pub fn begin_show(
         &self,
         request: &CameraPreviewRequest,
     ) -> Result<impl FnOnce() -> Result<()> + Send + 'static> {
-        let wait = self.daemon.begin_timed_call(
+        let wait = self.daemon.begin_request(
             CAMERA_PREVIEW_MODULE,
             CameraPreviewMethod::Show.id(),
             Some(serde_json::to_value(request)?),
@@ -812,9 +845,8 @@ impl CameraPreviewClient<'_> {
         })
     }
 
-    #[cfg(target_os = "macos")]
     pub fn begin_hide(&self) -> Result<impl FnOnce() -> Result<()> + Send + 'static> {
-        let wait = self.daemon.begin_timed_call(
+        let wait = self.daemon.begin_request(
             CAMERA_PREVIEW_MODULE,
             CameraPreviewMethod::Hide.id(),
             None,
@@ -822,12 +854,11 @@ impl CameraPreviewClient<'_> {
         Ok(move || wait().map(|_| ()))
     }
 
-    #[cfg(target_os = "macos")]
     pub fn begin_update(
         &self,
         request: &CameraPreviewUpdateRequest,
     ) -> Result<impl FnOnce() -> Result<Value> + Send + 'static> {
-        self.daemon.begin_timed_call(
+        self.daemon.begin_request(
             CAMERA_PREVIEW_MODULE,
             CameraPreviewMethod::Update.id(),
             Some(serde_json::to_value(request)?),
@@ -837,37 +868,24 @@ impl CameraPreviewClient<'_> {
     #[cfg(not(target_os = "macos"))]
     pub fn update(&self, request: &CameraPreviewUpdateRequest) -> Result<()> {
         self.daemon.ensure_running()?;
-        self.call(
-            CameraPreviewMethod::Update,
-            Some(serde_json::to_value(request)?),
-        )
+        self.begin_update(request)?().map(|_| ())
     }
 
     #[cfg(any(not(target_os = "macos"), feature = "parity"))]
     pub fn set_content_protection(&self, enabled: bool) -> Result<()> {
         self.daemon.ensure_running()?;
-        self.call(
-            CameraPreviewMethod::SetContentProtection,
-            Some(serde_json::to_value(ContentProtectionRequest { enabled })?),
-        )
+        self.begin_content_protection(enabled)?().map(|_| ())
     }
 
-    #[cfg(target_os = "macos")]
     pub fn begin_content_protection(
         &self,
         enabled: bool,
     ) -> Result<impl FnOnce() -> Result<Value> + Send + 'static> {
-        self.daemon.begin_timed_call(
+        self.daemon.begin_request(
             CAMERA_PREVIEW_MODULE,
             CameraPreviewMethod::SetContentProtection.id(),
             Some(serde_json::to_value(ContentProtectionRequest { enabled })?),
         )
-    }
-
-    fn call(&self, method: CameraPreviewMethod, params: Option<Value>) -> Result<()> {
-        self.daemon
-            .call(CAMERA_PREVIEW_MODULE, method.id(), params)
-            .map(|_| ())
     }
 }
 
@@ -1109,12 +1127,12 @@ impl ScreenRecorderClient<'_> {
 
     #[cfg(not(target_os = "macos"))]
     pub fn pause(&self) -> Result<()> {
-        self.call(ScreenRecorderMethod::Pause, None)
+        self.begin_pause_change(true)?()
     }
 
     #[cfg(not(target_os = "macos"))]
     pub fn resume(&self) -> Result<()> {
-        self.call(ScreenRecorderMethod::Resume, None)
+        self.begin_pause_change(false)?()
     }
 
     pub fn stop(&self) -> Result<ScreenRecordingStop> {
@@ -1149,18 +1167,14 @@ impl ScreenRecorderClient<'_> {
 
     #[cfg(not(target_os = "macos"))]
     pub fn set_microphone(&self, request: ScreenRecorderMicrophoneRequest) -> Result<()> {
-        self.call(
-            ScreenRecorderMethod::SetMicrophone,
-            Some(serde_json::to_value(request)?),
-        )
+        self.begin_microphone(request)?()
     }
 
     #[cfg(not(target_os = "macos"))]
     pub fn set_system_audio(&self, enabled: bool) -> Result<()> {
-        self.toggle(ScreenRecorderMethod::SetSystemAudio, enabled)
+        self.begin_system_audio(enabled)?()
     }
 
-    #[cfg(target_os = "macos")]
     pub fn begin_pause_change(
         &self,
         paused: bool,
@@ -1173,7 +1187,6 @@ impl ScreenRecorderClient<'_> {
         self.begin_setting(method, None)
     }
 
-    #[cfg(target_os = "macos")]
     pub fn begin_system_audio(
         &self,
         enabled: bool,
@@ -1186,7 +1199,6 @@ impl ScreenRecorderClient<'_> {
         )
     }
 
-    #[cfg(target_os = "macos")]
     pub fn begin_microphone(
         &self,
         request: ScreenRecorderMicrophoneRequest,
@@ -1197,7 +1209,6 @@ impl ScreenRecorderClient<'_> {
         )
     }
 
-    #[cfg(target_os = "macos")]
     fn begin_setting(
         &self,
         method: ScreenRecorderMethod,
@@ -1205,11 +1216,10 @@ impl ScreenRecorderClient<'_> {
     ) -> Result<impl FnOnce() -> Result<()> + Send + 'static> {
         let wait = self
             .daemon
-            .begin_timed_call(SCREEN_RECORDER_MODULE, method.id(), params)?;
+            .begin_request(SCREEN_RECORDER_MODULE, method.id(), params)?;
         Ok(move || wait().map(|_| ()))
     }
 
-    #[cfg(target_os = "macos")]
     pub fn begin_camera(
         &self,
         enabled: bool,
@@ -1224,24 +1234,7 @@ impl ScreenRecorderClient<'_> {
 
     #[cfg(not(target_os = "macos"))]
     pub fn set_camera(&self, enabled: bool) -> Result<()> {
-        self.toggle(ScreenRecorderMethod::SetCamera, enabled)
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn toggle(&self, method: ScreenRecorderMethod, enabled: bool) -> Result<()> {
-        self.call(
-            method,
-            Some(serde_json::to_value(ScreenRecorderToggleRequest {
-                enabled,
-            })?),
-        )
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn call(&self, method: ScreenRecorderMethod, params: Option<Value>) -> Result<()> {
-        self.daemon
-            .call(SCREEN_RECORDER_MODULE, method.id(), params)
-            .map(|_| ())
+        self.begin_camera(enabled)?()
     }
 }
 
@@ -1416,7 +1409,7 @@ impl ScrollCaptureClient<'_> {
             None => (ScrollCaptureMethod::StopAutoScroll, None),
         };
         self.daemon
-            .begin_timed_call(SCROLL_CAPTURE_MODULE, method.id(), params)
+            .begin_request(SCROLL_CAPTURE_MODULE, method.id(), params)
     }
 
     #[cfg(any(test, all(windows, feature = "parity")))]
@@ -1784,11 +1777,9 @@ impl DaemonInner {
             "[daemon] Restarting in {delay}ms (attempt {})",
             attempts + 1
         );
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "spaces daemon restarts with exponential backoff"
-        )]
-        thread::sleep(Duration::from_millis(delay));
+        if self.shutdown_signal.wait(Duration::from_millis(delay)) {
+            return;
+        }
 
         if self.shutting_down.load(Ordering::SeqCst) || self.child.lock().is_some() {
             return;
@@ -1955,7 +1946,7 @@ done
         daemon.stop();
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn daemon_crash_rejects_pending_request_and_restarts() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2175,10 +2166,7 @@ done
             "Daemon is shutting down"
         );
         assert!(!daemon.is_running());
-        #[cfg(target_os = "macos")]
         assert!(!wait_for_child_exit(pid).unwrap());
-        #[cfg(not(target_os = "macos"))]
-        let _ = pid;
     }
 
     #[cfg(unix)]
@@ -2271,10 +2259,7 @@ done
             received.recv_timeout(Duration::from_secs(2)).unwrap(),
             poratake_daemon_common::contract::SYSTEM_EXIT_EVENT
         );
-        #[cfg(target_os = "macos")]
         assert!(!wait_for_child_exit(pid).unwrap());
-        #[cfg(not(target_os = "macos"))]
-        let _ = pid;
     }
 
     #[cfg(unix)]
@@ -2313,10 +2298,7 @@ done
         assert!(directory.path().join("daemon.quit").is_file());
         assert!(!directory.path().join("daemon.clean").is_file());
         assert!(!daemon.is_running());
-        #[cfg(target_os = "macos")]
         assert!(!wait_for_child_exit(pid).unwrap());
-        #[cfg(not(target_os = "macos"))]
-        let _ = pid;
     }
 
     #[test]
@@ -2451,5 +2433,105 @@ done
         assert_eq!(parsed.boxes.len(), 1);
         assert_eq!(parsed.boxes[0].text, "alice@example.com");
         assert_eq!(parsed.boxes[0].confidence, Some(0.99));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn begin_request_and_camera_preview_helpers_complete_off_thread() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = directory.path().join("daemon");
+        std::fs::write(
+            &fixture,
+            r#"#!/bin/sh
+printf '%s\n' '{"event":"system:ready"}'
+while IFS= read -r request; do
+    case "$request" in
+        *'"method":"quit"'*) exit 0 ;;
+        *'"method":"show"'*)
+            id=${request#*'"id":"'}
+            id=${id%%'"'*}
+            printf '{"id":"%s","success":true,"result":{"visible":true}}\n' "$id"
+            ;;
+        *'"method":"hide"'*)
+            id=${request#*'"id":"'}
+            id=${id%%'"'*}
+            printf '{"id":"%s","success":true,"result":{"visible":false}}\n' "$id"
+            ;;
+        *)
+            id=${request#*'"id":"'}
+            id=${id%%'"'*}
+            printf '{"id":"%s","success":true,"result":{"ok":true}}\n' "$id"
+            ;;
+    esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let daemon = DaemonHandle::with_binary(fixture);
+        daemon.start().unwrap();
+
+        let wait_ping = daemon.begin_request("fixture", "ping", None).unwrap();
+        let ping_result = thread::spawn(wait_ping).join().unwrap().unwrap();
+        assert_eq!(ping_result, json!({"ok": true}));
+
+        let request = CameraPreviewRequest {
+            device_id: None,
+            device_name: None,
+            resolution: None,
+            flipped: None,
+            x: None,
+            y: None,
+        };
+        let wait_show = daemon.camera_preview().begin_show(&request).unwrap();
+        thread::spawn(wait_show).join().unwrap().unwrap();
+
+        let wait_hide = daemon.camera_preview().begin_hide().unwrap();
+        thread::spawn(wait_hide).join().unwrap().unwrap();
+
+        daemon.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_wakes_restart_backoff_without_waiting_for_delay() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::Instant;
+
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = directory.path().join("daemon");
+        std::fs::write(
+            &fixture,
+            r#"#!/bin/sh
+printf '%s\n' '{"event":"system:ready"}'
+while IFS= read -r request; do
+    case "$request" in
+        *'"method":"crash"'*) exit 42 ;;
+        *'"method":"quit"'*) exit 0 ;;
+    esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let daemon = DaemonHandle::with_binary(fixture);
+        let (exited_tx, exited_rx) = std::sync::mpsc::sync_channel(1);
+        let _subscription = daemon.subscribe(Arc::new(move |event, _| {
+            if event == poratake_daemon_common::contract::SYSTEM_EXIT_EVENT {
+                let _ = exited_tx.try_send(());
+            }
+        }));
+        daemon.start().unwrap();
+        let _ = daemon.begin_call("fixture", "crash", None).unwrap();
+        exited_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let started = Instant::now();
+        daemon.stop();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(!daemon.is_running());
     }
 }

@@ -26,18 +26,32 @@ pub enum SubtitleExportFormat {
 impl SubtitleExportFormat {
     pub const ALL: [Self; 3] = [Self::Srt, Self::Vtt, Self::Txt];
 
-    pub fn extension(self) -> &'static str {
+    pub fn transcription_format(self) -> Option<crate::video::transcription::SubtitleExportFormat> {
         match self {
-            Self::Srt => "srt",
-            Self::Vtt => "vtt",
-            Self::Txt => "txt",
+            Self::Srt => Some(crate::video::transcription::SubtitleExportFormat::Srt),
+            Self::Vtt => Some(crate::video::transcription::SubtitleExportFormat::Vtt),
+            Self::Txt => None,
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self.transcription_format() {
+            Some(format) => format.extension(),
+            None => "txt",
         }
     }
 
     pub fn label(self) -> &'static str {
+        match self.transcription_format() {
+            Some(format) => format.label(),
+            None => "TXT",
+        }
+    }
+
+    pub fn button_label(self) -> &'static str {
         match self {
-            Self::Srt => "SRT",
-            Self::Vtt => "VTT",
+            Self::Srt => "Export .srt",
+            Self::Vtt => "Export .vtt",
             Self::Txt => "TXT",
         }
     }
@@ -333,7 +347,7 @@ fn export_format_button(
     cx: &mut Context<VideoEditorWindow>,
 ) -> AnyElement {
     let _ = theme;
-    let label = format.label();
+    let label = format.button_label();
     let selector = format.selector();
     div()
         .debug_selector(move || selector.into())
@@ -342,6 +356,7 @@ fn export_format_button(
                 .variant(Variant::Tertiary)
                 .size(Size::Sm)
                 .label(label)
+                .sx(|el| el.h(px(26.0)).px(px(7.0)).text_size(px(11.0)))
                 .content(move |_| {
                     icon_label(
                         "download",
@@ -593,15 +608,17 @@ pub fn render_cue_editor(
             .into_any_element(),
     );
 
-    let mut export_row = div().flex().flex_row().flex_wrap().gap(px(6.0));
-    for format in SubtitleExportFormat::ALL {
-        export_row = export_row.child(export_format_button(format, theme, cx));
+    if !data.segments.is_empty() {
+        let mut export_row = div().flex().flex_row().flex_wrap().gap(px(6.0));
+        for format in SubtitleExportFormat::ALL {
+            export_row = export_row.child(export_format_button(format, theme, cx));
+        }
+        elements.push(kit::field(
+            "Export Subtitles",
+            export_row.into_any_element(),
+            theme,
+        ));
     }
-    elements.push(kit::field(
-        "Export Transcript",
-        export_row.into_any_element(),
-        theme,
-    ));
 
     let mut list = div().flex().flex_col().gap(px(8.0));
     for (index, segment) in data.segments.iter().enumerate() {

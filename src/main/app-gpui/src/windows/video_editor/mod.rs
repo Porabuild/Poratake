@@ -4,6 +4,7 @@ pub mod drawing_overlay;
 pub mod drawing_paint;
 mod export_controller;
 mod layout;
+pub mod looks;
 mod media;
 pub mod model;
 pub mod panel_kit;
@@ -11,6 +12,7 @@ pub mod panels;
 mod playback;
 pub mod preview;
 mod preview_controller;
+mod preview_stage;
 mod project_actions;
 mod shortcuts;
 pub mod sidebar;
@@ -47,6 +49,7 @@ pub(super) use std::time::Duration;
 use layout::{should_persist_video_editor_size, video_editor_window_geometry};
 use media::{first_frame_duration, materialize_builtin_audio_tracks, subtitle_summary};
 use playback::PlaybackClock;
+use preview_stage::{InspectorSidebarView, PreviewStageView, PreviewStatus};
 
 pub(super) use gpui::{
     canvas, div, img, prelude::*, px, size, App, Bounds, Context, DispatchPhase, Entity,
@@ -103,14 +106,6 @@ pub struct DrawDrag {
     pub kind: TrackKind,
     pub start: f64,
     pub end: f64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PreviewStatus {
-    Idle,
-    Loading,
-    Ready,
-    Unavailable,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -193,6 +188,9 @@ pub struct VideoEditorWindow {
     has_system_audio: Option<bool>,
     preview_status: PreviewStatus,
     preview_image: Option<Arc<gpui::RenderImage>>,
+    preview_stage: Entity<PreviewStageView>,
+    inspector_sidebar: Entity<InspectorSidebarView>,
+    skip_next_sidebar_notify: Cell<bool>,
     compose_in_flight: bool,
     preview_frame_cancellation: Option<smol::channel::Sender<()>>,
     preview_camera_wait: Option<smol::channel::Sender<()>>,
@@ -448,6 +446,9 @@ impl VideoEditorWindow {
         let mut subtitle_editor = subtitle_editor::SubtitleEditorState::default();
         subtitle_editor.sync(subtitles.as_ref(), true, cx);
         let sidecars = SidecarPresence::probe(path.as_deref());
+        let preview_stage = cx.new(|_| PreviewStageView::new(path.clone()));
+        let editor = cx.entity();
+        let inspector_sidebar = cx.new(|cx| InspectorSidebarView::new(editor, cx));
         Self {
             path,
             sidecars,
@@ -485,6 +486,9 @@ impl VideoEditorWindow {
             has_system_audio: None,
             preview_status: PreviewStatus::Idle,
             preview_image: None,
+            preview_stage,
+            inspector_sidebar,
+            skip_next_sidebar_notify: Cell::new(false),
             compose_in_flight: false,
             preview_frame_cancellation: None,
             preview_camera_wait: None,

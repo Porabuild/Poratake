@@ -2,13 +2,26 @@ use super::playback::PlaybackClock;
 use super::*;
 
 impl VideoEditorWindow {
+    fn sync_preview_stage_status(&self, cx: &mut Context<Self>) {
+        let status = self.preview_status;
+        let path = self.path.clone();
+        self.preview_stage.update(cx, |stage, cx| {
+            stage.set_status(status, path);
+            cx.notify();
+        });
+    }
+
     pub(super) fn load_preview(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.path.clone() else {
             return;
         };
         let state = self.state.clone();
+        let initial_max_size = Some(preview::initial_preview_decode_ceiling(
+            *self.preview_viewport_physical.borrow(),
+        ));
         self.invalidate_preview_frames();
         self.preview_status = PreviewStatus::Loading;
+        self.sync_preview_stage_status(cx);
         self.refresh_subtitle_count();
         cx.notify();
 
@@ -17,7 +30,11 @@ impl VideoEditorWindow {
             let opened = cx
                 .background_executor()
                 .spawn(async move {
-                    let source = preview::Source::open(&opening_path, state)?;
+                    let source = preview::Source::open_with_max_size(
+                        &opening_path,
+                        state,
+                        initial_max_size,
+                    )?;
                     let has_system_audio = source.info().has_embedded_audio.map(|embedded| {
                         embedded || project::system_audio_path(&opening_path).is_file()
                     });
@@ -48,11 +65,13 @@ impl VideoEditorWindow {
                         this.source = Some(Arc::new(parking_lot::Mutex::new(source)));
                         this.adopt_source_duration(duration, cx);
                         this.preview_status = PreviewStatus::Ready;
+                        this.sync_preview_stage_status(cx);
                         this.request_frame(cx);
                     }
                     None => {
                         this.has_system_audio = None;
                         this.preview_status = PreviewStatus::Unavailable;
+                        this.sync_preview_stage_status(cx);
                     }
                 }
                 if refresh_audio {
@@ -175,6 +194,63 @@ impl VideoEditorWindow {
         }
     }
 
+    pub(super) fn on_preview_viewport_resized(
+        &mut self,
+        viewport: (u32, u32),
+        cx: &mut Context<Self>,
+    ) {
+        let ceiling = preview::viewport_decode_ceiling(viewport);
+        if let Some(mut source) = self.source.as_ref().and_then(|source| source.try_lock()) {
+            source.set_preview_max_size(Some(ceiling));
+        }
+        if self.is_playing || self.is_scrubbing || self.gesture_snapshot.is_some() {
+            return;
+        }
+        self.request_frame(cx);
+    }
+
+    pub(super) fn apply_preview_frame(
+        &mut self,
+        image: Arc<gpui::RenderImage>,
+        cx: &mut Context<Self>,
+    ) {
+        let first_frame = self.preview_image.is_none();
+        self.preview_stage.update(cx, |stage, cx| {
+            stage.set_frame(Some(image.clone()));
+            cx.notify();
+        });
+        if let Some(previous) = self.preview_image.replace(image) {
+            cx.drop_image(previous, None);
+        }
+        self.refresh_draft_redact_preview(cx);
+        if self.should_notify_window_on_frame(first_frame) {
+            cx.notify();
+        }
+    }
+
+    fn should_notify_window_on_frame(&self, first_frame: bool) -> bool {
+        if first_frame || self.drawing_stroke.is_some() {
+            return true;
+        }
+        self.state.ui.sidebar_open
+            && self.active_tab() == SidebarTab::Zoom
+            && self
+                .selected_zoom_segment()
+                .is_some_and(|segment| segment.target_mode.as_deref() == Some("manual"))
+    }
+
+    fn active_subtitle_cue_for_sidebar(&self) -> Option<usize> {
+        if !self.state.ui.sidebar_open || self.active_tab() != SidebarTab::Subtitle {
+            return None;
+        }
+        let video_time = subtitle_editor::current_video_time(
+            &self.state,
+            self.playhead,
+            first_frame_duration(&self.state),
+        );
+        subtitle_editor::active_cue_index(self.subtitles.as_ref(), video_time)
+    }
+
     pub(super) fn request_frame(&mut self, cx: &mut Context<Self>) {
         if self.preview_window_hidden {
             self.refresh_preview_on_show = true;
@@ -187,6 +263,7 @@ impl VideoEditorWindow {
         let time = self.preview_playhead.unwrap_or(self.playhead);
         let active_motion = self.is_playing || self.is_scrubbing || self.gesture_snapshot.is_some();
         let viewport_physical = *self.preview_viewport_physical.borrow();
+        let preview_decode_ceiling = viewport_physical.map(preview::viewport_decode_ceiling);
         let max_dimensions =
             preview_max_dimensions(active_motion, self.preview_quality, viewport_physical);
         let camera_visible_in_playback = self.is_playing
@@ -231,6 +308,9 @@ impl VideoEditorWindow {
                     let started = std::time::Instant::now();
                     let mut decode_wait = Duration::ZERO;
                     let mut guard = source.lock();
+                    if let Some(ceiling) = preview_decode_ceiling {
+                        guard.set_preview_max_size(Some(ceiling));
+                    }
                     let image = guard
                         .compose_measured(
                             time,
@@ -242,8 +322,11 @@ impl VideoEditorWindow {
                                 .as_ref()
                                 .map(|wait| (wait, &executor)),
                         )
-                        .as_ref()
-                        .and_then(preview::to_render_image_opaque);
+                        .and_then(|pixmap| {
+                            let image = preview::to_render_image_opaque(&pixmap);
+                            crate::video::composition::recycle_scratch_pixmap(pixmap);
+                            image
+                        });
                     if release_at_end && !cancelled.is_closed() {
                         guard.release_buffered_frames();
                     }
@@ -288,12 +371,10 @@ impl VideoEditorWindow {
                         );
                     }
                     if let Some(image) = composed {
-                        if let Some(previous) = this.preview_image.replace(image) {
-                            cx.drop_image(previous, None);
-                        }
-                        this.refresh_draft_redact_preview(cx);
+                        this.apply_preview_frame(image, cx);
+                    } else if !this.is_playing {
+                        cx.notify();
                     }
-                    cx.notify();
                 }
                 if this.queued_frame.take().is_some() {
                     this.request_frame(cx);
@@ -388,6 +469,7 @@ impl VideoEditorWindow {
         let Some(clock) = self.playback_clock else {
             return false;
         };
+        let prev_cue = self.active_subtitle_cue_for_sidebar();
         let total = self.total_duration();
         let next = clock.position(cx.background_executor().now());
         self.playhead = next.min(total);
@@ -402,6 +484,10 @@ impl VideoEditorWindow {
                 return true;
             }
             self.autoscroll_timeline();
+        }
+        let next_cue = self.active_subtitle_cue_for_sidebar();
+        if self.is_playing && prev_cue == next_cue {
+            self.skip_next_sidebar_notify.set(true);
         }
         self.request_frame(cx);
         cx.notify();

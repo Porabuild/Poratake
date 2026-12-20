@@ -41,6 +41,104 @@ fn force_opaque_bgra(bytes: &mut [u8]) {
     }
 }
 
+fn align_even_capped(value: u32, cap: u32) -> u32 {
+    let capped = value.min(cap);
+    if capped <= 1 {
+        return capped.max(1);
+    }
+    (capped & !1).max(2)
+}
+
+pub fn resolve_decode_dimensions(
+    src_w: u32,
+    src_h: u32,
+    max_size: Option<(u32, u32)>,
+) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 {
+        return (src_w, src_h);
+    }
+    let Some((max_w, max_h)) = max_size else {
+        return (src_w, src_h);
+    };
+    if max_w == 0 || max_h == 0 || (src_w <= max_w && src_h <= max_h) {
+        return (src_w, src_h);
+    }
+    let scale = (f64::from(max_w) / f64::from(src_w)).min(f64::from(max_h) / f64::from(src_h));
+    let target_w = align_even_capped((f64::from(src_w) * scale).round() as u32, max_w.min(src_w));
+    let target_h = align_even_capped((f64::from(src_h) * scale).round() as u32, max_h.min(src_h));
+    (target_w, target_h)
+}
+
+#[cfg(any(windows, test))]
+fn downscale_bgra_frame(
+    frame: &DecodedFrame,
+    target_width: u32,
+    target_height: u32,
+    pool: &crate::video::frame_pool::FramePool,
+) -> DecodedFrame {
+    if target_width == 0
+        || target_height == 0
+        || frame.width == 0
+        || frame.height == 0
+        || (target_width == frame.width && target_height == frame.height)
+    {
+        return frame.clone();
+    }
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    let dst_w = target_width as usize;
+    let dst_h = target_height as usize;
+    let expected_src_len = src_w.saturating_mul(src_h).saturating_mul(4);
+    if frame.bgra.len() < expected_src_len {
+        return frame.clone();
+    }
+    let mut out = pool.take(dst_w * dst_h * 4);
+    let src = frame.bgra.as_slice();
+    let x_coords: Vec<(usize, usize, u32)> = (0..dst_w)
+        .map(|x| {
+            let mapped = ((x as f64 + 0.5) * src_w as f64 / dst_w as f64 - 0.5)
+                .clamp(0.0, (src_w - 1) as f64);
+            let x0 = mapped.floor() as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let frac = ((mapped - x0 as f64) * 256.0).round() as u32;
+            (x0 * 4, x1 * 4, frac)
+        })
+        .collect();
+    for y in 0..dst_h {
+        let mapped_y =
+            ((y as f64 + 0.5) * src_h as f64 / dst_h as f64 - 0.5).clamp(0.0, (src_h - 1) as f64);
+        let y0 = mapped_y.floor() as usize;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let wy = ((mapped_y - y0 as f64) * 256.0).round() as u32;
+        let wy_inv = 256 - wy;
+        let row0 = y0 * src_w * 4;
+        let row1 = y1 * src_w * 4;
+        let dst_row = y * dst_w * 4;
+        for (x, &(x0, x1, wx)) in x_coords.iter().enumerate() {
+            let wx_inv = 256 - wx;
+            let p00 = row0 + x0;
+            let p10 = row0 + x1;
+            let p01 = row1 + x0;
+            let p11 = row1 + x1;
+            let dst_offset = dst_row + x * 4;
+            for channel in 0..3 {
+                let top =
+                    u32::from(src[p00 + channel]) * wx_inv + u32::from(src[p10 + channel]) * wx;
+                let bottom =
+                    u32::from(src[p01 + channel]) * wx_inv + u32::from(src[p11 + channel]) * wx;
+                let value = (top * wy_inv + bottom * wy + 32_768) >> 16;
+                out[dst_offset + channel] = value.min(255) as u8;
+            }
+            out[dst_offset + 3] = 255;
+        }
+    }
+    DecodedFrame {
+        width: target_width,
+        height: target_height,
+        bgra: pool.share(out),
+    }
+}
+
 /// A decoded frame in BGRA, the layout GPUI composites in.
 #[derive(Clone)]
 pub struct DecodedFrame {
@@ -145,6 +243,7 @@ enum FramePosition {
 enum Command {
     Frame(FrameCommand),
     ReleaseFrames,
+    SetMaxDecodeSize(Option<(u32, u32)>),
 }
 
 struct FrameCommand {
@@ -244,13 +343,22 @@ impl DecoderOpening {
 }
 
 impl VideoDecoder {
-    /// Opens `path`, returning `None` when the file cannot be decoded on this
-    /// platform or has no video stream.
     pub fn open(path: &Path) -> Option<Self> {
         Self::begin_open(path)?.finish()
     }
 
+    pub fn open_with_max_size(path: &Path, max_decode_size: Option<(u32, u32)>) -> Option<Self> {
+        Self::begin_open_with_max_size(path, max_decode_size)?.finish()
+    }
+
     pub(crate) fn begin_open(path: &Path) -> Option<DecoderOpening> {
+        Self::begin_open_with_max_size(path, None)
+    }
+
+    pub(crate) fn begin_open_with_max_size(
+        path: &Path,
+        max_decode_size: Option<(u32, u32)>,
+    ) -> Option<DecoderOpening> {
         let (commands, command_rx) = mpsc::channel();
         let (info_tx, info) = smol::channel::bounded(1);
         let owned = path.to_path_buf();
@@ -258,7 +366,7 @@ impl VideoDecoder {
 
         std::thread::Builder::new()
             .name("video-decoder".into())
-            .spawn(move || backend::run(owned, command_rx, info_tx))
+            .spawn(move || backend::run(owned, max_decode_size, command_rx, info_tx))
             .ok()?;
 
         Some(DecoderOpening {
@@ -268,12 +376,16 @@ impl VideoDecoder {
         })
     }
 
+    pub fn set_preview_max_size(&self, max_decode_size: Option<(u32, u32)>) {
+        let _ = self
+            .commands
+            .send(Command::SetMaxDecodeSize(max_decode_size));
+    }
+
     pub fn info(&self) -> VideoInfo {
         self.info
     }
 
-    /// Decodes the frame at `time` seconds. Blocking, so callers run it on the
-    /// background executor.
     pub fn frame_at(&self, time: f64) -> Option<DecodedFrame> {
         self.frame_at_interruptible(time, None)
     }
@@ -420,6 +532,7 @@ mod backend {
 
     pub fn run(
         path: PathBuf,
+        initial_max_decode_size: Option<(u32, u32)>,
         commands: Receiver<Command>,
         info_tx: smol::channel::Sender<Option<VideoInfo>>,
     ) {
@@ -431,17 +544,15 @@ mod backend {
                 return;
             }
 
-            let reader = match open_reader(&path) {
-                Some(reader) => reader,
-                None => {
-                    let _ = info_tx.try_send(None);
-                    let _ = MFShutdown();
-                    CoUninitialize();
-                    return;
-                }
+            let pool = crate::video::frame_pool::FramePool::new(2);
+            let Some((reader, info, initial_frame)) = open_reader_with_fallback(&path, &pool)
+            else {
+                let _ = info_tx.try_send(None);
+                let _ = MFShutdown();
+                CoUninitialize();
+                return;
             };
 
-            let info = describe(&reader);
             let _ = info_tx.try_send(Some(info));
             if !info.is_valid() {
                 drop(reader);
@@ -450,20 +561,32 @@ mod backend {
                 return;
             }
 
-            let mut cursor = DecodeCursor::default();
-            let pool = crate::video::frame_pool::FramePool::new(2);
+            let mut cursor = DecodeCursor {
+                current: initial_frame,
+                next: None,
+            };
+            let preview_pool = crate::video::frame_pool::FramePool::new(2);
+            let mut max_decode_size = initial_max_decode_size;
             while let Ok(command) = commands.recv() {
-                let Command::Frame(FrameCommand {
+                let FrameCommand {
                     position,
                     reply,
                     cancelled,
                     superseded,
                     abandoned,
-                }) = command
-                else {
-                    cursor.clear();
-                    pool.clear();
-                    continue;
+                } = match command {
+                    Command::Frame(frame) => frame,
+                    Command::ReleaseFrames => {
+                        cursor.clear();
+                        pool.clear();
+                        preview_pool.clear();
+                        continue;
+                    }
+                    Command::SetMaxDecodeSize(next) => {
+                        max_decode_size = next;
+                        preview_pool.clear();
+                        continue;
+                    }
                 };
                 if abandoned.is_closed()
                     || cancelled.as_ref().is_some_and(FrameCancellation::is_closed)
@@ -474,15 +597,27 @@ mod backend {
                     reply.send(None);
                     continue;
                 }
-                let time = match position {
-                    FramePosition::First => 0.0,
-                    FramePosition::Time(time, None) => time,
-                    FramePosition::Time(_, Some(_)) => {
-                        reply.send(None);
-                        continue;
-                    }
+                let (time, explicit_size) = match position {
+                    FramePosition::First => (0.0, None),
+                    FramePosition::Time(time, size) => (time, size),
                 };
-                let frame = read_frame(&reader, time, info, &mut cursor, &pool);
+                let target_size = match explicit_size {
+                    Some((width, height)) if width > 0 && height > 0 => Some((width, height)),
+                    Some(_) => None,
+                    None => max_decode_size.and_then(|limit| {
+                        let resolved =
+                            resolve_decode_dimensions(info.width, info.height, Some(limit));
+                        (resolved != (info.width, info.height)).then_some(resolved)
+                    }),
+                };
+                let frame = read_frame(&reader, time, info, &mut cursor, &pool).map(|frame| {
+                    match target_size {
+                        Some((width, height)) if (width, height) != (frame.width, frame.height) => {
+                            downscale_bgra_frame(&frame, width, height, &preview_pool)
+                        }
+                        _ => frame,
+                    }
+                });
                 reply.send(frame);
             }
 
@@ -492,18 +627,46 @@ mod backend {
         }
     }
 
-    unsafe fn open_reader(path: &Path) -> Option<IMFSourceReader> {
+    unsafe fn open_reader_with_fallback(
+        path: &Path,
+        pool: &crate::video::frame_pool::FramePool,
+    ) -> Option<(IMFSourceReader, VideoInfo, Option<TimedFrame>)> {
+        if let Some(reader) = open_reader_with_mode(path, true) {
+            let mut info = describe(&reader);
+            let initial = info
+                .is_valid()
+                .then(|| probe_initial_frame(&reader, &mut info, pool))
+                .flatten();
+            if let Some(initial) = initial {
+                return Some((reader, info, Some(initial)));
+            }
+            drop(reader);
+        }
+        let reader = open_reader_with_mode(path, false)?;
+        let info = describe(&reader);
+        Some((reader, info, None))
+    }
+
+    unsafe fn open_reader_with_mode(path: &Path, hardware: bool) -> Option<IMFSourceReader> {
         let attributes = {
             let mut attributes: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut attributes, 2).ok()?;
+            MFCreateAttributes(&mut attributes, 3).ok()?;
             let attributes = attributes?;
-            // Lets the reader insert a converter so it can hand back RGB32.
             attributes
                 .SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)
                 .ok()?;
-            attributes
-                .SetUINT32(&MF_SOURCE_READER_DISABLE_DXVA, 1)
-                .ok()?;
+            if hardware {
+                attributes
+                    .SetUINT32(&MF_SOURCE_READER_DISABLE_DXVA, 0)
+                    .ok()?;
+                attributes
+                    .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
+                    .ok()?;
+            } else {
+                attributes
+                    .SetUINT32(&MF_SOURCE_READER_DISABLE_DXVA, 1)
+                    .ok()?;
+            }
             attributes
         };
 
@@ -525,6 +688,45 @@ mod backend {
             .ok()?;
 
         Some(reader)
+    }
+
+    unsafe fn probe_initial_frame(
+        reader: &IMFSourceReader,
+        info: &mut VideoInfo,
+        pool: &crate::video::frame_pool::FramePool,
+    ) -> Option<TimedFrame> {
+        for _ in 0..32 {
+            let mut stream_flags = 0u32;
+            let mut timestamp = 0i64;
+            let mut sample: Option<IMFSample> = None;
+            reader
+                .ReadSample(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    0,
+                    None,
+                    Some(&mut stream_flags),
+                    Some(&mut timestamp),
+                    Some(&mut sample),
+                )
+                .ok()?;
+            if stream_flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                return None;
+            }
+            if stream_flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                let updated = describe(reader);
+                if updated.is_valid() {
+                    *info = updated;
+                }
+            }
+            if stream_flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                return None;
+            }
+            if let Some(sample) = sample {
+                let frame = copy_sample(&sample, *info, pool)?;
+                return Some(TimedFrame { timestamp, frame });
+            }
+        }
+        None
     }
 
     unsafe fn describe(reader: &IMFSourceReader) -> VideoInfo {
@@ -664,6 +866,9 @@ mod backend {
                 )
                 .ok()?;
 
+            if stream_flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                return None;
+            }
             if stream_flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 if let Some((timestamp, sample)) = candidate {
                     let frame = copy_sample(&sample, info, pool)?;
@@ -908,6 +1113,7 @@ mod backend {
 
     pub fn run(
         path: PathBuf,
+        initial_max_decode_size: Option<(u32, u32)>,
         commands: Receiver<Command>,
         info_tx: smol::channel::Sender<Option<VideoInfo>>,
     ) {
@@ -919,17 +1125,24 @@ mod backend {
         let _ = info_tx.try_send(Some(media.video));
         let mut decoder = None;
         let mut decoder_size = None;
+        let mut max_decode_size = initial_max_decode_size;
         while let Ok(command) = commands.recv() {
-            let Command::Frame(FrameCommand {
+            let FrameCommand {
                 position,
                 reply,
                 cancelled,
                 superseded,
                 abandoned,
-            }) = command
-            else {
-                drop(decoder.take());
-                continue;
+            } = match command {
+                Command::Frame(frame) => frame,
+                Command::ReleaseFrames => {
+                    drop(decoder.take());
+                    continue;
+                }
+                Command::SetMaxDecodeSize(next) => {
+                    max_decode_size = next;
+                    continue;
+                }
             };
             let wait = FrameWait {
                 cancelled: cancelled.as_ref(),
@@ -940,10 +1153,20 @@ mod backend {
                 reply.send(None);
                 continue;
             }
-            let size = match position {
+            let explicit_size = match position {
                 FramePosition::First => None,
                 FramePosition::Time(_, size) => size,
             };
+            let size = explicit_size.or_else(|| {
+                max_decode_size.and_then(|limit| {
+                    let resolved = resolve_decode_dimensions(
+                        media.video.width,
+                        media.video.height,
+                        Some(limit),
+                    );
+                    (resolved != (media.video.width, media.video.height)).then_some(resolved)
+                })
+            });
             if size != decoder_size {
                 drop(decoder.take());
                 decoder_size = size;
@@ -1332,7 +1555,7 @@ mod backend {
             Scaling::Native => "showinfo=checksum=0".to_owned(),
             mode => {
                 let flags = if matches!(mode, Scaling::Preview) {
-                    ":flags=bilinear"
+                    ":flags=fast_bilinear"
                 } else {
                     ""
                 };
@@ -2220,6 +2443,47 @@ printf '\042\000\000\377'
             .expect("random seek video frame");
             assert_eq!(random.bgra.as_slice(), first.bgra.as_slice());
         }
+
+        #[test]
+        fn preview_scaling_passes_fast_bilinear_filter_to_ffmpeg() {
+            let directory = tempfile::tempdir().expect("temp directory");
+            let ffmpeg = directory.path().join("ffmpeg");
+            std::fs::write(
+                &ffmpeg,
+                "#!/bin/sh\nprintf '%s' \"$*\" > \"$0.args\"\nprintf '[Parsed_showinfo] n:0 pts:0 pts_time:0\\n' >&2\nprintf '\\010\\020\\030\\377\\040\\050\\060\\377\\070\\100\\110\\377\\120\\130\\140\\377'\n",
+            )
+            .expect("fake ffmpeg");
+            let mut permissions = std::fs::metadata(&ffmpeg).expect("meta").permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&ffmpeg, permissions).expect("chmod");
+            let source = directory.path().join("source.mp4");
+            let media = MediaInfo {
+                video: VideoInfo {
+                    width: 2,
+                    height: 2,
+                    duration: 1.0,
+                    frame_rate: 30.0,
+                    ..Default::default()
+                },
+                start_time: 0.0,
+                scaling: Scaling::Preview,
+            };
+            let frame = read_frame(
+                &ffmpeg,
+                &source,
+                0.0,
+                media,
+                &mut None,
+                FrameWait::default(),
+            )
+            .expect("scaled frame");
+            assert_eq!((frame.width, frame.height), (2, 2));
+            let args = std::fs::read_to_string(directory.path().join("ffmpeg.args")).unwrap();
+            assert!(
+                args.contains("scale=2:2:flags=fast_bilinear,setsar=1,showinfo=checksum=0"),
+                "{args}"
+            );
+        }
     }
 }
 
@@ -2229,6 +2493,7 @@ mod backend {
 
     pub fn run(
         _path: PathBuf,
+        _initial_max_decode_size: Option<(u32, u32)>,
         commands: Receiver<Command>,
         info_tx: smol::channel::Sender<Option<VideoInfo>>,
     ) {
@@ -2257,7 +2522,9 @@ mod tests {
     fn expect_frame(command: Command) -> FrameCommand {
         match command {
             Command::Frame(command) => command,
-            Command::ReleaseFrames => panic!("expected a frame request"),
+            Command::ReleaseFrames | Command::SetMaxDecodeSize(_) => {
+                panic!("expected a frame request")
+            }
         }
     }
 
@@ -3717,5 +3984,94 @@ mod tests {
             .frame_rate(),
             120.0
         );
+    }
+
+    #[test]
+    fn resolve_decode_dimensions_caps_even_and_never_upscales() {
+        assert_eq!(resolve_decode_dimensions(3840, 2160, None), (3840, 2160));
+        assert_eq!(
+            resolve_decode_dimensions(3840, 2160, Some((1920, 1080))),
+            (1920, 1080)
+        );
+        assert_eq!(
+            resolve_decode_dimensions(3840, 2160, Some((1280, 720))),
+            (1280, 720)
+        );
+        assert_eq!(
+            resolve_decode_dimensions(1280, 720, Some((1920, 1080))),
+            (1280, 720)
+        );
+        assert_eq!(
+            resolve_decode_dimensions(2160, 3840, Some((1920, 1080))),
+            (608, 1080)
+        );
+        let (w, h) = resolve_decode_dimensions(1920, 1080, Some((1001, 1001)));
+        assert_eq!(w % 2, 0);
+        assert_eq!(h % 2, 0);
+        assert!(w <= 1001 && h <= 1001);
+        assert_eq!((w, h), (1000, 562));
+        assert_eq!(
+            resolve_decode_dimensions(3840, 2160, Some((0, 720))),
+            (3840, 2160)
+        );
+        assert_eq!(
+            resolve_decode_dimensions(0, 2160, Some((1280, 720))),
+            (0, 2160)
+        );
+    }
+
+    #[test]
+    fn downscale_bgra_frame_preserves_quadrants_and_forces_opaque_alpha() {
+        let mut bgra = vec![0u8; 4 * 4 * 4];
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let offset = (y * 4 + x) * 4;
+                let color = match (x >= 2, y >= 2) {
+                    (false, false) => [200, 10, 20, 0],
+                    (true, false) => [10, 200, 20, 64],
+                    (false, true) => [10, 20, 200, 128],
+                    (true, true) => [220, 220, 220, 200],
+                };
+                bgra[offset..offset + 4].copy_from_slice(&color);
+            }
+        }
+        let source = DecodedFrame {
+            width: 4,
+            height: 4,
+            bgra: bgra.into(),
+        };
+        let pool = crate::video::frame_pool::FramePool::new(2);
+        let scaled = downscale_bgra_frame(&source, 2, 2, &pool);
+        assert_eq!((scaled.width, scaled.height), (2, 2));
+        assert_eq!(scaled.bgra.len(), 2 * 2 * 4);
+        assert_eq!(&scaled.bgra[0..4], &[200, 10, 20, 255]);
+        assert_eq!(&scaled.bgra[4..8], &[10, 200, 20, 255]);
+        assert_eq!(&scaled.bgra[8..12], &[10, 20, 200, 255]);
+        assert_eq!(&scaled.bgra[12..16], &[220, 220, 220, 255]);
+
+        let same = downscale_bgra_frame(&source, 4, 4, &pool);
+        assert_eq!(same.bgra.as_slice(), source.bgra.as_slice());
+    }
+
+    #[test]
+    fn preview_max_size_commands_and_missing_file_open_behave_cleanly() {
+        let missing = crate::util::test_paths::unique_temp("poratake-missing-preview.mov");
+        assert!(VideoDecoder::open_with_max_size(&missing, Some((1280, 720))).is_none());
+
+        let (commands, receiver) = mpsc::channel();
+        let decoder = VideoDecoder {
+            commands,
+            info: VideoInfo::default(),
+        };
+        decoder.set_preview_max_size(Some((1280, 720)));
+        decoder.set_preview_max_size(None);
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            Command::SetMaxDecodeSize(Some((1280, 720)))
+        ));
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            Command::SetMaxDecodeSize(None)
+        ));
     }
 }

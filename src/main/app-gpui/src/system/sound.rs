@@ -1,17 +1,150 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
-use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::OnceLock;
+use std::thread;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use rodio::mixer::Mixer;
-use rodio::{queue, Decoder, DeviceSinkBuilder, Source};
+use rodio::{queue, Decoder, DeviceSinkBuilder, MixerDeviceSink, Source};
 
 pub const CAPTURE_SOUND: &str = "sounds/capture.wav";
 
 const STREAM_START_GRACE: Duration = Duration::from_secs(1);
 const UNKNOWN_DURATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+trait AudioSink {
+    fn mixer(&self) -> &Mixer;
+}
+
+impl AudioSink for MixerDeviceSink {
+    fn mixer(&self) -> &Mixer {
+        self.mixer()
+    }
+}
+
+enum WorkerCommand {
+    Acquire(mpsc::Sender<anyhow::Result<(u64, Mixer, bool)>>),
+    Invalidate(u64),
+}
+
+struct SoundPlayer {
+    tx: mpsc::Sender<WorkerCommand>,
+}
+
+impl SoundPlayer {
+    fn spawn<T, O>(open_sink: O) -> anyhow::Result<Self>
+    where
+        T: AudioSink + 'static,
+        O: FnMut() -> anyhow::Result<T> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("sound-output".into())
+            .spawn(move || run_sink_worker(rx, open_sink))
+            .map_err(|error| anyhow::anyhow!("failed to spawn sound worker: {error}"))?;
+        Ok(Self { tx })
+    }
+
+    fn acquire(&self) -> anyhow::Result<(u64, Mixer, bool)> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(WorkerCommand::Acquire(reply_tx))
+            .map_err(|_| anyhow::anyhow!("audio output worker unavailable"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("audio output worker disconnected"))?
+    }
+
+    fn invalidate(&self, generation: u64) {
+        let _ = self.tx.send(WorkerCommand::Invalidate(generation));
+    }
+
+    fn play_with<S, F>(
+        &self,
+        first_source: S,
+        first_timeout: Duration,
+        mut retry_source: F,
+    ) -> anyhow::Result<()>
+    where
+        S: Source + Send + 'static,
+        F: FnMut() -> anyhow::Result<(S, Duration)>,
+    {
+        let (generation, mixer, reused) = self.acquire()?;
+        let Err(error) = play_on_mixer(&mixer, first_source, first_timeout) else {
+            return Ok(());
+        };
+        self.invalidate(generation);
+        if !reused {
+            return Err(error);
+        }
+        let (source, timeout) = retry_source()?;
+        let (retry_generation, retry_mixer, _) = self.acquire()?;
+        match play_on_mixer(&retry_mixer, source, timeout) {
+            Ok(()) => Ok(()),
+            Err(retry_error) => {
+                self.invalidate(retry_generation);
+                Err(retry_error)
+            }
+        }
+    }
+}
+
+fn run_sink_worker<T, O>(rx: mpsc::Receiver<WorkerCommand>, mut open_sink: O)
+where
+    T: AudioSink,
+    O: FnMut() -> anyhow::Result<T>,
+{
+    let mut cached: Option<(u64, T)> = None;
+    let mut next_generation = 1_u64;
+    while let Ok(command) = rx.recv() {
+        match command {
+            WorkerCommand::Acquire(reply) => {
+                if let Some((generation, sink)) = &cached {
+                    let _ = reply.send(Ok((*generation, sink.mixer().clone(), true)));
+                    continue;
+                }
+                match open_sink() {
+                    Ok(sink) => {
+                        let generation = next_generation;
+                        next_generation = next_generation.wrapping_add(1);
+                        let mixer = sink.mixer().clone();
+                        cached = Some((generation, sink));
+                        let _ = reply.send(Ok((generation, mixer, false)));
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
+            }
+            WorkerCommand::Invalidate(generation) => {
+                if cached
+                    .as_ref()
+                    .is_some_and(|(current, _)| *current == generation)
+                {
+                    cached = None;
+                }
+            }
+        }
+    }
+}
+
+static DEFAULT_PLAYER: OnceLock<Option<SoundPlayer>> = OnceLock::new();
+
+fn open_default_sink() -> anyhow::Result<MixerDeviceSink> {
+    let mut sink = DeviceSinkBuilder::open_default_sink()
+        .map_err(|error| anyhow::anyhow!("failed to open audio output device: {error}"))?;
+    sink.log_on_drop(false);
+    Ok(sink)
+}
+
+fn default_player() -> Option<&'static SoundPlayer> {
+    DEFAULT_PLAYER
+        .get_or_init(|| SoundPlayer::spawn(open_default_sink).ok())
+        .as_ref()
+}
 
 pub fn play_asset(relative: &str) -> anyhow::Result<()> {
     let path = crate::util::resources::public_asset_path(relative)
@@ -22,10 +155,15 @@ pub fn play_asset(relative: &str) -> anyhow::Result<()> {
 pub fn play_file(path: &Path) -> anyhow::Result<()> {
     let source = decode(path)?;
     let timeout = playback_timeout(source.total_duration());
-    let mut sink = DeviceSinkBuilder::open_default_sink()
-        .map_err(|error| anyhow::anyhow!("failed to open audio output device: {error}"))?;
-    sink.log_on_drop(false);
-    play_on_mixer(sink.mixer(), source, timeout)
+    let Some(player) = default_player() else {
+        let sink = open_default_sink()?;
+        return play_on_mixer(sink.mixer(), source, timeout);
+    };
+    player.play_with(source, timeout, || {
+        let retry = decode(path)?;
+        let retry_timeout = playback_timeout(retry.total_duration());
+        Ok((retry, retry_timeout))
+    })
 }
 
 fn playback_timeout(duration: Option<Duration>) -> Duration {
@@ -63,6 +201,8 @@ fn decode(path: &Path) -> anyhow::Result<Decoder<BufReader<File>>> {
 #[cfg(test)]
 mod tests {
     use std::num::NonZero;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use rodio::buffer::SamplesBuffer;
@@ -80,6 +220,61 @@ mod tests {
         let channels = NonZero::new(1).expect("channels");
         let sample_rate = NonZero::new(44_100).expect("sample rate");
         SamplesBuffer::new(channels, sample_rate, samples)
+    }
+
+    struct DrainingTestSink {
+        mixer: Mixer,
+        stop: Arc<AtomicBool>,
+        drainer: Option<thread::JoinHandle<()>>,
+    }
+
+    impl DrainingTestSink {
+        fn new(disconnected: bool) -> (Self, Arc<AtomicBool>) {
+            let (mixer, mut output) = test_mixer();
+            let stop = Arc::new(AtomicBool::new(disconnected));
+            if disconnected {
+                drop(output);
+                return (
+                    Self {
+                        mixer,
+                        stop: stop.clone(),
+                        drainer: None,
+                    },
+                    stop,
+                );
+            }
+            let flag = stop.clone();
+            let drainer = thread::spawn(move || {
+                while !flag.load(Ordering::Acquire) {
+                    if output.next().is_none() {
+                        thread::yield_now();
+                    }
+                }
+            });
+            (
+                Self {
+                    mixer,
+                    stop: stop.clone(),
+                    drainer: Some(drainer),
+                },
+                stop,
+            )
+        }
+    }
+
+    impl AudioSink for DrainingTestSink {
+        fn mixer(&self) -> &Mixer {
+            &self.mixer
+        }
+    }
+
+    impl Drop for DrainingTestSink {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(drainer) = self.drainer.take() {
+                let _ = drainer.join();
+            }
+        }
     }
 
     #[test]
@@ -192,6 +387,82 @@ mod tests {
             error.to_string().contains("disconnected"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn cached_sink_reuses_device_and_recovers_once_after_disconnect() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let first_stop = Arc::new(parking_lot::Mutex::new(None::<Arc<AtomicBool>>));
+        let opens_for_worker = opens.clone();
+        let first_stop_for_worker = first_stop.clone();
+        let player = SoundPlayer::spawn(move || {
+            let count = opens_for_worker.fetch_add(1, Ordering::SeqCst);
+            let (sink, stop) = DrainingTestSink::new(false);
+            if count == 0 {
+                *first_stop_for_worker.lock() = Some(stop);
+            }
+            Ok(sink)
+        })
+        .expect("sound worker");
+
+        let play_once = |player: &SoundPlayer| {
+            player.play_with(
+                test_source(vec![0.1_f32; 8]),
+                Duration::from_secs(2),
+                || Ok((test_source(vec![0.1_f32; 8]), Duration::from_secs(2))),
+            )
+        };
+
+        play_once(&player).expect("first play");
+        play_once(&player).expect("second play reuses cached sink");
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        first_stop
+            .lock()
+            .as_ref()
+            .expect("first sink stop flag")
+            .store(true, Ordering::Release);
+
+        play_once(&player).expect("third play recovers by reopening sink once");
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+        play_once(&player).expect("fourth play reuses recovered sink");
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn fresh_sink_failure_errors_without_retrying_and_invalidates_cache() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opens_for_worker = opens.clone();
+        let player = SoundPlayer::spawn(move || {
+            let count = opens_for_worker.fetch_add(1, Ordering::SeqCst);
+            let (sink, _) = DrainingTestSink::new(count == 0);
+            Ok(sink)
+        })
+        .expect("sound worker");
+
+        let retries = Arc::new(AtomicUsize::new(0));
+        let retries_for_call = retries.clone();
+        let first = player.play_with(
+            test_source(vec![0.1_f32; 8]),
+            Duration::from_secs(2),
+            move || {
+                retries_for_call.fetch_add(1, Ordering::SeqCst);
+                Ok((test_source(vec![0.1_f32; 8]), Duration::from_secs(2)))
+            },
+        );
+        assert!(first.is_err());
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(retries.load(Ordering::SeqCst), 0);
+
+        player
+            .play_with(
+                test_source(vec![0.1_f32; 8]),
+                Duration::from_secs(2),
+                || Ok((test_source(vec![0.1_f32; 8]), Duration::from_secs(2))),
+            )
+            .expect("subsequent play opens fresh working sink");
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
     }
 
     #[ignore]
