@@ -10,9 +10,14 @@ use crate::windows::history::model::{HistoryFilter, HistoryLayout, HistorySortOr
 use crate::windows::history::HistoryWindow;
 use herogpui::components::{InputState, SearchField, Variant};
 
-const TAB_HEIGHT: f32 = 20.0;
+const TAB_HEIGHT: f32 = chrome::HISTORY_CHIP_HEIGHT;
 const TAB_PAD_X: f32 = 6.0;
 const HEADER_ACTION_PAD_X: f32 = 8.0;
+const HEADER_PAD_X: f32 = 14.0;
+const HEADER_PAD_TOP: f32 = 12.0;
+const HEADER_PAD_BOTTOM: f32 = 8.0;
+const TOOLBAR_PAD_BOTTOM: f32 = 8.0;
+const TOOLBAR_GAP: f32 = 6.0;
 
 pub fn header(
     has_items: bool,
@@ -38,7 +43,7 @@ pub fn header(
             )
             .variant(Variant::Ghost)
             .recipe("compact")
-            .recipe("muted")
+            .recipe("muted-action")
             .padding_x(px(HEADER_ACTION_PAD_X))
             .on_press(cx.listener(|this, _event, _window, cx| this.clear_all(cx))),
         );
@@ -58,19 +63,14 @@ pub fn header(
         .flex_wrap()
         .items_center()
         .justify_between()
-        .px(px(if compact {
-            4.0
-        } else {
-            chrome::HISTORY_HEADER_PX
-        }))
-        .py(px(chrome::HISTORY_HEADER_PY))
-        .border_b_1()
-        .border_color(theme.border)
+        .px(px(if compact { 4.0 } else { HEADER_PAD_X }))
+        .pt(px(HEADER_PAD_TOP))
+        .pb(px(HEADER_PAD_BOTTOM))
         .child(
             div()
                 .debug_selector(|| "history-title".to_string())
                 .text_size(px(chrome::HISTORY_TITLE_SIZE))
-                .font_weight(gpui::FontWeight::MEDIUM)
+                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
                 .child("History"),
         )
@@ -83,6 +83,7 @@ pub fn toolbar(
     order: HistorySortOrder,
     layout: HistoryLayout,
     search: gpui::Entity<InputState>,
+    compact: bool,
     theme: &ThemeVars,
     cx: &mut Context<HistoryWindow>,
 ) -> AnyElement {
@@ -95,18 +96,32 @@ pub fn toolbar(
         .gap(px(2.0));
 
     for option in HistoryFilter::ALL {
-        let foreground = theme.foreground;
+        let active = filter == option;
         let mut button = icon_button::chip(
             ElementId::Name(SharedString::from(format!(
                 "history-filter-{}",
                 option.as_str()
             ))),
-            filter == option,
+            active,
         )
+        .variant(Variant::Ghost)
         .label(option.label())
         .height(px(TAB_HEIGHT))
         .padding_x(px(TAB_PAD_X))
-        .text_color(foreground)
+        .radius(px(chrome::RADIUS_3XL))
+        .font_weight(if active {
+            gpui::FontWeight::MEDIUM
+        } else {
+            gpui::FontWeight::NORMAL
+        })
+        .when(active, |el| {
+            el.bg(theme.sidebar_row_active)
+                .hover_bg(theme.sidebar_row_active)
+                .text_color(theme.foreground)
+        })
+        .when(!active, |el| {
+            el.recipe("muted-action").hover_bg(theme.sidebar_row_hover)
+        })
         .on_press(cx.listener(move |this, _event, _window, cx| {
             this.set_filter(option, cx);
         }));
@@ -162,9 +177,9 @@ pub fn toolbar(
     div()
         .flex()
         .flex_col()
-        .gap(px(chrome::TITLE_BAR_GAP))
-        .px(px(chrome::HISTORY_TOOLBAR_PX))
-        .py(px(chrome::HISTORY_TOOLBAR_PY))
+        .gap(px(TOOLBAR_GAP))
+        .px(px(if compact { 4.0 } else { HEADER_PAD_X }))
+        .pb(px(TOOLBAR_PAD_BOTTOM))
         .child(
             div()
                 .flex()

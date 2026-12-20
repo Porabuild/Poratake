@@ -107,7 +107,7 @@ pub fn drop_zone_overlay(
         div()
             .absolute()
             .inset_0()
-            .rounded(px(8.0))
+            .rounded(px(crate::ui::chrome::CONTENT_SURFACE_RADIUS))
             .border_2()
             .border_color(theme.primary.opacity(0.5))
             .bg(theme.primary.opacity(0.05)),
@@ -204,6 +204,7 @@ pub(super) fn crop_overlay(
     origin: (f32, f32),
     stage_size: (f32, f32),
     zoom: f32,
+    theme: &crate::theme::vars::ThemeVars,
 ) -> gpui::AnyElement {
     let (x, y, width, height) = crop;
     let dim = crate::ui::colors::black(0.5);
@@ -322,7 +323,7 @@ pub(super) fn crop_overlay(
         }));
 
     if nw >= 2.0 && nh >= 2.0 {
-        overlay = overlay.child(crop_hint(left_f, top_f, w_f, h_f, stage_size));
+        overlay = overlay.child(crop_hint(left_f, top_f, w_f, h_f, stage_size, theme));
     }
 
     overlay.into_any_element()
@@ -363,6 +364,7 @@ pub(super) fn crop_hint(
     width: f32,
     height: f32,
     stage_size: (f32, f32),
+    theme: &crate::theme::vars::ThemeVars,
 ) -> gpui::Div {
     let (hint_left, hint_top, hint_width) =
         crop_hint_layout(left, top, width, height, stage_size.0, stage_size.1);
@@ -374,20 +376,15 @@ pub(super) fn crop_hint(
         .flex()
         .justify_center()
         .child(
-            div()
+            crate::ui::primitives::floating_glass_surface(theme)
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .rounded(px(crate::ui::chrome::RADIUS_3XL))
-                .bg(crate::ui::colors::black(0.75))
-                .border_1()
-                .border_color(crate::ui::colors::white(0.14))
-                .px(px(crate::ui::chrome::OVERLAY_LABEL_PX))
+                .px(px(10.0))
                 .py(px(crate::ui::chrome::OVERLAY_LABEL_PY))
                 .font_family(crate::ui::font::UI_FONT)
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_size(px(CROP_HINT_FONT_SIZE))
-                .text_color(crate::ui::colors::white(0.92))
-                .shadow_sm()
+                .text_color(theme.foreground)
                 .child("Press Enter to crop"),
         )
 }

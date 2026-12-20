@@ -580,7 +580,7 @@ mod tests {
     #[test]
     fn screenshot_sheet_matches_electron() {
         use crate::ui::chrome;
-        assert_eq!(chrome::WALLPAPER_TILE_RADIUS, chrome::RADIUS_LG);
+        assert_eq!(chrome::WALLPAPER_TILE_RADIUS, chrome::RADIUS_3XL);
         assert_eq!(ASPECT_RATIOS.len(), 10);
         assert_eq!(WINDOW_FRAMES.len(), 5);
         assert_eq!(crate::editor::wallpaper_svg::PRESETS.len(), 14);

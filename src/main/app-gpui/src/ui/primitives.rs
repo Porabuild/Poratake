@@ -263,13 +263,54 @@ pub fn keyboard_focus_ring<E: InteractiveElement>(el: E, theme: &ThemeVars, cx: 
     el.focus(move |style| style.shadow(ring))
 }
 
-pub fn chrome_tick(theme: &ThemeVars) -> herogpui::Separator {
-    let color = theme.border;
-    herogpui::Separator::new()
-        .orientation(herogpui::Orientation::Vertical)
-        .mx(px(crate::ui::chrome::SEPARATOR_INSET))
-        .h(px(crate::ui::chrome::SEPARATOR_HEIGHT))
-        .bg(color)
+pub fn content_surface(theme: &ThemeVars) -> gpui::Div {
+    div()
+        .rounded(px(crate::ui::chrome::CONTENT_SURFACE_RADIUS))
+        .bg(theme.content_surface_fill)
+        .border_1()
+        .border_color(theme.hairline_soft)
+}
+
+pub fn inset_panel(theme: &ThemeVars) -> gpui::Div {
+    div()
+        .rounded(px(crate::ui::chrome::CONTENT_SURFACE_RADIUS))
+        .bg(theme.sidebar_background)
+        .border_1()
+        .border_color(theme.hairline_soft)
+}
+
+pub fn popover_surface(theme: &ThemeVars) -> gpui::Div {
+    div()
+        .rounded(px(crate::ui::chrome::POPOVER_RADIUS))
+        .bg(theme.popover_surface)
+        .shadow_2xl()
+}
+
+pub fn modal_surface(theme: &ThemeVars) -> gpui::Div {
+    div()
+        .rounded(px(crate::ui::chrome::MODAL_RADIUS))
+        .bg(theme.popover_surface)
+        .border_1()
+        .border_color(theme.hairline_soft)
+        .shadow_2xl()
+}
+
+pub fn floating_glass_surface(theme: &ThemeVars) -> gpui::Div {
+    div()
+        .rounded(px(crate::ui::chrome::OVERLAY_SURFACE_RADIUS))
+        .bg(theme.content_surface_fill.opacity(0.92))
+        .border_1()
+        .border_color(theme.hairline)
+        .shadow_2xl()
+}
+
+pub fn section_eyebrow(title: impl Into<gpui::SharedString>, theme: &ThemeVars) -> gpui::Div {
+    div()
+        .text_size(px(crate::ui::chrome::EYEBROW_TEXT_SIZE))
+        .line_height(px(16.0))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(theme.muted_foreground)
+        .child(title.into().to_uppercase())
 }
 
 #[cfg(test)]
@@ -311,7 +352,53 @@ mod tests {
 
     #[test]
     fn letter_spacing_is_laid_out_per_character() {
-        // `tracking-[0.12em]` at the 12px sidebar title.
         assert!((crate::ui::chrome::SETTINGS_TITLE_TRACKING - 1.44).abs() < 1e-4);
+    }
+
+    #[test]
+    fn poracode_surface_builders_apply_theme_tokens_and_radii() {
+        let theme = ThemeVars::default();
+
+        let mut content = content_surface(&theme);
+        assert_eq!(
+            content.style().corner_radii.top_left,
+            Some(px(crate::ui::chrome::CONTENT_SURFACE_RADIUS).into())
+        );
+        assert_eq!(content.style().border_color, Some(theme.hairline_soft));
+
+        let mut inset = inset_panel(&theme);
+        assert_eq!(
+            inset.style().corner_radii.top_left,
+            Some(px(crate::ui::chrome::CONTENT_SURFACE_RADIUS).into())
+        );
+        assert_eq!(inset.style().border_color, Some(theme.hairline_soft));
+
+        let mut popover = popover_surface(&theme);
+        assert_eq!(
+            popover.style().corner_radii.top_left,
+            Some(px(crate::ui::chrome::POPOVER_RADIUS).into())
+        );
+        assert!(popover.style().border_color.is_none());
+
+        let mut modal = modal_surface(&theme);
+        assert_eq!(
+            modal.style().corner_radii.top_left,
+            Some(px(crate::ui::chrome::MODAL_RADIUS).into())
+        );
+        assert_eq!(modal.style().border_color, Some(theme.hairline_soft));
+
+        let mut glass = floating_glass_surface(&theme);
+        assert_eq!(
+            glass.style().corner_radii.top_left,
+            Some(px(crate::ui::chrome::OVERLAY_SURFACE_RADIUS).into())
+        );
+        assert_eq!(glass.style().border_color, Some(theme.hairline));
+
+        let mut eyebrow = section_eyebrow("Appearance", &theme);
+        assert_eq!(
+            eyebrow.style().text.font_weight,
+            Some(gpui::FontWeight::SEMIBOLD)
+        );
+        assert_eq!(eyebrow.style().text.color, Some(theme.muted_foreground));
     }
 }

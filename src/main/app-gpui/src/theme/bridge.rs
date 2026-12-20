@@ -1,8 +1,8 @@
 use super::vars::ThemeVars;
 use herogpui::gpui;
 use herogpui::theme::{
-    ButtonStyle, ComponentColor, ComponentTheme, ComponentThemes, MenuStyle, SelectStyle,
-    SliderStyle, SwitchStyle, TextFieldStyle, TooltipStyle,
+    ButtonStyle, ComponentColor, ComponentTheme, ComponentThemes, MenuStyle, PopoverStyle,
+    SelectStyle, SliderStyle, SwitchStyle, TabsStyle, TextFieldStyle, TooltipStyle,
 };
 use herogpui::{Color, FieldVariant, Variant};
 
@@ -27,21 +27,93 @@ const MENU_MIN_WIDTH: f32 = 128.0;
 const MENU_MAX_HEIGHT: f32 = 420.0;
 pub(crate) const MENU_PANEL_PADDING: f32 = 6.0;
 pub(crate) const MENU_ROW_HEIGHT: f32 = 36.0;
+const TABS_LIST_PADDING: f32 = 3.0;
 
-fn component_themes(vars: &ThemeVars) -> ComponentThemes {
+struct ButtonWashes {
+    neutral_bg: gpui::Hsla,
+    neutral_hover: gpui::Hsla,
+    neutral_pressed: gpui::Hsla,
+    ghost_hover: gpui::Hsla,
+    ghost_pressed: gpui::Hsla,
+}
+
+fn button_washes(vars: &ThemeVars, dark: bool) -> ButtonWashes {
+    let base = if dark {
+        vars.foreground
+    } else {
+        gpui::hsla(0.0, 0.0, 0.0, 1.0)
+    };
+    if dark {
+        return ButtonWashes {
+            neutral_bg: base.opacity(0.12),
+            neutral_hover: base.opacity(0.17),
+            neutral_pressed: base.opacity(0.20),
+            ghost_hover: base.opacity(0.09),
+            ghost_pressed: base.opacity(0.13),
+        };
+    }
+    ButtonWashes {
+        neutral_bg: base.opacity(0.11),
+        neutral_hover: base.opacity(0.16),
+        neutral_pressed: base.opacity(0.20),
+        ghost_hover: base.opacity(0.08),
+        ghost_pressed: base.opacity(0.12),
+    }
+}
+
+fn neutral_button_style(washes: &ButtonWashes) -> ButtonStyle {
+    ButtonStyle::default()
+        .background(ComponentColor::Literal(washes.neutral_bg))
+        .hover_bg(ComponentColor::Literal(washes.neutral_hover))
+        .pressed_bg(ComponentColor::Literal(washes.neutral_pressed))
+        .foreground(ComponentColor::Foreground)
+        .hover_foreground(ComponentColor::Foreground)
+        .pressed_foreground(ComponentColor::Foreground)
+}
+
+fn component_themes(vars: &ThemeVars, dark: bool) -> ComponentThemes {
+    let washes = button_washes(vars, dark);
     ComponentThemes::default()
         .tooltip(
-            ComponentTheme::new(TooltipStyle::default())
-                .recipe(
-                    "native",
-                    TooltipStyle::default()
-                        .close_delay_ms(0)
-                        .offset(gpui::px(8.)),
-                )
-                .recipe(
-                    "appkit-hover",
-                    TooltipStyle::default().delay_ms(0).close_delay_ms(0),
-                ),
+            ComponentTheme::new(
+                TooltipStyle::default()
+                    .radius(gpui::px(crate::ui::chrome::POPOVER_RADIUS))
+                    .background(ComponentColor::Literal(vars.popover_surface))
+                    .foreground(ComponentColor::Foreground),
+            )
+            .recipe(
+                "native",
+                TooltipStyle::default()
+                    .close_delay_ms(0)
+                    .offset(gpui::px(8.)),
+            )
+            .recipe(
+                "appkit-hover",
+                TooltipStyle::default().delay_ms(0).close_delay_ms(0),
+            ),
+        )
+        .popover(ComponentTheme::new(
+            PopoverStyle::default()
+                .radius(gpui::px(crate::ui::chrome::POPOVER_RADIUS))
+                .background(ComponentColor::Literal(vars.popover_surface))
+                .foreground(ComponentColor::Foreground),
+        ))
+        .tabs(
+            ComponentTheme::new(
+                TabsStyle::default()
+                    .indicator_shadow(false)
+                    .list_padding(gpui::px(TABS_LIST_PADDING))
+                    .text_size(gpui::px(crate::ui::chrome::TEXT_XS)),
+            )
+            .recipe(
+                "segmented",
+                TabsStyle::default()
+                    .radius(gpui::px(crate::ui::chrome::RADIUS_3XL))
+                    .list_bg(ComponentColor::FieldBackground)
+                    .indicator_bg(ComponentColor::Literal(vars.segment))
+                    .indicator_shadow(false)
+                    .list_padding(gpui::px(TABS_LIST_PADDING)),
+            ),
         )
         .slider(ComponentTheme::new(
             SliderStyle::default().radius(gpui::px(9999.0)),
@@ -55,7 +127,8 @@ fn component_themes(vars: &ThemeVars) -> ComponentThemes {
                     .variant(FieldVariant::Secondary)
                     .padding_y(gpui::px(SELECT_TRIGGER_PADDING_Y))
                     .trigger_text_size(gpui::px(14.0))
-                    .panel_gap(gpui::px(0.0)),
+                    .panel_gap(gpui::px(0.0))
+                    .radius(gpui::px(crate::ui::chrome::POPOVER_RADIUS)),
             )
             .recipe(
                 "compact",
@@ -107,7 +180,8 @@ fn component_themes(vars: &ThemeVars) -> ComponentThemes {
                     .row_padding_x(gpui::px(10.0))
                     .row_padding_y(gpui::px(6.0))
                     .row_text_size(gpui::px(14.0))
-                    .row_gap(gpui::px(12.0)),
+                    .row_gap(gpui::px(12.0))
+                    .radius(gpui::px(crate::ui::chrome::POPOVER_RADIUS)),
             )
             .recipe(
                 "compact",
@@ -128,7 +202,7 @@ fn component_themes(vars: &ThemeVars) -> ComponentThemes {
             )
             .recipe(
                 "neutral",
-                MenuStyle::default().row_hover_bg(ComponentColor::RoleHover(Color::Default)),
+                MenuStyle::default().row_hover_bg(ComponentColor::Literal(vars.row_hover)),
             ),
         )
         .button(
@@ -143,11 +217,31 @@ fn component_themes(vars: &ThemeVars) -> ComponentThemes {
                             .line_height(gpui::px(16.0))
                     }),
                 )
+                .recipe("neutral", neutral_button_style(&washes))
+                .recipe(
+                    "ghost",
+                    ButtonStyle::default()
+                        .hover_bg(ComponentColor::Literal(washes.ghost_hover))
+                        .pressed_bg(ComponentColor::Literal(washes.ghost_pressed))
+                        .foreground(ComponentColor::Foreground)
+                        .hover_foreground(ComponentColor::Foreground)
+                        .pressed_foreground(ComponentColor::Foreground),
+                )
+                .recipe(
+                    "field",
+                    ButtonStyle::default()
+                        .background(ComponentColor::FieldBackground)
+                        .hover_bg(ComponentColor::Literal(vars.foreground.opacity(0.09)))
+                        .pressed_bg(ComponentColor::Literal(vars.foreground.opacity(0.12)))
+                        .foreground(ComponentColor::FieldForeground),
+                )
                 .recipe(
                     "muted-action",
                     ButtonStyle::default()
                         .foreground(ComponentColor::Muted)
-                        .hover_foreground(ComponentColor::Foreground),
+                        .hover_foreground(ComponentColor::Foreground)
+                        .hover_bg(ComponentColor::Literal(washes.ghost_hover))
+                        .pressed_bg(ComponentColor::Literal(washes.ghost_pressed)),
                 )
                 .recipe(
                     "overlay-trigger",
@@ -208,13 +302,7 @@ fn component_themes(vars: &ThemeVars) -> ComponentThemes {
                     "muted",
                     ButtonStyle::default().foreground(ComponentColor::Muted),
                 )
-                .recipe(
-                    "settings-secondary",
-                    ButtonStyle::default()
-                        .foreground(ComponentColor::Foreground)
-                        .hover_foreground(ComponentColor::Foreground)
-                        .pressed_foreground(ComponentColor::Foreground),
-                )
+                .recipe("settings-secondary", neutral_button_style(&washes))
                 .recipe("danger", ButtonStyle::default().variant(Variant::Outline))
                 .recipe(
                     "danger-text",
@@ -262,9 +350,6 @@ fn component_themes(vars: &ThemeVars) -> ComponentThemes {
 }
 
 pub fn to_herogpui(vars: &ThemeVars, dark: bool) -> herogpui::theme::Theme {
-    // Build from the matching base so the derived hover/soft mix weights and
-    // the un-set roles (success, warning, link, backdrop, shadows) keep their
-    // HeroUI defaults; only the inputs the app resolves explicitly change.
     let base = if dark {
         herogpui::theme::Theme::dark()
     } else {
@@ -273,17 +358,7 @@ pub fn to_herogpui(vars: &ThemeVars, dark: bool) -> herogpui::theme::Theme {
     let mut theme = herogpui::theme::Theme::builder("poratake", base)
         .radius(gpui::px(2.0))
         .field_radius(gpui::px(6.0))
-        // `base.css:25` sets `--cursor-interactive: default`, and `:126` forces
-        // `cursor: default` on `a`, `button`, `[role='button']` and the input
-        // button types, so every control in this app shows an arrow where stock
-        // HeroUI shows a hand. The default is `PointingHand`, so this is a
-        // deliberate divergence and the bridge test pins both sides of it.
         .cursor_interactive(gpui::CursorStyle::Arrow)
-        // HeroUI's stock `--tooltip-delay` is 1500ms, but the renderer opens
-        // tooltips at 150: `renderer/components/ui/tooltip.tsx` wraps every
-        // tooltip in a `TooltipProvider` whose `delayDuration` defaults to 150
-        // and forwards it as `delay`. The close delay already matches HeroUI's
-        // `--tooltip-close-delay: 500ms`, so it is left alone.
         .tooltip_delay_ms(150)
         .background(vars.background)
         .foreground(vars.foreground)
@@ -294,8 +369,6 @@ pub fn to_herogpui(vars: &ThemeVars, dark: bool) -> herogpui::theme::Theme {
         .surface_levels(vars.surface_secondary, vars.surface_tertiary)
         .overlay(vars.overlay, vars.foreground)
         .segment(vars.segment, vars.foreground)
-        // `role` for "default" also points fields at the role colour, so the
-        // explicit `field` tokens below win.
         .role(Color::Default, vars.default, vars.default_foreground)
         .role(Color::Accent, vars.accent, vars.accent_foreground)
         .accent_hover(vars.accent_hover)
@@ -303,10 +376,9 @@ pub fn to_herogpui(vars: &ThemeVars, dark: bool) -> herogpui::theme::Theme {
         .field(vars.field_background, vars.field_foreground)
         .field_placeholder(vars.field_placeholder)
         .field_border(vars.field_border)
-        .components(component_themes(vars))
+        .components(component_themes(vars, dark))
         .build();
 
-    // Tokens with no builder method: `foreground` derives scrollbar at 15%
     theme.colors.scrollbar = vars.scrollbar;
     theme.layout.surface_shadow = vec![app_shadow(SURFACE_SHADOW_ALPHA)];
     theme.layout.overlay_shadow = vec![app_shadow(OVERLAY_SHADOW_ALPHA)];
@@ -728,5 +800,124 @@ mod tests {
             preview.radius,
             Some(gpui::px(crate::ui::chrome::PREVIEW_CONTROL / 2.0))
         );
+    }
+
+    #[test]
+    fn poracode_recipes_apply_surface_radii_and_translucent_washes() {
+        let preset = get_theme_preset(DEFAULT_THEME_ID);
+        for (variant, mode, dark) in [
+            (&preset.dark, crate::theme::presets::ThemeMode::Dark, true),
+            (
+                &preset.light,
+                crate::theme::presets::ThemeMode::Light,
+                false,
+            ),
+        ] {
+            let vars = ThemeVars::resolve(variant, mode);
+            let theme = to_herogpui(&vars, dark);
+
+            let popover = theme.components.popover.resolve(&[]);
+            assert_eq!(
+                popover.radius,
+                Some(gpui::px(crate::ui::chrome::POPOVER_RADIUS))
+            );
+            assert_eq!(
+                popover.background,
+                Some(ComponentColor::Literal(vars.popover_surface))
+            );
+            assert_eq!(theme.layout.overlay_hairline, None);
+
+            let tooltip = theme.components.tooltip.resolve(&[]);
+            assert_eq!(
+                tooltip.radius,
+                Some(gpui::px(crate::ui::chrome::POPOVER_RADIUS))
+            );
+            assert_eq!(
+                tooltip.background,
+                Some(ComponentColor::Literal(vars.popover_surface))
+            );
+
+            let menu = theme.components.menu.resolve(&[]);
+            assert_eq!(
+                menu.radius,
+                Some(gpui::px(crate::ui::chrome::POPOVER_RADIUS))
+            );
+            let neutral_menu = theme.components.menu.resolve(&["neutral".into()]);
+            assert_eq!(
+                neutral_menu.row_hover_bg,
+                Some(ComponentColor::Literal(vars.row_hover))
+            );
+
+            let select = theme.components.select.resolve(&[]);
+            assert_eq!(
+                select.radius,
+                Some(gpui::px(crate::ui::chrome::POPOVER_RADIUS))
+            );
+
+            let tabs = theme.components.tabs.resolve(&[]);
+            assert_eq!(tabs.indicator_shadow, Some(false));
+            assert_eq!(tabs.list_bg, None);
+            assert_eq!(tabs.indicator_bg, None);
+            let segmented = theme.components.tabs.resolve(&["segmented".into()]);
+            assert_eq!(
+                segmented.radius,
+                Some(gpui::px(crate::ui::chrome::RADIUS_3XL))
+            );
+            assert_eq!(segmented.list_bg, Some(ComponentColor::FieldBackground));
+            assert_eq!(
+                segmented.indicator_bg,
+                Some(ComponentColor::Literal(vars.segment))
+            );
+
+            let wash_base = if dark {
+                vars.foreground
+            } else {
+                gpui::hsla(0.0, 0.0, 0.0, 1.0)
+            };
+            let neutral = theme.components.button.resolve(&["neutral".into()]);
+            assert_eq!(
+                neutral.background,
+                Some(ComponentColor::Literal(wash_base.opacity(if dark {
+                    0.12
+                } else {
+                    0.11
+                })))
+            );
+            assert_eq!(
+                neutral.hover_bg,
+                Some(ComponentColor::Literal(wash_base.opacity(if dark {
+                    0.17
+                } else {
+                    0.16
+                })))
+            );
+            assert_eq!(
+                neutral.pressed_bg,
+                Some(ComponentColor::Literal(wash_base.opacity(0.20)))
+            );
+
+            let ghost = theme.components.button.resolve(&["ghost".into()]);
+            assert_eq!(ghost.background, None);
+            assert_eq!(
+                ghost.hover_bg,
+                Some(ComponentColor::Literal(wash_base.opacity(if dark {
+                    0.09
+                } else {
+                    0.08
+                })))
+            );
+            assert_eq!(
+                ghost.pressed_bg,
+                Some(ComponentColor::Literal(wash_base.opacity(if dark {
+                    0.13
+                } else {
+                    0.12
+                })))
+            );
+
+            let field = theme.components.button.resolve(&["field".into()]);
+            assert_eq!(field.background, Some(ComponentColor::FieldBackground));
+            assert_eq!(field.foreground, Some(ComponentColor::FieldForeground));
+        }
     }
 }

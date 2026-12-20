@@ -12,8 +12,6 @@ use crate::ui::icon::{chevron_element, icon_element};
 fn setting_row(label: &'static str, control: AnyElement, theme: &ThemeVars) -> AnyElement {
     div()
         .w_full()
-        .border_t_1()
-        .border_color(theme.border)
         .px(px(8.))
         .py(px(6.))
         .flex()
@@ -207,6 +205,7 @@ pub(super) fn render(
         .w_full()
         .flex()
         .flex_col()
+        .gap(px(4.))
         .child(list);
     match tool {
         Tool::Number => {
@@ -370,7 +369,8 @@ pub(super) fn render(
             press_change(&!open, window, cx);
             cx.stop_propagation();
         })
-        .variant(Variant::Secondary)
+        .variant(Variant::Ghost)
+        .recipe("field")
         .height(px(28.))
         .padding_x(px(8.))
         .radius(px(crate::ui::chrome::TOOL_OPTION_RADIUS))
@@ -386,7 +386,7 @@ pub(super) fn render(
         .panel_width(px(width))
         .placement(Placement::Bottom)
         .padding(px(0.))
-        .radius(px(6.))
+        .radius(px(crate::ui::chrome::POPOVER_RADIUS))
         .is_open(open)
         .on_open_change(move |value, window, cx| change(value, window, cx))
         .child(body)
@@ -435,7 +435,7 @@ mod tests {
             "alpha-upper"
         );
         let body = cx.expect("tool-option-number-body");
-        assert_eq!(body.size, gpui::size(px(192.), px(238.)));
+        assert_eq!(body.size, gpui::size(px(192.), px(244.)));
         cx.click("tool-choice-number-roman");
         assert_eq!(
             editor.read_with(cx, |editor, _| editor.number_style.clone()),
@@ -477,7 +477,7 @@ mod tests {
         });
         cx.click("tool-option-text");
         let text = cx.expect("tool-option-text-body");
-        assert_eq!(text.size, gpui::size(px(160.), px(190.)));
+        assert_eq!(text.size, gpui::size(px(160.), px(196.)));
         cx.press("escape");
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(110));
@@ -493,6 +493,6 @@ mod tests {
         let blackout = cx.expect("tool-option-redact-body");
         assert_eq!(blackout.size.height, px(124.));
         cx.click("tool-choice-redact-pixelate");
-        assert_eq!(cx.expect("tool-option-redact-body").size.height, px(161.));
+        assert_eq!(cx.expect("tool-option-redact-body").size.height, px(164.));
     }
 }

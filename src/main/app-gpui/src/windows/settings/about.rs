@@ -39,6 +39,9 @@ fn link_row(
         .flex_row()
         .items_center()
         .gap(px(12.0))
+        .rounded(px(chrome::RADIUS_3XL))
+        .px(px(8.0))
+        .mx(px(-8.0))
         .py(px(4.0))
         .text_size(px(13.0))
         .text_color(if hovered {
@@ -46,6 +49,7 @@ fn link_row(
         } else {
             theme.muted_foreground
         })
+        .when(hovered, |el| el.bg(theme.row_hover))
         .on_hover({
             let hover = hover.clone();
             move |over: &bool, _window, cx| {
@@ -132,8 +136,6 @@ fn update_section(
             }),
     );
 
-    // `{status === 'downloading' && …}`: a 2px track with the primary fill and
-    // the percentage right-aligned beneath it.
     if let Status::Downloading { progress, .. } = &status {
         let fraction = *progress;
         section = section.child(
@@ -159,6 +161,7 @@ fn update_section(
                 .child(
                     div()
                         .w_full()
+                        .font_family(crate::ui::font::MONO_FONT)
                         .text_align(gpui::TextAlign::Right)
                         .text_size(px(chrome::TEXT_XS))
                         .text_color(theme.muted_foreground)
@@ -167,18 +170,12 @@ fn update_section(
         );
     }
 
-    // `{(status === 'available' || status === 'ready') && latestVersion && …}`.
     if let Some(version) = status.version() {
         if !matches!(status, Status::Downloading { .. }) {
-            let mut card = div()
+            let mut card = crate::ui::primitives::content_surface(theme)
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                // `rounded-lg border bg-green-500/5 p-3`.
-                .rounded(px(crate::ui::chrome::RADIUS_LG))
-                .border_1()
-                .border_color(theme.border)
-                .bg(crate::ui::colors::green_500(0.05))
                 .p(px(12.0))
                 .child(
                     div()
@@ -312,9 +309,12 @@ pub fn render(
         product::SOURCE_URL
     );
 
-    // Each notice is a `<p>`, so it wraps inside the content column rather than
-    // stretching it -- the longest line is well over the 720px column.
-    let mut notices = div().flex().flex_col().w_full().gap(px(4.0));
+    let mut notices = crate::ui::primitives::content_surface(theme)
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(px(4.0))
+        .p(px(12.0));
     for line in NOTICES {
         notices = notices.child(
             div()
@@ -328,9 +328,6 @@ pub fn render(
     div()
         .flex()
         .flex_col()
-        // Without this the column sizes to its widest child instead of the
-        // content width, the long copyright line never wraps, and the whole page
-        // is pushed out of the centred container and clipped by the sidebar.
         .w_full()
         .gap(px(4.0))
         .child(
@@ -340,9 +337,6 @@ pub fn render(
                 .items_center()
                 .w_full()
                 .gap(px(16.0))
-                // `<img src={appIcon} className="h-16 w-16 rounded-xl">`. The
-                // tile below is only a fallback for an icon that failed to
-                // decode; the picture itself is `build/icon.png`.
                 .child(
                     crate::ui::app_icon::element(
                         px(64.0),
@@ -369,6 +363,7 @@ pub fn render(
                         .child(brand_logo(theme))
                         .child(
                             div()
+                                .font_family(crate::ui::font::MONO_FONT)
                                 .text_size(px(13.0))
                                 .text_color(theme.muted_foreground)
                                 .child(format!("Version {version}")),

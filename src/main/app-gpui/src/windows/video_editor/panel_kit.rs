@@ -318,7 +318,8 @@ pub fn tab_row(
                 .collect(),
             value,
         )
-        .variant(TabsVariant::Secondary)
+        .variant(TabsVariant::Primary)
+        .recipe("segmented")
         .selected_key(value)
         .full_width(true)
         .on_selection_change(cx.listener(move |this, value: &SharedString, _window, cx| {
@@ -380,6 +381,7 @@ pub fn slider_row(
                 .child(label(text, theme))
                 .child(
                     div()
+                        .font_family(crate::ui::font::MONO_FONT)
                         .text_size(px(crate::ui::chrome::TEXT_XS))
                         .text_color(theme.muted_foreground)
                         .child(display),
@@ -420,9 +422,10 @@ pub fn slider_inline_row(
     )
     .child(
         div()
-            .w(px(32.0))
+            .w(px(38.0))
             .flex_shrink_0()
             .text_right()
+            .font_family(crate::ui::font::MONO_FONT)
             .text_size(px(crate::ui::chrome::TEXT_XS))
             .text_color(theme.muted_foreground)
             .child(display),
@@ -508,7 +511,8 @@ pub fn tabs_setting_row(
                         .collect(),
                     value,
                 )
-                .variant(TabsVariant::Secondary)
+                .variant(TabsVariant::Primary)
+                .recipe("segmented")
                 .selected_key(value)
                 .full_width(true)
                 .on_selection_change(cx.listener(
@@ -551,9 +555,10 @@ pub fn slider_setting_row(
             )))
             .child(
                 div()
-                    .w(px(20.0))
+                    .w(px(24.0))
                     .flex_shrink_0()
                     .text_right()
+                    .font_family(crate::ui::font::MONO_FONT)
                     .text_size(px(crate::ui::chrome::TEXT_XS))
                     .text_color(theme.muted_foreground)
                     .child(display),
@@ -589,7 +594,6 @@ pub fn reset_named(
         .into_any_element()
 }
 
-/// The panel's primary action, sitting above the reset row.
 pub fn tertiary_button(
     id: &'static str,
     label: impl Into<SharedString>,
@@ -682,9 +686,13 @@ pub fn tertiary_spinner_button(
         .into_any_element()
 }
 
-/// A hairline rule between groups inside a panel.
-pub fn separator(_theme: &ThemeVars) -> AnyElement {
-    herogpui::Separator::new().my(px(4.0)).into_any_element()
+pub fn section_eyebrow(title: &'static str, theme: &ThemeVars) -> AnyElement {
+    div()
+        .pt(px(
+            crate::ui::chrome::SECTION_GAP - crate::ui::chrome::VIDEO_PANEL_GAP
+        ))
+        .child(crate::ui::primitives::section_eyebrow(title, theme))
+        .into_any_element()
 }
 
 pub const LABELLED_SEPARATOR_RULE_HEIGHT: f32 = 1.0;
@@ -699,7 +707,7 @@ pub fn labelled_separator(text: &'static str, theme: &ThemeVars) -> AnyElement {
         .w_full()
         .my(px(4.0))
         .border_t(px(LABELLED_SEPARATOR_RULE_HEIGHT))
-        .border_color(theme.border)
+        .border_color(theme.hairline)
         .pt(px(LABELLED_SEPARATOR_PADDING_TOP))
         .child(
             div()
@@ -712,7 +720,7 @@ pub fn labelled_separator(text: &'static str, theme: &ThemeVars) -> AnyElement {
                 .child(
                     div()
                         .px(px(LABELLED_SEPARATOR_LABEL_PADDING_X))
-                        .bg(theme.muted_background)
+                        .bg(theme.sidebar_background)
                         .text_size(px(crate::ui::chrome::TEXT_XS))
                         .line_height(px(LABELLED_SEPARATOR_LABEL_LINE))
                         .text_color(theme.muted_foreground)
@@ -732,7 +740,10 @@ pub fn data_editor_section(
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .child(label(title, theme))
+        .pt(px(
+            crate::ui::chrome::SECTION_GAP - crate::ui::chrome::VIDEO_PANEL_GAP
+        ))
+        .child(crate::ui::primitives::section_eyebrow(title, theme))
         .child(buttons)
         .children(summary.map(|summary| hint(summary, theme)))
         .into_any_element()
@@ -741,6 +752,7 @@ pub fn data_editor_section(
 pub fn hint_inline(text: impl Into<SharedString>, theme: &ThemeVars) -> AnyElement {
     div()
         .flex_none()
+        .font_family(crate::ui::font::MONO_FONT)
         .text_size(px(crate::ui::chrome::TEXT_XS))
         .text_color(theme.muted_foreground)
         .child(text.into())

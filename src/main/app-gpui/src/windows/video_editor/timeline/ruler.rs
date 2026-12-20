@@ -58,6 +58,7 @@ pub fn render(
                 .w(px(40.0))
                 .child(
                     div()
+                        .font_family(crate::ui::font::MONO_FONT)
                         .text_size(px(11.0))
                         .text_color(theme.muted_foreground)
                         .child(format_time(time)),
@@ -67,7 +68,7 @@ pub fn render(
                         .mt(px(2.0))
                         .h(px(8.0))
                         .w(px(1.0))
-                        .bg(theme.muted_foreground.opacity(0.3)),
+                        .bg(theme.hairline_strong),
                 ),
         );
     }
@@ -78,7 +79,7 @@ pub fn render(
         .h(px(RULER_HEIGHT))
         .flex_shrink_0()
         .border_b_1()
-        .border_color(theme.border)
+        .border_color(theme.hairline_soft)
         .pt(px(4.0))
         .child(div().w(px(TRACK_GUTTER_WIDTH)).flex_shrink_0())
         .child(

@@ -135,7 +135,7 @@ fn title_popover(
         .aria_label(label)
         .panel_width(px(width))
         .padding(px(0.))
-        .radius(px(chrome::RADIUS_LG))
+        .radius(px(chrome::POPOVER_RADIUS))
         .placement(herogpui::Placement::BottomEnd)
         .is_open(open)
         .on_open_change(move |value, window, cx| change(value, window, cx))
@@ -226,6 +226,7 @@ pub fn export_popover(
             .child(
                 div()
                     .flex_none()
+                    .font_family(crate::ui::font::MONO_FONT)
                     .text_size(px(chrome::TEXT_XS))
                     .text_color(theme.muted_foreground)
                     .child(format!("{}%", (progress * 100.0).round() as i32)),
@@ -238,6 +239,7 @@ pub fn export_popover(
             .flex_row()
             .items_center()
             .justify_between()
+            .font_family(crate::ui::font::MONO_FONT)
             .text_size(px(chrome::TEXT_XS))
             .text_color(theme.muted_foreground)
             .child(div().flex_none().child(elapsed))
@@ -315,12 +317,13 @@ pub fn project_popover(
                 .w_full()
                 .min_w_0()
                 .truncate()
-                .rounded(px(chrome::RADIUS_MD))
+                .rounded(px(chrome::RADIUS_3XL))
                 .border_1()
-                .border_color(theme.field_border)
+                .border_color(theme.hairline_soft)
                 .bg(theme.field_background)
                 .px(px(8.0))
                 .py(px(6.0))
+                .font_family(crate::ui::font::MONO_FONT)
                 .text_size(px(chrome::TEXT_XS))
                 .text_color(theme.muted_foreground)
                 .child(path),
@@ -498,7 +501,7 @@ pub fn render(
         .h(px(TITLE_BAR_HEIGHT))
         .w_full()
         .flex_none()
-        .bg(theme.card)
+        .bg(theme.background)
         .child(name.child(name_content))
         .child(actions);
     if !chrome::is_macos() {

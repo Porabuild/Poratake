@@ -2,6 +2,25 @@ use crate::config::schema::SettingsConfig;
 use crate::system::capabilities::{is_supported, Feature};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CategoryGroup {
+    Personal,
+    Capture,
+    Workspace,
+}
+
+impl CategoryGroup {
+    pub const ALL: [CategoryGroup; 3] = [Self::Personal, Self::Capture, Self::Workspace];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Personal => "Personal",
+            Self::Capture => "Capture",
+            Self::Workspace => "Workspace",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Category {
     General,
     Appearance,
@@ -73,6 +92,15 @@ impl Category {
             Self::Shortcuts => "keyboard",
             Self::Cloud => "cloud",
             Self::About => "info",
+        }
+    }
+
+    pub fn group(self) -> Option<CategoryGroup> {
+        match self {
+            Self::General | Self::Appearance => Some(CategoryGroup::Personal),
+            Self::Screenshot | Self::Recording | Self::Devices => Some(CategoryGroup::Capture),
+            Self::Storage | Self::Shortcuts | Self::Cloud => Some(CategoryGroup::Workspace),
+            Self::About => None,
         }
     }
 
@@ -1378,5 +1406,29 @@ mod tests {
         assert!(!is_replay_hud_corner_visible(&config));
         set_hud(&mut config, "toast-only");
         assert!(is_replay_hud_corner_visible(&config));
+    }
+
+    #[test]
+    fn category_group_assignment_covers_every_searchable_category() {
+        for category in Category::supported() {
+            if category.searchable() {
+                assert!(
+                    category.group().is_some(),
+                    "{} must belong to a sidebar group",
+                    category.id()
+                );
+            } else {
+                assert!(category.group().is_none());
+            }
+        }
+        assert_eq!(Category::General.group(), Some(CategoryGroup::Personal));
+        assert_eq!(Category::Appearance.group(), Some(CategoryGroup::Personal));
+        assert_eq!(Category::Screenshot.group(), Some(CategoryGroup::Capture));
+        assert_eq!(Category::Recording.group(), Some(CategoryGroup::Capture));
+        assert_eq!(Category::Devices.group(), Some(CategoryGroup::Capture));
+        assert_eq!(Category::Storage.group(), Some(CategoryGroup::Workspace));
+        assert_eq!(Category::Shortcuts.group(), Some(CategoryGroup::Workspace));
+        assert_eq!(Category::Cloud.group(), Some(CategoryGroup::Workspace));
+        assert_eq!(Category::About.group(), None);
     }
 }

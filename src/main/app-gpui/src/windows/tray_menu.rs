@@ -688,8 +688,14 @@ fn build_menu(
 
 impl Render for TrayMenuWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = crate::ui::font::root().w_full().child(self.menu.clone());
-        #[cfg(target_os = "macos")]
+        let theme = crate::theme::vars::active_theme(cx);
+        let content = crate::ui::font::root().w_full().child(
+            crate::ui::primitives::popover_surface(&theme)
+                .w_full()
+                .overflow_hidden()
+                .child(self.menu.clone()),
+        );
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let content = {
             let closing = self.visibility == TrayMenuVisibility::Closing;
             content.on_children_prepainted(move |bounds, window, _| {
@@ -728,7 +734,6 @@ impl Render for TrayMenuWindow {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn height_matches_viewport(height: Pixels, window: &Window) -> bool {
     ((height - window.viewport_size().height) * window.scale_factor()).abs() < px(0.01)
 }
@@ -857,7 +862,7 @@ fn handle_windows_prepaint(
 
 fn configure_tray_menu_window(window: &Window) {
     crate::system::window_surface::prepare_transparent_surface(window);
-    crate::system::window_surface::set_rounded_clip(window, crate::ui::chrome::RADIUS_3XL);
+    crate::system::window_surface::set_rounded_clip(window, crate::ui::chrome::POPOVER_RADIUS);
 }
 
 fn menu_geometry(tray_rect: Option<TrayRect>, height: f32, cx: &mut App) -> MenuGeometry {
@@ -1185,7 +1190,6 @@ mod tests {
         assert_eq!(origin.y, work_area.top() + px(SCREEN_GAP));
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     #[herogpui::test]
     fn tray_window_fits_the_painted_menu_at_each_scale(cx: &mut gpui::TestAppContext) {
         let scratch = tempfile::tempdir().unwrap();
@@ -1431,10 +1435,7 @@ mod tests {
 
         let (_scratch, _handle, window) = open_settled_tray_menu(cx);
 
-        let hover_bg = cx.update(|cx| {
-            use herogpui::theme::ActiveTheme;
-            cx.colors().default.hover()
-        });
+        let hover_bg = cx.update(|cx| crate::theme::vars::active_theme(cx).row_hover);
         let has_hover_quad = |cx: &mut gpui::TestAppContext| {
             window
                 .update(cx, |_, window, _| {
@@ -1447,6 +1448,7 @@ mod tests {
                             && (color.l - hover_bg.l).abs() < 0.01
                             && (color.a - hover_bg.a).abs() < 0.01
                             && quad.bounds.size.width.0 > 100.0
+                            && quad.bounds.size.height.0 > 10.0
                     })
                 })
                 .unwrap()

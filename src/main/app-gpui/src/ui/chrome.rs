@@ -14,6 +14,12 @@ pub const RADIUS_2XL: f32 = ROOT_RADIUS * 2.0;
 pub const RADIUS_3XL: f32 = ROOT_RADIUS * 3.0;
 /// `rounded-4xl` — `calc(var(--radius) * 4)`.
 pub const RADIUS_4XL: f32 = ROOT_RADIUS * 4.0;
+pub const CONTENT_SURFACE_RADIUS: f32 = RADIUS_4XL;
+pub const POPOVER_RADIUS: f32 = RADIUS_4XL;
+pub const MODAL_RADIUS: f32 = 11.2;
+pub const SECTION_GAP: f32 = 20.0;
+pub const PANEL_INSET: f32 = 8.0;
+pub const EYEBROW_TEXT_SIZE: f32 = 11.0;
 
 pub const TITLE_BAR_HEIGHT: f32 = 40.0;
 pub const TITLE_BAR_PADDING_X: f32 = 8.0;
@@ -29,8 +35,6 @@ pub const ZOOM_INSET: f32 = 16.0;
 pub const ZOOM_PAD: f32 = 4.0;
 pub const ZOOM_GAP: f32 = 2.0;
 pub const ZOOM_RESET_MIN: f32 = 56.0;
-pub const SEPARATOR_HEIGHT: f32 = 18.0;
-pub const SEPARATOR_INSET: f32 = 4.0;
 pub const EDITOR_MIN_WIDTH: f32 = 950.0;
 pub const EDITOR_MIN_HEIGHT: f32 = 650.0;
 pub const EDITOR_SCREEN_PAD: f32 = 40.0;
@@ -42,7 +46,6 @@ pub fn is_macos() -> bool {
     cfg!(target_os = "macos")
 }
 
-pub const BUTTON_RADIUS: f32 = RADIUS_3XL;
 pub const BUTTON_SM_PAD_X: f32 = 12.0;
 pub const BUTTON_XS_TEXT: f32 = 12.0;
 pub const BUTTON_XS_ICON: f32 = 14.0;
@@ -65,14 +68,12 @@ pub const PREVIEW_CONTROL: f32 = 24.0;
 pub const PREVIEW_CONTROL_INSET: f32 = 8.0;
 pub const PREVIEW_PILL_HEIGHT: f32 = 24.0;
 
-pub const OVERLAY_SURFACE_PADDING: f32 = 4.0;
+pub const OVERLAY_SURFACE_PADDING: f32 = 5.0;
 pub const OVERLAY_SURFACE_GAP: f32 = 2.0;
-pub const OVERLAY_SURFACE_RADIUS: f32 = RADIUS_4XL;
+pub const OVERLAY_SURFACE_RADIUS: f32 = MODAL_RADIUS;
 pub const OVERLAY_BUTTON_SIZE: f32 = 32.0;
 pub const OVERLAY_BUTTON_RADIUS: f32 = RADIUS_3XL;
-pub const OVERLAY_BORDER_WIDTH: f32 = 2.0;
-pub const OVERLAY_HAIRLINE_HEIGHT: f32 = 20.0;
-pub const OVERLAY_HAIRLINE_INSET: f32 = 2.0;
+pub const OVERLAY_BORDER_WIDTH: f32 = 1.0;
 pub const OVERLAY_TARGET_TRIGGER_WIDTH: f32 = 48.0;
 #[cfg(test)]
 pub const OVERLAY_TARGET_TRIGGER_PAD_X: f32 = 6.0;
@@ -90,12 +91,11 @@ pub const DRAWING_STROKE_MAX: f64 = 16.0;
 pub const WALLPAPER_SHEET_WIDTH: f32 = 320.0;
 pub const WALLPAPER_SHEET_PAD: f32 = 20.0;
 pub const WALLPAPER_SHEET_GAP: f32 = 16.0;
-pub const WALLPAPER_SHEET_INNER_GAP: f32 = 24.0;
 pub const WALLPAPER_SECTION_GAP: f32 = 12.0;
 pub const WALLPAPER_GRID_GAP: f32 = 8.0;
 pub const WALLPAPER_GRID_COLS: u32 = 5;
 pub const WALLPAPER_FRAME_COLS: u32 = 3;
-pub const WALLPAPER_TILE_RADIUS: f32 = RADIUS_LG;
+pub const WALLPAPER_TILE_RADIUS: f32 = RADIUS_3XL;
 pub const WALLPAPER_SELECT_WIDTH: f32 = 96.0;
 pub const WALLPAPER_FRAME_PREVIEW_H: f32 = 48.0;
 pub const WALLPAPER_FRAME_TITLE_H: f32 = 14.0;
@@ -145,10 +145,6 @@ pub const HISTORY_POPOVER_HEIGHT: f32 = 500.0;
 pub const HISTORY_POPOVER_GAP: f32 = 8.0;
 pub const HISTORY_RADIUS: f32 = RADIUS_XL;
 pub const HISTORY_TITLE_SIZE: f32 = 14.0;
-pub const HISTORY_HEADER_PX: f32 = 16.0;
-pub const HISTORY_HEADER_PY: f32 = 12.0;
-pub const HISTORY_TOOLBAR_PX: f32 = 12.0;
-pub const HISTORY_TOOLBAR_PY: f32 = 6.0;
 pub const HISTORY_CONTENT_PAD: f32 = 12.0;
 pub const HISTORY_GRID_GAP: f32 = 12.0;
 pub const HISTORY_LIST_GAP: f32 = 8.0;
@@ -472,7 +468,11 @@ mod tests {
 
     #[test]
     fn overlay_chrome_matches_electron() {
-        assert_eq!(OVERLAY_SURFACE_RADIUS, RADIUS_4XL);
+        assert_eq!(CONTENT_SURFACE_RADIUS, RADIUS_4XL);
+        assert_eq!(POPOVER_RADIUS, RADIUS_4XL);
+        assert_eq!(OVERLAY_SURFACE_RADIUS, MODAL_RADIUS);
+        const { assert!(MODAL_RADIUS > CONTENT_SURFACE_RADIUS) };
+        const { assert!(SECTION_GAP > PANEL_INSET) };
         assert_eq!(OVERLAY_BUTTON_RADIUS, RADIUS_3XL);
         assert_eq!(Size::Sm.icon_control_size(), px(OVERLAY_BUTTON_SIZE));
         assert_eq!(overlay_prompt_top(false), 104.0);
@@ -543,7 +543,6 @@ mod tests {
 
     #[test]
     fn widget_metrics_match_electron() {
-        assert_eq!(BUTTON_RADIUS, RADIUS_3XL);
         assert_eq!(Size::Sm.icon_control_size(), px(OVERLAY_BUTTON_SIZE));
     }
 

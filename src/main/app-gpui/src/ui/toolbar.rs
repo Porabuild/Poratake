@@ -25,29 +25,18 @@ pub fn capture_bar(theme: &ThemeVars) -> Div {
 }
 
 pub fn surface(theme: &ThemeVars) -> Div {
-    div()
+    crate::ui::primitives::floating_glass_surface(theme)
         .relative()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(chrome::OVERLAY_SURFACE_GAP))
-        .rounded(px(chrome::OVERLAY_SURFACE_RADIUS))
-        .border_2()
-        .border_color(theme.muted_foreground.opacity(0.35))
-        .bg(theme.muted_background.opacity(0.95))
-        .shadow_2xl()
         .p(px(chrome::OVERLAY_SURFACE_PADDING))
         .text_color(theme.foreground)
 }
 
-pub fn hairline(theme: &ThemeVars) -> AnyElement {
-    div()
-        .mx(px(chrome::OVERLAY_HAIRLINE_INSET))
-        .h(px(chrome::OVERLAY_HAIRLINE_HEIGHT))
-        .w(px(1.0))
-        .flex_none()
-        .bg(theme.border.opacity(0.7))
-        .into_any_element()
+pub fn group_gap() -> AnyElement {
+    div().w(px(8.0)).flex_none().into_any_element()
 }
 
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
@@ -196,5 +185,17 @@ mod tests {
             selected_surfaces(false, selected_surface, selected_hover, foreground),
             (None, foreground.opacity(0.15))
         );
+    }
+
+    #[test]
+    fn surface_uses_floating_glass_tokens() {
+        let theme = ThemeVars::default();
+        let mut bar = surface(&theme);
+        assert_eq!(
+            bar.style().corner_radii.top_left,
+            Some(px(chrome::OVERLAY_SURFACE_RADIUS).into())
+        );
+        assert_eq!(bar.style().border_color, Some(theme.hairline));
+        let _ = group_gap();
     }
 }

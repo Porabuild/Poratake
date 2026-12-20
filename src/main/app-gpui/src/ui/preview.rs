@@ -49,9 +49,7 @@ pub fn finished_badge(progress: f32, theme: &ThemeVars) -> AnyElement {
     div()
         .absolute()
         .inset_0()
-        .when(chrome::is_macos(), |el| {
-            el.rounded(px(chrome::PREVIEW_RADIUS - 1.0))
-        })
+        .rounded(px(chrome::PREVIEW_RADIUS - 1.0))
         .flex()
         .items_center()
         .justify_center()
@@ -172,7 +170,7 @@ fn chip(
     let id = id.into();
     #[cfg(test)]
     let debug_selector = format!("{id}-tooltip-trigger");
-    let surface = theme.background.opacity(0.8);
+    let surface = theme.content_surface_fill.opacity(0.92);
     let foreground = theme.foreground;
     let button = Button::new(id.clone())
         .variant(Variant::Ghost)

@@ -75,9 +75,6 @@ impl ItemView<'_> {
         top_only: bool,
     ) -> AnyElement {
         let apply_radius = |el: gpui::Div| {
-            if !chrome::is_macos() {
-                return el;
-            }
             if top_only {
                 el.rounded_tl(px(radius)).rounded_tr(px(radius))
             } else {
@@ -115,9 +112,7 @@ impl ItemView<'_> {
                     .w(px(width))
                     .h(px(height))
                     .object_fit(ObjectFit::Cover);
-                let image = if !chrome::is_macos() {
-                    image
-                } else if top_only {
+                let image = if top_only {
                     image.rounded_tl(px(radius)).rounded_tr(px(radius))
                 } else {
                     image.rounded(px(radius))
@@ -155,6 +150,10 @@ fn selection_shadow(color: gpui::Hsla) -> Vec<gpui::BoxShadow> {
     ]
 }
 
+fn hovered_card_fill(theme: &ThemeVars) -> gpui::Hsla {
+    crate::theme::color::mix_hsla(theme.content_surface_fill, 94.0, theme.foreground)
+}
+
 const RING_OFFSET: f32 = 1.0;
 const RING_WIDTH: f32 = 2.0;
 
@@ -164,18 +163,22 @@ fn overlay_action(
     tooltip: &'static str,
     danger: bool,
     placement: TooltipPlacement,
+    theme: &ThemeVars,
     on_click: impl Fn(&mut HistoryWindow, &mut Window, &mut Context<HistoryWindow>) + 'static,
     cx: &mut Context<HistoryWindow>,
 ) -> AnyElement {
-    // `hover:bg-red-500/80`, a fixed Tailwind red rather than the theme's
-    // danger token.
+    let resting = theme.content_surface_fill.opacity(0.92);
     let surface_hover = if danger {
-        crate::ui::colors::red_500(0.8)
+        crate::theme::color::mix_hsla(theme.content_surface_fill, 82.0, theme.danger).opacity(0.96)
     } else {
-        black(0.8)
+        hovered_card_fill(theme)
     };
-    let foreground = white(1.0);
-    let resting = black(0.6);
+    let foreground = if danger {
+        theme.danger
+    } else {
+        theme.foreground
+    };
+    let border_color = theme.hairline;
     herogpui::components::Tooltip::new(tooltip)
         .placement(placement)
         .child(
@@ -185,9 +188,11 @@ fn overlay_action(
                 .aria_label(tooltip)
                 .height(px(chrome::HISTORY_ITEM_ACTION_SIZE))
                 .width(px(chrome::HISTORY_ITEM_ACTION_SIZE))
+                .radius(px(chrome::RADIUS_3XL))
                 .bg(resting)
                 .text_color(foreground)
                 .hover_bg(surface_hover)
+                .sx(move |el| el.border_1().border_color(border_color))
                 .child(icon_element(icon, px(chrome::HISTORY_ITEM_ACTION_ICON)))
                 .on_press(cx.listener(move |this, _event, window, cx| {
                     cx.stop_propagation();
@@ -214,6 +219,7 @@ fn polish_overlay_action(
             "Polish",
             false,
             placement,
+            view.theme,
             move |this, window, cx| {
                 this.polish_index(index, window, cx);
             },
@@ -241,13 +247,14 @@ pub fn grid_card(
         TooltipPlacement::TopEnd
     };
 
-    let height = width * 9.0 / 16.0;
+    let thumb_width = (width - 2.0).max(0.0);
+    let height = thumb_width * 9.0 / 16.0;
     let mut media = div()
         .relative()
-        .w(px(width))
+        .w_full()
         .h(px(height))
         .overflow_hidden()
-        .child(view.thumbnail_element(width, height, chrome::RADIUS_LG, true));
+        .child(view.thumbnail_element(thumb_width, height, chrome::CONTENT_SURFACE_RADIUS, true));
 
     if view.is_video() {
         media = media.child(
@@ -282,8 +289,7 @@ pub fn grid_card(
                 badges = badges.child(
                     div()
                         .size(px(16.0))
-                        // A bare `rounded`, which the radius scale leaves at 4px.
-                        .rounded(px(4.0))
+                        .rounded(px(chrome::RADIUS_2XL))
                         .bg(black(0.6))
                         .text_color(white(1.0))
                         .flex()
@@ -296,7 +302,7 @@ pub fn grid_card(
         }
     }
 
-    let card = div()
+    let card = crate::ui::primitives::content_surface(theme)
         .id(view.element_id("history-card"))
         .debug_selector({
             let id = id.clone();
@@ -304,18 +310,17 @@ pub fn grid_card(
         })
         .relative()
         .when(view.selected, |el| {
-            el.shadow(selection_shadow(theme.primary))
+            el.border_color(theme.accent)
+                .shadow(selection_shadow(theme.accent))
+        })
+        .when(view.hovered && !view.selected, |el| {
+            el.bg(hovered_card_fill(theme))
+                .border_color(theme.hairline_strong)
         })
         .w(px(width))
         .flex()
         .flex_col()
         .overflow_hidden()
-        .rounded(px(chrome::RADIUS_LG))
-        .bg(if view.hovered {
-            theme.muted_background
-        } else {
-            theme.secondary
-        })
         .on_hover(cx.listener({
             let id = id.clone();
             move |this, hovered: &bool, _window, cx| this.set_hovered(&id, *hovered, cx)
@@ -356,6 +361,7 @@ pub fn grid_card(
                     "Show in folder",
                     false,
                     tooltip_placement,
+                    theme,
                     move |this, _window, cx| {
                         this.reveal_index(index, cx);
                     },
@@ -367,6 +373,7 @@ pub fn grid_card(
                     "Delete",
                     true,
                     tooltip_placement,
+                    theme,
                     move |this, _window, cx| {
                         this.delete_index(index, cx);
                     },
@@ -394,7 +401,7 @@ pub fn list_row(view: &ItemView, width: f32, cx: &mut Context<HistoryWindow>) ->
     let features_selector = format!("history-row-features-{id}");
     let compact = width < LIST_COMPACT_WIDTH;
     let content_width =
-        (width - chrome::HISTORY_CONTENT_PAD * 2.0 - LIST_ROW_PADDING * 2.0).max(0.0);
+        (width - chrome::HISTORY_CONTENT_PAD * 2.0 - LIST_ROW_PADDING * 2.0 - 2.0).max(0.0);
     let min_thumb = chrome::HISTORY_ITEM_ACTION_SIZE * 2.0 + 8.0;
     let stacked = compact && content_width < min_thumb + LIST_ROW_GAP + LIST_META_MIN_WIDTH;
     let thumb_width = if stacked {
@@ -413,8 +420,8 @@ pub fn list_row(view: &ItemView, width: f32, cx: &mut Context<HistoryWindow>) ->
         .h(px(thumb_height))
         .flex_shrink_0()
         .overflow_hidden()
-        .rounded(px(chrome::RADIUS_MD))
-        .child(view.thumbnail_element(thumb_width, thumb_height, chrome::RADIUS_MD, false));
+        .rounded(px(chrome::RADIUS_3XL))
+        .child(view.thumbnail_element(thumb_width, thumb_height, chrome::RADIUS_3XL, false));
 
     if is_video {
         thumb = thumb.child(
@@ -452,6 +459,7 @@ pub fn list_row(view: &ItemView, width: f32, cx: &mut Context<HistoryWindow>) ->
                 "Show in folder",
                 false,
                 TooltipPlacement::TopStart,
+                theme,
                 move |this, _window, cx| this.reveal_index(index, cx),
                 cx,
             ))
@@ -461,6 +469,7 @@ pub fn list_row(view: &ItemView, width: f32, cx: &mut Context<HistoryWindow>) ->
                 "Delete",
                 true,
                 TooltipPlacement::TopStart,
+                theme,
                 move |this, _window, cx| this.delete_index(index, cx),
                 cx,
             ));
@@ -499,14 +508,20 @@ pub fn list_row(view: &ItemView, width: f32, cx: &mut Context<HistoryWindow>) ->
         }
     }
 
-    let mut row = div()
+    let mut row = crate::ui::primitives::content_surface(theme)
         .id(view.element_id("history-row"))
         .debug_selector({
             let id = id.clone();
             move || format!("history-row-{id}")
         })
+        .overflow_hidden()
         .when(view.selected, |el| {
-            el.shadow(selection_shadow(theme.primary))
+            el.border_color(theme.accent)
+                .shadow(selection_shadow(theme.accent))
+        })
+        .when(view.hovered && !view.selected, |el| {
+            el.bg(hovered_card_fill(theme))
+                .border_color(theme.hairline_strong)
         })
         .w_full()
         .flex()
@@ -518,12 +533,6 @@ pub fn list_row(view: &ItemView, width: f32, cx: &mut Context<HistoryWindow>) ->
         })
         .gap(px(LIST_ROW_GAP))
         .p(px(LIST_ROW_PADDING))
-        .rounded(px(chrome::RADIUS_LG))
-        .bg(if view.hovered {
-            theme.muted_background
-        } else {
-            theme.secondary
-        })
         .on_hover(cx.listener({
             let id = id.clone();
             move |this, hovered: &bool, _window, cx| this.set_hovered(&id, *hovered, cx)

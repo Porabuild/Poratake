@@ -765,7 +765,7 @@ impl RenderOnce for EditorCanvas {
                     (offset_x as f32 - crop_left) * zoom,
                     (offset_y as f32 + title_bar as f32 - crop_top) * zoom,
                 );
-                stage = stage.child(crop_overlay(crop, origin, (stage_w, stage_h), zoom));
+                stage = stage.child(crop_overlay(crop, origin, (stage_w, stage_h), zoom, &theme));
             }
             stage.into_any_element()
         } else {
@@ -778,7 +778,13 @@ impl RenderOnce for EditorCanvas {
             if let Some(crop) = self.snapshot.borrow().crop {
                 let stage_w = image_width as f32 * zoom;
                 let stage_h = image_height as f32 * zoom;
-                unframed = unframed.child(crop_overlay(crop, (0.0, 0.0), (stage_w, stage_h), zoom));
+                unframed = unframed.child(crop_overlay(
+                    crop,
+                    (0.0, 0.0),
+                    (stage_w, stage_h),
+                    zoom,
+                    &theme,
+                ));
             }
             unframed.into_any_element()
         };

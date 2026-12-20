@@ -121,6 +121,7 @@ impl SettingsWindow {
                             .child(rows::label(item.label, theme))
                             .child(
                                 div()
+                                    .font_family(crate::ui::font::MONO_FONT)
                                     .text_size(px(chrome::TEXT_SM))
                                     .text_color(theme.muted_foreground)
                                     .child(format!("{}", value.round() as i64)),
@@ -152,17 +153,20 @@ impl SettingsWindow {
                 let set = *set;
                 let value = get(self.config());
                 let recording = self.is_recording_shortcut(item.id);
-                crate::ui::shortcut_input::render_sized(
-                    item.id,
-                    &value,
-                    *single_key,
-                    recording,
-                    compact,
-                    cx,
-                    move |this, next, cx| {
-                        this.mutate(cx, move |config| set(config, &next));
-                    },
-                )
+                div()
+                    .font_family(crate::ui::font::MONO_FONT)
+                    .child(crate::ui::shortcut_input::render_sized(
+                        item.id,
+                        &value,
+                        *single_key,
+                        recording,
+                        compact,
+                        cx,
+                        move |this, next, cx| {
+                            this.mutate(cx, move |config| set(config, &next));
+                        },
+                    ))
+                    .into_any_element()
             }
             // Returns its own stacked block -- label above field -- so it must
             // not go through `labelled`, which would lay the two out side by
@@ -441,7 +445,7 @@ impl SettingsWindow {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .rounded(px(6.0))
+                    .rounded(px(chrome::RADIUS_3XL))
                     .bg(theme.field_background)
                     .px(px(10.0))
                     .py(px(7.0))
@@ -842,9 +846,10 @@ fn naming_token_table(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .rounded(px(4.0))
+                        .rounded(px(chrome::RADIUS_2XL))
                         .bg(code_background)
                         .px(px(4.0))
+                        .font_family(crate::ui::font::MONO_FONT)
                         .child(token.clone()),
                 )
                 .child(div().text_color(muted).child(description.clone())),

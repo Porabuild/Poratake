@@ -45,11 +45,32 @@ fn tool_shortcut(shortcuts: &EditorShortcuts, tool: Tool) -> &str {
     }
 }
 
-fn separator(theme: &crate::theme::vars::ThemeVars) -> herogpui::Separator {
-    crate::ui::primitives::chrome_tick(theme)
+fn group_spacer() -> gpui::Div {
+    div().w(px(10.0)).flex_none()
 }
 
-fn tool_button(tool: Tool, shortcut: &str, active: bool, handlers: &EditorHandlers) -> AnyElement {
+fn style_toggle_button(
+    button: Button,
+    active: bool,
+    theme: &crate::theme::vars::ThemeVars,
+) -> Button {
+    if active {
+        return button
+            .variant(Variant::Tertiary)
+            .bg(theme.row_active)
+            .hover_bg(theme.row_active)
+            .text_color(theme.foreground);
+    }
+    button.variant(Variant::Ghost).recipe("muted-action")
+}
+
+fn tool_button(
+    tool: Tool,
+    shortcut: &str,
+    active: bool,
+    handlers: &EditorHandlers,
+    theme: &crate::theme::vars::ThemeVars,
+) -> AnyElement {
     let name = tool.label();
     let select = handlers.option(EditorOption::Tool(tool));
     let tooltip = icon_button::hinted(name, &shortcut.to_uppercase());
@@ -61,13 +82,12 @@ fn tool_button(tool: Tool, shortcut: &str, active: bool, handlers: &EditorHandle
         })
         .sx(|el| el.flex_shrink_0())
         .child(
-            icon_button::compact(tool.id(), tool.icon(), name)
-                .variant(if active {
-                    Variant::Tertiary
-                } else {
-                    Variant::Ghost
-                })
-                .on_press(move |_event, window, cx| select(window, cx)),
+            style_toggle_button(
+                icon_button::compact(tool.id(), tool.icon(), name),
+                active,
+                theme,
+            )
+            .on_press(move |_event, window, cx| select(window, cx)),
         )
         .into_any_element()
 }
@@ -78,6 +98,7 @@ fn extra_tool_button(
     shortcut: &str,
     active: bool,
     handlers: &EditorHandlers,
+    theme: &crate::theme::vars::ThemeVars,
 ) -> AnyElement {
     let label = tool.label();
     let select = handlers.option(EditorOption::ExtraTool(tool));
@@ -85,13 +106,12 @@ fn extra_tool_button(
         .placement(herogpui::components::TooltipPlacement::Bottom)
         .sx(|el| el.flex_shrink_0())
         .child(
-            icon_button::compact(tool.id(), icon_name, label)
-                .variant(if active {
-                    Variant::Tertiary
-                } else {
-                    Variant::Ghost
-                })
-                .on_press(move |_event, window, cx| select(window, cx)),
+            style_toggle_button(
+                icon_button::compact(tool.id(), icon_name, label),
+                active,
+                theme,
+            )
+            .on_press(move |_event, window, cx| select(window, cx)),
         )
         .into_any_element()
 }
@@ -109,6 +129,7 @@ fn compact_action(
     icon_button::with_tooltip_below(
         icon_button::hinted(label, &hint),
         icon_button::compact(id, icon, label)
+            .recipe("muted-action")
             .is_disabled(disabled)
             .on_press(move |_event, window, cx| run(window, cx)),
     )
@@ -149,6 +170,11 @@ fn action_button_spinning(
     } else {
         icon_element(icon, px(chrome::TOOL_BUTTON_ICON))
     };
+    let recipe = if icon == "check" {
+        "ghost"
+    } else {
+        "muted-action"
+    };
     herogpui::components::Tooltip::new(icon_button::hinted(label, &hint))
         .placement(if action == EditorAction::Pin {
             herogpui::components::TooltipPlacement::BottomEnd
@@ -159,6 +185,7 @@ fn action_button_spinning(
             size(Button::new(id))
                 .aria_label(label)
                 .variant(Variant::Ghost)
+                .recipe(recipe)
                 .child(glyph)
                 .is_disabled(disabled)
                 .on_press(move |_event, window, cx| run(window, cx)),
@@ -198,21 +225,24 @@ impl RenderOnce for TitleBar {
                 tool_shortcut(&self.shortcuts, tool),
                 state.extra_tool.is_none() && state.tool == tool,
                 &handlers,
+                &theme,
             ));
         }
 
-        tool_items.push(separator(&theme).into_any_element());
+        tool_items.push(group_spacer().into_any_element());
         tool_items.push(tool_button(
             Tool::Crop,
             &self.shortcuts.crop,
             state.extra_tool.is_none() && state.tool == Tool::Crop,
             &handlers,
+            &theme,
         ));
         tool_items.push(tool_button(
             Tool::Wallpaper,
             &self.shortcuts.wallpaper,
             state.extra_tool.is_none() && state.tool == Tool::Wallpaper,
             &handlers,
+            &theme,
         ));
 
         {
@@ -226,17 +256,16 @@ impl RenderOnce for TitleBar {
                         accelerator::primary_modifier_label()
                     ),
                 ),
-                icon_button::compact("tool-capture", "camera", name)
-                    .variant(if self.is_capture_mode {
-                        Variant::Tertiary
-                    } else {
-                        Variant::Ghost
-                    })
-                    .on_press(move |_event, window, cx| capture(window, cx)),
+                style_toggle_button(
+                    icon_button::compact("tool-capture", "camera", name),
+                    self.is_capture_mode,
+                    &theme,
+                )
+                .on_press(move |_event, window, cx| capture(window, cx)),
             ));
         }
 
-        tool_items.push(separator(&theme).into_any_element());
+        tool_items.push(group_spacer().into_any_element());
         tool_items.push(compact_action(
             "undo",
             "rotate-ccw",
@@ -376,6 +405,7 @@ impl RenderOnce for TitleBar {
                 &accelerator::display("Shift+S"),
                 state.extra_tool == Some(ExtraTool::Spotlight),
                 &handlers,
+                &theme,
             ),
             extra_tool_button(
                 ExtraTool::Callout,
@@ -383,6 +413,7 @@ impl RenderOnce for TitleBar {
                 &accelerator::display("Shift+C"),
                 state.extra_tool == Some(ExtraTool::Callout),
                 &handlers,
+                &theme,
             ),
             extra_tool_button(
                 ExtraTool::Magnifier,
@@ -390,8 +421,9 @@ impl RenderOnce for TitleBar {
                 &accelerator::display("Shift+M"),
                 state.extra_tool == Some(ExtraTool::Magnifier),
                 &handlers,
+                &theme,
             ),
-            separator(&theme).into_any_element(),
+            group_spacer().into_any_element(),
             action_button_spinning(
                 "action-auto-redact",
                 if self.is_auto_redacting {
@@ -434,9 +466,9 @@ impl RenderOnce for TitleBar {
                 .gap(px(chrome::TITLE_BAR_GAP))
                 .flex_shrink_0()
                 .child(options)
-                .child(separator(&theme))
+                .child(group_spacer())
                 .child(tools)
-                .child(separator(&theme))
+                .child(group_spacer())
                 .child(extra_tools)
         } else {
             div()
@@ -446,9 +478,9 @@ impl RenderOnce for TitleBar {
                 .gap(px(chrome::TITLE_BAR_GAP))
                 .flex_shrink_0()
                 .child(tools)
-                .child(separator(&theme))
+                .child(group_spacer())
                 .child(options)
-                .child(separator(&theme))
+                .child(group_spacer())
                 .child(extra_tools)
         };
         let cluster = cluster
@@ -471,7 +503,7 @@ impl RenderOnce for TitleBar {
             .w_full()
             .flex_none()
             .overflow_x_hidden()
-            .bg(theme.card)
+            .bg(theme.background)
             .pl(px(chrome::TITLE_BAR_PADDING_X))
             .when(!cfg!(windows), |bar| {
                 bar.pr(px(chrome::TITLE_BAR_PADDING_X))

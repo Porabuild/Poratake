@@ -64,8 +64,9 @@ pub(super) fn zoom_control(
     let zoom_in = handlers.option(EditorOption::Zoom(zoom + ZOOM_STEP));
     let zoom_out_name = "Zoom Out";
     let zoom_in_name = "Zoom In";
+    let percent: gpui::SharedString = format!("{}%", (zoom * 100.0).round() as i32).into();
 
-    div()
+    crate::ui::primitives::floating_glass_surface(theme)
         .id("zoom-control")
         .absolute()
         .bottom(px(chrome::ZOOM_INSET))
@@ -74,12 +75,6 @@ pub(super) fn zoom_control(
         .flex_row()
         .items_center()
         .gap(px(chrome::ZOOM_GAP))
-        .rounded(px(chrome::BUTTON_RADIUS))
-        // `bg-surface/90 backdrop-blur-md`. The blurred crop of the capture goes
-        // underneath, then the 90% surface over it, so the tenth that shows
-        // through is low-passed rather than sharp. With no crop -- the bar is
-        // over the flat stage, where blur is the identity -- the surface stands
-        // alone, exactly as before.
         .overflow_hidden()
         .when_some(backdrop, |el, image| {
             el.child(
@@ -87,23 +82,20 @@ pub(super) fn zoom_control(
                     .absolute()
                     .inset_0()
                     .size_full()
+                    .rounded(px(chrome::OVERLAY_SURFACE_RADIUS))
                     .object_fit(gpui::ObjectFit::Fill),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(chrome::OVERLAY_SURFACE_RADIUS))
+                    .bg(theme.content_surface_fill.opacity(0.86)),
             )
         })
         .child(
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(px(chrome::BUTTON_RADIUS))
-                .bg(theme.surface.opacity(0.9)),
-        )
-        .child(
             gpui::canvas(
                 move |rect, window, _cx| {
-                    // The backdrop is built from this measurement, so it can
-                    // only appear on the frame after the bar first lands, or
-                    // after it moves. Asking for that frame here -- and only on
-                    // a change -- converges rather than spinning.
                     if bar_bounds.borrow().is_none_or(|previous| previous != rect) {
                         *bar_bounds.borrow_mut() = Some(rect);
                         window.refresh();
@@ -115,10 +107,10 @@ pub(super) fn zoom_control(
             .inset_0(),
         )
         .p(px(chrome::ZOOM_PAD))
-        .shadow_lg()
         .child(icon_button::with_tooltip(
             zoom_out_name,
             icon_button::compact_sm("zoom-out", "minus", zoom_out_name)
+                .recipe("muted-action")
                 .width(px(ZOOM_BUTTON_SIZE))
                 .height(px(ZOOM_BUTTON_SIZE))
                 .is_disabled(zoom <= MIN_ZOOM)
@@ -134,10 +126,16 @@ pub(super) fn zoom_control(
                         Button::new("zoom-reset")
                             .variant(Variant::Ghost)
                             .recipe("compact")
-                            .recipe("muted")
+                            .recipe("muted-action")
                             .width(px(chrome::ZOOM_RESET_MIN))
                             .height(px(ZOOM_BUTTON_SIZE))
-                            .label(format!("{}%", (zoom * 100.0).round() as i32))
+                            .label(percent.clone())
+                            .content(move |_| {
+                                div()
+                                    .font_family(crate::ui::font::MONO_FONT)
+                                    .child(percent.clone())
+                                    .into_any_element()
+                            })
                             .on_press(move |_event, window, cx| zoom_reset(window, cx)),
                     ),
                 ),
@@ -145,6 +143,7 @@ pub(super) fn zoom_control(
         .child(icon_button::with_tooltip(
             zoom_in_name,
             icon_button::compact_sm("zoom-in", "plus", zoom_in_name)
+                .recipe("muted-action")
                 .width(px(ZOOM_BUTTON_SIZE))
                 .height(px(ZOOM_BUTTON_SIZE))
                 .is_disabled(zoom >= MAX_ZOOM)

@@ -148,17 +148,13 @@ fn cursor_panel(
                 .items_center()
                 .gap(px(8.0))
                 .child(
-                    div()
+                    crate::ui::primitives::content_surface(theme)
                         .size(px(40.0))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_center()
                         .overflow_hidden()
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.muted_background)
                         .child(
                             gpui::img(std::path::PathBuf::from(path))
                                 .size(px(40.0))
@@ -198,6 +194,7 @@ fn cursor_panel(
         ));
     }
 
+    children.push(kit::section_eyebrow("Appearance", theme));
     children.push(kit::slider_row(
         "cursor-size",
         None,
@@ -311,7 +308,6 @@ fn cursor_panel(
         ));
     }
 
-    children.push(kit::separator(theme));
     children.push(kit::data_editor_section(
         "Cursor Data",
         div()
@@ -348,14 +344,10 @@ fn cursor_panel(
 }
 
 fn format_card(title: &'static str, body: &'static str, theme: &ThemeVars) -> AnyElement {
-    div()
+    crate::ui::primitives::content_surface(theme)
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.muted_background)
         .p(px(12.0))
         .child(
             div()
@@ -413,7 +405,6 @@ fn zoom_panel(
     if !has_cursor_data {
         children.push(kit::hint("No cursor data recorded for this video", theme));
     }
-    children.push(kit::separator(theme));
 
     match selected {
         None => {
@@ -423,6 +414,7 @@ fn zoom_panel(
             ));
         }
         Some(segment) => {
+            children.push(kit::section_eyebrow("Selected Segment", theme));
             children.push(kit::header(
                 "Zoom Settings",
                 "Configure settings for the selected zoom segment",
@@ -576,16 +568,12 @@ fn focus_picker(
     let bounds: std::rc::Rc<std::cell::RefCell<Option<gpui::Bounds<gpui::Pixels>>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
 
-    let mut surface = div()
+    let mut surface = crate::ui::primitives::content_surface(theme)
         .id("zoom-focus-picker")
         .relative()
         .w_full()
         .h(px(120.0))
-        .rounded(px(6.0))
         .overflow_hidden()
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.surface)
         .cursor_crosshair();
 
     if let Some(image) = frame {
@@ -622,7 +610,6 @@ fn focus_picker(
         .inset_0(),
     );
 
-    // The crosshair marks the focus point; dragging anywhere moves it.
     surface = surface.child(
         div()
             .absolute()
@@ -701,10 +688,9 @@ fn drawing_panel(
             |_, _, _| {},
         ),
         drawing_tool_grid(&tools.active_tool, theme, cx),
-        kit::label("Style", theme),
+        kit::section_eyebrow("Appearance", theme),
     ];
     children.extend(drawing_style_rows(&tools, &style, theme, window, cx));
-    children.push(kit::separator(theme));
     let Some(annotation) = annotation else {
         children.push(kit::note(
             "Select a drawing segment on the timeline to edit it.",
@@ -724,7 +710,13 @@ fn drawing_panel(
             .flex_row()
             .items_center()
             .justify_between()
-            .child(kit::label("Selected Drawing", theme))
+            .pt(px(
+                crate::ui::chrome::SECTION_GAP - crate::ui::chrome::VIDEO_PANEL_GAP
+            ))
+            .child(crate::ui::primitives::section_eyebrow(
+                "Selected Drawing",
+                theme,
+            ))
             .child(
                 icon_button::compact_sm("drawing-delete", "trash-2", "Delete drawing")
                     .recipe("danger-text")
@@ -1130,14 +1122,20 @@ fn camera_panel(
 
     let style = state.camera_style.clone();
     let mut children = vec![
-        kit::header(
-            "Camera Overlay",
-            "Customize camera appearance in your video",
-            None,
-            theme,
-            cx,
-            |_, _, _| {},
-        ),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(crate::ui::primitives::section_eyebrow("Camera", theme))
+            .child(kit::header(
+                "Camera Overlay",
+                "Customize camera appearance in your video",
+                None,
+                theme,
+                cx,
+                |_, _, _| {},
+            ))
+            .into_any_element(),
         kit::switch_row(
             "camera-visible",
             "Show Camera",
@@ -1154,6 +1152,7 @@ fn camera_panel(
     }
 
     let layout_mode = style.normalized_layout_mode();
+    children.push(kit::section_eyebrow("Layout", theme));
     children.push(
         div()
             .debug_selector(|| "camera-layout-mode".into())
@@ -1215,6 +1214,7 @@ fn camera_panel(
                 ),
             ]);
         }
+        children.push(kit::section_eyebrow("Appearance", theme));
         children.extend([
             kit::slider_row(
                 "camera-padding",
@@ -1294,16 +1294,16 @@ fn camera_position_grid(
                 .variant(Variant::Ghost)
                 .height(px(24.0))
                 .full_width(true)
-                .radius(px(8.0))
+                .radius(px(crate::ui::chrome::RADIUS_3XL))
                 .bg(if selected {
                     theme.accent
                 } else {
-                    theme.default
+                    theme.field_background
                 })
                 .hover_bg(if selected {
                     theme.accent
                 } else {
-                    theme.default_hover
+                    theme.row_hover
                 })
                 .on_press(cx.listener(move |this, _event, _window, cx| {
                     let value = position.clone();
@@ -1353,6 +1353,7 @@ fn audio_panel(
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
+                .child(crate::ui::primitives::section_eyebrow("Audio", theme))
                 .child(
                     div()
                         .text_size(px(crate::ui::chrome::SETTINGS_HEADER_TITLE))
@@ -1407,6 +1408,7 @@ fn audio_panel(
     }
 
     if has_keyboard {
+        children.push(kit::section_eyebrow("Sound Effects", theme));
         children.push(
             div()
                 .flex()
@@ -1536,13 +1538,10 @@ fn music_row(
     let volume = track.volume;
     let speed = track.speed;
     let removable = track.source == "music";
-    let mut body = div()
+    let mut body = crate::ui::primitives::content_surface(theme)
         .flex()
         .flex_col()
-        .gap(px(8.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(theme.border)
+        .gap(px(10.0))
         .p(px(12.0))
         .child(
             div()
@@ -1665,11 +1664,11 @@ fn music_row(
     }
 
     if let Some(mic_noise_reduction) = voice_clarity {
-        body = body.child(kit::separator(theme)).child(voice_clarity_row(
+        body = body.child(div().pt(px(4.0)).child(voice_clarity_row(
             mic_noise_reduction,
             theme,
             cx,
-        ));
+        )));
     }
 
     body.into_any_element()
@@ -1711,7 +1710,6 @@ fn wallpaper_panel(
             |_, _, _| {},
         ),
         looks_grid(&wallpaper, theme, cx),
-        kit::separator(theme),
         video_backgrounds(view, &wallpaper, theme, cx),
     ];
 
@@ -1727,41 +1725,50 @@ fn wallpaper_panel(
                 this.update_wallpaper(cx, move |wallpaper| wallpaper.device_frame = value)
             },
         ));
-        children.push(kit::separator(theme));
     }
 
     if enabled {
-        children.push(kit::separator(theme));
         let selected = crate::video::composition::wallpaper::aspect_ratio(&wallpaper)
             .map(|ratio| (ratio.width, ratio.height));
-        children.push(crate::editor::wallpaper_sheet::video_aspect_grid(
-            selected,
-            theme,
-            {
-                let entity = cx.entity().downgrade();
-                move |value, _window, cx| {
-                    if let Some(entity) = entity.upgrade() {
-                        entity.update(cx, |this, cx| {
-                            this.update_wallpaper(cx, |wallpaper| {
-                                wallpaper.aspect_ratio = value.map(|(width, height)| {
-                                    let name = if width == 0.0 && height == 0.0 {
-                                        "Free".to_string()
-                                    } else {
-                                        format!("{}:{}", width as i32, height as i32)
-                                    };
-                                    serde_json::json!({
-                                        "name": name,
-                                        "width": width,
-                                        "height": height,
-                                    })
+        children.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .pt(px(
+                    crate::ui::chrome::SECTION_GAP - crate::ui::chrome::VIDEO_PANEL_GAP
+                ))
+                .child(crate::ui::primitives::section_eyebrow("Layout", theme))
+                .child(crate::editor::wallpaper_sheet::video_aspect_grid(
+                    selected,
+                    theme,
+                    {
+                        let entity = cx.entity().downgrade();
+                        move |value, _window, cx| {
+                            if let Some(entity) = entity.upgrade() {
+                                entity.update(cx, |this, cx| {
+                                    this.update_wallpaper(cx, |wallpaper| {
+                                        wallpaper.aspect_ratio = value.map(|(width, height)| {
+                                            let name = if width == 0.0 && height == 0.0 {
+                                                "Free".to_string()
+                                            } else {
+                                                format!("{}:{}", width as i32, height as i32)
+                                            };
+                                            serde_json::json!({
+                                                "name": name,
+                                                "width": width,
+                                                "height": height,
+                                            })
+                                        });
+                                    });
                                 });
-                            });
-                        });
-                    }
-                }
-            },
-        ));
-        children.push(kit::separator(theme));
+                            }
+                        }
+                    },
+                ))
+                .into_any_element(),
+        );
+        children.push(kit::section_eyebrow("Appearance", theme));
         children.push(kit::slider_row(
             "wallpaper-padding",
             None,
@@ -1838,16 +1845,13 @@ fn looks_grid(
                 .into_any_element()
         })
         .collect();
-    kit::field(
-        "Looks",
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .children(rows)
-            .into_any_element(),
-        theme,
-    )
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(crate::ui::primitives::section_eyebrow("Looks", theme))
+        .child(div().flex().flex_col().gap(px(6.0)).children(rows))
+        .into_any_element()
 }
 
 fn look_card(
@@ -1892,8 +1896,8 @@ fn look_card(
             .rounded(px(5.0))
             .overflow_hidden()
             .border_1()
-            .border_color(theme.border)
-            .bg(theme.surface)
+            .border_color(theme.hairline)
+            .bg(theme.content_background)
             .flex()
             .items_center()
             .justify_center()
@@ -1907,13 +1911,17 @@ fn look_card(
         .flex_col()
         .gap(px(4.0))
         .p(px(5.0))
-        .rounded(px(crate::ui::chrome::RADIUS_MD))
+        .rounded(px(crate::ui::chrome::RADIUS_3XL))
         .border_1()
-        .border_color(if selected { theme.accent } else { theme.border })
-        .bg(if selected {
-            theme.accent.opacity(0.12)
+        .border_color(if selected {
+            theme.accent
         } else {
-            theme.muted_background.opacity(0.45)
+            theme.hairline_soft
+        })
+        .bg(if selected {
+            theme.accent.opacity(0.14)
+        } else {
+            theme.content_surface_fill
         })
         .child(swatch)
         .child(
@@ -1962,7 +1970,7 @@ fn look_card(
                 .aria_label(SharedString::from(format!("{} look", look.name)))
                 .variant(Variant::Ghost)
                 .full_width(true)
-                .radius(px(crate::ui::chrome::RADIUS_MD))
+                .radius(px(crate::ui::chrome::RADIUS_3XL))
                 .sx(|el| el.h_auto().p(px(0.0)))
                 .on_press(cx.listener(move |this, _event, _window, cx| {
                     this.update_wallpaper(cx, |wallpaper| look.apply(wallpaper));
@@ -2164,13 +2172,14 @@ fn video_backgrounds(
         .flex()
         .flex_col()
         .gap(px(chrome::WALLPAPER_SECTION_GAP))
+        .pt(px(chrome::SECTION_GAP - chrome::VIDEO_PANEL_GAP))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(kit::label("Backgrounds", theme))
+                .child(crate::ui::primitives::section_eyebrow("Backgrounds", theme))
                 .child(icon_button::with_tooltip(
                     add_name,
                     icon_button::compact_sm_muted("video-wallpaper-add", "plus", add_name)
@@ -2303,6 +2312,7 @@ fn subtitle_panel(
             |_, _, _| {},
         )];
         if has_mic {
+            children.push(kit::section_eyebrow("Subtitles", theme));
             children.push(kit::tab_row(
                 "subtitle-model",
                 "Model",
@@ -2461,13 +2471,11 @@ fn subtitle_panel(
             },
         ),
     ]);
-    children.push(kit::separator(theme));
     children.extend(
         crate::windows::video_editor::subtitle_editor::render_cue_editor(
             view, state, theme, window, cx,
         ),
     );
-    children.push(kit::separator(theme));
     children.push(kit::data_editor_section(
         "Subtitle Data",
         div()
@@ -2554,7 +2562,6 @@ fn subtitle_panel(
 const WHISPER_MODELS: [(&str, &str); 3] =
     [("base", "Base"), ("small", "Small"), ("medium", "Medium")];
 
-/// The description, download size and memory usage behind each model id.
 const WHISPER_MODEL_META: [(&str, &str, &str, &str); 3] = [
     ("base", "Fast, basic accuracy", "~142 MB", "~500 MB"),
     ("small", "Balanced speed and accuracy", "~466 MB", "~1 GB"),
@@ -2592,12 +2599,9 @@ fn first_frame_panel(
         }
         Some(path) => {
             children.push(
-                div()
+                crate::ui::primitives::content_surface(theme)
                     .w_full()
                     .aspect_ratio(16.0 / 9.0)
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(theme.border)
                     .overflow_hidden()
                     .child(
                         gpui::img(std::path::PathBuf::from(path))
@@ -2687,14 +2691,20 @@ fn export_panel(
         .collect();
 
     let settings_children = vec![
-        kit::header(
-            "Export Settings",
-            "Configure video export options",
-            None,
-            theme,
-            cx,
-            |_, _, _| {},
-        ),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(crate::ui::primitives::section_eyebrow("Export", theme))
+            .child(kit::header(
+                "Export Settings",
+                "Configure video export options",
+                None,
+                theme,
+                cx,
+                |_, _, _| {},
+            ))
+            .into_any_element(),
         kit::select_row(
             "export-format",
             None,
@@ -2806,12 +2816,10 @@ fn export_panel(
             if let Some(url) = uploaded_url {
                 let copied = view.url_recently_copied(cx);
                 footer.push(
-                    div()
+                    crate::ui::primitives::content_surface(theme)
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
-                        .rounded(px(crate::ui::chrome::RADIUS_MD))
-                        .bg(theme.muted_background.opacity(0.5))
                         .p(px(12.0))
                         .child(
                             div()
@@ -2838,6 +2846,7 @@ fn export_panel(
                                     .w_full()
                                     .min_w_0()
                                     .truncate()
+                                    .font_family(crate::ui::font::MONO_FONT)
                                     .text_size(px(crate::ui::chrome::TEXT_XS))
                                     .text_color(theme.muted_foreground)
                                     .child(SharedString::from(url)),
@@ -2974,7 +2983,7 @@ fn export_panel(
         .flex_col()
         .gap(px(12.0))
         .border_t_1()
-        .border_color(theme.border)
+        .border_color(theme.hairline_soft)
         .p(px(crate::ui::chrome::VIDEO_PANEL_PAD))
         .children(footer);
     let reveal = crate::ui::chrome::is_macos().then(|| {

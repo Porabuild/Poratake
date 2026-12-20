@@ -89,7 +89,10 @@ impl Render for RecordingControl {
                 .debug_selector(|| "recording-target-label".into())
                 .max_w(px(chrome::RECORDING_TARGET_CHIP_MAX_W))
                 .truncate()
-                .px(px(4.0))
+                .rounded(px(chrome::RADIUS_3XL))
+                .bg(theme.field_background)
+                .px(px(8.0))
+                .py(px(3.0))
                 .text_size(px(12.0))
                 .child(name.clone())
                 .map(|label| crate::ui::primitives::keyboard_focus_ring(label, &theme, cx));
@@ -101,7 +104,7 @@ impl Render for RecordingControl {
                     Some(tooltip_body_width),
                     &self.tooltip_presenter,
                 ))
-                .child(toolbar::hairline(&theme));
+                .child(toolbar::group_gap());
         }
 
         #[cfg(feature = "parity")]
@@ -124,9 +127,9 @@ impl Render for RecordingControl {
                     None,
                     &self.tooltip_presenter,
                 ))
-                .child(toolbar::hairline(&theme))
+                .child(toolbar::group_gap())
                 .children(toggles)
-                .child(toolbar::hairline(&theme))
+                .child(toolbar::group_gap())
                 .child(overlay_icon(
                     "recording-video-settings",
                     "sliders-horizontal",
@@ -188,7 +191,7 @@ impl Render for RecordingControl {
             .child(
                 div()
                     .min_w(px(64.0))
-                    .font_family(crate::ui::colors::MONO_FONT)
+                    .font_family(crate::ui::font::MONO_FONT)
                     .text_size(px(12.0))
                     .text_center()
                     .child(if stopping {
@@ -199,9 +202,9 @@ impl Render for RecordingControl {
                         crate::util::format::format_elapsed(self.elapsed)
                     }),
             )
-            .child(toolbar::hairline(&theme))
+            .child(toolbar::group_gap())
             .children(toggles)
-            .child(toolbar::hairline(&theme))
+            .child(toolbar::group_gap())
             .child(overlay_icon(
                 "recording-discard",
                 "trash-2",
@@ -289,6 +292,7 @@ fn recording_shell(
                         .py(px(10.0))
                         .child(
                             div()
+                                .font_family(crate::ui::font::MONO_FONT)
                                 .text_size(px(30.0))
                                 .line_height(px(30.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)

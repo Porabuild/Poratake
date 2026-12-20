@@ -163,14 +163,14 @@ impl Render for VideoEditorWindow {
                 .min_w_0()
                 .child(preview)
                 .child(
-                    div()
+                    crate::ui::primitives::inset_panel(&theme)
                         .flex()
                         .flex_col()
                         .min_h_0()
                         .flex_shrink_1()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .bg(theme.card)
+                        .overflow_hidden()
+                        .mx(px(crate::ui::chrome::PANEL_INSET))
+                        .mb(px(crate::ui::chrome::PANEL_INSET))
                         .child(timeline::pane::resize_handle(
                             self.timeline_resize.is_some(),
                             &theme,
@@ -231,10 +231,7 @@ impl Render for VideoEditorWindow {
             .flex_col()
             .w(px(panel_width))
             .flex_shrink_0()
-            .h_full()
-            .border_l_1()
-            .border_color(theme.border)
-            .bg(theme.card);
+            .h_full();
         if sidebar_open || self.sidebar_closing {
             let panel: gpui::AnyElement = if self.can_cache_inspector_sidebar(window, cx) {
                 self.inspector_sidebar
@@ -278,14 +275,30 @@ impl Render for VideoEditorWindow {
                 )
                 .into_any_element()
         };
-        stage = stage.child(sidebar);
 
-        stage = stage.child(sidebar::tab_rail(
-            self.state.ui.sidebar_open.then(|| self.active_tab()),
-            &sidebar_shortcuts,
-            &theme,
-            cx,
-        ));
+        let right_dock = div()
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .h_full()
+            .pr(px(crate::ui::chrome::PANEL_INSET))
+            .pb(px(crate::ui::chrome::PANEL_INSET))
+            .child(
+                crate::ui::primitives::inset_panel(&theme)
+                    .flex()
+                    .flex_row()
+                    .flex_shrink_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(sidebar)
+                    .child(sidebar::tab_rail(
+                        self.state.ui.sidebar_open.then(|| self.active_tab()),
+                        &sidebar_shortcuts,
+                        &theme,
+                        cx,
+                    )),
+            );
+        stage = stage.child(right_dock);
 
         let release_view = cx.entity().downgrade();
         let release_handler = canvas(

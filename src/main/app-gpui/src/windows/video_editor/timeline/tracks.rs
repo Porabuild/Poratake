@@ -379,10 +379,11 @@ fn draw_preview(drag: &DrawDrag, pixels_per_second: f32) -> AnyElement {
     let gradient = drag.kind.gradient();
     div()
         .absolute()
-        .top_0()
+        .top(px(1.0))
+        .bottom(px(1.0))
         .left(px(from))
         .w(px(width))
-        .h_full()
+        .rounded(px(crate::ui::chrome::RADIUS_2XL))
         .border_2()
         .border_dashed()
         .border_color(Srgba::parse(gradient.0).to_hsla())
@@ -409,7 +410,14 @@ fn label_element(clip: &Clip, kind: TrackKind, width: f32, theme: &ThemeVars) ->
         row = row.child(icon_element(clip.icon, px(12.0)));
     }
     if width >= rule.text_at && !clip.label.is_empty() {
-        row = row.child(div().truncate().child(clip.label.clone()));
+        row = row.child(
+            div()
+                .truncate()
+                .when(matches!(kind, TrackKind::Video | TrackKind::Zoom), |el| {
+                    el.font_family(crate::ui::font::MONO_FONT)
+                })
+                .child(clip.label.clone()),
+        );
     }
     if let Some(detail) = clip.detail.clone() {
         if rule.detail_at.is_some_and(|at| width >= at) {
@@ -429,6 +437,7 @@ fn label_element(clip: &Clip, kind: TrackKind, width: f32, theme: &ThemeVars) ->
                     .rounded(px(4.0))
                     .bg(crate::ui::colors::white(if macos { 0.12 } else { 0.2 }))
                     .px(px(6.0))
+                    .font_family(crate::ui::font::MONO_FONT)
                     .text_size(px(11.0))
                     .child(badge),
             );
@@ -556,10 +565,11 @@ fn clip_element(
         .id(SharedString::from(format!("clip-{}", clip.id)))
         .debug_selector(move || clip_selector.clone())
         .absolute()
-        .top_0()
+        .top(px(1.0))
+        .bottom(px(1.0))
         .left(px(left))
         .w(px(width))
-        .h_full()
+        .rounded(px(crate::ui::chrome::RADIUS_2XL))
         .overflow_hidden()
         .bg(background)
         .when(context.is_reordering, |el| el.opacity(0.4))
@@ -644,6 +654,14 @@ fn clip_element(
         .into_any_element()
 }
 
+fn lane_background(index: usize, theme: &ThemeVars) -> Hsla {
+    if index % 2 == 1 {
+        theme.content_surface_fill.opacity(0.35)
+    } else {
+        gpui::transparent_black()
+    }
+}
+
 fn gutter(tracks: &[Track], theme: &ThemeVars) -> AnyElement {
     let mut gutter = div()
         .flex()
@@ -651,8 +669,8 @@ fn gutter(tracks: &[Track], theme: &ThemeVars) -> AnyElement {
         .w(px(TRACK_GUTTER_WIDTH))
         .flex_shrink_0()
         .border_r_1()
-        .border_color(theme.border);
-    for track in tracks {
+        .border_color(theme.hairline_soft);
+    for (index, track) in tracks.iter().enumerate() {
         gutter = gutter.child(
             div()
                 .h(px(TRACK_HEIGHT))
@@ -660,8 +678,9 @@ fn gutter(tracks: &[Track], theme: &ThemeVars) -> AnyElement {
                 .flex()
                 .items_center()
                 .justify_center()
+                .bg(lane_background(index, theme))
                 .border_b_1()
-                .border_color(theme.border)
+                .border_color(theme.hairline_soft)
                 .text_color(theme.muted_foreground)
                 .child(icon_element(track.icon, px(12.0))),
         );
@@ -670,6 +689,7 @@ fn gutter(tracks: &[Track], theme: &ThemeVars) -> AnyElement {
 }
 
 fn lane(
+    index: usize,
     track: &Track,
     timeline: &Timeline<'_>,
     theme: &ThemeVars,
@@ -697,8 +717,9 @@ fn lane(
         .h(px(TRACK_HEIGHT))
         .flex_shrink_0()
         .w_full()
+        .bg(lane_background(index, theme))
         .border_b_1()
-        .border_color(theme.border)
+        .border_color(theme.hairline_soft)
         .when(is_cut_tool_active, |el| el.cursor_crosshair())
         .when(!is_cut_tool_active && drawable, |el| el.cursor_pointer())
         .on_mouse_down(
@@ -815,8 +836,8 @@ pub fn render(
         .flex_col()
         .w(px(total_width))
         .min_w_full();
-    for track in timeline.tracks {
-        lanes = lanes.child(lane(track, timeline, theme, cx));
+    for (index, track) in timeline.tracks.iter().enumerate() {
+        lanes = lanes.child(lane(index, track, timeline, theme, cx));
     }
     lanes = lanes.child(playhead(timeline.playhead as f32 * pixels_per_second));
     #[cfg(feature = "parity")]

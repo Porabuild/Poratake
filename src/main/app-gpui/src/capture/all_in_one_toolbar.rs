@@ -53,8 +53,8 @@ pub fn render(
     let modes = Tabs::new(MODE_TABS_ID, items, Mode::Screenshot.id())
         .selected_key(selected)
         .radius(px(chrome::OVERLAY_BUTTON_RADIUS))
-        .list_bg(theme.muted_foreground.opacity(0.10))
-        .indicator_bg(theme.muted_foreground.opacity(0.25))
+        .list_bg(theme.field_background)
+        .indicator_bg(theme.row_active)
         .indicator_shadow(false)
         .list_padding(px(0.0))
         .hover_fill(false)
@@ -79,7 +79,7 @@ pub fn render(
             .when(choices.mode != Mode::Ocr, |el| {
                 el.child(target_menu(choices, menu, cx))
             })
-            .child(toolbar::hairline(theme))
+            .child(toolbar::group_gap())
             .when(ocr_enabled, |el| {
                 el.child(toolbar_button(
                     "all-in-one-ocr",
@@ -120,7 +120,7 @@ pub fn render(
                     cx,
                 ))
             })
-            .child(toolbar::hairline(theme))
+            .child(toolbar::group_gap())
             .child(toolbar_button(
                 "all-in-one-close",
                 "x",

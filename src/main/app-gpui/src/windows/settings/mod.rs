@@ -28,7 +28,7 @@ use herogpui::components::{Button, InputState, InputType, TextField, Variant};
 
 const SIDEBAR_WIDTH: f32 = chrome::SETTINGS_SIDEBAR_WIDTH;
 const CONTENT_MAX_WIDTH: f32 = chrome::SETTINGS_CONTENT_MAX;
-const SIDEBAR_ROW_HEIGHT: f32 = 32.0;
+const SIDEBAR_ROW_HEIGHT: f32 = 30.0;
 const SIDEBAR_SEARCH_HEIGHT: f32 = 32.0;
 const CONTENT_PAD_RIGHT: f32 = chrome::SETTINGS_CONTENT_PAD_X * 2.0;
 
@@ -40,7 +40,6 @@ enum CloudTest {
     Failed,
 }
 
-/// The rendered shape of the Test Connection row.
 pub struct CloudTestStatus {
     pub icon: Option<&'static str>,
     pub spinning: bool,
@@ -66,7 +65,7 @@ pub struct SettingsWindow {
     devices: device_cache::DeviceCache,
     focus_handle: FocusHandle,
     backdrop_state: Option<(bool, bool)>,
-    /// The update check's state, shared with the thread that performs it.
+    backdrop_translucent: bool,
     update: crate::update::Shared,
     extras_open: std::collections::HashSet<&'static str>,
     content_scroll: gpui::ScrollHandle,
@@ -105,6 +104,7 @@ impl SettingsWindow {
             release_notes_scroll: gpui::ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             backdrop_state: None,
+            backdrop_translucent: false,
         }
     }
 
@@ -648,20 +648,23 @@ impl Render for SettingsWindow {
         self.sync_config();
         let theme = active_theme(cx);
         let dark = crate::theme::vars::active_mode(cx) == crate::theme::presets::ThemeMode::Dark;
-        let translucent = !crate::system::reduced_transparency::enabled();
-        if self.backdrop_state != Some((dark, translucent)) {
-            let applied =
-                crate::system::window_surface::set_backdrop_mode(window, dark, translucent);
+        let reduced = crate::system::reduced_transparency::enabled();
+        let translucent_requested = !reduced;
+        if self.backdrop_state != Some((dark, translucent_requested)) {
+            let applied = crate::system::window_surface::set_backdrop_mode(
+                window,
+                dark,
+                translucent_requested,
+            );
             if applied || !cfg!(windows) {
-                self.backdrop_state = Some((dark, translucent));
+                self.backdrop_state = Some((dark, translucent_requested));
+                self.backdrop_translucent = applied && translucent_requested;
             }
         }
+        let translucent = supports_translucent_sidebar(reduced, self.backdrop_translucent);
         let query = self.search_query(cx);
         let searching = !query.is_empty();
 
-        // The level meter reads a value the daemon's reader thread writes, so
-        // while the mic test runs the window has to keep drawing -- nothing else
-        // would notify it.
         if crate::system::device_test::mic_active() {
             crate::ui::primitives::request_animation_frame(window);
         }
@@ -749,6 +752,35 @@ impl Render for SettingsWindow {
     }
 }
 
+fn supports_translucent_sidebar(reduced_transparency: bool, backdrop_applied: bool) -> bool {
+    if reduced_transparency {
+        return false;
+    }
+    if cfg!(target_os = "macos") {
+        return true;
+    }
+    cfg!(windows) && backdrop_applied
+}
+
+fn sidebar_surface_background(theme: &ThemeVars, mode: ThemeMode, translucent: bool) -> gpui::Hsla {
+    if !translucent {
+        return theme.sidebar_background;
+    }
+    let percentage = if cfg!(target_os = "macos") {
+        90.0
+    } else if mode == ThemeMode::Dark {
+        85.0
+    } else {
+        65.0
+    };
+    let base = if cfg!(target_os = "macos") {
+        theme.sidebar_background
+    } else {
+        theme.content_background
+    };
+    crate::theme::color::mix_hsla(base, percentage, base.opacity(0.0))
+}
+
 fn sidebar(
     window: &mut SettingsWindow,
     theme: &ThemeVars,
@@ -764,13 +796,6 @@ fn sidebar(
         .is_focused(ui_window);
     let active = window.active;
     let categories = Category::supported();
-    let sidebar_percentage = if cfg!(target_os = "macos") {
-        90.0
-    } else if active_mode(cx) == ThemeMode::Dark {
-        85.0
-    } else {
-        65.0
-    };
 
     let entry = |category: Category, cx: &mut Context<SettingsWindow>| {
         let selected = !searching && active == category;
@@ -781,14 +806,16 @@ fn sidebar(
             .full_width(true)
             .height(px(SIDEBAR_ROW_HEIGHT))
             .radius(px(chrome::SETTINGS_NAV_RADIUS))
-            .text_size(px(14.0))
-            .text_color(if selected {
-                theme.foreground
-            } else {
-                theme.muted_foreground
+            .text_size(px(13.0))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .when(selected, |el| {
+                el.bg(theme.sidebar_row_active)
+                    .hover_bg(theme.sidebar_row_active)
+                    .text_color(theme.foreground)
             })
-            .hover_bg(theme.row_hover)
-            .when(selected, |el| el.bg(theme.row_active))
+            .when(!selected, |el| {
+                el.recipe("muted-action").hover_bg(theme.sidebar_row_hover)
+            })
             .sx(|el| {
                 el.justify_start()
                     .gap(px(chrome::SETTINGS_NAV_GAP))
@@ -811,30 +838,45 @@ fn sidebar(
         .size_full()
         .overflow_y_scroll()
         .px(px(8.0));
-    for category in categories
-        .iter()
-        .copied()
-        .filter(|category| category.searchable())
-    {
-        nav = nav.child(entry(category, cx));
+    let mut rendered_groups = 0usize;
+    for group in registry::CategoryGroup::ALL {
+        let group_categories: Vec<Category> = categories
+            .iter()
+            .copied()
+            .filter(|category| category.searchable() && category.group() == Some(group))
+            .collect();
+        if group_categories.is_empty() {
+            continue;
+        }
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .when(rendered_groups > 0, |el| el.pt(px(12.0)))
+            .child(
+                crate::ui::primitives::section_eyebrow(group.label(), theme)
+                    .px(px(chrome::SETTINGS_NAV_PX))
+                    .pb(px(4.0)),
+            );
+        for category in group_categories {
+            section = section.child(entry(category, cx));
+        }
+        nav = nav.child(section);
+        rendered_groups += 1;
     }
 
-    // The footer group is `space-y-1`, unlike the `space-y-0.5` nav above it.
-    let mut footer = div().flex().flex_col().gap(px(4.0)).px(px(8.0));
+    let mut footer = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .border_t_1()
+        .border_color(theme.hairline)
+        .pt(px(8.0));
     for category in categories.iter().copied().filter(|c| !c.searchable()) {
         footer = footer.child(entry(category, cx));
     }
 
-    let sidebar_bg = if !translucent {
-        theme.sidebar_background
-    } else {
-        let base = if cfg!(target_os = "macos") {
-            theme.sidebar_background
-        } else {
-            theme.content_background
-        };
-        crate::theme::color::mix_hsla(base, sidebar_percentage, base.opacity(0.0))
-    };
+    let sidebar_bg = sidebar_surface_background(theme, active_mode(cx), translucent);
 
     div()
         .flex()
@@ -867,7 +909,14 @@ fn sidebar(
         .child({
             let (search_hover, search_hovered) =
                 crate::ui::primitives::hover_flag("settings-search-shell", ui_window, cx);
-            div().px(px(8.0)).pb(px(8.0)).child(
+            let search_bg = if search_focused {
+                theme.sidebar_row_active
+            } else if search_hovered {
+                theme.foreground.opacity(0.09)
+            } else {
+                theme.field_background
+            };
+            div().px(px(8.0)).pb(px(10.0)).child(
                 div()
                     .id("settings-search-shell")
                     .flex()
@@ -875,11 +924,9 @@ fn sidebar(
                     .items_center()
                     .rounded(px(chrome::RADIUS_3XL))
                     .h(px(SIDEBAR_SEARCH_HEIGHT))
+                    .bg(search_bg)
                     .text_color(theme.muted_foreground)
-                    .when(search_hovered, |el| el.bg(theme.row_hover))
-                    .when(!search_hovered && search_focused, |el| {
-                        el.bg(theme.row_active)
-                    })
+                    .when(searching, |el| el.pr(px(6.0)))
                     .on_hover({
                         let search_hover = search_hover.clone();
                         move |over: &bool, _window, cx| {
@@ -889,7 +936,7 @@ fn sidebar(
                     .child(
                         TextField::new(window.search.clone())
                             .placeholder("Search settings")
-                            .start_content(icon_element("search", px(16.0)))
+                            .start_content(icon_element("search", px(15.0)))
                             .full_width()
                             .recipe("search")
                             .is_bare(true),
@@ -928,27 +975,18 @@ fn sidebar(
                     &window.nav_scroll,
                 )),
         )
-        .child(div().pt(px(16.0)).pb(px(8.0)).child(footer))
+        .child(div().px(px(8.0)).pt(px(8.0)).pb(px(8.0)).child(footer))
         .into_any_element()
 }
 
-/// `<h2 className="text-xs font-medium text-muted-foreground">`, rendered only
-/// in the shortcuts category.
 fn section_heading(title: &str, theme: &ThemeVars) -> AnyElement {
-    div()
-        .text_size(px(chrome::TEXT_XS))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(theme.muted_foreground)
-        .child(title.to_string())
-        .into_any_element()
+    crate::ui::primitives::section_eyebrow(title.to_string(), theme).into_any_element()
 }
 
-/// `<label className="h-8 w-64 rounded-field border-0 bg-field px-2.5">`.
 const SHORTCUT_SEARCH_WIDTH: f32 = 256.0;
 
-/// Gap between sections: `space-y-6`, or `space-y-4` for shortcuts.
 const SECTION_GAP: f32 = 24.0;
-const SECTION_GAP_COMPACT: f32 = 16.0;
+const SECTION_GAP_COMPACT: f32 = chrome::SECTION_GAP;
 fn group_by_section(
     items: &[registry::Item],
     visible: Vec<usize>,
@@ -964,9 +1002,7 @@ fn group_by_section(
     sections
 }
 
-/// Gap between the items inside one section: `space-y-4`, or `space-y-1` for
-/// shortcuts.
-const ITEM_GAP: f32 = 16.0;
+const ITEM_GAP: f32 = 18.0;
 const ITEM_GAP_COMPACT: f32 = 4.0;
 
 fn category_page(
@@ -996,7 +1032,6 @@ fn category_page(
                 .child(category.label()),
         );
     if is_shortcuts {
-        // `<label className="h-8 w-64 ...">`.
         header = header.child(
             div().w(px(SHORTCUT_SEARCH_WIDTH)).child(
                 TextField::new(window.shortcut_search.clone())
@@ -1022,6 +1057,7 @@ fn category_page(
 
     let rendered = visible.len();
     let sections = group_by_section(&items, visible);
+    let show_sections = sections.len() > 1 || is_shortcuts;
 
     let mut stack = div().flex().flex_col().gap(px(if is_shortcuts {
         SECTION_GAP_COMPACT
@@ -1029,18 +1065,26 @@ fn category_page(
         SECTION_GAP
     }));
     for (section, group) in sections {
-        let mut block = div().flex().flex_col().gap(px(if is_shortcuts {
+        let redundant_single = !is_shortcuts
+            && group.len() == 1
+            && items[group[0]].label.eq_ignore_ascii_case(section);
+        let mut rows = div().flex().flex_col().gap(px(if is_shortcuts {
             ITEM_GAP_COMPACT
         } else {
             ITEM_GAP
         }));
-        if is_shortcuts {
-            block = block.child(section_heading(section, theme));
-        }
         for index in group {
             let item = &items[index];
-            block = block.child(window.render_setting(item, theme, is_shortcuts, cx));
+            rows = rows.child(window.render_setting(item, theme, is_shortcuts, cx));
         }
+        let mut block = div()
+            .flex()
+            .flex_col()
+            .gap(px(if is_shortcuts { 8.0 } else { 12.0 }));
+        if show_sections && !redundant_single {
+            block = block.child(section_heading(section, theme));
+        }
+        block = block.child(rows);
         stack = stack.child(block);
     }
     page = page.child(stack);
@@ -1130,22 +1174,29 @@ fn search_results(
 
     let mut stack = div().flex().flex_col().gap(px(RESULT_SECTION_GAP));
     for (category, group) in grouped {
-        let mut block = div().flex().flex_col().gap(px(ITEM_GAP)).child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .text_size(px(chrome::TEXT_XS))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.muted_foreground)
-                .child(icon_element(category.icon(), px(chrome::TOOL_BUTTON_ICON)))
-                .child(category.label().to_uppercase()),
-        );
+        let mut rows = div().flex().flex_col().gap(px(ITEM_GAP));
         for index in group {
             let item = &items[index];
-            block = block.child(window.render_setting(item, theme, false, cx));
+            rows = rows.child(window.render_setting(item, theme, false, cx));
         }
+        let block = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_color(theme.muted_foreground)
+                    .child(icon_element(category.icon(), px(14.0)))
+                    .child(crate::ui::primitives::section_eyebrow(
+                        category.label(),
+                        theme,
+                    )),
+            )
+            .child(rows);
         stack = stack.child(block);
     }
 
@@ -1245,6 +1296,24 @@ mod tests {
             dismiss_after < all_in_one,
             "the whole Preview section renders before All-in-One, got {order:?}"
         );
+    }
+
+    #[test]
+    fn non_translucent_sidebar_uses_opaque_sidebar_background_in_light_and_dark() {
+        let preset =
+            crate::theme::presets::get_theme_preset(crate::theme::presets::DEFAULT_THEME_ID);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let theme = ThemeVars::for_preset(preset, mode);
+            let color = sidebar_surface_background(&theme, mode, false);
+            assert_eq!(color, theme.sidebar_background);
+            assert_eq!(color.a, 1.0);
+        }
+        assert!(!supports_translucent_sidebar(true, true));
+        assert!(!supports_translucent_sidebar(true, false));
+        if cfg!(target_os = "linux") {
+            assert!(!supports_translucent_sidebar(false, true));
+            assert!(!supports_translucent_sidebar(false, false));
+        }
     }
 }
 

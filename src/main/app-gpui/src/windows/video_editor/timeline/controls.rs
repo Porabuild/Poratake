@@ -31,12 +31,8 @@ pub struct ControlsState {
     pub is_scrub_audio_available: bool,
 }
 
-fn separator(_theme: &ThemeVars) -> AnyElement {
-    herogpui::Separator::new()
-        .orientation(herogpui::Orientation::Vertical)
-        .mx(px(4.0))
-        .h(px(20.0))
-        .into_any_element()
+fn spacer(width: f32) -> AnyElement {
+    div().w(px(width)).flex_shrink_0().into_any_element()
 }
 
 pub fn render(
@@ -71,7 +67,7 @@ pub fn render(
                 )
                 .into_any_element(),
         ),
-        (None, separator(theme)),
+        (None, spacer(4.0)),
         (
             Some("cut"),
             Tooltip::new(icon_button::hinted(cut_name, "C"))
@@ -95,7 +91,7 @@ pub fn render(
     ];
 
     if state.has_selected_segment && state.can_delete_segment {
-        items.push((None, separator(theme)));
+        items.push((None, spacer(4.0)));
         items.push((
             Some("delete"),
             Tooltip::new(icon_button::hinted(delete_name, "Backspace"))
@@ -119,14 +115,23 @@ pub fn render(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
-        .text_size(px(13.0))
-        .text_color(theme.muted_foreground)
-        .child(format!(
-            "{} / {}",
-            format_time(state.timeline_position),
-            format_time(state.total_duration)
-        ));
+        .gap(px(6.0))
+        .rounded(px(chrome::RADIUS_3XL))
+        .bg(theme.field_background)
+        .px(px(8.0))
+        .py(px(4.0))
+        .font_family(crate::ui::font::MONO_FONT)
+        .text_size(px(chrome::TEXT_XS))
+        .child(
+            div()
+                .text_color(theme.foreground)
+                .child(format_time(state.timeline_position)),
+        )
+        .child(
+            div()
+                .text_color(theme.muted_foreground)
+                .child(format!("/ {}", format_time(state.total_duration))),
+        );
     if state.segment_count > 1 {
         readout = readout.child(
             div()
@@ -135,11 +140,11 @@ pub fn render(
         );
     }
 
-    items.push((None, separator(theme)));
+    items.push((None, spacer(10.0)));
     items.push((None, readout.into_any_element()));
 
     if state.has_selected_segment {
-        items.push((None, separator(theme)));
+        items.push((None, spacer(10.0)));
         items.push((
             Some("speed"),
             speed_selector(state.selected_segment_speed, theme, cx),
@@ -150,7 +155,7 @@ pub fn render(
     let zoom_in_name = "Zoom In";
     let fit_name = "Fit to View";
     items.push((None, div().flex_1().into_any_element()));
-    items.push((None, separator(theme)));
+    items.push((None, spacer(8.0)));
     items.push((
         Some("zoom"),
         div()
@@ -194,7 +199,7 @@ pub fn render(
             ))
             .into_any_element(),
     ));
-    items.push((None, separator(theme)));
+    items.push((None, spacer(12.0)));
     items.push((
         Some("scrub"),
         div()
@@ -220,7 +225,7 @@ pub fn render(
             )
             .into_any_element(),
     ));
-    items.push((None, separator(theme)));
+    items.push((None, spacer(8.0)));
     items.push((
         Some("help"),
         Tooltip::new(if state.is_cut_tool_active {
@@ -251,10 +256,8 @@ pub fn render(
         .flex()
         .flex_row()
         .items_center()
-        .px(px(4.0))
+        .px(px(8.0))
         .py(px(4.0))
-        .border_b_1()
-        .border_color(theme.border)
         .children(items);
     #[cfg(feature = "parity")]
     let bar = bar.on_children_prepainted(|bounds, _, _| {
@@ -299,6 +302,7 @@ fn speed_selector(
             div()
                 .w(px(40.0))
                 .text_center()
+                .font_family(crate::ui::font::MONO_FONT)
                 .text_size(px(chrome::TEXT_XS))
                 .text_color(theme.foreground)
                 .child(SharedString::from(

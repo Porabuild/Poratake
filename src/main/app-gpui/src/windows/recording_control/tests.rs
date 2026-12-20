@@ -368,7 +368,7 @@ fn recording_target_title_tooltip_uses_measured_chip_bounds(cx: &mut gpui::TestA
         visual.update(|window, cx| {
             let scale = window.scale_factor();
             let background =
-                gpui::Background::from(crate::theme::vars::active_theme(cx).overlay);
+                gpui::Background::from(crate::theme::vars::active_theme(cx).popover_surface);
             let tooltips = window
                 .painted_quads()
                 .into_iter()
@@ -569,7 +569,7 @@ fn recording_target_tooltip_preserves_unbroken_and_unicode_titles_at_each_scale(
             let target_chip = visual.expect("recording-target-label");
             let (tip, mask, viewport, actual_scale, count) = visual.update(|window, cx| {
                 let background =
-                    gpui::Background::from(crate::theme::vars::active_theme(cx).overlay);
+                    gpui::Background::from(crate::theme::vars::active_theme(cx).popover_surface);
                 let tips = window
                     .painted_quads()
                     .into_iter()
@@ -1860,7 +1860,23 @@ fn video_settings_modal_opens_renders_codec_hint_and_closes_on_escape(
     assert!(control
         .update(&mut visual, |this, _, _| this.video_settings_open)
         .unwrap());
-    assert!(visual.debug_bounds("video-settings-modal").is_some());
+    let modal_bounds = visual.update(|window, cx| {
+        let size = gpui::size(
+            px(video_settings::MODAL_WIDTH + chrome::RECORDING_WINDOW_GUTTER * 2.0),
+            px(video_settings::MODAL_WINDOW_HEIGHT),
+        );
+        window.resize(size);
+        window.bounds_changed(cx);
+        size
+    });
+    assert!(modal_bounds.height >= px(video_settings::MODAL_WINDOW_HEIGHT));
+    visual.settle();
+    let modal = visual.expect("video-settings-modal");
+    let post_stop = visual.expect("video-settings-post-stop");
+    assert!(
+        post_stop.bottom() + px(12.0) <= modal.bottom(),
+        "video settings modal clipped bottom controls: post_stop={post_stop:?}, modal={modal:?}"
+    );
     assert!(visual.debug_bounds("video-settings-codec-hint").is_none());
 
     visual.update(|_, cx| {

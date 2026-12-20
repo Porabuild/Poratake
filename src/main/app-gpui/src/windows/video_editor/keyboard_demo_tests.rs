@@ -1829,11 +1829,11 @@ fn run_wallpaper_padding_tab_flow(cx: &mut gpui::TestAppContext, assert_focus_re
     cx.simulate_resize(size(px(950.), px(520.)));
     cx.settle();
     let scroll = cx.update(|_, cx| editor.read(cx).panel_scroll.clone());
-    let aspect_bounds = scroll.bounds_for_item(5).unwrap();
+    let aspect_bounds = scroll.bounds_for_item(3).unwrap();
     let reveal_aspect = (scroll.bounds().bottom() - aspect_bounds.bottom() - px(8.)).min(px(0.));
     scroll.set_offset(gpui::point(px(0.), reveal_aspect));
     cx.settle();
-    let padding_bounds = || scroll.bounds_for_item(7).unwrap() + scroll.offset();
+    let padding_bounds = || scroll.bounds_for_item(5).unwrap() + scroll.offset();
     assert!(padding_bounds().bottom() > scroll.bounds().bottom());
     let ratio = cx.expect("aspect-label-3:2").center();
     assert!(scroll.bounds().contains(&ratio));
