@@ -180,6 +180,11 @@ fn enqueue_history_save(path: &Path, items: &[HistoryItem]) -> io::Result<Option
     history_writer().enqueue(path, items)
 }
 
+fn persist_history_sync(path: &Path, items: &[HistoryItem]) -> io::Result<Option<String>> {
+    flush_pending();
+    save_history_to(path, items)
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HistoryItemType {
@@ -677,7 +682,7 @@ fn add_item_with(
 
 pub fn delete_item(id: &str) -> DeleteOutcome {
     let _lock = HISTORY_MUTATION_LOCK.lock();
-    delete_item_with(&history_file_path(), id, enqueue_history_save)
+    delete_item_with(&history_file_path(), id, persist_history_sync)
 }
 
 fn delete_item_with(
@@ -711,7 +716,7 @@ fn delete_item_with(
 
 pub fn delete_path(path: &Path, kind: HistoryItemType) -> DeleteOutcome {
     let _lock = HISTORY_MUTATION_LOCK.lock();
-    delete_path_with(&history_file_path(), path, kind, enqueue_history_save)
+    delete_path_with(&history_file_path(), path, kind, persist_history_sync)
 }
 
 fn delete_path_with(
@@ -754,7 +759,7 @@ fn delete_path_with(
 
 pub fn clear_history() -> io::Result<ClearOutcome> {
     let _lock = HISTORY_MUTATION_LOCK.lock();
-    clear_history_with(&history_file_path(), enqueue_history_save)
+    clear_history_with(&history_file_path(), persist_history_sync)
 }
 
 fn clear_history_with(
@@ -1951,5 +1956,58 @@ mod tests {
         let saved: Vec<HistoryItem> =
             serde_json::from_slice(&fs::read(&history_path).unwrap()).unwrap();
         assert_eq!(saved, second);
+    }
+
+    #[test]
+    fn delete_path_propagates_unwritable_history_persistence_failure() {
+        let history_dir = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let history_path = history_dir.path().join("history.json");
+        let source = source_dir.path().join("capture.png");
+        fs::write(&source, b"image").unwrap();
+        let previous = vec![item("capture", &source)];
+        enqueue_history_save(&history_path, &previous).unwrap();
+        flush_pending();
+        let original = fs::read(&history_path).unwrap();
+
+        #[cfg(unix)]
+        let _restore = {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = history_dir.path().to_path_buf();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+            struct RestorePermissions(PathBuf);
+            impl Drop for RestorePermissions {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+                }
+            }
+            RestorePermissions(dir)
+        };
+
+        #[cfg(windows)]
+        let _history_lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ.0)
+                .open(&history_path)
+                .unwrap()
+        };
+
+        let outcome = delete_path_with(
+            &history_path,
+            &source,
+            HistoryItemType::Screenshot,
+            persist_history_sync,
+        );
+
+        assert!(
+            matches!(outcome, DeleteOutcome::HistoryPersistenceFailed(_)),
+            "expected HistoryPersistenceFailed, got {outcome:?}"
+        );
+        assert!(!source.exists());
+        assert_eq!(fs::read(&history_path).unwrap(), original);
+        assert_eq!(load_history_from(&history_path).unwrap(), previous);
     }
 }
