@@ -266,14 +266,18 @@ pub fn grid_card(
                 .justify_center()
                 .child(
                     div()
-                        .size(px(40.0))
+                        .size(px(36.0))
                         .rounded_full()
-                        .bg(black(0.6))
-                        .text_color(white(1.0))
+                        .bg(theme.background.opacity(0.64))
+                        .border_1()
+                        .border_color(white(0.16))
+                        .shadow_md()
+                        .pl(px(2.0))
+                        .text_color(theme.foreground)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon_element("play", px(20.0))),
+                        .child(icon_element("play", px(16.0))),
                 ),
         );
 
@@ -281,21 +285,23 @@ pub fn grid_card(
         if !features.is_empty() {
             let mut badges = div()
                 .absolute()
-                .bottom(px(4.0))
-                .left(px(4.0))
+                .bottom(px(6.0))
+                .left(px(6.0))
                 .flex()
-                .gap(px(2.0));
+                .gap(px(4.0));
             for icon in features {
                 badges = badges.child(
                     div()
-                        .size(px(16.0))
-                        .rounded(px(chrome::RADIUS_2XL))
-                        .bg(black(0.6))
-                        .text_color(white(1.0))
+                        .size(px(20.0))
+                        .rounded(px(chrome::RADIUS_3XL))
+                        .bg(theme.background.opacity(0.68))
+                        .border_1()
+                        .border_color(white(0.14))
+                        .text_color(theme.foreground)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon_element(icon, px(10.0))),
+                        .child(icon_element(icon, px(11.0))),
                 );
             }
             media = media.child(badges);
@@ -329,13 +335,13 @@ pub fn grid_card(
         .child(media)
         .child(
             div()
-                .px(px(8.0))
-                .py(px(6.0))
+                .px(px(10.0))
+                .py(px(7.0))
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(4.0))
-                .text_size(px(chrome::HISTORY_ITEM_TEXT))
+                .text_size(px(chrome::TEXT_XS))
                 .text_color(theme.muted_foreground)
                 .child(format_relative_time(view.item.timestamp, view.now_ms))
                 .when(view.item.pinned, |el| el.child(pin_badge(&id, theme))),

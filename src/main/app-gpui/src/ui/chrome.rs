@@ -31,8 +31,8 @@ pub const TOOL_OPTION_PAD_X: f32 = 8.0;
 pub const TOOL_OPTION_GAP: f32 = 8.0;
 pub const TOOL_OPTION_CHEVRON: f32 = 14.0;
 pub const COLOR_SWATCH_XS: f32 = 16.0;
-pub const ZOOM_INSET: f32 = 16.0;
-pub const ZOOM_PAD: f32 = 4.0;
+pub const ZOOM_INSET: f32 = PANEL_INSET;
+pub const ZOOM_PAD: f32 = 3.0;
 pub const ZOOM_GAP: f32 = 2.0;
 pub const ZOOM_RESET_MIN: f32 = 56.0;
 pub const EDITOR_MIN_WIDTH: f32 = 950.0;
@@ -208,7 +208,7 @@ pub fn overlay_prompt_top(tooltip: bool) -> f32 {
 }
 
 pub const OVERLAY_PROMPT_PX: f32 = 16.0;
-pub const OVERLAY_PROMPT_PY: f32 = 8.0;
+pub const OVERLAY_PROMPT_PY: f32 = 6.0;
 pub const OVERLAY_PROMPT_SIZE: f32 = 14.0;
 pub const OVERLAY_LABEL_RADIUS: f32 = RADIUS_MD;
 pub const OVERLAY_LABEL_PX: f32 = 8.0;

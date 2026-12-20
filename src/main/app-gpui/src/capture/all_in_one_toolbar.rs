@@ -79,7 +79,7 @@ pub fn render(
             .when(choices.mode != Mode::Ocr, |el| {
                 el.child(target_menu(choices, menu, cx))
             })
-            .child(toolbar::group_gap())
+            .child(toolbar::group_divider(theme))
             .when(ocr_enabled, |el| {
                 el.child(toolbar_button(
                     "all-in-one-ocr",
@@ -120,7 +120,7 @@ pub fn render(
                     cx,
                 ))
             })
-            .child(toolbar::group_gap())
+            .child(toolbar::group_divider(theme))
             .child(toolbar_button(
                 "all-in-one-close",
                 "x",

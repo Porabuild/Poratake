@@ -17,7 +17,7 @@ const HEADER_PAD_X: f32 = 14.0;
 const HEADER_PAD_TOP: f32 = 12.0;
 const HEADER_PAD_BOTTOM: f32 = 8.0;
 const TOOLBAR_PAD_BOTTOM: f32 = 8.0;
-const TOOLBAR_GAP: f32 = 6.0;
+const TOOLBAR_GAP: f32 = 10.0;
 
 pub fn header(
     has_items: bool,
@@ -177,9 +177,9 @@ pub fn toolbar(
     div()
         .flex()
         .flex_col()
-        .gap(px(TOOLBAR_GAP))
+        .gap(px(if compact { 4.0 } else { TOOLBAR_GAP }))
         .px(px(if compact { 4.0 } else { HEADER_PAD_X }))
-        .pb(px(TOOLBAR_PAD_BOTTOM))
+        .pb(px(if compact { 4.0 } else { TOOLBAR_PAD_BOTTOM }))
         .child(
             div()
                 .flex()

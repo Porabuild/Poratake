@@ -509,11 +509,26 @@ pub fn render(
     );
 
     let name_content = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
         .flex_1()
         .min_w_0()
-        .truncate()
-        .text_size(px(chrome::VIDEO_FILENAME_SIZE))
-        .child(state.file_name.clone());
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(theme.muted_foreground.opacity(0.75))
+                .child(icon_element("film", px(14.0))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(chrome::VIDEO_FILENAME_SIZE))
+                .child(state.file_name.clone()),
+        );
 
     let mut bar = div()
         .flex()

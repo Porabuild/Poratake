@@ -52,6 +52,10 @@ pub(super) fn build_handlers(weak: &gpui::WeakEntity<EditorWindow>) -> EditorHan
 
 const ZOOM_BUTTON_SIZE: f32 = 28.0;
 
+fn zoom_surface(theme: &crate::theme::vars::ThemeVars) -> gpui::Div {
+    crate::ui::primitives::inset_panel(theme).shadow_lg()
+}
+
 pub(super) fn zoom_control(
     zoom: f32,
     backdrop: Option<std::sync::Arc<gpui::RenderImage>>,
@@ -66,7 +70,7 @@ pub(super) fn zoom_control(
     let zoom_in_name = "Zoom In";
     let percent: gpui::SharedString = format!("{}%", (zoom * 100.0).round() as i32).into();
 
-    crate::ui::primitives::floating_glass_surface(theme)
+    zoom_surface(theme)
         .id("zoom-control")
         .absolute()
         .bottom(px(chrome::ZOOM_INSET))
@@ -82,15 +86,15 @@ pub(super) fn zoom_control(
                     .absolute()
                     .inset_0()
                     .size_full()
-                    .rounded(px(chrome::OVERLAY_SURFACE_RADIUS))
+                    .rounded(px(chrome::CONTENT_SURFACE_RADIUS))
                     .object_fit(gpui::ObjectFit::Fill),
             )
             .child(
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(px(chrome::OVERLAY_SURFACE_RADIUS))
-                    .bg(theme.content_surface_fill.opacity(0.86)),
+                    .rounded(px(chrome::CONTENT_SURFACE_RADIUS))
+                    .bg(theme.sidebar_background.opacity(0.88)),
             )
         })
         .child(
@@ -150,4 +154,23 @@ pub(super) fn zoom_control(
                 .on_press(move |_event, window, cx| zoom_in(window, cx)),
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::vars::ThemeVars;
+
+    #[test]
+    fn zoom_surface_matches_floating_inset_panel_tokens() {
+        let theme = ThemeVars::default();
+        let mut pill = zoom_surface(&theme);
+        assert_eq!(
+            pill.style().corner_radii.top_left,
+            Some(px(chrome::CONTENT_SURFACE_RADIUS).into())
+        );
+        assert_eq!(pill.style().border_color, Some(theme.hairline_soft));
+        assert_eq!(chrome::ZOOM_INSET, chrome::PANEL_INSET);
+        assert_eq!(ZOOM_BUTTON_SIZE + chrome::ZOOM_PAD * 2.0 + 2.0, 36.0);
+    }
 }

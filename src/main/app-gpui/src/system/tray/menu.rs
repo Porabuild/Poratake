@@ -237,7 +237,7 @@ fn specs(state: &TrayMenuState) -> Vec<Spec> {
         item(
             Intent::OpenClipboardInEditor,
             "Open Clipboard in Editor",
-            "pencil",
+            "copy",
         )
         .accelerator(&shortcuts.clipboard_in_editor),
     );
@@ -330,6 +330,7 @@ fn specs(state: &TrayMenuState) -> Vec<Spec> {
         "eye-off",
     ));
     specs.push(item(Intent::OpenIssues, "Poratake Issues", "aperture"));
+    specs.push(Spec::Separator);
     specs.push(item(Intent::Quit, "Quit", "power"));
 
     prune(specs)
@@ -641,5 +642,37 @@ mod tests {
             Spec::Item { intent, label, .. }
             if *intent == Intent::SaveInstantReplay && label == "Save Instant Replay"
         )));
+    }
+
+    #[test]
+    fn clipboard_editor_uses_copy_icon_and_quit_is_separated() {
+        let built = specs(&state());
+        assert!(built.iter().any(|spec| matches!(
+            spec,
+            Spec::Item {
+                intent: Intent::OpenInEditor,
+                icon: Some("pencil"),
+                ..
+            }
+        )));
+        assert!(built.iter().any(|spec| matches!(
+            spec,
+            Spec::Item {
+                intent: Intent::OpenClipboardInEditor,
+                icon: Some("copy"),
+                ..
+            }
+        )));
+        let tail = &built[built.len().saturating_sub(2)..];
+        assert!(matches!(
+            tail,
+            [
+                Spec::Separator,
+                Spec::Item {
+                    intent: Intent::Quit,
+                    ..
+                }
+            ]
+        ));
     }
 }

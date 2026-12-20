@@ -148,7 +148,7 @@ impl ThemeVars {
         let border = border_srgb.to_hsla();
 
         let default_surface_srgb =
-            mix_parsed(surface_srgb, if dark { 86.0 } else { 82.0 }, fg_srgb);
+            mix_parsed(surface_srgb, if dark { 78.0 } else { 82.0 }, fg_srgb);
         let default_surface = default_surface_srgb.to_hsla();
         let accent_hover_target = if relative_luminance(accent_fg_srgb) > 0.5 {
             Srgba::from_hex("#000000")
@@ -331,7 +331,7 @@ mod tests {
         );
         assert_eq!(
             vars.default,
-            mix_parsed(surface_srgb, if dark { 86.0 } else { 82.0 }, fg_srgb).to_hsla(),
+            mix_parsed(surface_srgb, if dark { 78.0 } else { 82.0 }, fg_srgb).to_hsla(),
             "{preset_id} default"
         );
         assert_eq!(

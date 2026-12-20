@@ -72,6 +72,7 @@ impl TrackKind {
         match self {
             Self::Zoom => Some("Click or drag to add zoom"),
             Self::Camera => Some("Drag to show camera"),
+            Self::Drawing => Some("Click or drag to draw"),
             _ => None,
         }
     }
@@ -852,8 +853,7 @@ pub fn render(
         .flex()
         .flex_col()
         .w(px(total_width))
-        .min_w_full()
-        .pb(px(10.0));
+        .min_w_full();
     for (index, track) in timeline.tracks.iter().enumerate() {
         lanes = lanes.child(lane(index, track, timeline, theme, cx));
     }
@@ -939,7 +939,13 @@ pub fn render(
                                 this.preview_seek(None, cx);
                             },
                         ))
-                        .child(lanes),
+                        .child(
+                            div()
+                                .w(px(total_width))
+                                .min_w_full()
+                                .pb(px(10.0))
+                                .child(lanes),
+                        ),
                 )
                 .child(crate::windows::scrollbars::overlay_horizontal(
                     "timeline-tracks-scrollbar",

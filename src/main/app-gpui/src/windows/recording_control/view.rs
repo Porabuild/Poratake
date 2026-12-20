@@ -130,13 +130,21 @@ impl Render for RecordingControl {
                 .child(toolbar::group_divider(&theme))
                 .children(toggles)
                 .child(toolbar::group_divider(&theme))
-                .child(overlay_icon(
+                .child(Self::tooltip(
                     "recording-video-settings",
-                    "sliders-horizontal",
                     "Video settings",
-                    self.countdown_active,
-                    |this, window, cx| this.toggle_video_settings(window, cx),
-                    cx,
+                    toolbar::selected_icon(
+                        "recording-video-settings",
+                        "sliders-horizontal",
+                        self.video_settings_open,
+                        &theme,
+                        "Video settings",
+                    )
+                    .is_disabled(self.countdown_active)
+                    .on_press(cx.listener(|this, _, window, cx| {
+                        this.toggle_video_settings(window, cx);
+                    })),
+                    None,
                     &self.tooltip_presenter,
                 ))
                 .child(overlay_icon(

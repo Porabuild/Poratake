@@ -53,11 +53,11 @@ pub fn panel(
                 .track_scroll(scroll)
                 .flex()
                 .flex_col()
-                .gap(px(crate::ui::chrome::VIDEO_PANEL_GAP))
+                .gap(px(12.0))
                 .size_full()
                 .min_w_0()
                 .overflow_y_scroll()
-                .p(px(crate::ui::chrome::VIDEO_PANEL_PAD))
+                .p(px(14.0))
                 .children(children),
         )
         .child(crate::windows::scrollbars::app_vertical(
@@ -137,7 +137,7 @@ pub fn field(text: impl Into<SharedString>, control: AnyElement, theme: &ThemeVa
     div()
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .child(label(text, theme))
         .child(control)
         .into_any_element()
@@ -371,7 +371,7 @@ pub fn slider_row(
     div()
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .child(
             div()
                 .flex()
@@ -750,7 +750,7 @@ pub fn data_editor_section(
     div()
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .pt(px(
             crate::ui::chrome::SECTION_GAP - crate::ui::chrome::VIDEO_PANEL_GAP
         ))

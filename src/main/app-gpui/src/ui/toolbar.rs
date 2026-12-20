@@ -35,10 +35,6 @@ pub fn surface(theme: &ThemeVars) -> Div {
         .text_color(theme.foreground)
 }
 
-pub fn group_gap() -> AnyElement {
-    div().w(px(8.0)).flex_none().into_any_element()
-}
-
 fn group_divider_bar(theme: &ThemeVars) -> Div {
     div()
         .w(px(1.0))
@@ -217,6 +213,5 @@ mod tests {
             Some(theme.hairline_strong.into())
         );
         let _ = group_divider(&theme);
-        let _ = group_gap();
     }
 }

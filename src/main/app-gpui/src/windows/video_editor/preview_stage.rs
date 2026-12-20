@@ -61,6 +61,7 @@ impl Render for PreviewStageView {
         let content = match (&self.image, self.status) {
             (Some(image), _) => img(image.clone())
                 .size_full()
+                .rounded(px(crate::ui::chrome::CONTENT_SURFACE_RADIUS))
                 .object_fit(gpui::ObjectFit::Contain)
                 .into_any_element(),
             (None, PreviewStatus::Unavailable) => empty_preview(
@@ -74,6 +75,7 @@ impl Render for PreviewStageView {
             (None, status) => match self.path.as_deref().and_then(model::poster_frame) {
                 Some(path) => img(path)
                     .size_full()
+                    .rounded(px(crate::ui::chrome::CONTENT_SURFACE_RADIUS))
                     .object_fit(gpui::ObjectFit::Contain)
                     .into_any_element(),
                 None if status == PreviewStatus::Loading => loading_preview(&theme),
