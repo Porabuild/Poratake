@@ -165,6 +165,7 @@ fn export_indicator(
             .size(Size::Sm)
             .is_icon_only(true)
             .aria_label("Export")
+            .sx(|el| el.size(px(28.0)))
             .child(div().size(px(RING_SIZE)).child(content)),
         body,
         window,
@@ -372,14 +373,14 @@ pub fn render(
     window: &mut Window,
     cx: &mut Context<VideoEditorWindow>,
 ) -> AnyElement {
-    let mut actions = div()
+    let mut primary_pill = crate::ui::primitives::inset_panel(theme)
+        .h(px(32.0))
+        .px(px(4.0))
         .flex()
         .flex_row()
         .flex_shrink_0()
         .items_center()
-        .justify_end()
-        .gap(px(chrome::TITLE_BAR_GAP))
-        .mr(px(chrome::TITLE_BAR_PADDING_X));
+        .gap(px(chrome::TITLE_BAR_GAP));
 
     if state.project_path.is_some() {
         let project_name = "Project Info";
@@ -388,7 +389,7 @@ pub fn render(
             .take()
             .unwrap_or_else(|| div().into_any_element());
         let trigger = icon_button::compact_muted(PROJECT_POPOVER_ID, "folder-open", project_name);
-        actions = actions.child(title_popover(
+        primary_pill = primary_pill.child(title_popover(
             PROJECT_POPOVER_ID,
             project_name,
             PROJECT_POPOVER_WIDTH,
@@ -404,7 +405,7 @@ pub fn render(
             .export_content
             .take()
             .unwrap_or_else(|| div().into_any_element());
-        actions = actions.child(export_indicator(&state, theme, body, window, cx));
+        primary_pill = primary_pill.child(export_indicator(&state, theme, body, window, cx));
     }
 
     let undo_name = "Undo";
@@ -416,7 +417,7 @@ pub fn render(
     } else {
         "Show Sidebar"
     };
-    actions = actions
+    primary_pill = primary_pill
         .child(crate::ui::toolbar::tooltip_button_at(
             icon_button::compact("video-undo", "rotate-ccw", undo_name)
                 .is_disabled(!state.can_undo),
@@ -448,7 +449,15 @@ pub fn render(
             ),
             cx,
             |this, window, cx| this.delete_recording(window, cx),
-        ))
+        ));
+
+    let sidebar_pill = crate::ui::primitives::inset_panel(theme)
+        .h(px(32.0))
+        .px(px(3.0))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
         .child(crate::ui::toolbar::tooltip_button_at(
             icon_button::compact(
                 "video-toggle-sidebar",
@@ -464,6 +473,17 @@ pub fn render(
             cx,
             |this, _window, cx| this.toggle_sidebar(cx),
         ));
+
+    let actions = div()
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .justify_end()
+        .gap(px(6.0))
+        .mr(px(chrome::TITLE_BAR_PADDING_X))
+        .child(primary_pill)
+        .child(sidebar_pill);
 
     let mut name = crate::ui::window_controls::drag_area("video-title-drag")
         .flex()

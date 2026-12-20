@@ -31,6 +31,24 @@ pub fn marks(total_duration: f64, pixels_per_second: f32) -> Vec<f64> {
     (0..=count).map(|index| index as f64 * interval).collect()
 }
 
+const SUBDIVISIONS: usize = 4;
+
+fn minor_marks(total_duration: f64, pixels_per_second: f32) -> Vec<f64> {
+    if total_duration <= 0.0 {
+        return Vec::new();
+    }
+    let interval = mark_interval(pixels_per_second);
+    if interval as f32 * pixels_per_second < 24.0 {
+        return Vec::new();
+    }
+    let step = interval / SUBDIVISIONS as f64;
+    let total_steps = (total_duration / step).floor() as usize;
+    (1..=total_steps)
+        .filter(|index| index % SUBDIVISIONS != 0)
+        .map(|index| index as f64 * step)
+        .collect()
+}
+
 pub fn render(
     display_duration: f64,
     pixels_per_second: f32,
@@ -42,35 +60,51 @@ pub fn render(
     let total_width = (total_duration as f32 * pixels_per_second).max(0.0);
     let mut lane = div().relative().h_full().w(px(total_width)).flex_shrink_0();
 
-    for time in marks(total_duration, pixels_per_second) {
-        let left = time as f32 * pixels_per_second;
-        let is_first = time == 0.0;
+    for sub_time in minor_marks(total_duration, pixels_per_second) {
+        let left = sub_time as f32 * pixels_per_second;
         lane = lane.child(
             div()
                 .absolute()
-                .top_0()
+                .bottom_0()
                 .left(px(left))
-                .h_full()
-                .flex()
-                .flex_col()
-                .when(!is_first, |el| el.ml(px(-20.0)).items_center())
-                .when(is_first, |el| el.items_start())
-                .w(px(40.0))
-                .child(
-                    div()
-                        .font_family(crate::ui::font::MONO_FONT)
-                        .text_size(px(11.0))
-                        .text_color(theme.muted_foreground)
-                        .child(format_time(time)),
-                )
-                .child(
-                    div()
-                        .mt(px(2.0))
-                        .h(px(8.0))
-                        .w(px(1.0))
-                        .bg(theme.hairline_strong),
-                ),
+                .h(px(4.0))
+                .w(px(1.0))
+                .bg(theme.hairline),
         );
+    }
+
+    for time in marks(total_duration, pixels_per_second) {
+        let left = time as f32 * pixels_per_second;
+        let is_first = time == 0.0;
+        lane = lane
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(left))
+                    .flex()
+                    .flex_col()
+                    .when(!is_first, |el| el.ml(px(-20.0)).items_center())
+                    .when(is_first, |el| el.pl(px(2.0)).items_start())
+                    .w(px(40.0))
+                    .child(
+                        div()
+                            .font_family(crate::ui::font::MONO_FONT)
+                            .text_size(px(10.0))
+                            .line_height(px(12.0))
+                            .text_color(theme.muted_foreground)
+                            .child(format_time(time)),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left(px(left))
+                    .h(px(8.0))
+                    .w(px(1.0))
+                    .bg(theme.hairline_strong),
+            );
     }
 
     div()
@@ -160,5 +194,11 @@ mod tests {
     fn emits_marks_up_to_the_total_duration() {
         assert_eq!(marks(5.0, 100.0), vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
         assert!(marks(0.0, 100.0).is_empty());
+    }
+
+    #[test]
+    fn emits_four_subdivision_minor_marks_between_major_ticks() {
+        assert_eq!(minor_marks(1.0, 100.0), vec![0.25, 0.5, 0.75]);
+        assert!(minor_marks(0.0, 100.0).is_empty());
     }
 }

@@ -7,8 +7,12 @@ pub(super) fn prompt(
     theme: &crate::theme::vars::ThemeVars,
 ) -> gpui::AnyElement {
     use crate::ui::chrome;
-    let pill = crate::ui::primitives::floating_glass_surface(theme)
+    let muted = theme.foreground.opacity(0.60);
+    let pill = div()
         .rounded_full()
+        .bg(theme.background.opacity(0.42))
+        .border_1()
+        .border_color(theme.hairline_soft)
         .flex()
         .flex_row()
         .items_center()
@@ -16,12 +20,12 @@ pub(super) fn prompt(
         .px(px(chrome::OVERLAY_PROMPT_PX))
         .py(px(chrome::OVERLAY_PROMPT_PY))
         .text_size(px(chrome::OVERLAY_PROMPT_SIZE))
-        .text_color(theme.foreground);
+        .text_color(theme.foreground.opacity(0.92));
     let pill = match text.split_once(" \u{b7} ") {
         Some((lead, tail)) => pill
             .child(lead)
-            .child(div().text_color(theme.muted_foreground).child("\u{b7}"))
-            .child(div().text_color(theme.muted_foreground).child(tail)),
+            .child(div().text_color(muted).child("\u{b7}"))
+            .child(div().text_color(muted).child(tail)),
         None => pill.child(text),
     };
     crate::ui::toolbar::overlay_row(top)

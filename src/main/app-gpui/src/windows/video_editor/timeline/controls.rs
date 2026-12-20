@@ -58,6 +58,9 @@ pub fn render(
                             px(16.0),
                         ))
                         .variant(Variant::Ghost)
+                        .radius(px(chrome::RADIUS_3XL))
+                        .bg(theme.field_background)
+                        .hover_bg(theme.row_hover)
                         .size(Size::Md)
                         .is_icon_only(true)
                         .aria_label(play_name)
@@ -74,10 +77,13 @@ pub fn render(
                 .child(
                     Button::new("timeline-cut")
                         .child(crate::ui::icon::icon_element("scissors", px(16.0)))
-                        .variant(if state.is_cut_tool_active {
-                            Variant::Secondary
-                        } else {
-                            Variant::Ghost
+                        .variant(Variant::Ghost)
+                        .radius(px(chrome::RADIUS_3XL))
+                        .when(state.is_cut_tool_active, |button| {
+                            button.bg(theme.row_active).hover_bg(theme.row_active)
+                        })
+                        .when(!state.is_cut_tool_active, |button| {
+                            button.recipe("muted-action")
                         })
                         .size(Size::Md)
                         .is_icon_only(true)
@@ -117,8 +123,10 @@ pub fn render(
         .items_center()
         .gap(px(6.0))
         .rounded(px(chrome::RADIUS_3XL))
-        .bg(theme.field_background)
-        .px(px(8.0))
+        .bg(theme.content_surface_fill)
+        .border_1()
+        .border_color(theme.hairline_soft)
+        .px(px(10.0))
         .py(px(4.0))
         .font_family(crate::ui::font::MONO_FONT)
         .text_size(px(chrome::TEXT_XS))
@@ -133,10 +141,16 @@ pub fn render(
                 .child(format!("/ {}", format_time(state.total_duration))),
         );
     if state.segment_count > 1 {
+        let amber = crate::theme::color::Srgba::parse("#f59e0b").to_hsla();
         readout = readout.child(
             div()
-                .text_color(crate::theme::color::Srgba::parse("#f59e0b").to_hsla())
-                .child(format!("({} clips)", state.segment_count)),
+                .rounded(px(chrome::RADIUS_2XL))
+                .bg(amber.opacity(0.14))
+                .px(px(6.0))
+                .py(px(1.0))
+                .text_size(px(11.0))
+                .text_color(amber)
+                .child(format!("{} clips", state.segment_count)),
         );
     }
 
@@ -163,6 +177,10 @@ pub fn render(
             .flex_row()
             .items_center()
             .gap(px(4.0))
+            .rounded(px(chrome::RADIUS_3XL))
+            .bg(theme.field_background.opacity(0.6))
+            .px(px(6.0))
+            .py(px(2.0))
             .child(toolbar::tooltip_button(
                 icon_button::compact_sm("timeline-zoom-out", "minus", zoom_out_name)
                     .is_disabled(!can_zoom_out),
@@ -258,6 +276,8 @@ pub fn render(
         .items_center()
         .px(px(8.0))
         .py(px(4.0))
+        .border_b_1()
+        .border_color(theme.hairline_soft)
         .children(items);
     #[cfg(feature = "parity")]
     let bar = bar.on_children_prepainted(|bounds, _, _| {

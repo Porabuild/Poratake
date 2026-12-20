@@ -155,6 +155,12 @@ impl Render for VideoEditorWindow {
             cx,
         );
 
+        let timeline_right_inset = if self.state.ui.sidebar_open {
+            (crate::ui::chrome::PANEL_INSET - crate::ui::chrome::VIDEO_SIDEBAR_RESIZE).max(0.0)
+        } else {
+            crate::ui::chrome::PANEL_INSET
+        };
+
         let mut stage = div().flex().flex_row().flex_1().min_h_0().child(
             div()
                 .flex()
@@ -169,7 +175,8 @@ impl Render for VideoEditorWindow {
                         .min_h_0()
                         .flex_shrink_1()
                         .overflow_hidden()
-                        .mx(px(crate::ui::chrome::PANEL_INSET))
+                        .ml(px(crate::ui::chrome::PANEL_INSET))
+                        .mr(px(timeline_right_inset))
                         .mb(px(crate::ui::chrome::PANEL_INSET))
                         .child(timeline::pane::resize_handle(
                             self.timeline_resize.is_some(),
@@ -226,12 +233,13 @@ impl Render for VideoEditorWindow {
         }
         let sidebar_width = self.sidebar_width;
         let panel_width = (sidebar_width - crate::ui::chrome::VIDEO_SIDEBAR_RESIZE).max(0.0);
-        let mut sidebar_panel = div()
+        let mut sidebar_panel = crate::ui::primitives::inset_panel(&theme)
             .flex()
             .flex_col()
             .w(px(panel_width))
             .flex_shrink_0()
-            .h_full();
+            .h_full()
+            .overflow_hidden();
         if sidebar_open || self.sidebar_closing {
             let panel: gpui::AnyElement = if self.can_cache_inspector_sidebar(window, cx) {
                 self.inspector_sidebar
@@ -260,6 +268,11 @@ impl Render for VideoEditorWindow {
         let sidebar = if self.sidebar_animation_generation == 0 {
             sidebar
                 .w(px(if sidebar_open { sidebar_width } else { 0.0 }))
+                .mr(px(if sidebar_open {
+                    crate::ui::chrome::PANEL_INSET
+                } else {
+                    0.0
+                }))
                 .opacity(if sidebar_open { 1.0 } else { 0.0 })
                 .into_any_element()
         } else {
@@ -270,11 +283,27 @@ impl Render for VideoEditorWindow {
                         .with_easing(crate::ui::primitives::ease_out()),
                     move |sidebar, delta| {
                         let visible = sidebar_animation_visibility(sidebar_open, delta);
-                        sidebar.w(px(sidebar_width * visible)).opacity(visible)
+                        sidebar
+                            .w(px(sidebar_width * visible))
+                            .mr(px(crate::ui::chrome::PANEL_INSET * visible))
+                            .opacity(visible)
                     },
                 )
                 .into_any_element()
         };
+
+        let tab_rail_card = crate::ui::primitives::inset_panel(&theme)
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .h_full()
+            .overflow_hidden()
+            .child(sidebar::tab_rail(
+                self.state.ui.sidebar_open.then(|| self.active_tab()),
+                &sidebar_shortcuts,
+                &theme,
+                cx,
+            ));
 
         let right_dock = div()
             .flex()
@@ -283,21 +312,8 @@ impl Render for VideoEditorWindow {
             .h_full()
             .pr(px(crate::ui::chrome::PANEL_INSET))
             .pb(px(crate::ui::chrome::PANEL_INSET))
-            .child(
-                crate::ui::primitives::inset_panel(&theme)
-                    .flex()
-                    .flex_row()
-                    .flex_shrink_0()
-                    .h_full()
-                    .overflow_hidden()
-                    .child(sidebar)
-                    .child(sidebar::tab_rail(
-                        self.state.ui.sidebar_open.then(|| self.active_tab()),
-                        &sidebar_shortcuts,
-                        &theme,
-                        cx,
-                    )),
-            );
+            .child(sidebar)
+            .child(tab_rail_card);
         stage = stage.child(right_dock);
 
         let release_view = cx.entity().downgrade();

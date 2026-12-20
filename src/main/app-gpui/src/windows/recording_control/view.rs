@@ -104,7 +104,7 @@ impl Render for RecordingControl {
                     Some(tooltip_body_width),
                     &self.tooltip_presenter,
                 ))
-                .child(toolbar::group_gap());
+                .child(toolbar::group_divider(&theme));
         }
 
         #[cfg(feature = "parity")]
@@ -127,9 +127,9 @@ impl Render for RecordingControl {
                     None,
                     &self.tooltip_presenter,
                 ))
-                .child(toolbar::group_gap())
+                .child(toolbar::group_divider(&theme))
                 .children(toggles)
-                .child(toolbar::group_gap())
+                .child(toolbar::group_divider(&theme))
                 .child(overlay_icon(
                     "recording-video-settings",
                     "sliders-horizontal",
@@ -202,9 +202,9 @@ impl Render for RecordingControl {
                         crate::util::format::format_elapsed(self.elapsed)
                     }),
             )
-            .child(toolbar::group_gap())
+            .child(toolbar::group_divider(&theme))
             .children(toggles)
-            .child(toolbar::group_gap())
+            .child(toolbar::group_divider(&theme))
             .child(overlay_icon(
                 "recording-discard",
                 "trash-2",

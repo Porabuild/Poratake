@@ -21,9 +21,10 @@ use crate::windows::registry::{self, WindowKind as RegistryKind};
 use super::RecordingControl;
 
 pub(crate) const MODAL_WIDTH: f32 = 420.0;
-pub(crate) const MODAL_WINDOW_HEIGHT: f32 = 708.0;
+pub(crate) const MODAL_WINDOW_HEIGHT: f32 = 732.0;
 pub(crate) const MODAL_GAP: f32 = 8.0;
 const MODAL_HEADER_HEIGHT: f32 = 42.0;
+const MODAL_TAB_HEADER_HEIGHT: f32 = 50.0;
 const MIN_BITRATE_MBPS: u32 = 2;
 const MAX_BITRATE_MBPS: u32 = 100;
 const MODAL_TABS: &[(&str, &str)] = &[("video", "Video"), ("replay", "Instant Replay")];
@@ -1224,7 +1225,21 @@ pub(crate) fn render_modal<V: 'static>(
         _ => render_video_tab(id_prefix, &settings, capabilities.as_ref(), theme, cx),
     };
 
-    let body_max_h = (max_height - MODAL_HEADER_HEIGHT - 2.0).max(160.0);
+    let tab_header = tab_bar.map(|tabs| {
+        div()
+            .px(px(16.0))
+            .pb(px(12.0))
+            .border_b_1()
+            .border_color(theme.hairline)
+            .child(tabs)
+    });
+
+    let tab_header_height = if replay_supported {
+        MODAL_TAB_HEADER_HEIGHT
+    } else {
+        0.0
+    };
+    let body_max_h = (max_height - MODAL_HEADER_HEIGHT - tab_header_height - 2.0).max(160.0);
 
     let body = div()
         .id(SharedString::from(format!("{id_prefix}-body")))
@@ -1232,17 +1247,20 @@ pub(crate) fn render_modal<V: 'static>(
         .flex_col()
         .gap(px(14.0))
         .px(px(16.0))
-        .pt(px(4.0))
+        .pt(px(14.0))
         .pb(px(16.0))
+        .bg(theme.content_background)
         .max_h(px(body_max_h))
         .overflow_y_scroll()
-        .when_some(tab_bar, |el, tabs| el.child(tabs))
         .children(sections);
 
     let header = div()
         .h(px(MODAL_HEADER_HEIGHT))
         .px(px(16.0))
         .pt(px(4.0))
+        .when(!replay_supported, |el| {
+            el.border_b_1().border_color(theme.hairline)
+        })
         .flex()
         .flex_row()
         .items_center()
@@ -1289,6 +1307,7 @@ pub(crate) fn render_modal<V: 'static>(
             cx.stop_propagation();
         })
         .child(header)
+        .when_some(tab_header, |el, tabs| el.child(tabs))
         .child(body)
         .into_any_element()
 }

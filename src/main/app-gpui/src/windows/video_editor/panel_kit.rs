@@ -686,6 +686,17 @@ pub fn tertiary_spinner_button(
         .into_any_element()
 }
 
+pub fn button_row(first: AnyElement, second: AnyElement) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .gap(px(8.0))
+        .child(div().flex_1().min_w_0().child(first))
+        .child(div().flex_1().min_w_0().child(second))
+        .into_any_element()
+}
+
 pub fn section_eyebrow(title: &'static str, theme: &ThemeVars) -> AnyElement {
     div()
         .pt(px(

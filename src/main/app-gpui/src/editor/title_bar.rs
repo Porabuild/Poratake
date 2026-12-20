@@ -45,8 +45,25 @@ fn tool_shortcut(shortcuts: &EditorShortcuts, tool: Tool) -> &str {
     }
 }
 
-fn group_spacer() -> gpui::Div {
-    div().w(px(10.0)).flex_none()
+fn group_divider(theme: &crate::theme::vars::ThemeVars) -> gpui::Div {
+    div()
+        .w(px(9.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().w(px(1.0)).h(px(16.0)).bg(theme.hairline_strong))
+}
+
+fn toolbar_pill(theme: &crate::theme::vars::ThemeVars) -> gpui::Div {
+    crate::ui::primitives::inset_panel(theme)
+        .h(px(36.0))
+        .px(px(4.0))
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(chrome::TITLE_BAR_GAP))
 }
 
 fn style_toggle_button(
@@ -229,7 +246,7 @@ impl RenderOnce for TitleBar {
             ));
         }
 
-        tool_items.push(group_spacer().into_any_element());
+        tool_items.push(group_divider(&theme).into_any_element());
         tool_items.push(tool_button(
             Tool::Crop,
             &self.shortcuts.crop,
@@ -265,7 +282,7 @@ impl RenderOnce for TitleBar {
             ));
         }
 
-        tool_items.push(group_spacer().into_any_element());
+        tool_items.push(group_divider(&theme).into_any_element());
         tool_items.push(compact_action(
             "undo",
             "rotate-ccw",
@@ -347,14 +364,7 @@ impl RenderOnce for TitleBar {
         let tool_items = tool_items.into_iter().enumerate().map(|(index, item)| {
             reveal.wrap(format!("editor-toolbar-tool-{index}"), item, window, cx)
         });
-        let tools = div()
-            .flex()
-            .flex_row()
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(chrome::TITLE_BAR_GAP))
-            .children(tool_items);
-        let tools = if macos { tools.pr(px(4.)) } else { tools };
+        let tools = toolbar_pill(&theme).children(tool_items);
 
         #[cfg(feature = "parity")]
         let tools = tools.on_children_prepainted(|bounds, _, _| {
@@ -384,14 +394,7 @@ impl RenderOnce for TitleBar {
         let option_items = option_items.into_iter().enumerate().map(|(index, item)| {
             reveal.wrap(format!("editor-toolbar-option-{index}"), item, window, cx)
         });
-        let options = div()
-            .flex()
-            .flex_row()
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(chrome::TITLE_BAR_GAP))
-            .children(option_items);
-        let options = if macos { options.pl(px(4.)) } else { options };
+        let options = toolbar_pill(&theme).children(option_items);
 
         #[cfg(feature = "parity")]
         let options = options.on_children_prepainted(|bounds, _, _| {
@@ -423,7 +426,7 @@ impl RenderOnce for TitleBar {
                 &handlers,
                 &theme,
             ),
-            group_spacer().into_any_element(),
+            group_divider(&theme).into_any_element(),
             action_button_spinning(
                 "action-auto-redact",
                 if self.is_auto_redacting {
@@ -450,37 +453,27 @@ impl RenderOnce for TitleBar {
             .map(|(index, item)| {
                 reveal.wrap(format!("editor-toolbar-extra-{index}"), item, window, cx)
             });
-        let extra_tools = div()
-            .flex()
-            .flex_row()
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(chrome::TITLE_BAR_GAP))
-            .children(extra_items);
+        let extra_tools = toolbar_pill(&theme).children(extra_items);
 
         let cluster = if macos {
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(chrome::TITLE_BAR_GAP))
+                .gap(px(6.0))
                 .flex_shrink_0()
                 .child(options)
-                .child(group_spacer())
                 .child(tools)
-                .child(group_spacer())
                 .child(extra_tools)
         } else {
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(chrome::TITLE_BAR_GAP))
+                .gap(px(6.0))
                 .flex_shrink_0()
                 .child(tools)
-                .child(group_spacer())
                 .child(options)
-                .child(group_spacer())
                 .child(extra_tools)
         };
         let cluster = cluster
@@ -565,4 +558,30 @@ fn color_trigger(
         window,
         cx,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::vars::ThemeVars;
+
+    #[test]
+    fn toolbar_pill_uses_inset_panel_surface_and_compact_height() {
+        let theme = ThemeVars::default();
+        let mut pill = toolbar_pill(&theme);
+        assert_eq!(
+            pill.style().corner_radii.top_left,
+            Some(px(chrome::CONTENT_SURFACE_RADIUS).into())
+        );
+        assert_eq!(pill.style().border_color, Some(theme.hairline_soft));
+        assert_eq!(pill.style().size.height, Some(px(36.0).into()));
+    }
+
+    #[test]
+    fn group_divider_reserves_compact_non_shrinking_slot() {
+        let theme = ThemeVars::default();
+        let mut divider = group_divider(&theme);
+        assert_eq!(divider.style().size.width, Some(px(9.0).into()));
+        assert_eq!(divider.style().flex_shrink, Some(0.0));
+    }
 }

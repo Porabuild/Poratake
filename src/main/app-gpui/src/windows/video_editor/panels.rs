@@ -162,7 +162,7 @@ fn cursor_panel(
                                 .when(crate::ui::chrome::is_macos(), |el| el.rounded(px(3.0))),
                         ),
                 )
-                .child(kit::tertiary_button(
+                .child(div().flex_1().min_w_0().child(kit::tertiary_button(
                     "cursor-remove-custom",
                     "Remove",
                     "x",
@@ -170,7 +170,7 @@ fn cursor_panel(
                     theme,
                     cx,
                     |this, cx| this.clear_custom_cursor(cx),
-                ))
+                )))
                 .into_any_element(),
             theme,
         ));
@@ -310,11 +310,8 @@ fn cursor_panel(
 
     children.push(kit::data_editor_section(
         "Cursor Data",
-        div()
-            .flex()
-            .flex_row()
-            .gap(px(8.0))
-            .child(kit::tertiary_button(
+        kit::button_row(
+            kit::tertiary_button(
                 "cursor-edit-data-panel",
                 "Edit",
                 "edit-3",
@@ -322,8 +319,8 @@ fn cursor_panel(
                 theme,
                 cx,
                 |this, cx| this.open_data_editor(data_editor::DataKind::Cursor, cx),
-            ))
-            .child(kit::tertiary_window_button(
+            ),
+            kit::tertiary_window_button(
                 "cursor-import-data-panel",
                 "Import",
                 "file-up",
@@ -331,8 +328,8 @@ fn cursor_panel(
                 theme,
                 cx,
                 |this, window, cx| this.import_cursor_data(window, cx),
-            ))
-            .into_any_element(),
+            ),
+        ),
         Some(cursor_data_summary),
         theme,
     ));
@@ -2478,11 +2475,8 @@ fn subtitle_panel(
     );
     children.push(kit::data_editor_section(
         "Subtitle Data",
-        div()
-            .flex()
-            .flex_row()
-            .gap(px(8.0))
-            .child(kit::tertiary_button(
+        kit::button_row(
+            kit::tertiary_button(
                 "subtitle-edit-data",
                 "Edit",
                 "edit-3",
@@ -2490,8 +2484,8 @@ fn subtitle_panel(
                 theme,
                 cx,
                 |this, cx| this.open_data_editor(data_editor::DataKind::Subtitle, cx),
-            ))
-            .child(kit::tertiary_window_button(
+            ),
+            kit::tertiary_window_button(
                 "subtitle-import-data",
                 "Import",
                 "file-up",
@@ -2499,8 +2493,8 @@ fn subtitle_panel(
                 theme,
                 cx,
                 |this, window, cx| this.import_subtitles(window, cx),
-            ))
-            .into_any_element(),
+            ),
+        ),
         Some(
             view.subtitle_summary()
                 .unwrap_or_else(|| SharedString::from(format!("{count} segments"))),
@@ -2508,29 +2502,24 @@ fn subtitle_panel(
         theme,
     ));
     if has_mic {
-        children.push(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(8.0))
-                .child(kit::tertiary_text_button(
-                    "subtitle-regenerate",
-                    "Regenerate",
-                    is_transcribing,
-                    false,
-                    cx,
-                    |this, cx| this.generate_subtitles(cx),
-                ))
-                .child(kit::tertiary_text_button(
-                    "subtitle-delete",
-                    "Delete",
-                    is_transcribing,
-                    true,
-                    cx,
-                    |this, cx| this.delete_subtitles(cx),
-                ))
-                .into_any_element(),
-        );
+        children.push(kit::button_row(
+            kit::tertiary_text_button(
+                "subtitle-regenerate",
+                "Regenerate",
+                is_transcribing,
+                false,
+                cx,
+                |this, cx| this.generate_subtitles(cx),
+            ),
+            kit::tertiary_text_button(
+                "subtitle-delete",
+                "Delete",
+                is_transcribing,
+                true,
+                cx,
+                |this, cx| this.delete_subtitles(cx),
+            ),
+        ));
     } else {
         children.push(kit::tertiary_text_button(
             "subtitle-delete",
@@ -2612,33 +2601,26 @@ fn first_frame_panel(
                     )
                     .into_any_element(),
             );
-            children.push(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(8.0))
-                    .child(kit::tertiary_window_button(
-                        "first-frame-replace",
-                        "Replace",
-                        "frame",
-                        false,
-                        theme,
-                        cx,
-                        |this, window, cx| this.pick_first_frame(window, cx),
-                    ))
-                    .child(
-                        icon_button::compact_sm(
-                            "first-frame-remove",
-                            "trash-2",
-                            "Remove first frame",
-                        )
-                        .variant(Variant::Tertiary)
-                        .on_press(
-                            cx.listener(|this, _event, _window, cx| this.clear_first_frame(cx)),
-                        ),
-                    )
-                    .into_any_element(),
-            );
+            children.push(kit::button_row(
+                kit::tertiary_window_button(
+                    "first-frame-replace",
+                    "Replace",
+                    "frame",
+                    false,
+                    theme,
+                    cx,
+                    |this, window, cx| this.pick_first_frame(window, cx),
+                ),
+                kit::tertiary_button(
+                    "first-frame-remove",
+                    "Remove",
+                    "trash-2",
+                    false,
+                    theme,
+                    cx,
+                    |this, cx| this.clear_first_frame(cx),
+                ),
+            ));
             children.push(kit::tab_row(
                 "first-frame-fit",
                 "Fit Mode",
@@ -2852,30 +2834,26 @@ fn export_panel(
                                     .child(SharedString::from(url)),
                             ),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(8.0))
-                                .child(div().flex_1().min_w_0().child(kit::tertiary_button(
-                                    "export-cloud-copy",
-                                    if copied { "Copied" } else { "Copy" },
-                                    if copied { "check" } else { "copy" },
-                                    false,
-                                    theme,
-                                    cx,
-                                    |this, cx| this.copy_uploaded_url(cx),
-                                )))
-                                .child(div().flex_1().min_w_0().child(kit::tertiary_button(
-                                    "export-cloud-open",
-                                    "Open",
-                                    "external-link",
-                                    false,
-                                    theme,
-                                    cx,
-                                    |this, cx| this.open_uploaded_url(cx),
-                                ))),
-                        )
+                        .child(kit::button_row(
+                            kit::tertiary_button(
+                                "export-cloud-copy",
+                                if copied { "Copied" } else { "Copy" },
+                                if copied { "check" } else { "copy" },
+                                false,
+                                theme,
+                                cx,
+                                |this, cx| this.copy_uploaded_url(cx),
+                            ),
+                            kit::tertiary_button(
+                                "export-cloud-open",
+                                "Open",
+                                "external-link",
+                                false,
+                                theme,
+                                cx,
+                                |this, cx| this.open_uploaded_url(cx),
+                            ),
+                        ))
                         .into_any_element(),
                 );
             }

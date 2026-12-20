@@ -39,6 +39,19 @@ pub fn group_gap() -> AnyElement {
     div().w(px(8.0)).flex_none().into_any_element()
 }
 
+fn group_divider_bar(theme: &ThemeVars) -> Div {
+    div()
+        .w(px(1.0))
+        .h(px(18.0))
+        .mx(px(4.0))
+        .flex_none()
+        .bg(theme.hairline_strong)
+}
+
+pub fn group_divider(theme: &ThemeVars) -> AnyElement {
+    group_divider_bar(theme).into_any_element()
+}
+
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     Button::new(id)
         .variant(Variant::Ghost)
@@ -196,6 +209,14 @@ mod tests {
             Some(px(chrome::OVERLAY_SURFACE_RADIUS).into())
         );
         assert_eq!(bar.style().border_color, Some(theme.hairline));
+        let mut divider = group_divider_bar(&theme);
+        assert_eq!(divider.style().size.width, Some(px(1.0).into()));
+        assert_eq!(divider.style().size.height, Some(px(18.0).into()));
+        assert_eq!(
+            divider.style().background,
+            Some(theme.hairline_strong.into())
+        );
+        let _ = group_divider(&theme);
         let _ = group_gap();
     }
 }
