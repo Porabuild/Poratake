@@ -1005,7 +1005,9 @@ pub fn native_ui_probe() {
                             let kind = if command == "record-focus-status" { WindowKind::RecordingControl } else { WindowKind::CapturePreview };
                             if let Some(handle) = registry::handle(kind, cx) {
                                 let _ = cx.update_window(handle, |_, window, cx| {
-                                    let background = gpui::Background::from(crate::theme::vars::active_theme(cx).overlay);
+                                    let background = gpui::Background::from(
+                                        crate::theme::vars::active_theme(cx).popover_surface,
+                                    );
                                     let scale = window.scale_factor();
                                     let tips = window.painted_quads().into_iter().filter(|quad| {
                                         quad.background == background

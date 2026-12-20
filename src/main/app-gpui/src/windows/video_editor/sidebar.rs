@@ -123,9 +123,9 @@ pub fn resize_handle(
         .justify_center()
         .cursor_ew_resize()
         .bg(if resizing {
-            theme.accent.opacity(0.4)
+            theme.accent.opacity(0.25)
         } else if hovered {
-            theme.accent.opacity(0.2)
+            theme.accent.opacity(0.12)
         } else {
             gpui::transparent_black()
         })
@@ -140,7 +140,7 @@ pub fn resize_handle(
                 } else if hovered {
                     theme.muted_foreground.opacity(0.5)
                 } else {
-                    theme.muted_foreground.opacity(0.3)
+                    gpui::transparent_black()
                 }),
         )
         .on_hover(move |over: &bool, _window, cx| {
@@ -167,29 +167,28 @@ pub fn tab_rail(
         .flex_col()
         .items_center()
         .gap(px(chrome::TITLE_BAR_GAP))
-        .h_full()
         .w(px(TAB_RAIL_WIDTH))
         .flex_shrink_0()
-        .border_l_1()
-        .border_color(theme.border)
-        .bg(theme.card)
-        .py(px(chrome::TITLE_BAR_PADDING_X));
+        .py(px(4.0));
 
     for tab in SidebarTab::ALL {
         let shortcut = tab.shortcut(shortcuts);
         let label = tab.label();
         let tooltip = icon_button::hinted(label, &shortcut.to_uppercase());
+        let is_active = active == Some(tab);
         rail = rail.child(
             Tooltip::new(tooltip)
                 .placement(TooltipPlacement::Left)
                 .offset(px(8.0))
                 .child(
                     Button::new(SharedString::from(format!("video-tab-{}", tab.id())))
-                        .variant(if active == Some(tab) {
-                            Variant::Tertiary
-                        } else {
-                            Variant::Ghost
+                        .variant(Variant::Ghost)
+                        .when(is_active, |button| {
+                            button
+                                .bg(theme.sidebar_row_active)
+                                .hover_bg(theme.sidebar_row_active)
                         })
+                        .when(!is_active, |button| button.recipe("muted-action"))
                         .size(Size::Sm)
                         .is_icon_only(true)
                         .aria_label(label)

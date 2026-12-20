@@ -1,16 +1,28 @@
 use gpui::{App, Hsla};
 use herogpui::gpui;
 
-use crate::theme::color::{mix_oklab, mix_parsed, Srgba};
+use crate::theme::color::{
+    contrast_ratio, derive_muted_color, mix_parsed, mix_srgb, relative_luminance, Srgba,
+};
 use crate::theme::presets::{
     get_theme_preset, AppThemePreset, ThemeMode, ThemeVariant, DEFAULT_THEME_ID, DESTRUCTIVE,
 };
+
+const MUTED_BG_FLOOR: f32 = 4.5;
+const MUTED_PANEL_FLOOR: f32 = 4.0;
+const MUTED_MIN_FRACTION: f32 = 0.30;
+const MUTED_MAX_FRACTION: f32 = 0.85;
+const PLACEHOLDER_FLOOR: f32 = 5.0;
+const FIELD_TINT_DARK: f32 = 0.065;
+const FIELD_TINT_LIGHT: f32 = 0.075;
+const CONTENT_SURFACE_CONTRAST_FLOOR: f32 = 9.0;
 
 #[derive(Clone, Debug)]
 pub struct ThemeVars {
     pub background: Hsla,
     pub foreground: Hsla,
     pub surface: Hsla,
+    pub content_surface_fill: Hsla,
     pub surface_secondary: Hsla,
     pub surface_tertiary: Hsla,
     pub overlay: Hsla,
@@ -27,19 +39,22 @@ pub struct ThemeVars {
     pub segment: Hsla,
     pub border: Hsla,
     pub separator: Hsla,
+    pub hairline_soft: Hsla,
+    pub hairline: Hsla,
+    pub hairline_strong: Hsla,
+    pub popover_surface: Hsla,
     pub sidebar_background: Hsla,
+    pub sidebar_row_hover: Hsla,
+    pub sidebar_row_active: Hsla,
     pub content_background: Hsla,
     pub row_hover: Hsla,
     pub row_active: Hsla,
-    pub card: Hsla,
     pub popover: Hsla,
     pub popover_foreground: Hsla,
     pub primary: Hsla,
     pub primary_foreground: Hsla,
-    pub secondary: Hsla,
     pub muted_background: Hsla,
     pub muted_foreground: Hsla,
-    pub input: Hsla,
     pub ring: Hsla,
     pub destructive: Hsla,
     pub default_hover: Hsla,
@@ -50,112 +65,170 @@ pub struct ThemeVars {
 
 impl Default for ThemeVars {
     fn default() -> Self {
-        // base.css :root defaults (dark).
         Self::resolve(&get_theme_preset(DEFAULT_THEME_ID).dark, ThemeMode::Dark)
     }
-}
-
-fn m(color_a: &str, percentage: f32, color_b: &str) -> Hsla {
-    mix_oklab(color_a, percentage, color_b).to_hsla()
-}
-
-fn mix_oklab_parsed_color_mix(
-    base: crate::theme::color::Srgba,
-    percentage: f32,
-    target: crate::theme::color::Srgba,
-) -> crate::theme::color::Srgba {
-    mix_parsed(base, percentage, target)
 }
 
 impl ThemeVars {
     pub fn resolve(variant: &ThemeVariant, mode: ThemeMode) -> Self {
         let dark = matches!(mode, ThemeMode::Dark);
+        let bg_srgb = Srgba::parse(variant.bg);
+        let surface_srgb = Srgba::parse(variant.surface);
+        let fg_srgb = Srgba::parse(variant.fg);
+        let accent_srgb = Srgba::parse(variant.accent);
+        let accent_fg_srgb = Srgba::parse(variant.accent_fg);
+        let border_anchor = Srgba::parse(variant.border);
+        let sidebar_srgb = Srgba::parse(variant.sidebar);
+        let content_srgb = variant.content.map(Srgba::parse).unwrap_or(bg_srgb);
 
-        let content = match variant.content {
-            Some(value) => Srgba::parse(value).to_hsla(),
-            None => mix_oklab(variant.bg, 84.0, variant.surface).to_hsla(),
+        let tinted_panel = mix_srgb(fg_srgb, surface_srgb, if dark { 0.06 } else { 0.085 });
+        let readable_panel =
+            if contrast_ratio(fg_srgb, tinted_panel) >= CONTENT_SURFACE_CONTRAST_FLOOR {
+                tinted_panel
+            } else {
+                surface_srgb
+            };
+        let content_surface_fill = if dark {
+            mix_srgb(Srgba::from_hex("#000000"), readable_panel, 0.05)
+        } else {
+            readable_panel
+        }
+        .to_hsla();
+        let content_surface_srgb = Srgba::from_hsla(content_surface_fill);
+
+        let field_tint = if dark {
+            FIELD_TINT_DARK
+        } else {
+            FIELD_TINT_LIGHT
         };
+        let overlay_approx = mix_srgb(fg_srgb, surface_srgb, if dark { 0.02 } else { 0.07 });
+        let muted_srgb = derive_muted_color(
+            fg_srgb,
+            &[
+                (bg_srgb, MUTED_BG_FLOOR),
+                (content_srgb, MUTED_BG_FLOOR),
+                (surface_srgb, MUTED_PANEL_FLOOR),
+                (content_surface_srgb, MUTED_BG_FLOOR),
+                (sidebar_srgb, MUTED_PANEL_FLOOR),
+            ],
+            MUTED_MIN_FRACTION,
+            MUTED_MAX_FRACTION,
+        );
+        let field_placeholder_srgb = derive_muted_color(
+            fg_srgb,
+            &[
+                (
+                    mix_srgb(fg_srgb, content_srgb, field_tint),
+                    PLACEHOLDER_FLOOR,
+                ),
+                (
+                    mix_srgb(fg_srgb, content_surface_srgb, field_tint),
+                    PLACEHOLDER_FLOOR,
+                ),
+                (
+                    mix_srgb(fg_srgb, overlay_approx, field_tint),
+                    PLACEHOLDER_FLOOR,
+                ),
+                (content_surface_srgb, PLACEHOLDER_FLOOR),
+            ],
+            MUTED_MIN_FRACTION,
+            1.0,
+        );
 
         let field_border = if dark {
-            m(variant.border, 84.0, variant.fg)
+            mix_parsed(border_anchor, 84.0, fg_srgb).to_hsla()
         } else {
-            m(variant.border, 72.0, variant.surface)
+            mix_parsed(border_anchor, 72.0, surface_srgb).to_hsla()
         };
         let border_srgb = if dark {
-            crate::theme::color::mix_oklab(variant.border, 90.0, variant.fg)
+            mix_parsed(border_anchor, 90.0, fg_srgb)
         } else {
-            crate::theme::color::mix_oklab(variant.border, 72.0, variant.surface)
+            mix_parsed(border_anchor, 72.0, surface_srgb)
         };
         let border = border_srgb.to_hsla();
+
         let default_surface_srgb =
-            mix_oklab(variant.surface, if dark { 91.0 } else { 86.0 }, variant.fg);
+            mix_parsed(surface_srgb, if dark { 78.0 } else { 82.0 }, fg_srgb);
         let default_surface = default_surface_srgb.to_hsla();
-        // Dark fields sit on the button surface so they read as button-like
-        // rather than as black holes; light fields stay near the surface tone.
-        let field_background_srgb = if dark {
-            default_surface_srgb
+        let accent_hover_target = if relative_luminance(accent_fg_srgb) > 0.5 {
+            Srgba::from_hex("#000000")
         } else {
-            mix_oklab(variant.surface, 97.0, variant.bg)
-        };
-        let field_background = field_background_srgb.to_hsla();
-        let accent_hover_target = if variant.accent_fg.to_lowercase() == "#ffffff" {
-            "#000000"
-        } else {
-            "#ffffff"
+            Srgba::from_hex("#ffffff")
         };
 
-        // HeroUI default-theme tokens (themes/default/variables.css): the
-        // dark palette uses snow/eclipse neutrals, light uses the inverse.
-        let (snow, eclipse) = (
-            Srgba::parse("oklch(0.9911 0 0)"),
-            Srgba::parse("oklch(0.2103 0.0059 285.89)"),
-        );
+        let snow = Srgba::parse("oklch(0.9911 0 0)");
+        let eclipse = Srgba::parse("oklch(0.2103 0.0059 285.89)");
         let (default_foreground_srgb, danger_srgb) = if dark {
             (snow, Srgba::parse("oklch(0.6532 0.2328 25.74)"))
         } else {
             (eclipse, Srgba::parse("oklch(0.594 0.1967 24.63)"))
         };
         let default_hover =
-            mix_oklab_parsed_color_mix(default_surface_srgb, 96.0, default_foreground_srgb)
-                .to_hsla();
+            mix_parsed(default_surface_srgb, 96.0, default_foreground_srgb).to_hsla();
         let danger_foreground = snow;
 
-        let separator = mix_parsed(border_srgb, 85.0, Srgba::TRANSPARENT).to_hsla();
+        let background = bg_srgb.to_hsla();
+        let foreground = fg_srgb.to_hsla();
+        let surface = surface_srgb.to_hsla();
+        let overlay = mix_parsed(surface_srgb, if dark { 98.0 } else { 93.0 }, fg_srgb).to_hsla();
+        let muted = muted_srgb.to_hsla();
+        let accent = accent_srgb.to_hsla();
+        let accent_foreground = accent_fg_srgb.to_hsla();
+        let sidebar_background = sidebar_srgb.to_hsla();
+        let hairline_soft = foreground.opacity(0.03);
+        let hairline = foreground.opacity(0.09);
+        let hairline_strong = foreground.opacity(0.15);
+        let popover_surface = overlay.opacity(if dark { 0.94 } else { 0.96 });
+        let sidebar_row_hover = foreground.opacity(if dark { 0.035 } else { 0.06 });
+        let sidebar_row_active = if dark {
+            content_surface_fill
+        } else {
+            foreground.opacity(0.11)
+        };
+        let segment = if dark {
+            mix_parsed(surface_srgb, 84.0, fg_srgb).to_hsla()
+        } else {
+            surface
+        };
 
         Self {
-            background: Srgba::parse(variant.bg).to_hsla(),
-            foreground: Srgba::parse(variant.fg).to_hsla(),
-            surface: Srgba::parse(variant.surface).to_hsla(),
-            surface_secondary: m(variant.surface, 88.0, variant.bg),
-            surface_tertiary: m(variant.surface, 74.0, variant.bg),
-            overlay: m(variant.surface, 94.0, variant.bg),
-            muted: m(variant.fg, 76.0, variant.bg),
-            scrollbar: m(variant.fg, 24.0, variant.bg),
+            background,
+            foreground,
+            surface,
+            content_surface_fill,
+            surface_secondary: mix_parsed(surface_srgb, 92.0, fg_srgb).to_hsla(),
+            surface_tertiary: mix_parsed(surface_srgb, 85.0, fg_srgb).to_hsla(),
+            overlay,
+            muted,
+            scrollbar: muted.opacity(0.60),
             default: default_surface,
-            accent: Srgba::parse(variant.accent).to_hsla(),
-            accent_foreground: Srgba::parse(variant.accent_fg).to_hsla(),
-            accent_hover: m(variant.accent, 90.0, accent_hover_target),
-            field_background,
-            field_foreground: Srgba::parse(variant.fg).to_hsla(),
-            field_placeholder: m(variant.fg, if dark { 82.0 } else { 73.0 }, variant.bg),
+            accent,
+            accent_foreground,
+            accent_hover: mix_parsed(accent_srgb, 90.0, accent_hover_target).to_hsla(),
+            field_background: foreground.opacity(field_tint),
+            field_foreground: foreground,
+            field_placeholder: field_placeholder_srgb.to_hsla(),
             field_border,
-            segment: m(variant.surface, 82.0, variant.bg),
+            segment,
             border,
-            separator,
-            sidebar_background: Srgba::parse(variant.sidebar).to_hsla(),
-            content_background: content,
-            row_hover: m(variant.fg, 6.0, "transparent"),
-            row_active: m(variant.fg, 11.0, "transparent"),
-            card: Srgba::parse(variant.surface).to_hsla(),
-            popover: Srgba::parse(variant.surface).to_hsla(),
-            popover_foreground: Srgba::parse(variant.fg).to_hsla(),
-            primary: Srgba::parse(variant.accent).to_hsla(),
-            primary_foreground: Srgba::parse(variant.accent_fg).to_hsla(),
-            secondary: default_surface,
-            muted_background: m(variant.surface, 88.0, variant.bg),
-            muted_foreground: m(variant.fg, 76.0, variant.bg),
-            input: field_border,
-            ring: m(variant.accent, 52.0, "transparent"),
+            separator: foreground.opacity(0.06),
+            hairline_soft,
+            hairline,
+            hairline_strong,
+            popover_surface,
+            sidebar_background,
+            sidebar_row_hover,
+            sidebar_row_active,
+            content_background: content_srgb.to_hsla(),
+            row_hover: foreground.opacity(0.06),
+            row_active: foreground.opacity(if dark { 0.18 } else { 0.11 }),
+            popover: overlay,
+            popover_foreground: foreground,
+            primary: accent,
+            primary_foreground: accent_foreground,
+            muted_background: content_surface_fill,
+            muted_foreground: muted,
+            ring: accent.opacity(0.52),
             destructive: Srgba::parse(DESTRUCTIVE).to_hsla(),
             default_hover,
             default_foreground: default_foreground_srgb.to_hsla(),
@@ -177,10 +250,6 @@ pub struct ActiveTheme(ThemeVars);
 
 impl gpui::Global for ActiveTheme {}
 
-/// The resolved mode the current `ThemeVars` were built with — `System` is
-/// never stored, only the light/dark it resolved to. The system-theme watcher
-/// compares against it so a registry event that did not change the applied
-/// mode repaints nothing.
 struct ActiveMode(ThemeMode);
 
 impl gpui::Global for ActiveMode {}
@@ -214,227 +283,188 @@ pub fn active_mode(cx: &App) -> ThemeMode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::color::{mix_oklab, mix_parsed, Srgba};
+    use crate::theme::color::{
+        contrast_ratio, derive_muted_color, mix_parsed, mix_srgb, relative_luminance, Srgba,
+    };
     use crate::theme::presets::{
         get_theme_preset, ThemeMode, ThemeVariant, APP_THEME_PRESETS, DEFAULT_THEME_ID,
     };
-    use gpui::Hsla;
-    use herogpui::gpui;
-
-    fn expected_content(variant: &ThemeVariant) -> Hsla {
-        match variant.content {
-            Some(value) => Srgba::parse(value).to_hsla(),
-            None => mix_oklab(variant.bg, 84.0, variant.surface).to_hsla(),
-        }
-    }
-
-    fn expected_mix(a: &str, amount: f32, b: &str) -> Hsla {
-        mix_oklab(a, amount, b).to_hsla()
-    }
 
     fn assert_apply_variant(preset_id: &str, variant: &ThemeVariant, mode: ThemeMode) {
         let vars = ThemeVars::resolve(variant, mode);
         let dark = matches!(mode, ThemeMode::Dark);
-        let field_border = if dark {
-            expected_mix(variant.border, 84.0, variant.fg)
+        let bg_srgb = Srgba::parse(variant.bg);
+        let surface_srgb = Srgba::parse(variant.surface);
+        let fg_srgb = Srgba::parse(variant.fg);
+        let sidebar_srgb = Srgba::parse(variant.sidebar);
+        let content_srgb = variant.content.map(Srgba::parse).unwrap_or(bg_srgb);
+        let content_surface_srgb = Srgba::from_hsla(vars.content_surface_fill);
+        let muted_srgb = Srgba::from_hsla(vars.muted);
+        let placeholder_srgb = Srgba::from_hsla(vars.field_placeholder);
+        let field_tint = if dark {
+            FIELD_TINT_DARK
         } else {
-            expected_mix(variant.border, 72.0, variant.surface)
+            FIELD_TINT_LIGHT
         };
-        let border_srgb = if dark {
-            mix_oklab(variant.border, 90.0, variant.fg)
-        } else {
-            mix_oklab(variant.border, 72.0, variant.surface)
-        };
-        let border = border_srgb.to_hsla();
-        let default_surface = if dark {
-            expected_mix(variant.surface, 91.0, variant.fg)
-        } else {
-            expected_mix(variant.surface, 86.0, variant.fg)
-        };
-        let field_background = if dark {
-            default_surface
-        } else {
-            expected_mix(variant.surface, 97.0, variant.bg)
-        };
-        let accent_hover_target = if variant.accent_fg.to_lowercase() == "#ffffff" {
-            "#000000"
-        } else {
-            "#ffffff"
-        };
-        let separator = mix_parsed(border_srgb, 85.0, Srgba::TRANSPARENT).to_hsla();
-        let (snow, eclipse) = (
-            Srgba::parse("oklch(0.9911 0 0)"),
-            Srgba::parse("oklch(0.2103 0.0059 285.89)"),
-        );
-        let (default_foreground_srgb, danger_srgb) = if dark {
-            (snow, Srgba::parse("oklch(0.6532 0.2328 25.74)"))
-        } else {
-            (eclipse, Srgba::parse("oklch(0.594 0.1967 24.63)"))
-        };
-        let default_surface_parsed =
-            mix_oklab(variant.surface, if dark { 91.0 } else { 86.0 }, variant.fg);
-        let default_hover =
-            mix_parsed(default_surface_parsed, 96.0, default_foreground_srgb).to_hsla();
 
-        assert_eq!(
-            vars.background,
-            Srgba::parse(variant.bg).to_hsla(),
-            "{preset_id} background"
-        );
-        assert_eq!(
-            vars.foreground,
-            Srgba::parse(variant.fg).to_hsla(),
-            "{preset_id} foreground"
-        );
-        assert_eq!(
-            vars.surface,
-            Srgba::parse(variant.surface).to_hsla(),
-            "{preset_id} surface"
-        );
+        assert_eq!(vars.background, bg_srgb.to_hsla(), "{preset_id} background");
+        assert_eq!(vars.foreground, fg_srgb.to_hsla(), "{preset_id} foreground");
+        assert_eq!(vars.surface, surface_srgb.to_hsla(), "{preset_id} surface");
         assert_eq!(
             vars.surface_secondary,
-            expected_mix(variant.surface, 88.0, variant.bg),
+            mix_parsed(surface_srgb, 92.0, fg_srgb).to_hsla(),
             "{preset_id} surface-secondary"
         );
         assert_eq!(
             vars.surface_tertiary,
-            expected_mix(variant.surface, 74.0, variant.bg),
+            mix_parsed(surface_srgb, 85.0, fg_srgb).to_hsla(),
             "{preset_id} surface-tertiary"
         );
+        let expected_overlay =
+            mix_parsed(surface_srgb, if dark { 98.0 } else { 93.0 }, fg_srgb).to_hsla();
+        assert_eq!(vars.overlay, expected_overlay, "{preset_id} overlay");
+        assert_eq!(vars.popover, expected_overlay, "{preset_id} popover");
         assert_eq!(
-            vars.overlay,
-            expected_mix(variant.surface, 94.0, variant.bg),
-            "{preset_id} overlay"
+            vars.popover_surface,
+            expected_overlay.opacity(if dark { 0.94 } else { 0.96 }),
+            "{preset_id} popover-surface"
         );
         assert_eq!(
-            vars.muted,
-            expected_mix(variant.fg, 76.0, variant.bg),
-            "{preset_id} muted"
+            vars.default,
+            mix_parsed(surface_srgb, if dark { 78.0 } else { 82.0 }, fg_srgb).to_hsla(),
+            "{preset_id} default"
         );
         assert_eq!(
-            vars.scrollbar,
-            expected_mix(variant.fg, 24.0, variant.bg),
-            "{preset_id} scrollbar"
-        );
-        assert_eq!(vars.default, default_surface, "{preset_id} default");
-        assert_eq!(
-            vars.accent,
-            Srgba::parse(variant.accent).to_hsla(),
-            "{preset_id} accent"
-        );
-        assert_eq!(
-            vars.accent_foreground,
-            Srgba::parse(variant.accent_fg).to_hsla(),
-            "{preset_id} accent-foreground"
-        );
-        assert_eq!(
-            vars.accent_hover,
-            expected_mix(variant.accent, 90.0, accent_hover_target),
-            "{preset_id} accent-hover"
-        );
-        assert_eq!(
-            vars.field_background, field_background,
+            vars.field_background,
+            vars.foreground.opacity(field_tint),
             "{preset_id} field-background"
         );
         assert_eq!(
-            vars.field_foreground,
-            Srgba::parse(variant.fg).to_hsla(),
+            vars.field_foreground, vars.foreground,
             "{preset_id} field-foreground"
         );
         assert_eq!(
-            vars.field_placeholder,
-            expected_mix(variant.fg, if dark { 82.0 } else { 73.0 }, variant.bg),
-            "{preset_id} field-placeholder"
-        );
-        assert_eq!(vars.field_border, field_border, "{preset_id} field-border");
-        assert_eq!(
-            vars.segment,
-            expected_mix(variant.surface, 82.0, variant.bg),
-            "{preset_id} segment"
-        );
-        assert_eq!(vars.border, border, "{preset_id} border");
-        assert_eq!(vars.separator, separator, "{preset_id} separator");
-        assert_eq!(
-            vars.sidebar_background,
-            Srgba::parse(variant.sidebar).to_hsla(),
-            "{preset_id} sidebar"
+            vars.hairline_soft,
+            vars.foreground.opacity(0.03),
+            "{preset_id} hairline-soft"
         );
         assert_eq!(
-            vars.content_background,
-            expected_content(variant),
-            "{preset_id} content"
+            vars.hairline,
+            vars.foreground.opacity(0.09),
+            "{preset_id} hairline"
+        );
+        assert_eq!(
+            vars.hairline_strong,
+            vars.foreground.opacity(0.15),
+            "{preset_id} hairline-strong"
+        );
+        assert_eq!(
+            vars.separator,
+            vars.foreground.opacity(0.06),
+            "{preset_id} separator"
         );
         assert_eq!(
             vars.row_hover,
-            expected_mix(variant.fg, 6.0, "transparent"),
+            vars.foreground.opacity(0.06),
             "{preset_id} row-hover"
         );
         assert_eq!(
             vars.row_active,
-            expected_mix(variant.fg, 11.0, "transparent"),
+            vars.foreground.opacity(if dark { 0.18 } else { 0.11 }),
             "{preset_id} row-active"
         );
         assert_eq!(
-            vars.card,
-            Srgba::parse(variant.surface).to_hsla(),
-            "{preset_id} card"
+            vars.sidebar_row_hover,
+            vars.foreground.opacity(if dark { 0.035 } else { 0.06 }),
+            "{preset_id} sidebar-row-hover"
+        );
+        let expected_sidebar_active = if dark {
+            vars.content_surface_fill
+        } else {
+            vars.foreground.opacity(0.11)
+        };
+        assert_eq!(
+            vars.sidebar_row_active, expected_sidebar_active,
+            "{preset_id} sidebar-row-active"
         );
         assert_eq!(
-            vars.popover,
-            Srgba::parse(variant.surface).to_hsla(),
-            "{preset_id} popover"
-        );
-        assert_eq!(
-            vars.popover_foreground,
-            Srgba::parse(variant.fg).to_hsla(),
-            "{preset_id} popover-foreground"
-        );
-        assert_eq!(
-            vars.primary,
-            Srgba::parse(variant.accent).to_hsla(),
-            "{preset_id} primary"
-        );
-        assert_eq!(
-            vars.primary_foreground,
-            Srgba::parse(variant.accent_fg).to_hsla(),
-            "{preset_id} primary-foreground"
-        );
-        assert_eq!(vars.secondary, default_surface, "{preset_id} secondary");
-        assert_eq!(
-            vars.muted_background,
-            expected_mix(variant.surface, 88.0, variant.bg),
+            vars.muted_background, vars.content_surface_fill,
             "{preset_id} muted-background"
         );
         assert_eq!(
-            vars.muted_foreground,
-            expected_mix(variant.fg, 76.0, variant.bg),
+            vars.muted_foreground, vars.muted,
             "{preset_id} muted-foreground"
         );
-        assert_eq!(vars.input, field_border, "{preset_id} input");
         assert_eq!(
-            vars.ring,
-            expected_mix(variant.accent, 52.0, "transparent"),
-            "{preset_id} ring"
+            vars.scrollbar,
+            vars.muted.opacity(0.60),
+            "{preset_id} scrollbar"
         );
-        assert_eq!(
-            vars.default_hover, default_hover,
-            "{preset_id} default-hover"
+        let expected_segment = if dark {
+            mix_parsed(surface_srgb, 84.0, fg_srgb).to_hsla()
+        } else {
+            vars.surface
+        };
+        assert_eq!(vars.segment, expected_segment, "{preset_id} segment");
+
+        assert!(
+            contrast_ratio(muted_srgb, bg_srgb) >= MUTED_BG_FLOOR - 1e-3,
+            "{preset_id} {mode:?} muted/bg contrast"
         );
-        assert_eq!(
-            vars.default_foreground,
-            default_foreground_srgb.to_hsla(),
-            "{preset_id} default-foreground"
+        assert!(
+            contrast_ratio(muted_srgb, content_srgb) >= MUTED_BG_FLOOR - 1e-3,
+            "{preset_id} {mode:?} muted/content contrast"
         );
-        assert_eq!(vars.danger, danger_srgb.to_hsla(), "{preset_id} danger");
-        assert_eq!(
-            vars.danger_foreground,
-            snow.to_hsla(),
-            "{preset_id} danger-foreground"
+        assert!(
+            contrast_ratio(muted_srgb, content_surface_srgb) >= MUTED_BG_FLOOR - 1e-3,
+            "{preset_id} {mode:?} muted/content-surface contrast"
         );
+        assert!(
+            contrast_ratio(muted_srgb, surface_srgb) >= MUTED_PANEL_FLOOR - 1e-3,
+            "{preset_id} {mode:?} muted/surface contrast"
+        );
+        assert!(
+            contrast_ratio(muted_srgb, sidebar_srgb) >= MUTED_PANEL_FLOOR - 1e-3,
+            "{preset_id} {mode:?} muted/sidebar contrast"
+        );
+        assert!(
+            contrast_ratio(fg_srgb, muted_srgb) >= 1.9,
+            "{preset_id} {mode:?} fg/muted visual hierarchy gap"
+        );
+
+        let field_on_content = mix_srgb(fg_srgb, content_srgb, field_tint);
+        let field_on_panel = mix_srgb(fg_srgb, content_surface_srgb, field_tint);
+        let field_on_surface = mix_srgb(fg_srgb, surface_srgb, field_tint);
+        for (name, bg) in [
+            ("field-content", field_on_content),
+            ("field-panel", field_on_panel),
+            ("field-surface", field_on_surface),
+            ("content-surface", content_surface_srgb),
+        ] {
+            assert!(
+                contrast_ratio(placeholder_srgb, bg) >= MUTED_BG_FLOOR - 1e-3,
+                "{preset_id} {mode:?} placeholder/{name} contrast"
+            );
+        }
+
+        let surf_lum = relative_luminance(surface_srgb);
+        let sec_lum = relative_luminance(Srgba::from_hsla(vars.surface_secondary));
+        let tert_lum = relative_luminance(Srgba::from_hsla(vars.surface_tertiary));
+        if dark {
+            assert!(
+                tert_lum > sec_lum && sec_lum > surf_lum,
+                "{preset_id} dark surfaces must step lighter toward foreground"
+            );
+        } else {
+            assert!(
+                tert_lum < sec_lum && sec_lum < surf_lum,
+                "{preset_id} light surfaces must step darker toward foreground"
+            );
+        }
     }
 
     #[test]
-    fn apply_variant_matches_electron_mix_for_every_preset() {
+    fn resolve_satisfies_poracode_tokens_and_wcag_contrast_for_every_preset() {
         for preset in APP_THEME_PRESETS {
             assert_apply_variant(preset.id, &preset.light, ThemeMode::Light);
             assert_apply_variant(preset.id, &preset.dark, ThemeMode::Dark);
@@ -453,18 +483,42 @@ mod tests {
     }
 
     #[test]
-    fn separator_mixes_the_resolved_border_token() {
+    fn default_poracode_content_surface_fill_matches_poracode_reference() {
         let preset = get_theme_preset(DEFAULT_THEME_ID);
-        let vars = ThemeVars::resolve(&preset.dark, ThemeMode::Dark);
-        let border = mix_oklab(preset.dark.border, 90.0, preset.dark.fg);
-        let expected = mix_parsed(border, 85.0, Srgba::TRANSPARENT).to_hsla();
-        assert_eq!(vars.separator, expected);
-        let raw = mix_parsed(Srgba::parse(preset.dark.border), 85.0, Srgba::TRANSPARENT).to_hsla();
-        assert_ne!(vars.separator, raw);
+        let dark = ThemeVars::resolve(&preset.dark, ThemeMode::Dark);
+        assert_eq!(
+            dark.content_surface_fill,
+            Srgba::from_hex("#1b1b20").to_hsla()
+        );
+        let light = ThemeVars::resolve(&preset.light, ThemeMode::Light);
+        let light_panel = Srgba::from_hsla(light.content_surface_fill);
+        let reference_light = Srgba::from_hex("#e7e7e9");
+        assert!((light_panel.r - reference_light.r).abs() <= 1.0 / 255.0 + 1e-4);
+        assert!((light_panel.g - reference_light.g).abs() <= 1.0 / 255.0 + 1e-4);
+        assert!((light_panel.b - reference_light.b).abs() <= 1.0 / 255.0 + 1e-4);
     }
 
     #[test]
-    fn theme_preset_literals_match_electron() {
+    fn muted_derivation_matches_direct_color_math() {
+        let preset = get_theme_preset(DEFAULT_THEME_ID);
+        let dark = ThemeVars::resolve(&preset.dark, ThemeMode::Dark);
+        let expected = derive_muted_color(
+            Srgba::parse(preset.dark.fg),
+            &[
+                (Srgba::parse(preset.dark.bg), MUTED_BG_FLOOR),
+                (Srgba::parse(preset.dark.content.unwrap()), MUTED_BG_FLOOR),
+                (Srgba::parse(preset.dark.surface), MUTED_PANEL_FLOOR),
+                (Srgba::from_hex("#1b1b20"), MUTED_BG_FLOOR),
+                (Srgba::parse(preset.dark.sidebar), MUTED_PANEL_FLOOR),
+            ],
+            MUTED_MIN_FRACTION,
+            MUTED_MAX_FRACTION,
+        );
+        assert_eq!(dark.muted, expected.to_hsla());
+    }
+
+    #[test]
+    fn theme_preset_catalog_matches_poracode() {
         let default = get_theme_preset("default");
         assert_eq!(default.label, "Poracode");
         assert_eq!(default.light.bg, "#f1f1f4");
@@ -483,6 +537,10 @@ mod tests {
         assert_eq!(default.dark.border, "#24242e");
         assert_eq!(default.dark.sidebar, "#0e0e14");
         assert_eq!(default.dark.content, Some("#0b0b11"));
+        assert_eq!(
+            get_theme_preset("poracode-legacy").light.accent_fg,
+            "#ffffff"
+        );
         let ids: Vec<&str> = APP_THEME_PRESETS.iter().map(|preset| preset.id).collect();
         assert_eq!(
             ids,

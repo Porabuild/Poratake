@@ -9,7 +9,7 @@ use crate::ui::icon_button;
 use crate::windows::video_editor::VideoEditorWindow;
 use herogpui::components::{Button, Size, Tooltip, TooltipPlacement, Variant};
 
-pub const TITLE_BAR_HEIGHT: f32 = chrome::TITLE_BAR_HEIGHT;
+pub const TITLE_BAR_HEIGHT: f32 = chrome::EDITOR_TITLE_BAR_HEIGHT;
 const RING_SIZE: f32 = 16.0;
 const RING_STROKE: f32 = 2.0;
 const EXPORT_POPOVER_WIDTH: f32 = 256.0;
@@ -135,7 +135,7 @@ fn title_popover(
         .aria_label(label)
         .panel_width(px(width))
         .padding(px(0.))
-        .radius(px(chrome::RADIUS_LG))
+        .radius(px(chrome::POPOVER_RADIUS))
         .placement(herogpui::Placement::BottomEnd)
         .is_open(open)
         .on_open_change(move |value, window, cx| change(value, window, cx))
@@ -165,6 +165,7 @@ fn export_indicator(
             .size(Size::Sm)
             .is_icon_only(true)
             .aria_label("Export")
+            .sx(|el| el.size(px(28.0)))
             .child(div().size(px(RING_SIZE)).child(content)),
         body,
         window,
@@ -226,6 +227,7 @@ pub fn export_popover(
             .child(
                 div()
                     .flex_none()
+                    .font_family(crate::ui::font::MONO_FONT)
                     .text_size(px(chrome::TEXT_XS))
                     .text_color(theme.muted_foreground)
                     .child(format!("{}%", (progress * 100.0).round() as i32)),
@@ -238,6 +240,7 @@ pub fn export_popover(
             .flex_row()
             .items_center()
             .justify_between()
+            .font_family(crate::ui::font::MONO_FONT)
             .text_size(px(chrome::TEXT_XS))
             .text_color(theme.muted_foreground)
             .child(div().flex_none().child(elapsed))
@@ -315,12 +318,13 @@ pub fn project_popover(
                 .w_full()
                 .min_w_0()
                 .truncate()
-                .rounded(px(chrome::RADIUS_MD))
+                .rounded(px(chrome::RADIUS_3XL))
                 .border_1()
-                .border_color(theme.field_border)
+                .border_color(theme.hairline_soft)
                 .bg(theme.field_background)
                 .px(px(8.0))
                 .py(px(6.0))
+                .font_family(crate::ui::font::MONO_FONT)
                 .text_size(px(chrome::TEXT_XS))
                 .text_color(theme.muted_foreground)
                 .child(path),
@@ -369,14 +373,14 @@ pub fn render(
     window: &mut Window,
     cx: &mut Context<VideoEditorWindow>,
 ) -> AnyElement {
-    let mut actions = div()
+    let mut primary_pill = crate::ui::primitives::inset_panel(theme)
+        .h(px(36.0))
+        .px(px(3.0))
         .flex()
         .flex_row()
         .flex_shrink_0()
         .items_center()
-        .justify_end()
-        .gap(px(chrome::TITLE_BAR_GAP))
-        .mr(px(chrome::TITLE_BAR_PADDING_X));
+        .gap(px(chrome::TITLE_BAR_GAP));
 
     if state.project_path.is_some() {
         let project_name = "Project Info";
@@ -385,7 +389,7 @@ pub fn render(
             .take()
             .unwrap_or_else(|| div().into_any_element());
         let trigger = icon_button::compact_muted(PROJECT_POPOVER_ID, "folder-open", project_name);
-        actions = actions.child(title_popover(
+        primary_pill = primary_pill.child(title_popover(
             PROJECT_POPOVER_ID,
             project_name,
             PROJECT_POPOVER_WIDTH,
@@ -401,7 +405,7 @@ pub fn render(
             .export_content
             .take()
             .unwrap_or_else(|| div().into_any_element());
-        actions = actions.child(export_indicator(&state, theme, body, window, cx));
+        primary_pill = primary_pill.child(export_indicator(&state, theme, body, window, cx));
     }
 
     let undo_name = "Undo";
@@ -413,7 +417,7 @@ pub fn render(
     } else {
         "Show Sidebar"
     };
-    actions = actions
+    primary_pill = primary_pill
         .child(crate::ui::toolbar::tooltip_button_at(
             icon_button::compact("video-undo", "rotate-ccw", undo_name)
                 .is_disabled(!state.can_undo),
@@ -445,7 +449,15 @@ pub fn render(
             ),
             cx,
             |this, window, cx| this.delete_recording(window, cx),
-        ))
+        ));
+
+    let sidebar_pill = crate::ui::primitives::inset_panel(theme)
+        .h(px(36.0))
+        .px(px(3.0))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
         .child(crate::ui::toolbar::tooltip_button_at(
             icon_button::compact(
                 "video-toggle-sidebar",
@@ -462,18 +474,30 @@ pub fn render(
             |this, _window, cx| this.toggle_sidebar(cx),
         ));
 
+    let actions = div()
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .justify_end()
+        .gap(px(10.0))
+        .mr(px(chrome::PANEL_INSET))
+        .pt(px(chrome::PANEL_INSET))
+        .child(primary_pill)
+        .child(sidebar_pill);
+
     let mut name = crate::ui::window_controls::drag_area("video-title-drag")
         .flex()
         .flex_row()
         .items_center()
         .flex_1()
         .min_w_0()
-        .pl(px(chrome::TITLE_BAR_PADDING_X))
+        .h_full()
+        .pt(px(chrome::PANEL_INSET))
+        .pl(px(chrome::PANEL_INSET + 2.0))
         .text_color(theme.muted_foreground);
     if chrome::is_macos() {
-        name = name.pl(px(
-            chrome::MACOS_TITLE_LEADING_INSET + chrome::TITLE_BAR_PADDING_X
-        ));
+        name = name.pl(px(chrome::MACOS_TITLE_LEADING_INSET + chrome::PANEL_INSET));
     }
     name = name.child(
         div()
@@ -485,24 +509,39 @@ pub fn render(
     );
 
     let name_content = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
         .flex_1()
         .min_w_0()
-        .truncate()
-        .text_size(px(chrome::VIDEO_FILENAME_SIZE))
-        .child(state.file_name.clone());
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(theme.muted_foreground.opacity(0.75))
+                .child(icon_element("film", px(14.0))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(chrome::VIDEO_FILENAME_SIZE))
+                .child(state.file_name.clone()),
+        );
 
     let mut bar = div()
         .flex()
         .flex_row()
-        .items_center()
+        .items_start()
         .h(px(TITLE_BAR_HEIGHT))
         .w_full()
         .flex_none()
-        .bg(theme.card)
+        .bg(theme.background)
         .child(name.child(name_content))
         .child(actions);
     if !chrome::is_macos() {
-        bar = bar.child(crate::ui::window_controls::render(window, cx, theme));
+        bar = bar.child(crate::ui::window_controls::render_editor(window, cx, theme));
     }
     bar.into_any_element()
 }

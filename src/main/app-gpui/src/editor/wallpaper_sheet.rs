@@ -17,13 +17,15 @@ use crate::editor::window::{
 use crate::theme::color::Srgba;
 use crate::theme::vars::{active_theme, ThemeVars};
 use crate::ui::chrome;
+use crate::ui::font::MONO_FONT;
 use crate::ui::icon::{icon_element, ICON_MD};
 use crate::ui::icon_button;
+use crate::ui::primitives::{content_surface, inset_panel, section_eyebrow};
 use herogpui::components::{Button, Select, Size, Switch, TextField, Variant};
 use herogpui::components::{Slider, SliderSize};
-use herogpui::Separator;
 
 pub const SHEET_ANIMATION_MS: u64 = 300;
+const SHEET_BORDER_X: f32 = 2.0;
 
 pub struct SheetState<'a> {
     pub wallpaper: &'a WallpaperSettings,
@@ -77,7 +79,7 @@ pub fn render(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(chrome::WALLPAPER_SHEET_INNER_GAP))
+                .gap(px(chrome::SECTION_GAP))
                 .child(preset_manager(
                     state,
                     &wallpaper_config.presets,
@@ -85,7 +87,6 @@ pub fn render(
                     handlers,
                     &theme,
                 ))
-                .child(Separator::new())
                 .child(backgrounds_section(
                     wallpaper,
                     &wallpaper_config.custom_backgrounds,
@@ -93,81 +94,106 @@ pub fn render(
                     handlers,
                     &theme,
                 ))
-                .child(Separator::new())
-                .child(aspect_row(wallpaper, handlers, &theme))
-                .child(Separator::new())
-                .child(balance_row(wallpaper, handlers, &theme))
-                .child(slider_control(
-                    "wallpaper-padding",
-                    "Padding",
-                    wallpaper.padding,
-                    0.0,
-                    wallpaper::PADDING_MAX,
-                    false,
-                    handlers,
-                    EditorOption::WallpaperPadding,
-                    &theme,
-                ))
-                .child(slider_control(
-                    "wallpaper-inset",
-                    "Inset",
-                    wallpaper.inset,
-                    0.0,
-                    wallpaper::INSET_MAX,
-                    false,
-                    handlers,
-                    EditorOption::WallpaperInset,
-                    &theme,
-                ))
-                .child(slider_control(
-                    "wallpaper-corners",
-                    "Corners",
-                    wallpaper.corners,
-                    0.0,
-                    wallpaper::CORNERS_MAX,
-                    false,
-                    handlers,
-                    EditorOption::WallpaperCorners,
-                    &theme,
-                ))
-                .child(slider_control(
-                    "wallpaper-shadow",
-                    "Shadow",
-                    wallpaper.shadow,
-                    0.0,
-                    wallpaper::SHADOW_MAX,
-                    false,
-                    handlers,
-                    EditorOption::WallpaperShadow,
-                    &theme,
-                ))
-                .child(spacing_control(
+                .child(layout_section(wallpaper, handlers, &theme))
+                .child(appearance_section(
                     wallpaper,
                     state.has_layers,
                     handlers,
                     &theme,
                 ))
-                .child(Separator::new())
                 .child(window_frames(wallpaper, handlers, &theme)),
         );
     sheet_shell(content.into_any_element(), state.closing, &theme)
 }
 
+fn layout_section(
+    wallpaper: &WallpaperSettings,
+    handlers: &EditorHandlers,
+    theme: &ThemeVars,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(chrome::WALLPAPER_SECTION_GAP))
+        .child(section_eyebrow("Layout", theme))
+        .child(aspect_row(wallpaper, handlers, theme))
+        .child(balance_row(wallpaper, handlers, theme))
+        .into_any_element()
+}
+
+fn appearance_section(
+    wallpaper: &WallpaperSettings,
+    has_layers: bool,
+    handlers: &EditorHandlers,
+    theme: &ThemeVars,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(chrome::WALLPAPER_SECTION_GAP))
+        .child(section_eyebrow("Appearance", theme))
+        .child(slider_control(
+            "wallpaper-padding",
+            "Padding",
+            wallpaper.padding,
+            0.0,
+            wallpaper::PADDING_MAX,
+            false,
+            handlers,
+            EditorOption::WallpaperPadding,
+            theme,
+        ))
+        .child(slider_control(
+            "wallpaper-inset",
+            "Inset",
+            wallpaper.inset,
+            0.0,
+            wallpaper::INSET_MAX,
+            false,
+            handlers,
+            EditorOption::WallpaperInset,
+            theme,
+        ))
+        .child(slider_control(
+            "wallpaper-corners",
+            "Corners",
+            wallpaper.corners,
+            0.0,
+            wallpaper::CORNERS_MAX,
+            false,
+            handlers,
+            EditorOption::WallpaperCorners,
+            theme,
+        ))
+        .child(slider_control(
+            "wallpaper-shadow",
+            "Shadow",
+            wallpaper.shadow,
+            0.0,
+            wallpaper::SHADOW_MAX,
+            false,
+            handlers,
+            EditorOption::WallpaperShadow,
+            theme,
+        ))
+        .child(spacing_control(wallpaper, has_layers, handlers, theme))
+        .into_any_element()
+}
+
 fn sheet_shell(content: AnyElement, closing: bool, theme: &ThemeVars) -> AnyElement {
-    let sheet = div()
+    let slot_width = chrome::WALLPAPER_SHEET_WIDTH + chrome::PANEL_INSET;
+    let sheet = inset_panel(theme)
         .id("wallpaper-sheet")
         .flex()
         .flex_col()
-        .flex_none()
-        .h_full()
+        .flex_1()
+        .min_h_0()
         .w(px(chrome::WALLPAPER_SHEET_WIDTH))
+        .my(px(chrome::PANEL_INSET))
+        .ml(px(chrome::PANEL_INSET))
         .gap(px(chrome::WALLPAPER_SHEET_GAP))
         .overflow_y_scroll()
-        .border_r_1()
-        .border_color(theme.border)
-        .bg(theme.popover)
         .p(px(chrome::WALLPAPER_SHEET_PAD))
-        .shadow_lg()
         .child(content)
         .with_animation(
             ElementId::Name(if closing {
@@ -179,16 +205,18 @@ fn sheet_shell(content: AnyElement, closing: bool, theme: &ThemeVars) -> AnyElem
                 .with_easing(crate::ui::primitives::cubic_bezier(0.42, 0.0, 0.58, 1.0)),
             move |sheet, delta| {
                 let travel = if closing { delta } else { 1.0 - delta };
-                sheet.left(px(-chrome::WALLPAPER_SHEET_WIDTH * travel))
+                sheet.left(px(-slot_width * travel))
             },
         );
 
     div()
         .id("wallpaper-sheet-slot")
         .relative()
+        .flex()
+        .flex_col()
         .flex_none()
         .h_full()
-        .w(px(chrome::WALLPAPER_SHEET_WIDTH))
+        .w(px(slot_width))
         .overflow_hidden()
         .child(sheet)
         .into_any_element()
@@ -288,9 +316,9 @@ fn editor_preview(draft: &BackgroundDraft, theme: &ThemeVars) -> AnyElement {
         return div()
             .w_full()
             .h(px(64.0))
-            .rounded(px(8.0))
+            .rounded(px(chrome::CONTENT_SURFACE_RADIUS))
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.hairline_soft)
             .bg(linear_gradient(
                 draft.angle as f32,
                 linear_color_stop(from, 0.0),
@@ -302,15 +330,15 @@ fn editor_preview(draft: &BackgroundDraft, theme: &ThemeVars) -> AnyElement {
         Some(preview) => div()
             .w_full()
             .h(px(64.0))
-            .rounded(px(8.0))
+            .rounded(px(chrome::CONTENT_SURFACE_RADIUS))
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.hairline_soft)
             .overflow_hidden()
             .child(
                 gpui::img(preview)
                     .size_full()
                     .object_fit(gpui::ObjectFit::Cover)
-                    .when(chrome::is_macos(), |el| el.rounded(px(7.0))),
+                    .rounded(px(chrome::CONTENT_SURFACE_RADIUS)),
             )
             .into_any_element(),
         None => div().into_any_element(),
@@ -342,7 +370,13 @@ fn editor_type_toggle(
         .flex_col()
         .gap(px(6.0))
         .child(label("Type", theme, false));
-    let mut buttons = div().flex().flex_row().gap(px(8.0));
+    let mut buttons = div()
+        .flex()
+        .flex_row()
+        .gap(px(4.0))
+        .rounded(px(chrome::RADIUS_3XL))
+        .bg(theme.field_background)
+        .p(px(3.0));
     for (value, text, option) in EDITOR_TYPE_SEGMENTS {
         let selected = draft.draft_type == value;
         let tab = EditorOption::WallpaperEditorTab(SharedString::from(option));
@@ -350,6 +384,7 @@ fn editor_type_toggle(
         let activate = handlers.option(tab);
         let key = editor_type_segment_id(text);
         let focus = crate::ui::primitives::control_focus(&key, false, window, cx);
+        let hover_fg = theme.foreground;
         buttons = buttons.child(
             div()
                 .id(ElementId::Name(SharedString::from(key)))
@@ -359,25 +394,20 @@ fn editor_type_toggle(
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(if selected { theme.primary } else { theme.input })
-                .bg(if selected {
-                    theme.primary.opacity(0.1)
-                } else {
-                    theme.popover
-                })
+                .rounded(px(chrome::RADIUS_2XL))
+                .when(selected, |el| el.bg(theme.segment))
                 .when(!selected, |el| {
-                    el.hover(|style| style.bg(theme.muted_background))
+                    el.hover(move |style| style.text_color(hover_fg))
                 })
-                .text_size(px(chrome::TEXT_SM))
+                .text_size(px(chrome::TEXT_XS))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(if selected {
-                    theme.primary
-                } else {
                     theme.foreground
+                } else {
+                    theme.muted_foreground
                 })
-                .px(px(12.0))
-                .py(px(6.0))
+                .px(px(10.0))
+                .py(px(5.0))
                 .cursor_pointer()
                 .on_mouse_down(gpui::MouseButton::Left, move |_event, window, cx| {
                     press(window, cx);
@@ -415,7 +445,7 @@ fn editor_colors(
                     .height(px(20.0))
                     .padding_x(px(0.0))
                     .text_size(px(chrome::TEXT_XS))
-                    .recipe("muted")
+                    .recipe("muted-action")
                     .on_press(move |_, window, cx| add(window, cx))
                     .child(icon_element("plus", px(12.0)))
                     .child("Add")
@@ -438,11 +468,11 @@ fn editor_colors(
             )))
             .width(px(32.0))
             .height(px(32.0))
-            .radius(px(6.0))
+            .radius(px(chrome::RADIUS_3XL))
             .bg(Srgba::parse(color).to_hsla())
             .sx(|el| {
                 el.border_2()
-                    .border_color(if active { theme.ring } else { theme.border })
+                    .border_color(if active { theme.ring } else { theme.hairline })
             })
             .on_press(move |_, window, cx| toggle(window, cx)),
         );
@@ -482,13 +512,11 @@ fn editor_colors(
     }
     section = section.child(rows);
     if draft.active_color.is_some() {
-        let mut grid = div()
+        let mut grid = content_surface(theme)
             .flex()
             .flex_row()
             .flex_wrap()
             .gap(px(6.0))
-            .rounded(px(6.0))
-            .bg(theme.muted.opacity(0.5))
             .p(px(8.0));
         for palette in BACKGROUND_PALETTE {
             let selected = draft
@@ -505,9 +533,9 @@ fn editor_colors(
                     ))))
                     .w(px(24.0))
                     .h(px(24.0))
-                    .rounded(px(6.0))
+                    .rounded(px(chrome::RADIUS_3XL))
                     .border_1()
-                    .border_color(if selected { theme.ring } else { theme.border })
+                    .border_color(if selected { theme.ring } else { theme.hairline })
                     .bg(Srgba::parse(palette).to_hsla())
                     .cursor_pointer()
                     .on_mouse_down(gpui::MouseButton::Left, move |_event, window, cx| {
@@ -539,6 +567,7 @@ fn editor_angle(
                 .child(label("Angle", theme, false))
                 .child(
                     div()
+                        .font_family(MONO_FONT)
                         .text_size(px(chrome::TEXT_XS))
                         .text_color(theme.muted_foreground)
                         .child(format!("{}°", draft.angle.round() as i32)),
@@ -567,7 +596,7 @@ fn editor_image(
     theme: &ThemeVars,
 ) -> AnyElement {
     let pick = handlers.option(EditorOption::WallpaperEditorPickImage);
-    let mut box_el = div()
+    let mut box_el = content_surface(theme)
         .id("wallpaper-editor-pick-image")
         .flex()
         .flex_col()
@@ -576,9 +605,7 @@ fn editor_image(
         .gap(px(8.0))
         .h(px(96.0))
         .w_full()
-        .rounded(px(8.0))
-        .border_2()
-        .border_color(theme.border)
+        .border_color(theme.hairline)
         .overflow_hidden()
         .cursor_pointer()
         .on_mouse_down(gpui::MouseButton::Left, move |_event, window, cx| {
@@ -589,7 +616,7 @@ fn editor_image(
             gpui::img(preview)
                 .size_full()
                 .object_fit(gpui::ObjectFit::Cover)
-                .when(chrome::is_macos(), |el| el.rounded(px(6.0))),
+                .rounded(px(chrome::CONTENT_SURFACE_RADIUS)),
         );
     } else {
         box_el = box_el.child(icon_element("upload", px(24.0))).child(
@@ -660,6 +687,7 @@ fn header(handlers: &EditorHandlers, theme: &ThemeVars) -> AnyElement {
         .child(icon_button::with_tooltip(
             close_name,
             icon_button::compact_sm("wallpaper-sheet-close", "x", close_name)
+                .recipe("muted-action")
                 .on_press(move |_event: &ClickEvent, window, cx| close(window, cx)),
         ))
         .into_any_element()
@@ -685,20 +713,18 @@ fn preset_save_panel(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(label("Save Preset", theme, false))
+                .child(section_eyebrow("Save Preset", theme))
                 .child(
                     icon_button::compact_sm_muted("wallpaper-preset-cancel", "x", "Cancel")
                         .on_press(move |_event, window, cx| cancel(window, cx)),
                 ),
         )
         .child(
-            div()
+            content_surface(theme)
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .rounded(px(chrome::RADIUS_MD))
-                .bg(theme.muted_background.opacity(0.5))
-                .p(px(8.0))
+                .p(px(10.0))
                 .text_size(px(chrome::TEXT_XS))
                 .child(div().text_color(theme.muted_foreground).child("Preview:"))
                 .child(
@@ -764,28 +790,31 @@ fn preset_manager(
             .flex()
             .flex_row()
             .items_center()
+            .justify_between()
             .gap(px(8.0))
-            .child(section_label("Presets", theme, false))
+            .child(section_eyebrow("Presets", theme))
             .child(
                 crate::ui::rows::icon_text_button(
                     "wallpaper-preset-save",
                     "Save",
                     "save",
                     14.0,
-                    8.0,
+                    6.0,
                 )
                 .variant(Variant::Ghost)
                 .recipe("compact")
-                .recipe("muted")
+                .recipe("muted-action")
                 .on_press(move |_event, window, cx| save(window, cx)),
             ),
     );
 
     if presets.is_empty() {
         return block
-            .child(crate::ui::rows::description(
-                "No presets saved yet. Use the Save button to create one.",
-                theme,
+            .child(content_surface(theme).px(px(10.0)).py(px(8.0)).child(
+                crate::ui::rows::description(
+                    "No presets saved yet. Use the Save button to create one.",
+                    theme,
+                ),
             ))
             .into_any_element();
     }
@@ -853,8 +882,15 @@ fn preset_manager(
     };
 
     block
-        .child(row)
-        .child(crate::ui::rows::description(hint_text, theme))
+        .child(
+            content_surface(theme)
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(10.0))
+                .child(row)
+                .child(crate::ui::rows::description(hint_text, theme)),
+        )
         .into_any_element()
 }
 
@@ -865,8 +901,11 @@ fn backgrounds_section(
     handlers: &EditorHandlers,
     theme: &ThemeVars,
 ) -> AnyElement {
-    let tile =
-        chrome::wallpaper_tile_size(chrome::WALLPAPER_SHEET_WIDTH, chrome::WALLPAPER_SHEET_PAD);
+    let tile = chrome::wallpaper_tile_size(
+        chrome::WALLPAPER_SHEET_WIDTH - SHEET_BORDER_X,
+        chrome::WALLPAPER_SHEET_PAD,
+    )
+    .floor();
     let has_background = wallpaper.has_background();
     let selected_custom = selected_custom(wallpaper, customs);
     let add = handlers.option(EditorOption::WallpaperEditorOpen(None));
@@ -934,7 +973,7 @@ fn backgrounds_section(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(section_label("Backgrounds", theme, true))
+                .child(section_eyebrow("Backgrounds", theme))
                 .child(actions),
         )
         .child(
@@ -1110,14 +1149,14 @@ fn tile_shell(
     content: AnyElement,
 ) -> AnyElement {
     let ring = theme.ring;
-    let border = theme.border;
+    let border = theme.hairline_strong;
     let id = id.into();
     let mut tile = div()
         .id((id.clone(), "visual"))
         .w(px(size))
         .h(px(size))
         .flex()
-        .rounded(px(chrome::WALLPAPER_TILE_RADIUS + TILE_RING_GAP * 2.0))
+        .rounded(px(chrome::WALLPAPER_TILE_RADIUS + TILE_RING_GAP))
         .border_2()
         .border_color(if selected {
             ring
@@ -1203,9 +1242,7 @@ pub fn icon_tile(
 fn icon_face(theme: &ThemeVars) -> gpui::Div {
     div()
         .size_full()
-        .when(chrome::is_macos(), |el| {
-            el.rounded(px(chrome::WALLPAPER_TILE_RADIUS))
-        })
+        .rounded(px(chrome::WALLPAPER_TILE_RADIUS))
         .flex()
         .items_center()
         .justify_center()
@@ -1283,9 +1320,7 @@ pub fn image_tile_named(
         gpui::img(image)
             .size_full()
             .object_fit(gpui::ObjectFit::Cover)
-            .when(chrome::is_macos(), |el| {
-                el.rounded(px(chrome::WALLPAPER_TILE_RADIUS))
-            })
+            .rounded(px(chrome::WALLPAPER_TILE_RADIUS))
             .into_any_element(),
     )
 }
@@ -1311,9 +1346,7 @@ pub fn gradient_tile(
         TileInteraction::Click(Rc::new(on_click)),
         div()
             .size_full()
-            .when(chrome::is_macos(), |el| {
-                el.rounded(px(chrome::WALLPAPER_TILE_RADIUS))
-            })
+            .rounded(px(chrome::WALLPAPER_TILE_RADIUS))
             .bg(linear_gradient(
                 angle as f32,
                 linear_color_stop(from, 0.0),
@@ -1435,8 +1468,13 @@ pub fn slider_control(
                 .child(label(text, theme, disabled))
                 .child(
                     div()
+                        .font_family(MONO_FONT)
                         .text_size(px(chrome::TEXT_XS))
-                        .text_color(theme.foreground)
+                        .text_color(if disabled {
+                            theme.muted_foreground
+                        } else {
+                            theme.foreground
+                        })
                         .child(format!("{}", value.round() as i32)),
                 ),
         )
@@ -1472,7 +1510,7 @@ fn window_frames(
         .flex()
         .flex_col()
         .gap(px(chrome::WALLPAPER_SECTION_GAP))
-        .child(section_label("Window Frame", theme, true))
+        .child(section_eyebrow("Frame", theme))
         .child(
             div()
                 .flex()
@@ -1491,10 +1529,12 @@ fn frame_preview(
     theme: &ThemeVars,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let inner_w = (chrome::WALLPAPER_SHEET_WIDTH
+    let inner_w = ((chrome::WALLPAPER_SHEET_WIDTH
+        - SHEET_BORDER_X
         - chrome::WALLPAPER_SHEET_PAD * 2.0
         - chrome::WALLPAPER_GRID_GAP * (chrome::WALLPAPER_FRAME_COLS as f32 - 1.0))
-        / chrome::WALLPAPER_FRAME_COLS as f32;
+        / chrome::WALLPAPER_FRAME_COLS as f32)
+        .floor();
     let handler = Rc::new(on_click);
     let frame_theme = wallpaper::FRAME_THEMES
         .iter()
@@ -1508,7 +1548,7 @@ fn frame_preview(
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .rounded(px(chrome::RADIUS_MD))
+                .rounded(px(chrome::RADIUS_3XL))
                 .border_1()
                 .border_color(Srgba::parse(frame_border).to_hsla())
                 .child(
@@ -1536,9 +1576,9 @@ fn frame_preview(
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(chrome::RADIUS_MD))
-            .bg(theme.muted_background.opacity(0.5))
-            .child(dashed_border(theme.border))
+            .rounded(px(chrome::RADIUS_3XL))
+            .bg(theme.field_background)
+            .child(dashed_border(theme.hairline_strong))
             .child(
                 div()
                     .text_size(px(chrome::TEXT_XS))
@@ -1547,23 +1587,19 @@ fn frame_preview(
             ),
     };
 
-    let visual = div()
+    let row_hover = theme.row_hover;
+    let hover_border = theme.hairline_strong;
+    let visual = content_surface(theme)
         .w(px(inner_w))
         .flex()
         .flex_col()
         .items_center()
         .gap(px(chrome::WALLPAPER_FRAME_GAP))
-        .rounded(px(chrome::WALLPAPER_TILE_RADIUS))
-        .border_1()
-        .border_color(if selected {
-            theme.foreground
-        } else {
-            gpui::hsla(0.0, 0.0, 0.0, 0.0)
+        .when(selected, |el| {
+            el.bg(theme.row_active).border_color(theme.ring)
         })
-        .when(selected, |el| el.bg(theme.muted_background))
         .when(!selected, |el| {
-            let border = theme.border;
-            el.hover(move |style| style.border_color(border))
+            el.hover(move |style| style.bg(row_hover).border_color(hover_border))
         })
         .p(px(chrome::WALLPAPER_FRAME_PAD))
         .child(preview)
@@ -1698,10 +1734,6 @@ fn dot(hex: &str) -> AnyElement {
         .into_any_element()
 }
 
-fn section_label(text: &'static str, theme: &ThemeVars, muted: bool) -> AnyElement {
-    label(text, theme, muted)
-}
-
 fn label(text: impl Into<SharedString>, theme: &ThemeVars, muted: bool) -> AnyElement {
     div()
         .text_size(px(chrome::TEXT_XS))
@@ -1757,7 +1789,7 @@ pub fn video_aspect_grid(
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .child(section_label("Aspect Ratio", theme, true))
+        .child(section_eyebrow("Aspect Ratio", theme))
         .child(
             div()
                 .grid()

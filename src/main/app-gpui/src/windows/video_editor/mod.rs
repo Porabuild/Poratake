@@ -307,7 +307,11 @@ impl VideoEditorWindow {
                     crate::system::work_area::local_window_bounds(bounds, display.as_ref())
                 })
                 .unwrap_or(bounds);
-            let mut options = crate::windows::app_window_options(bounds, Some(min_size));
+            let mut options = crate::windows::app_window_options_with_lights(
+                bounds,
+                Some(min_size),
+                gpui::point(px(14.0), px(18.0)),
+            );
             options.focus = focus;
             options.display_id = display.map(|display| display.id());
             cx.open_window_sync(options, |window, cx| {

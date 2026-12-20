@@ -1402,7 +1402,7 @@ function Get-VideoTimelineClipBounds([string]$path) {
             $rowBest = $null
             for ($x = 0; $x -lt $maxX; $x++) {
                 $pixel = $bitmap.GetPixel($x, $y)
-                $matchesVideo = $pixel.R -ge 150 -and $pixel.G -ge 45 -and $pixel.G -le 165 -and $pixel.R - $pixel.G -ge 55 -and $pixel.B -le 55
+                $matchesVideo = $pixel.R -ge 70 -and ($pixel.R - $pixel.G) -ge 12 -and ($pixel.G - $pixel.B) -ge 10 -and ($pixel.R - $pixel.B) -ge 30
                 if ($matchesVideo -and $runStart -lt 0) { $runStart = $x }
                 if ($runStart -ge 0 -and ((-not $matchesVideo) -or $x -eq $maxX - 1)) {
                     $runEnd = if ($matchesVideo -and $x -eq $maxX - 1) { $x } else { $x - 1 }
@@ -1451,7 +1451,7 @@ function Get-SelectedVideoTimelineClipBounds([string]$path, $referenceBounds) {
             $rowBest = $null
             for ($x = $minX; $x -lt $maxX; $x++) {
                 $pixel = $bitmap.GetPixel($x, $y)
-                $matchesSelectedVideo = $pixel.B -ge 170 -and $pixel.G -ge 100 -and $pixel.B - $pixel.G -ge 35 -and $pixel.G -ge ($pixel.R - 2)
+                $matchesSelectedVideo = $pixel.B -ge 100 -and ($pixel.B - $pixel.G) -ge 25 -and ($pixel.B - $pixel.R) -ge 30 -and $pixel.G -ge ($pixel.R - 2)
                 if ($matchesSelectedVideo -and $runStart -lt 0) { $runStart = $x }
                 if ($runStart -ge 0 -and ((-not $matchesSelectedVideo) -or $x -eq $maxX - 1)) {
                     $runEnd = if ($matchesSelectedVideo -and $x -eq $maxX - 1) { $x } else { $x - 1 }

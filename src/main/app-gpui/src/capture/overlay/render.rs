@@ -270,10 +270,13 @@ impl AreaOverlay {
             // prompt, not the drag one.
             return picking
                 .children(toolbar)
-                .children(
-                    (!show_video_settings)
-                        .then(|| prompt(crate::capture::intent::WINDOW_PICK_PROMPT, prompt_top)),
-                )
+                .children((!show_video_settings).then(|| {
+                    prompt(
+                        crate::capture::intent::WINDOW_PICK_PROMPT,
+                        prompt_top,
+                        &theme,
+                    )
+                }))
                 .children(video_settings_modal);
         }
 
@@ -291,10 +294,13 @@ impl AreaOverlay {
             };
             return picking
                 .children(toolbar)
-                .children(
-                    (!show_video_settings)
-                        .then(|| prompt(crate::capture::intent::DISPLAY_PICK_PROMPT, prompt_top)),
-                )
+                .children((!show_video_settings).then(|| {
+                    prompt(
+                        crate::capture::intent::DISPLAY_PICK_PROMPT,
+                        prompt_top,
+                        &theme,
+                    )
+                }))
                 .children(video_settings_modal);
         }
 
@@ -309,7 +315,7 @@ impl AreaOverlay {
                 )
                 .children(
                     (self.intent.shows_prompt() && !show_video_settings)
-                        .then(|| prompt(self.intent.prompt(), prompt_top)),
+                        .then(|| prompt(self.intent.prompt(), prompt_top, &theme)),
                 ),
             Some((origin, bounds_size)) => {
                 let left_w = window.pixel_snap(origin.x);
@@ -381,7 +387,6 @@ impl AreaOverlay {
                                     .w(px(handle_w))
                                     .h(px(handle_h))
                                     .bg(accent)
-                                    // `ring-1 ring-black/20` on every bar.
                                     .shadow(vec![gpui::BoxShadow {
                                         color: crate::ui::colors::black(0.2),
                                         offset: point(px(0.0), px(0.0)),
@@ -416,12 +421,12 @@ impl AreaOverlay {
                                 div()
                                     .debug_selector(|| "overlay-size-label".to_string())
                                     .rounded(px(crate::ui::chrome::OVERLAY_LABEL_RADIUS))
-                                    .bg(crate::ui::colors::black(0.75))
+                                    .bg(theme.content_surface_fill.opacity(0.92))
                                     .px(px(crate::ui::chrome::OVERLAY_LABEL_PX))
                                     .py(px(crate::ui::chrome::OVERLAY_LABEL_PY))
                                     .text_size(px(crate::ui::chrome::OVERLAY_LABEL_SIZE))
-                                    .text_color(crate::ui::colors::white(1.0))
-                                    .font_family(crate::ui::colors::MONO_FONT)
+                                    .text_color(theme.foreground)
+                                    .font_family(crate::ui::font::MONO_FONT)
                                     .child(format!(
                                         "{} × {}",
                                         f32::from(bounds_size.width).round() as i32,

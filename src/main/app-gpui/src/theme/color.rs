@@ -89,12 +89,7 @@ impl Srgba {
         match value {
             "white" => Self::from_hex("#ffffff"),
             "black" => Self::from_hex("#000000"),
-            "transparent" | "none" => Self {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.0,
-            },
+            "transparent" | "none" => Self::TRANSPARENT,
             _ => Self::from_hex("#000000"),
         }
     }
@@ -360,15 +355,6 @@ pub fn mix_parsed_weights(
     Srgba::from_oklab(mixed)
 }
 
-/// Replicates CSS `color-mix(in oklab, colorA p%, colorB)`.
-///
-/// Mixing happens on premultiplied OKLab channels per the CSS Color 5 spec,
-/// which keeps blends over `transparent` hue-correct.
-pub fn mix_oklab(color_a: &str, percentage: f32, color_b: &str) -> Srgba {
-    mix_parsed(Srgba::parse(color_a), percentage, Srgba::parse(color_b))
-}
-
-/// `color-mix(in oklab, a p%, b)` for two already-resolved theme colors.
 pub fn mix_hsla(color_a: gpui::Hsla, percentage: f32, color_b: gpui::Hsla) -> gpui::Hsla {
     mix_parsed(
         Srgba::from_hsla(color_a),
@@ -376,6 +362,64 @@ pub fn mix_hsla(color_a: gpui::Hsla, percentage: f32, color_b: gpui::Hsla) -> gp
         Srgba::from_hsla(color_b),
     )
     .to_hsla()
+}
+
+pub fn relative_luminance(color: Srgba) -> f32 {
+    0.2126 * srgb_to_linear(color.r.clamp(0.0, 1.0))
+        + 0.7152 * srgb_to_linear(color.g.clamp(0.0, 1.0))
+        + 0.0722 * srgb_to_linear(color.b.clamp(0.0, 1.0))
+}
+
+pub fn contrast_ratio(a: Srgba, b: Srgba) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+pub fn mix_srgb(a: Srgba, b: Srgba, t: f32) -> Srgba {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    Srgba {
+        r: (a.r * t + b.r * inv).clamp(0.0, 1.0),
+        g: (a.g * t + b.g * inv).clamp(0.0, 1.0),
+        b: (a.b * t + b.b * inv).clamp(0.0, 1.0),
+        a: (a.a * t + b.a * inv).clamp(0.0, 1.0),
+    }
+}
+
+fn quantize_u8(color: Srgba) -> Srgba {
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
+    Srgba {
+        r: q(color.r),
+        g: q(color.g),
+        b: q(color.b),
+        a: q(color.a),
+    }
+}
+
+pub fn derive_muted_color(
+    fg: Srgba,
+    targets: &[(Srgba, f32)],
+    min_fraction: f32,
+    max_fraction: f32,
+) -> Srgba {
+    let Some(&(blend_to, _)) = targets.first() else {
+        return fg;
+    };
+    let step = 0.01_f32;
+    let steps = ((max_fraction - min_fraction) / step).round().max(0.0) as u32;
+    for index in 0..=steps {
+        let t = (min_fraction + index as f32 * step).min(max_fraction);
+        let candidate = quantize_u8(mix_srgb(fg, blend_to, t));
+        if targets
+            .iter()
+            .all(|&(bg, floor)| contrast_ratio(candidate, bg) >= floor)
+        {
+            return candidate;
+        }
+    }
+    quantize_u8(mix_srgb(fg, blend_to, max_fraction))
 }
 
 #[cfg(test)]
@@ -453,5 +497,76 @@ mod tests {
             hue_error(mapped) < hue_error(clipped),
             "chroma reduction holds the hue that per-channel clipping shifts"
         );
+    }
+
+    #[test]
+    fn contrast_ratio_matches_wcag_endpoints() {
+        let white = Srgba::from_hex("#ffffff");
+        let black = Srgba::from_hex("#000000");
+        assert!(close(relative_luminance(white), 1.0, 1e-6));
+        assert!(close(relative_luminance(black), 0.0, 1e-6));
+        assert!(close(contrast_ratio(white, black), 21.0, 1e-4));
+        assert!(close(contrast_ratio(black, white), 21.0, 1e-4));
+        assert!(close(contrast_ratio(white, white), 1.0, 1e-6));
+        assert!(close(contrast_ratio(black, black), 1.0, 1e-6));
+    }
+
+    #[test]
+    fn mix_srgb_interpolates_linearly_and_clamps() {
+        let white = Srgba::from_hex("#ffffff");
+        let black = Srgba::from_hex("#000000");
+        assert_eq!(mix_srgb(white, black, 1.0), white);
+        assert_eq!(mix_srgb(white, black, 0.0), black);
+        let mid = mix_srgb(white, black, 0.5);
+        assert!(close(mid.r, 0.5, 1e-6));
+        assert!(close(mid.g, 0.5, 1e-6));
+        assert!(close(mid.b, 0.5, 1e-6));
+        assert_eq!(mix_srgb(white, black, 2.0), white);
+        assert_eq!(mix_srgb(white, black, -1.0), black);
+    }
+
+    #[test]
+    fn derive_muted_color_clears_all_contrast_floors() {
+        let dark_fg = Srgba::from_hex("#fafafa");
+        let dark_targets = [
+            (Srgba::from_hex("#070709"), 4.5),
+            (Srgba::from_hex("#0b0b11"), 4.5),
+            (Srgba::from_hex("#0e0e14"), 4.0),
+            (Srgba::from_hex("#1b1b20"), 4.5),
+        ];
+        let dark_muted = derive_muted_color(dark_fg, &dark_targets, 0.30, 0.85);
+        for (bg, floor) in dark_targets {
+            assert!(
+                contrast_ratio(dark_muted, bg) >= floor,
+                "dark muted missed floor {floor}"
+            );
+            assert!(
+                contrast_ratio(Srgba::from_hsla(dark_muted.to_hsla()), bg) >= floor - 1e-4,
+                "dark muted after hsla conversion missed floor {floor}"
+            );
+        }
+        assert!(contrast_ratio(dark_fg, dark_muted) >= 1.9);
+
+        let light_fg = Srgba::from_hex("#18181b");
+        let light_targets = [
+            (Srgba::from_hex("#f1f1f4"), 4.5),
+            (Srgba::from_hex("#f6f6f9"), 4.5),
+            (Srgba::from_hex("#fafafb"), 4.0),
+            (Srgba::from_hex("#e7e7e8"), 4.5),
+        ];
+        let light_muted = derive_muted_color(light_fg, &light_targets, 0.30, 0.85);
+        for (bg, floor) in light_targets {
+            assert!(
+                contrast_ratio(light_muted, bg) >= floor,
+                "light muted missed floor {floor}"
+            );
+        }
+        assert!(contrast_ratio(light_fg, light_muted) >= 1.9);
+
+        let impossible = [(Srgba::from_hex("#808080"), 20.0)];
+        let capped = derive_muted_color(dark_fg, &impossible, 0.30, 0.85);
+        let expected_cap = quantize_u8(mix_srgb(dark_fg, impossible[0].0, 0.85));
+        assert_eq!(capped, expected_cap);
+        assert_eq!(derive_muted_color(dark_fg, &[], 0.30, 0.85), dark_fg);
     }
 }

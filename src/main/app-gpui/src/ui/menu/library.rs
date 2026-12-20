@@ -50,9 +50,6 @@ impl MenuItems {
                 if item.danger {
                     converted = converted.danger();
                 }
-                if let Some(shortcut) = &item.shortcut {
-                    converted = converted.shortcut(shortcut.clone());
-                }
                 converted = converted.submenu(self.convert(&item.submenu, &key));
                 self.entries.insert(key, item.clone());
                 converted
@@ -99,6 +96,7 @@ pub struct ItemContent {
 impl RenderOnce for ItemContent {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let item = self.item;
+        let theme = crate::theme::vars::active_theme(cx);
         let mut content = div()
             .flex()
             .items_center()
@@ -110,6 +108,18 @@ impl RenderOnce for ItemContent {
             content = content.child(div().flex_shrink_0().child(icon_element(icon, px(14.0))));
         }
         content = content.child(div().flex_1().min_w_0().truncate().child(item.label));
+        if let Some(shortcut) = item.shortcut {
+            content = content.child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(crate::ui::font::MONO_FONT)
+                    .text_size(if self.compact { px(11.0) } else { px(12.0) })
+                    .line_height(px(16.0))
+                    .text_color(theme.muted_foreground)
+                    .whitespace_nowrap()
+                    .child(shortcut),
+            );
+        }
         if item.trailing_check {
             content = content.child(icon_element("check", px(14.0)));
         }
@@ -159,5 +169,17 @@ mod tests {
         );
         assert_eq!(converted.selected, vec![SharedString::from("item-1-2")]);
         assert!(converted.has_indicators);
+    }
+
+    #[test]
+    fn shortcuts_stay_on_menu_entries_for_inline_mono_rendering() {
+        let entries = vec![MenuEntry::Item(
+            MenuItem::new("Capture Area").shortcut("Ctrl+Shift+4"),
+        )];
+        let converted = MenuItems::new(&entries);
+        assert_eq!(
+            converted.entries["item-0"].shortcut.as_deref(),
+            Some("Ctrl+Shift+4")
+        );
     }
 }

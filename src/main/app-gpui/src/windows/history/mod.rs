@@ -1195,12 +1195,18 @@ impl Render for HistoryWindow {
             .into_any_element()
         };
 
-        let background =
-            if cfg!(target_os = "macos") && !crate::system::reduced_transparency::enabled() {
-                theme.background.opacity(0.9)
-            } else {
-                theme.background
-            };
+        let translucent =
+            cfg!(target_os = "macos") && !crate::system::reduced_transparency::enabled();
+        let top_background = if translucent {
+            theme.sidebar_background.opacity(0.92)
+        } else {
+            theme.sidebar_background
+        };
+        let body_background = if translucent {
+            theme.content_background.opacity(0.94)
+        } else {
+            theme.content_background
+        };
         let content = crate::ui::font::root()
             .id("history-window")
             .key_context("HistoryWindow")
@@ -1212,7 +1218,7 @@ impl Render for HistoryWindow {
             .flex_col()
             .overflow_hidden()
             .rounded(px(crate::ui::chrome::HISTORY_RADIUS))
-            .bg(background)
+            .bg(top_background)
             .text_color(theme.foreground)
             .child(toolbar::header(has_items, columns == 1, &theme, cx))
             .children(
@@ -1228,6 +1234,7 @@ impl Render for HistoryWindow {
                         .items_center()
                         .gap(px(8.))
                         .px(px(crate::ui::chrome::HISTORY_CONTENT_PAD))
+                        .pb(px(6.))
                         .text_size(px(crate::ui::chrome::TEXT_SM))
                         .text_color(theme.muted_foreground)
                         .child(crate::ui::icon::spinner_element(
@@ -1243,6 +1250,7 @@ impl Render for HistoryWindow {
                     self.sort_order,
                     self.layout,
                     self.search.clone(),
+                    columns == 1,
                     &theme,
                     cx,
                 ))
@@ -1254,6 +1262,7 @@ impl Render for HistoryWindow {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
+                    .bg(body_background)
                     .child(scroller)
                     .child(crate::windows::scrollbars::app_vertical(
                         "history-scrollbar",

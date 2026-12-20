@@ -1,6 +1,6 @@
 use gpui::{
-    div, linear_color_stop, linear_gradient, point, prelude::*, px, AnyElement, Context, Hsla,
-    MouseDownEvent, MouseMoveEvent, ScrollEvent, ScrollHandle, SharedString, Styled,
+    div, point, prelude::*, px, AnyElement, Context, Hsla, MouseDownEvent, MouseMoveEvent,
+    ScrollEvent, ScrollHandle, SharedString, Styled,
 };
 use herogpui::gpui;
 
@@ -17,8 +17,8 @@ const RESIZE_HANDLE: f32 = 12.0;
 const EDGE_RESIZE_RATIO: f64 = 0.15;
 const MAX_EDGE_THRESHOLD: f64 = 0.3;
 const CLIP_GAP: f32 = 2.0;
-const CLIP_LABEL_TEXT: f32 = 14.0;
-const PLAYHEAD_COLOR: &str = "#ef4444";
+const CLIP_LABEL_TEXT: f32 = 12.0;
+const PLAYHEAD_COLOR: &str = "#f43f5e";
 const CUT_MARKER_COLOR: &str = "#f59e0b";
 
 pub fn can_add_to(kind: TrackKind) -> bool {
@@ -72,6 +72,7 @@ impl TrackKind {
         match self {
             Self::Zoom => Some("Click or drag to add zoom"),
             Self::Camera => Some("Drag to show camera"),
+            Self::Drawing => Some("Click or drag to draw"),
             _ => None,
         }
     }
@@ -292,17 +293,27 @@ pub fn clip_geometry(
     )
 }
 
-fn gradient_fill(from: &str, to: &str, alpha: f32) -> gpui::Background {
-    linear_gradient(
-        180.0,
-        linear_color_stop(Srgba::parse(from).to_hsla().opacity(alpha), 0.0),
-        linear_color_stop(Srgba::parse(to).to_hsla().opacity(alpha), 1.0),
-    )
+fn clip_colors(clip: &Clip, theme: &ThemeVars) -> (Hsla, Hsla) {
+    let dark = crate::theme::color::relative_luminance(Srgba::from_hsla(theme.background)) < 0.2;
+    let base = Srgba::from_hsla(if dark {
+        theme.content_surface_fill
+    } else {
+        theme.surface
+    });
+    if clip.selected {
+        let primary = Srgba::from_hsla(theme.primary);
+        let fill = crate::theme::color::mix_srgb(primary, base, 0.40).to_hsla();
+        return (fill, theme.primary);
+    }
+    let tint = Srgba::parse(clip.gradient.0);
+    let fill = crate::theme::color::mix_srgb(tint, base, if dark { 0.28 } else { 0.16 }).to_hsla();
+    let border = tint.to_hsla().opacity(if dark { 0.55 } else { 0.45 });
+    (fill, border)
 }
 
 fn glow(color: Hsla, blur: f32) -> Vec<gpui::BoxShadow> {
     vec![gpui::BoxShadow {
-        color: color.opacity(0.6),
+        color: color.opacity(0.55),
         offset: point(px(0.0), px(0.0)),
         blur_radius: px(blur),
         spread_radius: px(0.0),
@@ -317,18 +328,20 @@ fn playhead(position_pixels: f32) -> AnyElement {
         .top_0()
         .bottom_0()
         .left(px(position_pixels))
-        .w(px(2.0))
+        .w(px(1.5))
         .bg(color)
-        .shadow(glow(color, 8.0))
+        .shadow(glow(color, 6.0))
         .child(
             div()
                 .absolute()
-                .top(px(-12.0))
-                .left(px(-5.0))
-                .size(px(12.0))
-                .rounded_full()
+                .top_0()
+                .left(px(-3.75))
+                .w(px(9.0))
+                .h(px(7.0))
+                .rounded_t(px(2.0))
+                .rounded_b(px(4.0))
                 .bg(color)
-                .shadow(glow(color, 8.0)),
+                .shadow(glow(color, 6.0)),
         )
         .into_any_element()
 }
@@ -338,25 +351,32 @@ fn cut_marker(left_pixels: f32) -> AnyElement {
     div()
         .absolute()
         .top_0()
-        .left(px(left_pixels - 12.0))
-        .w(px(24.0))
-        .h_full()
+        .bottom_0()
+        .left(px(left_pixels - 9.0))
+        .w(px(18.0))
         .flex()
-        .flex_col()
         .items_center()
+        .justify_center()
         .child(
             div()
-                .mt(px(-10.0))
-                .size(px(20.0))
+                .absolute()
+                .top(px(2.0))
+                .bottom(px(2.0))
+                .w(px(1.5))
+                .bg(amber.opacity(0.65)),
+        )
+        .child(
+            div()
+                .relative()
+                .size(px(16.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded_full()
                 .bg(amber)
                 .text_color(crate::ui::colors::white(1.0))
-                .child(icon_element("scissors", px(12.0))),
+                .child(icon_element("scissors", px(10.0))),
         )
-        .child(div().w(px(2.0)).flex_1().bg(amber.opacity(0.5)))
         .into_any_element()
 }
 
@@ -376,17 +396,18 @@ fn drop_indicator(left_pixels: f32) -> AnyElement {
 fn draw_preview(drag: &DrawDrag, pixels_per_second: f32) -> AnyElement {
     let from = drag.start.min(drag.end) as f32 * pixels_per_second;
     let width = ((drag.end - drag.start).abs() as f32 * pixels_per_second).max(2.0);
-    let gradient = drag.kind.gradient();
+    let tint = Srgba::parse(drag.kind.gradient().0).to_hsla();
     div()
         .absolute()
-        .top_0()
+        .top(px(3.0))
+        .bottom(px(3.0))
         .left(px(from))
         .w(px(width))
-        .h_full()
-        .border_2()
+        .rounded(px(crate::ui::chrome::RADIUS_3XL))
+        .border_1()
         .border_dashed()
-        .border_color(Srgba::parse(gradient.0).to_hsla())
-        .bg(gradient_fill(gradient.0, gradient.1, 0.4))
+        .border_color(tint.opacity(0.75))
+        .bg(tint.opacity(0.22))
         .into_any_element()
 }
 
@@ -397,19 +418,27 @@ fn label_element(clip: &Clip, kind: TrackKind, width: f32, theme: &ThemeVars) ->
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(5.0))
         .px(px(6.0))
         .overflow_hidden()
         .when(macos, |row| {
-            row.line_height(px(18.0))
+            row.line_height(px(16.0))
                 .rounded(px(4.0))
                 .bg(crate::ui::colors::black(0.64))
+                .text_color(crate::ui::colors::white(1.0))
         });
     if rule.icon_always || width < rule.text_at {
         row = row.child(icon_element(clip.icon, px(12.0)));
     }
     if width >= rule.text_at && !clip.label.is_empty() {
-        row = row.child(div().truncate().child(clip.label.clone()));
+        row = row.child(
+            div()
+                .truncate()
+                .when(matches!(kind, TrackKind::Video | TrackKind::Zoom), |el| {
+                    el.font_family(crate::ui::font::MONO_FONT)
+                })
+                .child(clip.label.clone()),
+        );
     }
     if let Some(detail) = clip.detail.clone() {
         if rule.detail_at.is_some_and(|at| width >= at) {
@@ -426,10 +455,15 @@ fn label_element(clip: &Clip, kind: TrackKind, width: f32, theme: &ThemeVars) ->
         if width >= rule.text_at {
             row = row.child(
                 div()
-                    .rounded(px(4.0))
-                    .bg(crate::ui::colors::white(if macos { 0.12 } else { 0.2 }))
-                    .px(px(6.0))
-                    .text_size(px(11.0))
+                    .rounded(px(crate::ui::chrome::RADIUS_2XL))
+                    .bg(if macos {
+                        crate::ui::colors::white(0.14)
+                    } else {
+                        theme.foreground.opacity(0.12)
+                    })
+                    .px(px(5.0))
+                    .font_family(crate::ui::font::MONO_FONT)
+                    .text_size(px(10.0))
                     .child(badge),
             );
         }
@@ -452,6 +486,7 @@ fn resize_handle(
     context: &ClipContext<'_>,
     start_edge: bool,
     width: f32,
+    theme: &ThemeVars,
     cx: &mut Context<VideoEditorWindow>,
 ) -> AnyElement {
     let id = clip.id.clone();
@@ -478,14 +513,14 @@ fn resize_handle(
         .when(start_edge, |el| el.justify_start())
         .when(!start_edge, |el| el.justify_end())
         .cursor_ew_resize()
-        .hover(|el| el.bg(crate::ui::colors::white(0.2)))
+        .hover(|el| el.bg(theme.foreground.opacity(0.10)))
         .child(
             div()
-                .mx(px(2.0))
-                .h(px(16.0))
-                .w(px(4.0))
+                .mx(px(3.0))
+                .h(px(12.0))
+                .w(px(2.0))
                 .rounded_full()
-                .bg(crate::ui::colors::white(0.4)),
+                .bg(theme.foreground.opacity(0.35)),
         )
         .on_mouse_down(
             gpui::MouseButton::Left,
@@ -539,15 +574,7 @@ fn clip_element(
     let total_duration = context.total_duration;
     let is_cut_tool_active = context.is_cut_tool_active;
     let (left, width) = clip_geometry(clip.start, clip.duration, previous_end, pixels_per_second);
-    let background = if clip.selected {
-        linear_gradient(
-            180.0,
-            linear_color_stop(theme.primary, 0.0),
-            linear_color_stop(theme.accent_hover, 1.0),
-        )
-    } else {
-        gradient_fill(clip.gradient.0, clip.gradient.1, 1.0)
-    };
+    let (fill, border) = clip_colors(clip, theme);
     let id = clip.id.clone();
     let clip_selector = format!("timeline-clip-{}", clip.id);
     let handle = handle_width(clip.duration, pixels_per_second);
@@ -556,12 +583,15 @@ fn clip_element(
         .id(SharedString::from(format!("clip-{}", clip.id)))
         .debug_selector(move || clip_selector.clone())
         .absolute()
-        .top_0()
+        .top(px(3.0))
+        .bottom(px(3.0))
         .left(px(left))
         .w(px(width))
-        .h_full()
+        .rounded(px(crate::ui::chrome::RADIUS_3XL))
+        .border_1()
+        .border_color(border)
         .overflow_hidden()
-        .bg(background)
+        .bg(fill)
         .when(context.is_reordering, |el| el.opacity(0.4))
         .when(context.is_moving, |el| el.cursor_grabbing())
         .when(is_cut_tool_active, |el| el.cursor_crosshair())
@@ -570,7 +600,7 @@ fn clip_element(
         .justify_center()
         .text_size(px(CLIP_LABEL_TEXT))
         .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(crate::ui::colors::white(1.0))
+        .text_color(theme.foreground)
         .child(label_element(clip, kind, width, theme))
         .on_mouse_down(
             gpui::MouseButton::Left,
@@ -612,8 +642,8 @@ fn clip_element(
 
     if !is_cut_tool_active {
         element = element
-            .child(resize_handle(clip, context, true, handle, cx))
-            .child(resize_handle(clip, context, false, handle, cx));
+            .child(resize_handle(clip, context, true, handle, theme, cx))
+            .child(resize_handle(clip, context, false, handle, theme, cx));
     }
 
     if !menu::has_menu(kind) {
@@ -644,15 +674,22 @@ fn clip_element(
         .into_any_element()
 }
 
+fn lane_background(index: usize, theme: &ThemeVars) -> Hsla {
+    if index % 2 == 1 {
+        theme.content_surface_fill.opacity(0.35)
+    } else {
+        gpui::transparent_black()
+    }
+}
+
 fn gutter(tracks: &[Track], theme: &ThemeVars) -> AnyElement {
     let mut gutter = div()
         .flex()
         .flex_col()
         .w(px(TRACK_GUTTER_WIDTH))
         .flex_shrink_0()
-        .border_r_1()
-        .border_color(theme.border);
-    for track in tracks {
+        .pb(px(10.0));
+    for (index, track) in tracks.iter().enumerate() {
         gutter = gutter.child(
             div()
                 .h(px(TRACK_HEIGHT))
@@ -660,8 +697,7 @@ fn gutter(tracks: &[Track], theme: &ThemeVars) -> AnyElement {
                 .flex()
                 .items_center()
                 .justify_center()
-                .border_b_1()
-                .border_color(theme.border)
+                .bg(lane_background(index, theme))
                 .text_color(theme.muted_foreground)
                 .child(icon_element(track.icon, px(12.0))),
         );
@@ -670,6 +706,7 @@ fn gutter(tracks: &[Track], theme: &ThemeVars) -> AnyElement {
 }
 
 fn lane(
+    index: usize,
     track: &Track,
     timeline: &Timeline<'_>,
     theme: &ThemeVars,
@@ -697,8 +734,10 @@ fn lane(
         .h(px(TRACK_HEIGHT))
         .flex_shrink_0()
         .w_full()
-        .border_b_1()
-        .border_color(theme.border)
+        .bg(lane_background(index, theme))
+        .when(index > 0, |el| {
+            el.border_t_1().border_color(theme.hairline_soft)
+        })
         .when(is_cut_tool_active, |el| el.cursor_crosshair())
         .when(!is_cut_tool_active && drawable, |el| el.cursor_pointer())
         .on_mouse_down(
@@ -815,8 +854,8 @@ pub fn render(
         .flex_col()
         .w(px(total_width))
         .min_w_full();
-    for track in timeline.tracks {
-        lanes = lanes.child(lane(track, timeline, theme, cx));
+    for (index, track) in timeline.tracks.iter().enumerate() {
+        lanes = lanes.child(lane(index, track, timeline, theme, cx));
     }
     lanes = lanes.child(playhead(timeline.playhead as f32 * pixels_per_second));
     #[cfg(feature = "parity")]
@@ -900,7 +939,13 @@ pub fn render(
                                 this.preview_seek(None, cx);
                             },
                         ))
-                        .child(lanes),
+                        .child(
+                            div()
+                                .w(px(total_width))
+                                .min_w_full()
+                                .pb(px(10.0))
+                                .child(lanes),
+                        ),
                 )
                 .child(crate::windows::scrollbars::overlay_horizontal(
                     "timeline-tracks-scrollbar",
@@ -1038,5 +1083,56 @@ mod tests {
         assert_eq!(handle_width(10.0, 100.0), RESIZE_HANDLE);
         assert_eq!(handle_width(0.5, 100.0), 7.5);
         assert_eq!(handle_width(0.0, 100.0), 1.0);
+    }
+
+    #[test]
+    fn satin_clip_colors_adapt_to_dark_light_and_selected_states() {
+        use crate::theme::color::{contrast_ratio, mix_srgb, Srgba};
+        use crate::theme::presets::{get_theme_preset, ThemeMode, DEFAULT_THEME_ID};
+
+        let preset = get_theme_preset(DEFAULT_THEME_ID);
+        let dark = ThemeVars::for_preset(preset, ThemeMode::Dark);
+        let light = ThemeVars::for_preset(preset, ThemeMode::Light);
+        let unselected = Clip::new("v1".into(), false, 0.0, 2.0);
+        let selected = Clip::new("v2".into(), true, 0.0, 2.0);
+        let tint = Srgba::parse(unselected.gradient.0);
+
+        let (dark_fill, dark_border) = clip_colors(&unselected, &dark);
+        assert_eq!(
+            dark_fill,
+            mix_srgb(tint, Srgba::from_hsla(dark.content_surface_fill), 0.28).to_hsla()
+        );
+        assert_eq!(dark_border, tint.to_hsla().opacity(0.55));
+        assert!(
+            contrast_ratio(
+                Srgba::from_hsla(dark.foreground),
+                Srgba::from_hsla(dark_fill)
+            ) >= 7.0
+        );
+
+        let (light_fill, light_border) = clip_colors(&unselected, &light);
+        assert_eq!(
+            light_fill,
+            mix_srgb(tint, Srgba::from_hsla(light.surface), 0.16).to_hsla()
+        );
+        assert_eq!(light_border, tint.to_hsla().opacity(0.45));
+        assert!(
+            contrast_ratio(
+                Srgba::from_hsla(light.foreground),
+                Srgba::from_hsla(light_fill)
+            ) >= 7.0
+        );
+
+        let (sel_fill, sel_border) = clip_colors(&selected, &dark);
+        assert_eq!(
+            sel_fill,
+            mix_srgb(
+                Srgba::from_hsla(dark.primary),
+                Srgba::from_hsla(dark.content_surface_fill),
+                0.40
+            )
+            .to_hsla()
+        );
+        assert_eq!(sel_border, dark.primary);
     }
 }

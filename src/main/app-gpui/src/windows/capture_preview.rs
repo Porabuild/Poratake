@@ -24,7 +24,7 @@ use crate::theme::vars::active_theme;
 use crate::ui::chrome::PREVIEW_STACK_GAP;
 use crate::ui::chrome::{
     self, PreviewCorner, PREVIEW_CONTROL, PREVIEW_CONTROL_INSET, PREVIEW_HEIGHT,
-    PREVIEW_HOVER_SCALE, PREVIEW_MAX_STACK, PREVIEW_RADIUS, PREVIEW_SHADOW_PADDING, PREVIEW_WIDTH,
+    PREVIEW_HOVER_SCALE, PREVIEW_MAX_STACK, PREVIEW_SHADOW_PADDING, PREVIEW_WIDTH,
 };
 use crate::ui::icon::icon_element;
 use crate::ui::preview;
@@ -113,14 +113,14 @@ impl Render for PreviewDragGhost {
             .w(px(PREVIEW_WIDTH))
             .h(px(PREVIEW_HEIGHT))
             .overflow_hidden()
-            .rounded(px(PREVIEW_RADIUS))
+            .rounded(px(chrome::CONTENT_SURFACE_RADIUS))
             .opacity(0.9);
         if let Some(image) = self.image.clone() {
             ghost = ghost.child(
                 img(image)
                     .size_full()
                     .object_fit(gpui::ObjectFit::Cover)
-                    .when(chrome::is_macos(), |el| el.rounded(px(PREVIEW_RADIUS))),
+                    .rounded(px(chrome::CONTENT_SURFACE_RADIUS)),
             );
         }
         ghost
@@ -2371,10 +2371,10 @@ impl CapturePreviewWindow {
             .relative()
             .size_full()
             .overflow_hidden()
-            .rounded(px(PREVIEW_RADIUS))
-            .bg(theme.muted_background)
+            .rounded(px(chrome::CONTENT_SURFACE_RADIUS))
+            .bg(theme.content_surface_fill.opacity(0.94))
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.hairline)
             .on_mouse_down(MouseButton::Left, {
                 let preview_entity = preview_entity.clone();
                 move |event: &gpui::MouseDownEvent, window, cx| {
@@ -2384,9 +2384,6 @@ impl CapturePreviewWindow {
                 }
             });
 
-        // `capture-preview-window.tsx` lays a `bg-black/25 backdrop-blur-md`
-        // scrim over the thumbnail while the controls show. The tint is drawn
-        // below; this is the blur half of it.
         let thumbnail = if show_controls {
             preview.blurred.as_ref().or(preview.image.as_ref())
         } else {
@@ -2446,7 +2443,7 @@ impl CapturePreviewWindow {
                             let _ = window.paint_image(
                                 bounds,
                                 image_bounds,
-                                gpui::Corners::all(px(PREVIEW_RADIUS - 1.0)),
+                                gpui::Corners::all(px(chrome::CONTENT_SURFACE_RADIUS - 1.0)),
                                 render_image,
                                 0,
                                 false,
@@ -2462,6 +2459,7 @@ impl CapturePreviewWindow {
                     .absolute()
                     .inset_0()
                     .overflow_hidden()
+                    .rounded(px(chrome::CONTENT_SURFACE_RADIUS - 1.0))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2469,6 +2467,7 @@ impl CapturePreviewWindow {
                         img(render_image.clone())
                             .w(px(image_w))
                             .h(px(image_h))
+                            .rounded(px(chrome::CONTENT_SURFACE_RADIUS - 1.0))
                             .object_fit(gpui::ObjectFit::Cover),
                     )
                     .into_any_element()
@@ -2476,13 +2475,11 @@ impl CapturePreviewWindow {
             None => div()
                 .absolute()
                 .inset_0()
-                .when(cfg!(any(target_os = "macos", target_os = "linux")), |el| {
-                    el.rounded(px(PREVIEW_RADIUS - 1.0))
-                })
+                .rounded(px(chrome::CONTENT_SURFACE_RADIUS - 1.0))
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(theme.muted_background)
+                .bg(theme.content_surface_fill)
                 .text_color(theme.muted_foreground)
                 .child(
                     div()
@@ -2498,10 +2495,7 @@ impl CapturePreviewWindow {
                     div()
                         .absolute()
                         .inset_0()
-                        .when(cfg!(any(target_os = "macos", target_os = "linux")), |el| {
-                            el.rounded(px(PREVIEW_RADIUS - 1.0))
-                        })
-                        // `bg-black/25` behind `animate-in fade-in duration-200`.
+                        .rounded(px(chrome::CONTENT_SURFACE_RADIUS - 1.0))
                         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.25 * progress)),
                 )
                 .child(
@@ -2912,7 +2906,7 @@ impl CapturePreviewWindow {
             .w(px(PREVIEW_WIDTH))
             .h(px(PREVIEW_HEIGHT))
             .opacity(opacity)
-            .rounded(px(PREVIEW_RADIUS))
+            .rounded(px(chrome::CONTENT_SURFACE_RADIUS))
             .shadow_sm()
             .on_hover({
                 let preview_entity = preview_entity.clone();

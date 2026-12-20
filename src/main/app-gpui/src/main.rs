@@ -161,12 +161,13 @@ pub(crate) fn open_editor_with_image(
     let width = f32::from(bounds.size.width);
     let height = f32::from(bounds.size.height);
     let opened = cx.open_window_sync(
-        windows::app_window_options(
+        windows::app_window_options_with_lights(
             bounds,
             Some(size(
                 px(chrome::EDITOR_MIN_WIDTH.min(width)),
                 px(chrome::EDITOR_MIN_HEIGHT.min(height)),
             )),
+            gpui::point(px(14.0), px(18.0)),
         ),
         |window, cx| {
             native::register_dock_window(window.window_handle().window_id(), cx);

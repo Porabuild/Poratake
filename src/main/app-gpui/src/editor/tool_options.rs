@@ -101,8 +101,8 @@ fn shape_fill_preview(filled: bool, color: Hsla, size: f32) -> AnyElement {
         .into_any_element()
 }
 
-fn separator(theme: &ThemeVars) -> AnyElement {
-    crate::ui::primitives::chrome_tick(theme).into_any_element()
+fn group_spacer() -> AnyElement {
+    div().w(px(10.0)).flex_none().into_any_element()
 }
 
 fn thickness_entries(state: &ToolOptionsState, handlers: &EditorHandlers) -> Vec<MenuEntry> {
@@ -212,7 +212,7 @@ pub fn render(
                     || icon_element("aperture", px(16.0)),
                     true,
                 ));
-                children.push(separator(&theme));
+                children.push(group_spacer());
                 let radius_entries = choice_entries(
                     SPOTLIGHT_RADII.iter().map(|(value, label)| {
                         (
@@ -230,7 +230,7 @@ pub fn render(
                     || icon_element("square", px(16.0)),
                     true,
                 ));
-                children.push(separator(&theme));
+                children.push(group_spacer());
             }
             ExtraTool::Callout => {
                 let height = options::thickness_bar_height(state.stroke_width);
@@ -242,7 +242,7 @@ pub fn render(
                     move || thickness_bar(16.0, height, bar_color),
                     false,
                 ));
-                children.push(separator(&theme));
+                children.push(group_spacer());
                 let size_entries = choice_entries(
                     FONT_SIZES.iter().map(|size| {
                         (
@@ -260,7 +260,7 @@ pub fn render(
                     || icon_element("type", px(16.0)),
                     true,
                 ));
-                children.push(separator(&theme));
+                children.push(group_spacer());
             }
             ExtraTool::Magnifier => {
                 let zoom_entries = choice_entries(
@@ -280,7 +280,7 @@ pub fn render(
                     || icon_element("zoom-in", px(16.0)),
                     true,
                 ));
-                children.push(separator(&theme));
+                children.push(group_spacer());
                 let shape_entries = choice_entries(
                     [
                         (
@@ -303,7 +303,7 @@ pub fn render(
                     || icon_element("circle", px(16.0)),
                     true,
                 ));
-                children.push(separator(&theme));
+                children.push(group_spacer());
                 let height = options::thickness_bar_height(state.stroke_width);
                 let bar_color = theme.muted_foreground;
                 children.push(toolbar_select::render(
@@ -313,7 +313,7 @@ pub fn render(
                     move || thickness_bar(16.0, height, bar_color),
                     false,
                 ));
-                children.push(separator(&theme));
+                children.push(group_spacer());
             }
         }
         return children;
@@ -332,7 +332,7 @@ pub fn render(
             move || thickness_bar(16.0, height, bar_color),
             false,
         ));
-        children.push(separator(&theme));
+        children.push(group_spacer());
     }
 
     if state.tool == Tool::Arrow {
@@ -344,7 +344,7 @@ pub fn render(
             move || icon(path).size(px(20.0)).into_any_element(),
             true,
         ));
-        children.push(separator(&theme));
+        children.push(group_spacer());
     }
 
     if state.tool == Tool::Highlight {
@@ -367,7 +367,7 @@ pub fn render(
             window,
             cx,
         ));
-        children.push(separator(&theme));
+        children.push(group_spacer());
     }
 
     if state.tool == Tool::Text {
@@ -379,7 +379,7 @@ pub fn render(
             window,
             cx,
         ));
-        children.push(separator(&theme));
+        children.push(group_spacer());
     }
 
     if state.tool == Tool::Redact {
@@ -408,7 +408,7 @@ pub fn render(
             move || shape_fill_preview(filled, color, 16.0),
             true,
         ));
-        children.push(separator(&theme));
+        children.push(group_spacer());
     }
 
     children

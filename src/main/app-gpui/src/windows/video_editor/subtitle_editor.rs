@@ -397,6 +397,7 @@ fn cue_row_card(
         .gap(px(4.0))
         .child(
             div()
+                .font_family(crate::ui::font::MONO_FONT)
                 .debug_selector(move || format!("subtitle-cue-seek-{index}"))
                 .child(
                     Button::new(format!("subtitle-cue-seek-{index}"))
@@ -474,6 +475,7 @@ fn cue_row_card(
         .flex_row()
         .items_center()
         .gap(px(6.0))
+        .font_family(crate::ui::font::MONO_FONT)
         .child(
             div()
                 .flex_1()
@@ -534,15 +536,12 @@ fn cue_row_card(
                 },
             ));
 
-    div()
+    crate::ui::primitives::content_surface(theme)
         .flex()
         .flex_col()
         .gap(px(6.0))
         .p(px(8.0))
-        .rounded(px(chrome::RADIUS_MD))
-        .border_1()
-        .border_color(if active { theme.primary } else { theme.border })
-        .bg(theme.muted_background.opacity(0.45))
+        .when(active, |el| el.border_color(theme.accent))
         .child(header)
         .child(timings)
         .child(text)
@@ -578,13 +577,11 @@ pub fn render_cue_editor(
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .child(
-                div()
-                    .text_size(px(chrome::TEXT_SM))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.foreground)
-                    .child(format!("Cues ({total})")),
-            )
+            .pt(px(chrome::SECTION_GAP - chrome::VIDEO_PANEL_GAP))
+            .child(crate::ui::primitives::section_eyebrow(
+                format!("Cues ({total})"),
+                theme,
+            ))
             .child(
                 div().debug_selector(|| "subtitle-add-cue".into()).child(
                     Button::new("subtitle-add-cue")

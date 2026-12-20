@@ -203,7 +203,8 @@ fn assert_toolbar(width: f32, scale: f32) {
         assert_eq!(tools.len(), 21);
         for (index, bounds) in tools.iter().enumerate() {
             assert!(
-                bounds.top() >= px(0.) && bounds.bottom() <= px(40.),
+                bounds.top() >= px(0.)
+                    && bounds.bottom() <= px(crate::ui::chrome::EDITOR_TITLE_BAR_HEIGHT),
                 "tool {index}: {bounds:?}"
             );
             if index != 10 && index != 14 {

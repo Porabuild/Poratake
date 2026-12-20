@@ -22,11 +22,48 @@ enum Glyph {
     Close,
 }
 
+#[derive(Clone, Copy)]
+struct CaptionMetrics {
+    height: f32,
+    glyph_top_inset: f32,
+}
+
+#[derive(Clone, Copy)]
+struct CaptionStyle {
+    ink: Hsla,
+    hover_bg: Hsla,
+    hover_fg: Hsla,
+    glyph_top_inset: f32,
+}
+
+const STANDARD_METRICS: CaptionMetrics = CaptionMetrics {
+    height: chrome::TITLE_BAR_HEIGHT,
+    glyph_top_inset: 0.0,
+};
+
+const EDITOR_METRICS: CaptionMetrics = CaptionMetrics {
+    height: chrome::EDITOR_TITLE_BAR_HEIGHT,
+    glyph_top_inset: chrome::PANEL_INSET,
+};
+
 pub fn render(window: &mut Window, cx: &mut App, theme: &ThemeVars) -> AnyElement {
+    render_with_metrics(window, cx, theme, STANDARD_METRICS)
+}
+
+pub fn render_editor(window: &mut Window, cx: &mut App, theme: &ThemeVars) -> AnyElement {
+    render_with_metrics(window, cx, theme, EDITOR_METRICS)
+}
+
+fn render_with_metrics(
+    window: &mut Window,
+    cx: &mut App,
+    theme: &ThemeVars,
+    metrics: CaptionMetrics,
+) -> AnyElement {
     if chrome::is_macos() {
         return div().into_any_element();
     }
-    windows_captions(window, cx, theme)
+    windows_captions(window, cx, theme, metrics)
 }
 
 pub fn leading_inset() -> AnyElement {
@@ -139,23 +176,36 @@ fn paint_drag_strip(
         .into_any_element()
 }
 
-fn windows_captions(window: &mut Window, cx: &mut App, theme: &ThemeVars) -> AnyElement {
+fn windows_captions(
+    window: &mut Window,
+    cx: &mut App,
+    theme: &ThemeVars,
+    metrics: CaptionMetrics,
+) -> AnyElement {
     let maximized = window.is_maximized();
-    let hover = theme.row_hover;
-    let ink = theme.foreground;
+    let neutral = CaptionStyle {
+        ink: theme.muted_foreground,
+        hover_bg: theme.row_hover,
+        hover_fg: theme.foreground,
+        glyph_top_inset: metrics.glyph_top_inset,
+    };
+    let close = CaptionStyle {
+        ink: theme.muted_foreground,
+        hover_bg: *CLOSE_HOVER,
+        hover_fg: colors::white(1.0),
+        glyph_top_inset: metrics.glyph_top_inset,
+    };
     div()
         .id("window-controls")
         .flex()
         .flex_row()
         .flex_none()
-        .h_full()
+        .h(px(metrics.height))
         .child(caption(
             "win-min",
             WindowControlArea::Min,
             Glyph::Min,
-            ink,
-            hover,
-            None,
+            neutral,
             window,
             cx,
         ))
@@ -167,9 +217,7 @@ fn windows_captions(window: &mut Window, cx: &mut App, theme: &ThemeVars) -> Any
             } else {
                 Glyph::Max
             },
-            ink,
-            hover,
-            None,
+            neutral,
             window,
             cx,
         ))
@@ -177,9 +225,7 @@ fn windows_captions(window: &mut Window, cx: &mut App, theme: &ThemeVars) -> Any
             "win-close",
             WindowControlArea::Close,
             Glyph::Close,
-            ink,
-            *CLOSE_HOVER,
-            Some(colors::white(1.0)),
+            close,
             window,
             cx,
         ))
@@ -190,9 +236,7 @@ fn caption(
     id: &'static str,
     area: WindowControlArea,
     glyph: Glyph,
-    ink: Hsla,
-    hover_bg: Hsla,
-    hover_fg: Option<Hsla>,
+    style: CaptionStyle,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -201,6 +245,7 @@ fn caption(
         .id(id)
         .w(px(chrome::WINDOW_CONTROL_WIDTH))
         .h_full()
+        .pt(px(style.glyph_top_inset))
         .flex()
         .flex_row()
         .items_center()
@@ -208,20 +253,15 @@ fn caption(
         .flex_none()
         .occlude()
         .window_control_area(area)
-        .when(hovered, |caption| {
-            let caption = caption.bg(hover_bg);
-            match hover_fg {
-                Some(color) => caption.text_color(color),
-                None => caption,
-            }
-        })
+        .text_color(if hovered { style.hover_fg } else { style.ink })
+        .when(hovered, |caption| caption.bg(style.hover_bg))
         .on_hover({
             let hover = hover.clone();
             move |over: &bool, _window, cx| {
                 crate::ui::primitives::track_hover(&hover, *over, cx);
             }
         })
-        .child(caption_glyph(glyph, ink))
+        .child(caption_glyph(glyph, style.ink))
         .into_any_element()
 }
 
@@ -250,10 +290,10 @@ fn caption_glyph(glyph: Glyph, fallback: Hsla) -> AnyElement {
 }
 
 fn glyph_svg(glyph: Glyph) -> (&'static str, &'static [u8]) {
-    const MIN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="white" stroke-width="1.25"><path d="M0 5 L10 5"/></svg>"#;
-    const MAX: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="white" stroke-width="1.25"><path d="M0.5 0.5 L9.5 0.5 L9.5 9.5 L0.5 9.5 Z"/></svg>"#;
-    const RESTORE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="white" stroke-width="1.25"><path d="M2.5 0.5 L9.5 0.5 L9.5 7.5 M0.5 2.5 L7.5 2.5 L7.5 9.5 L0.5 9.5 Z"/></svg>"#;
-    const CLOSE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="white" stroke-width="1.25"><path d="M0.5 0.5 L9.5 9.5 M9.5 0.5 L0.5 9.5"/></svg>"#;
+    const MIN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="white" stroke-width="1.05"><path d="M0 5 L10 5"/></svg>"#;
+    const MAX: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="white" stroke-width="1.05"><path d="M0.5 0.5 L9.5 0.5 L9.5 9.5 L0.5 9.5 Z"/></svg>"#;
+    const RESTORE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="white" stroke-width="1.05"><path d="M2.5 0.5 L9.5 0.5 L9.5 7.5 M0.5 2.5 L7.5 2.5 L7.5 9.5 L0.5 9.5 Z"/></svg>"#;
+    const CLOSE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="white" stroke-width="1.05"><path d="M0.5 0.5 L9.5 9.5 M9.5 0.5 L0.5 9.5"/></svg>"#;
 
     match glyph {
         Glyph::Min => ("poratake-caption:min", MIN),
@@ -267,8 +307,33 @@ fn glyph_svg(glyph: Glyph) -> (&'static str, &'static [u8]) {
 mod tests {
     use super::*;
 
+    fn glyph_center_y(metrics: CaptionMetrics) -> f32 {
+        metrics.glyph_top_inset + (metrics.height - metrics.glyph_top_inset) / 2.0
+    }
+
     #[test]
     fn caption_cluster_matches_electron_overlay() {
         assert_eq!(chrome::is_macos(), cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn standard_and_editor_captions_align_their_glyph_centers() {
+        assert_eq!(STANDARD_METRICS.height, chrome::TITLE_BAR_HEIGHT);
+        assert_eq!(STANDARD_METRICS.glyph_top_inset, 0.0);
+        assert_eq!(glyph_center_y(STANDARD_METRICS), 20.0);
+
+        assert_eq!(EDITOR_METRICS.height, chrome::EDITOR_TITLE_BAR_HEIGHT);
+        assert_eq!(EDITOR_METRICS.glyph_top_inset, chrome::PANEL_INSET);
+        assert_eq!(glyph_center_y(EDITOR_METRICS), 30.0);
+
+        for glyph in [Glyph::Min, Glyph::Max, Glyph::Restore, Glyph::Close] {
+            let (_, svg) = glyph_svg(glyph);
+            assert!(
+                std::str::from_utf8(svg)
+                    .unwrap()
+                    .contains("stroke-width=\"1.05\""),
+                "expected refined 1.05 caption stroke"
+            );
+        }
     }
 }

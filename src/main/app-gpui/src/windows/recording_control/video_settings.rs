@@ -21,9 +21,10 @@ use crate::windows::registry::{self, WindowKind as RegistryKind};
 use super::RecordingControl;
 
 pub(crate) const MODAL_WIDTH: f32 = 420.0;
-pub(crate) const MODAL_WINDOW_HEIGHT: f32 = 580.0;
+pub(crate) const MODAL_WINDOW_HEIGHT: f32 = 732.0;
 pub(crate) const MODAL_GAP: f32 = 8.0;
-const MODAL_HEADER_HEIGHT: f32 = 44.0;
+const MODAL_HEADER_HEIGHT: f32 = 42.0;
+const MODAL_TAB_HEADER_HEIGHT: f32 = 50.0;
 const MIN_BITRATE_MBPS: u32 = 2;
 const MAX_BITRATE_MBPS: u32 = 100;
 const MODAL_TABS: &[(&str, &str)] = &[("video", "Video"), ("replay", "Instant Replay")];
@@ -478,7 +479,8 @@ fn render_video_tab<V: 'static>(
             .collect(),
         "direct",
     )
-    .variant(TabsVariant::Secondary)
+    .variant(TabsVariant::Primary)
+    .recipe("segmented")
     .selected_key(settings.mode.clone())
     .full_width(true)
     .aria_label("Recording mode")
@@ -502,7 +504,8 @@ fn render_video_tab<V: 'static>(
             .collect(),
         "medium",
     )
-    .variant(TabsVariant::Secondary)
+    .variant(TabsVariant::Primary)
+    .recipe("segmented")
     .selected_key(settings.quality_preset.clone())
     .full_width(true)
     .aria_label("Quality")
@@ -659,7 +662,58 @@ fn render_video_tab<V: 'static>(
         cx.notify();
     }));
 
-    let mut sections: Vec<AnyElement> = vec![
+    let mut behavior_section = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .pt(px(2.0))
+        .child(crate::ui::primitives::section_eyebrow("Behavior", theme));
+
+    if is_direct {
+        behavior_section = behavior_section.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(rows::title_desc_stack(
+                    "Capture cursor",
+                    "Include the mouse pointer in the saved video",
+                    FontWeight::MEDIUM,
+                    theme,
+                ))
+                .child(
+                    rows::switch(
+                        SharedString::from(format!("{id_prefix}-capture-cursor")),
+                        settings.capture_cursor,
+                        cx,
+                        |_, checked, cx| {
+                            update_recording_settings(cx, move |recording| {
+                                recording.capture_cursor = checked;
+                            });
+                            cx.notify();
+                        },
+                    )
+                    .size(Size::Sm)
+                    .aria_label("Capture cursor"),
+                ),
+        );
+    }
+
+    behavior_section = behavior_section.child(
+        div()
+            .debug_selector(|| "video-settings-post-stop".into())
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(rows::label("After stop", theme))
+            .child(post_stop_select),
+    );
+
+    vec![
         div()
             .flex()
             .flex_col()
@@ -719,7 +773,7 @@ fn render_video_tab<V: 'static>(
                     .child(
                         div()
                             .debug_selector(|| "video-settings-bitrate-readout".into())
-                            .font_family(crate::ui::colors::MONO_FONT)
+                            .font_family(crate::ui::font::MONO_FONT)
                             .text_size(px(chrome::TEXT_XS))
                             .text_color(theme.muted_foreground)
                             .child(bitrate_summary),
@@ -727,55 +781,8 @@ fn render_video_tab<V: 'static>(
             )
             .child(bitrate_slider)
             .into_any_element(),
-        herogpui::Separator::new().into_any_element(),
-    ];
-
-    if is_direct {
-        sections.push(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(rows::title_desc_stack(
-                    "Capture cursor",
-                    "Include the mouse pointer in the saved video",
-                    FontWeight::MEDIUM,
-                    theme,
-                ))
-                .child(
-                    rows::switch(
-                        SharedString::from(format!("{id_prefix}-capture-cursor")),
-                        settings.capture_cursor,
-                        cx,
-                        |_, checked, cx| {
-                            update_recording_settings(cx, move |recording| {
-                                recording.capture_cursor = checked;
-                            });
-                            cx.notify();
-                        },
-                    )
-                    .size(Size::Sm)
-                    .aria_label("Capture cursor"),
-                )
-                .into_any_element(),
-        );
-    }
-
-    sections.push(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(rows::label("After stop", theme))
-            .child(post_stop_select)
-            .into_any_element(),
-    );
-
-    sections
+        behavior_section.into_any_element(),
+    ]
 }
 
 fn render_replay_tab<V: 'static>(
@@ -837,17 +844,13 @@ fn render_replay_tab<V: 'static>(
         })
         .child(status_text);
 
-    let header_card = div()
+    let header_card = crate::ui::primitives::content_surface(theme)
         .debug_selector(|| "video-settings-replay-panel".into())
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
         .gap(px(8.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.surface_secondary)
         .px(px(12.0))
         .py(px(10.0))
         .child(
@@ -896,8 +899,9 @@ fn render_replay_tab<V: 'static>(
             .variant(if selected {
                 Variant::Primary
             } else {
-                Variant::Secondary
+                Variant::Ghost
             })
+            .when(!selected, |button| button.recipe("neutral"))
             .height(px(24.0))
             .padding_x(px(8.0))
             .text_size(px(11.0))
@@ -1052,7 +1056,7 @@ fn render_replay_tab<V: 'static>(
                     .child(
                         div()
                             .debug_selector(|| "video-settings-replay-storage".into())
-                            .font_family(crate::ui::colors::MONO_FONT)
+                            .font_family(crate::ui::font::MONO_FONT)
                             .text_size(px(chrome::TEXT_XS))
                             .text_color(theme.muted_foreground)
                             .child(storage_text),
@@ -1061,11 +1065,12 @@ fn render_replay_tab<V: 'static>(
             .child(preset_pills)
             .child(duration_slider)
             .into_any_element(),
-        herogpui::Separator::new().into_any_element(),
         div()
             .flex()
             .flex_col()
             .gap(px(10.0))
+            .pt(px(2.0))
+            .child(crate::ui::primitives::section_eyebrow("Buffer", theme))
             .child(
                 div()
                     .flex()
@@ -1106,11 +1111,15 @@ fn render_replay_tab<V: 'static>(
                     ),
             )
             .into_any_element(),
-        herogpui::Separator::new().into_any_element(),
         div()
             .flex()
             .flex_col()
             .gap(px(10.0))
+            .pt(px(2.0))
+            .child(crate::ui::primitives::section_eyebrow(
+                "Overlay & Save",
+                theme,
+            ))
             .child(
                 div()
                     .flex()
@@ -1159,7 +1168,15 @@ fn render_replay_tab<V: 'static>(
             .flex_col()
             .gap(px(4.0))
             .pt(px(2.0))
-            .child(rows::hint(shortcuts_text, theme))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .font_family(crate::ui::font::MONO_FONT)
+                    .text_size(px(chrome::TEXT_XS))
+                    .text_color(theme.muted_foreground)
+                    .child(shortcuts_text),
+            )
             .when_some(uipi_note, |el, note| el.child(rows::hint(note, theme)))
             .into_any_element(),
     ]
@@ -1188,7 +1205,8 @@ pub(crate) fn render_modal<V: 'static>(
                 .collect(),
             "video",
         )
-        .variant(TabsVariant::Secondary)
+        .variant(TabsVariant::Primary)
+        .recipe("segmented")
         .selected_key(active_tab)
         .full_width(true)
         .aria_label("Video settings section")
@@ -1207,22 +1225,42 @@ pub(crate) fn render_modal<V: 'static>(
         _ => render_video_tab(id_prefix, &settings, capabilities.as_ref(), theme, cx),
     };
 
-    let body_max_h = (max_height - MODAL_HEADER_HEIGHT - 2.0).max(160.0);
+    let tab_header = tab_bar.map(|tabs| {
+        div()
+            .px(px(16.0))
+            .pb(px(12.0))
+            .border_b_1()
+            .border_color(theme.hairline)
+            .child(tabs)
+    });
+
+    let tab_header_height = if replay_supported {
+        MODAL_TAB_HEADER_HEIGHT
+    } else {
+        0.0
+    };
+    let body_max_h = (max_height - MODAL_HEADER_HEIGHT - tab_header_height - 2.0).max(160.0);
 
     let body = div()
         .id(SharedString::from(format!("{id_prefix}-body")))
         .flex()
         .flex_col()
-        .gap(px(12.0))
-        .p(px(14.0))
+        .gap(px(14.0))
+        .px(px(16.0))
+        .pt(px(14.0))
+        .pb(px(16.0))
+        .bg(theme.content_background)
         .max_h(px(body_max_h))
         .overflow_y_scroll()
-        .when_some(tab_bar, |el, tabs| el.child(tabs))
         .children(sections);
 
     let header = div()
         .h(px(MODAL_HEADER_HEIGHT))
-        .px(px(14.0))
+        .px(px(16.0))
+        .pt(px(4.0))
+        .when(!replay_supported, |el| {
+            el.border_b_1().border_color(theme.hairline)
+        })
         .flex()
         .flex_row()
         .items_center()
@@ -1257,16 +1295,11 @@ pub(crate) fn render_modal<V: 'static>(
             })),
         );
 
-    div()
+    crate::ui::primitives::modal_surface(theme)
         .id(SharedString::from(format!("{id_prefix}-modal")))
         .debug_selector(|| "video-settings-modal".into())
         .w(px(MODAL_WIDTH))
-        .rounded(px(chrome::OVERLAY_SURFACE_RADIUS))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.popover)
         .text_color(theme.popover_foreground)
-        .shadow_2xl()
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -1274,7 +1307,7 @@ pub(crate) fn render_modal<V: 'static>(
             cx.stop_propagation();
         })
         .child(header)
-        .child(herogpui::Separator::new())
+        .when_some(tab_header, |el, tabs| el.child(tabs))
         .child(body)
         .into_any_element()
 }

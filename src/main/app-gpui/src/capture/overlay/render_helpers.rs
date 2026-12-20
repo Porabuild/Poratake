@@ -1,20 +1,35 @@
 use gpui::{div, prelude::*, px, Pixels, Point, Styled, Window};
 use herogpui::gpui;
 
-pub(super) fn prompt(text: &'static str, top: f32) -> gpui::AnyElement {
+pub(super) fn prompt(
+    text: &'static str,
+    top: f32,
+    theme: &crate::theme::vars::ThemeVars,
+) -> gpui::AnyElement {
     use crate::ui::chrome;
+    let muted = theme.foreground.opacity(0.60);
+    let pill = div()
+        .rounded_full()
+        .bg(theme.background.opacity(0.42))
+        .border_1()
+        .border_color(theme.hairline_soft)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(chrome::OVERLAY_PROMPT_PX))
+        .py(px(chrome::OVERLAY_PROMPT_PY))
+        .text_size(px(chrome::OVERLAY_PROMPT_SIZE))
+        .text_color(theme.foreground.opacity(0.92));
+    let pill = match text.split_once(" \u{b7} ") {
+        Some((lead, tail)) => pill
+            .child(lead)
+            .child(div().text_color(muted).child("\u{b7}"))
+            .child(div().text_color(muted).child(tail)),
+        None => pill.child(text),
+    };
     crate::ui::toolbar::overlay_row(top)
-        .child(
-            div()
-                .rounded_full()
-                .bg(crate::ui::colors::black(0.7))
-                .px(px(chrome::OVERLAY_PROMPT_PX))
-                .py(px(chrome::OVERLAY_PROMPT_PY))
-                .text_size(px(chrome::OVERLAY_PROMPT_SIZE))
-                .text_color(crate::ui::colors::white(1.0))
-                .shadow_lg()
-                .child(text),
-        )
+        .child(pill)
         .into_any_element()
 }
 

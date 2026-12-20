@@ -9,7 +9,7 @@ use crate::ui::rows;
 use crate::ui::toolbar;
 use crate::windows::settings::registry::{Control, Item, PathKind};
 use crate::windows::settings::SettingsWindow;
-use herogpui::components::{Button, FieldVariant, Select, Size, Tooltip, Variant};
+use herogpui::components::{Button, FieldVariant, Select, Size, SliderSize, Tooltip, Variant};
 
 /// `SettingsSelect` is `w-40 shrink-0`.
 const CONTROL_WIDTH: f32 = 160.0;
@@ -21,6 +21,10 @@ const STACK_PAD_Y: f32 = 8.0;
 /// Key under which the naming-pattern token list records whether it is shown.
 /// Shares `extras_open` with the page-level disclosures.
 const NAMING_TOKENS_KEY: &str = "storage.namingPattern.tokens";
+
+fn format_slider_value(value: f64, unit: &str) -> String {
+    format!("{}{unit}", value.round() as i64)
+}
 
 impl SettingsWindow {
     pub(crate) fn render_setting(
@@ -97,13 +101,11 @@ impl SettingsWindow {
                 min,
                 max,
                 step,
+                unit,
                 get,
                 set,
             } => {
-                // `<div className="space-y-3 py-2">`: the label and its value
-                // share a row, the slider spans the full width beneath them,
-                // and the description sits under that.
-                let (set, step) = (*set, *step);
+                let (set, step, unit) = (*set, *step, *unit);
                 let value = get(self.config());
                 let id = item.id;
                 return div()
@@ -121,9 +123,10 @@ impl SettingsWindow {
                             .child(rows::label(item.label, theme))
                             .child(
                                 div()
+                                    .font_family(crate::ui::font::MONO_FONT)
                                     .text_size(px(chrome::TEXT_SM))
                                     .text_color(theme.muted_foreground)
-                                    .child(format!("{}", value.round() as i64)),
+                                    .child(format_slider_value(value, unit)),
                             ),
                     )
                     .child(
@@ -138,6 +141,7 @@ impl SettingsWindow {
                                 this.mutate(cx, move |config| set(config, next));
                             },
                         )
+                        .size(SliderSize::Sm)
                         .step(step as f32)
                         .aria_label(item.label),
                     )
@@ -152,17 +156,20 @@ impl SettingsWindow {
                 let set = *set;
                 let value = get(self.config());
                 let recording = self.is_recording_shortcut(item.id);
-                crate::ui::shortcut_input::render_sized(
-                    item.id,
-                    &value,
-                    *single_key,
-                    recording,
-                    compact,
-                    cx,
-                    move |this, next, cx| {
-                        this.mutate(cx, move |config| set(config, &next));
-                    },
-                )
+                div()
+                    .font_family(crate::ui::font::MONO_FONT)
+                    .child(crate::ui::shortcut_input::render_sized(
+                        item.id,
+                        &value,
+                        *single_key,
+                        recording,
+                        compact,
+                        cx,
+                        move |this, next, cx| {
+                            this.mutate(cx, move |config| set(config, &next));
+                        },
+                    ))
+                    .into_any_element()
             }
             // Returns its own stacked block -- label above field -- so it must
             // not go through `labelled`, which would lay the two out side by
@@ -441,7 +448,7 @@ impl SettingsWindow {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .rounded(px(6.0))
+                    .rounded(px(chrome::RADIUS_3XL))
                     .bg(theme.field_background)
                     .px(px(10.0))
                     .py(px(7.0))
@@ -842,9 +849,10 @@ fn naming_token_table(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .rounded(px(4.0))
+                        .rounded(px(chrome::RADIUS_2XL))
                         .bg(code_background)
                         .px(px(4.0))
+                        .font_family(crate::ui::font::MONO_FONT)
                         .child(token.clone()),
                 )
                 .child(div().text_color(muted).child(description.clone())),
@@ -911,5 +919,13 @@ mod tests {
             shortcuts > 5 && others > 5,
             "{shortcuts} shortcuts, {others} others"
         );
+    }
+
+    #[test]
+    fn slider_readout_formats_values_and_units() {
+        assert_eq!(format_slider_value(50.0, ""), "50");
+        assert_eq!(format_slider_value(15.0, " Mbps"), "15 Mbps");
+        assert_eq!(format_slider_value(14.6, " Mbps"), "15 Mbps");
+        assert_eq!(format_slider_value(3.0, "s"), "3s");
     }
 }

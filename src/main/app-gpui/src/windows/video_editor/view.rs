@@ -53,44 +53,72 @@ impl Render for VideoEditorWindow {
             self.preview_stage.clone().into_any_element()
         };
 
+        let scale = window.scale_factor().max(1.0);
         let mut stage_box = div()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(crate::ui::chrome::CONTENT_SURFACE_RADIUS))
+            .overflow_hidden();
+        if let Some((width, height)) = fitted_stage_size(
+            *self.preview_viewport_physical.borrow(),
+            self.composition_size,
+            scale,
+        ) {
+            stage_box = stage_box.w(px(width)).h(px(height));
+        } else {
+            stage_box = stage_box.size_full();
+            if let Some((width, height)) = self.composition_size {
+                stage_box = stage_box.max_w(px(width as f32)).max_h(px(height as f32));
+            }
+        }
+        let stage_viewport = div()
             .relative()
             .size_full()
             .flex()
             .items_center()
-            .justify_center();
-        if let Some((width, height)) = self.composition_size {
-            stage_box = stage_box.max_w(px(width as f32)).max_h(px(height as f32));
-        }
+            .justify_center()
+            .child(
+                stage_box.child(stage_content).children(
+                    (self.active_tab() == SidebarTab::Drawing && self.state.ui.sidebar_open)
+                        .then(|| drawing_overlay::render(self, cx))
+                        .flatten(),
+                ),
+            );
         let viewport_cell = self.preview_viewport_physical.clone();
         let viewport_owner = cx.entity().downgrade();
-        let stage_box = stage_box.on_children_prepainted(move |bounds, window, cx| {
-            let Some(stage) = bounds.first() else {
-                return;
-            };
-            let scale = window.scale_factor().max(1.0);
-            let width = (f32::from(stage.size.width) * scale).round() as u32;
-            let height = (f32::from(stage.size.height) * scale).round() as u32;
-            if width == 0 || height == 0 {
-                return;
-            }
-            if viewport_cell
-                .borrow()
-                .is_some_and(|current| current == (width, height))
-            {
-                return;
-            }
-            *viewport_cell.borrow_mut() = Some((width, height));
-            let owner = viewport_owner.clone();
-            cx.defer(move |cx| {
-                let Some(owner) = owner.upgrade() else {
+        let viewport_measurer = div()
+            .size_full()
+            .on_children_prepainted(move |bounds, window, cx| {
+                let Some(stage) = bounds.first() else {
                     return;
                 };
-                owner.update(cx, |editor, cx| {
-                    editor.on_preview_viewport_resized((width, height), cx);
+                let scale = window.scale_factor().max(1.0);
+                let width = (f32::from(stage.size.width) * scale).round() as u32;
+                let height = (f32::from(stage.size.height) * scale).round() as u32;
+                if width == 0 || height == 0 {
+                    return;
+                }
+                if viewport_cell
+                    .borrow()
+                    .is_some_and(|current| current == (width, height))
+                {
+                    return;
+                }
+                *viewport_cell.borrow_mut() = Some((width, height));
+                let owner = viewport_owner.clone();
+                cx.defer(move |cx| {
+                    let Some(owner) = owner.upgrade() else {
+                        return;
+                    };
+                    owner.update(cx, |editor, cx| {
+                        editor.on_preview_viewport_resized((width, height), cx);
+                        cx.notify();
+                    });
                 });
-            });
-        });
+            })
+            .child(stage_viewport);
         let preview = div()
             .id("video-editor-preview")
             .debug_selector(|| "video-editor-preview".into())
@@ -103,13 +131,7 @@ impl Render for VideoEditorWindow {
             .overflow_hidden()
             .bg(theme.background)
             .p(px(PREVIEW_INSET))
-            .child(
-                stage_box.child(stage_content).children(
-                    (self.active_tab() == SidebarTab::Drawing && self.state.ui.sidebar_open)
-                        .then(|| drawing_overlay::render(self, cx))
-                        .flatten(),
-                ),
-            );
+            .child(viewport_measurer);
 
         let controls = timeline::controls::render(
             &timeline::controls::ControlsState {
@@ -155,6 +177,12 @@ impl Render for VideoEditorWindow {
             cx,
         );
 
+        let timeline_right_inset = if self.state.ui.sidebar_open {
+            (crate::ui::chrome::PANEL_INSET - crate::ui::chrome::VIDEO_SIDEBAR_RESIZE).max(0.0)
+        } else {
+            crate::ui::chrome::PANEL_INSET
+        };
+
         let mut stage = div().flex().flex_row().flex_1().min_h_0().child(
             div()
                 .flex()
@@ -163,14 +191,15 @@ impl Render for VideoEditorWindow {
                 .min_w_0()
                 .child(preview)
                 .child(
-                    div()
+                    crate::ui::primitives::inset_panel(&theme)
                         .flex()
                         .flex_col()
                         .min_h_0()
                         .flex_shrink_1()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .bg(theme.card)
+                        .overflow_hidden()
+                        .ml(px(crate::ui::chrome::PANEL_INSET))
+                        .mr(px(timeline_right_inset))
+                        .mb(px(crate::ui::chrome::PANEL_INSET))
                         .child(timeline::pane::resize_handle(
                             self.timeline_resize.is_some(),
                             &theme,
@@ -226,15 +255,13 @@ impl Render for VideoEditorWindow {
         }
         let sidebar_width = self.sidebar_width;
         let panel_width = (sidebar_width - crate::ui::chrome::VIDEO_SIDEBAR_RESIZE).max(0.0);
-        let mut sidebar_panel = div()
+        let mut sidebar_panel = crate::ui::primitives::inset_panel(&theme)
             .flex()
             .flex_col()
             .w(px(panel_width))
             .flex_shrink_0()
             .h_full()
-            .border_l_1()
-            .border_color(theme.border)
-            .bg(theme.card);
+            .overflow_hidden();
         if sidebar_open || self.sidebar_closing {
             let panel: gpui::AnyElement = if self.can_cache_inspector_sidebar(window, cx) {
                 self.inspector_sidebar
@@ -263,6 +290,11 @@ impl Render for VideoEditorWindow {
         let sidebar = if self.sidebar_animation_generation == 0 {
             sidebar
                 .w(px(if sidebar_open { sidebar_width } else { 0.0 }))
+                .mr(px(if sidebar_open {
+                    crate::ui::chrome::PANEL_INSET
+                } else {
+                    0.0
+                }))
                 .opacity(if sidebar_open { 1.0 } else { 0.0 })
                 .into_any_element()
         } else {
@@ -273,19 +305,39 @@ impl Render for VideoEditorWindow {
                         .with_easing(crate::ui::primitives::ease_out()),
                     move |sidebar, delta| {
                         let visible = sidebar_animation_visibility(sidebar_open, delta);
-                        sidebar.w(px(sidebar_width * visible)).opacity(visible)
+                        sidebar
+                            .w(px(sidebar_width * visible))
+                            .mr(px(crate::ui::chrome::PANEL_INSET * visible))
+                            .opacity(visible)
                     },
                 )
                 .into_any_element()
         };
-        stage = stage.child(sidebar);
 
-        stage = stage.child(sidebar::tab_rail(
-            self.state.ui.sidebar_open.then(|| self.active_tab()),
-            &sidebar_shortcuts,
-            &theme,
-            cx,
-        ));
+        let tab_rail_card = crate::ui::primitives::inset_panel(&theme)
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .child(sidebar::tab_rail(
+                self.state.ui.sidebar_open.then(|| self.active_tab()),
+                &sidebar_shortcuts,
+                &theme,
+                cx,
+            ));
+
+        let right_dock = div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .flex_shrink_0()
+            .h_full()
+            .pt(px(crate::ui::chrome::PANEL_INSET))
+            .pr(px(crate::ui::chrome::PANEL_INSET))
+            .pb(px(crate::ui::chrome::PANEL_INSET))
+            .child(sidebar)
+            .child(tab_rail_card);
+        stage = stage.child(right_dock);
 
         let release_view = cx.entity().downgrade();
         let release_handler = canvas(
@@ -462,5 +514,45 @@ impl VideoEditorWindow {
             ),
         };
         body
+    }
+}
+
+fn fitted_stage_size(
+    viewport_physical: Option<(u32, u32)>,
+    composition_size: Option<(f64, f64)>,
+    scale: f32,
+) -> Option<(f32, f32)> {
+    let (vw, vh) = viewport_physical?;
+    let composition = composition_size?;
+    let scale = scale.max(1.0);
+    let container = drawing_overlay::Rect {
+        x: 0.0,
+        y: 0.0,
+        width: (vw as f32 / scale).min(composition.0 as f32),
+        height: (vh as f32 / scale).min(composition.1 as f32),
+    };
+    let fitted = drawing_overlay::contain_rect(container, composition)?;
+    Some((fitted.width, fitted.height))
+}
+
+#[cfg(test)]
+mod stage_size_tests {
+    use super::fitted_stage_size;
+
+    #[test]
+    fn fits_video_aspect_and_caps_to_composition_dimensions() {
+        let (w, h) = fitted_stage_size(Some((894, 494)), Some((1280.0, 720.0)), 1.0).unwrap();
+        assert!((w - 494.0 * 16.0 / 9.0).abs() < 0.01);
+        assert!((h - 494.0).abs() < 0.01);
+
+        let (pw, ph) = fitted_stage_size(Some((1600, 1000)), Some((1080.0, 1920.0)), 2.0).unwrap();
+        assert!((pw - 500.0 * 9.0 / 16.0).abs() < 0.01);
+        assert!((ph - 500.0).abs() < 0.01);
+
+        let (sw, sh) = fitted_stage_size(Some((900, 500)), Some((320.0, 180.0)), 1.0).unwrap();
+        assert_eq!((sw, sh), (320.0, 180.0));
+
+        assert_eq!(fitted_stage_size(None, Some((1280.0, 720.0)), 1.0), None);
+        assert_eq!(fitted_stage_size(Some((900, 500)), None, 1.0), None);
     }
 }

@@ -25,29 +25,27 @@ pub fn capture_bar(theme: &ThemeVars) -> Div {
 }
 
 pub fn surface(theme: &ThemeVars) -> Div {
-    div()
+    crate::ui::primitives::floating_glass_surface(theme)
         .relative()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(chrome::OVERLAY_SURFACE_GAP))
-        .rounded(px(chrome::OVERLAY_SURFACE_RADIUS))
-        .border_2()
-        .border_color(theme.muted_foreground.opacity(0.35))
-        .bg(theme.muted_background.opacity(0.95))
-        .shadow_2xl()
         .p(px(chrome::OVERLAY_SURFACE_PADDING))
         .text_color(theme.foreground)
 }
 
-pub fn hairline(theme: &ThemeVars) -> AnyElement {
+fn group_divider_bar(theme: &ThemeVars) -> Div {
     div()
-        .mx(px(chrome::OVERLAY_HAIRLINE_INSET))
-        .h(px(chrome::OVERLAY_HAIRLINE_HEIGHT))
         .w(px(1.0))
+        .h(px(18.0))
+        .mx(px(4.0))
         .flex_none()
-        .bg(theme.border.opacity(0.7))
-        .into_any_element()
+        .bg(theme.hairline_strong)
+}
+
+pub fn group_divider(theme: &ThemeVars) -> AnyElement {
+    group_divider_bar(theme).into_any_element()
 }
 
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
@@ -196,5 +194,24 @@ mod tests {
             selected_surfaces(false, selected_surface, selected_hover, foreground),
             (None, foreground.opacity(0.15))
         );
+    }
+
+    #[test]
+    fn surface_uses_floating_glass_tokens() {
+        let theme = ThemeVars::default();
+        let mut bar = surface(&theme);
+        assert_eq!(
+            bar.style().corner_radii.top_left,
+            Some(px(chrome::OVERLAY_SURFACE_RADIUS).into())
+        );
+        assert_eq!(bar.style().border_color, Some(theme.hairline));
+        let mut divider = group_divider_bar(&theme);
+        assert_eq!(divider.style().size.width, Some(px(1.0).into()));
+        assert_eq!(divider.style().size.height, Some(px(18.0).into()));
+        assert_eq!(
+            divider.style().background,
+            Some(theme.hairline_strong.into())
+        );
+        let _ = group_divider(&theme);
     }
 }
