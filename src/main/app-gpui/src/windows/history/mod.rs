@@ -4,11 +4,13 @@ pub mod toolbar;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, size, App, Bounds, Context, Entity, FocusHandle, KeyDownEvent, Pixels,
-    Render, ScrollHandle, Styled, Window,
+    div, prelude::*, px, size, uniform_list, App, Bounds, Context, Entity, FocusHandle,
+    KeyDownEvent, Pixels, Render, ScrollHandle, ScrollStrategy, Styled, UniformListScrollHandle,
+    Window,
 };
 use herogpui::components::InputState;
 use herogpui::gpui;
@@ -19,7 +21,8 @@ use crate::system::native::TrayRect;
 use crate::theme::vars::active_theme;
 use crate::video::project::{recording_features, RecordingFeatures};
 use crate::windows::history::model::{
-    visible_items, HistoryFilter, HistoryLayout, HistorySortOrder,
+    columns_for_layout, row_count, row_for_item, row_item_range, visible_items, HistoryFilter,
+    HistoryLayout, HistorySortOrder,
 };
 use crate::windows::registry::{self, WindowKind as RegistryKind};
 
@@ -70,7 +73,11 @@ pub struct HistoryWindow {
     keyboard_navigation: bool,
     hovered_id: Option<String>,
     item_menu_open: bool,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
+    last_grid_columns: usize,
+    last_card_width: f32,
+    last_item_count: usize,
+    last_row_count: usize,
     viewport: Option<(gpui::Size<Pixels>, f32)>,
     store: Arc<ConfigStore>,
     focus_handle: FocusHandle,
@@ -90,7 +97,7 @@ impl HistoryWindow {
         let search = cx.new(|cx| InputState::new(cx));
         cx.observe(&search, |this, _, cx| {
             this.selected_index = 0;
-            this.scroll.scroll_to_item(0);
+            this.scroll_to_top();
             cx.notify();
         })
         .detach();
@@ -107,7 +114,11 @@ impl HistoryWindow {
             keyboard_navigation: false,
             hovered_id: None,
             item_menu_open: false,
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
+            last_grid_columns: model::GRID_COLUMNS,
+            last_card_width: 0.0,
+            last_item_count: 0,
+            last_row_count: 0,
             viewport: None,
             store,
             focus_handle: cx.focus_handle(),
@@ -125,6 +136,54 @@ impl HistoryWindow {
         }));
         Self::load_items(cx);
         view
+    }
+
+    fn base_scroll_handle(&self) -> ScrollHandle {
+        self.scroll.0.borrow().base_handle.clone()
+    }
+
+    fn row_gap(&self) -> f32 {
+        match self.layout {
+            HistoryLayout::Grid => crate::ui::chrome::HISTORY_GRID_GAP,
+            HistoryLayout::List => crate::ui::chrome::HISTORY_LIST_GAP,
+        }
+    }
+
+    fn scroll_to_top(&self) {
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+    }
+
+    fn scroll_to_item_index(&self, item_index: usize, grid_columns: usize) {
+        let row = row_for_item(item_index, self.layout, grid_columns);
+        self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+    }
+
+    fn item_view<'a>(
+        &self,
+        entry: &'a HistoryItem,
+        index: usize,
+        hovered_id: Option<&str>,
+        polish_available: bool,
+        theme: &'a crate::theme::vars::ThemeVars,
+    ) -> item::ItemView<'a> {
+        let media = self.media.get(&entry.id).cloned().unwrap_or_default();
+        item::ItemView {
+            item: entry,
+            index,
+            selected: self.keyboard_navigation && index == self.selected_index,
+            hovered: hovered_id == Some(entry.id.as_str()),
+            loading: !self.media.contains_key(&entry.id),
+            thumbnail: media.thumbnail,
+            features: media.features,
+            now_ms: self.now_ms,
+            polish_available: polish_available && entry.r#type == HistoryItemType::Screenshot,
+            theme,
+        }
     }
 
     fn close_if_inactive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -163,7 +222,32 @@ impl HistoryWindow {
 
     #[cfg(feature = "parity")]
     pub(crate) fn parity_item_bounds(&self, index: usize) -> Option<Bounds<Pixels>> {
-        self.scroll.bounds_for_item(index)
+        if index >= self.last_item_count || self.last_row_count == 0 {
+            return None;
+        }
+        let state = self.scroll.0.borrow();
+        let last = state.last_item_size?;
+        let scroller = state.base_handle.bounds();
+        let offset = state.base_handle.offset();
+        let row_height = last.contents.height / self.last_row_count as f32;
+        let row = row_for_item(index, self.layout, self.last_grid_columns);
+        let row_gap = px(self.row_gap());
+        let pad = px(crate::ui::chrome::HISTORY_CONTENT_PAD);
+        let (x, width) = match self.layout {
+            HistoryLayout::Grid => {
+                let cols = self.last_grid_columns.max(1);
+                let col = index % cols;
+                let x = scroller.origin.x
+                    + pad
+                    + px(col as f32 * (self.last_card_width + crate::ui::chrome::HISTORY_GRID_GAP))
+                    + offset.x;
+                (x, px(self.last_card_width))
+            }
+            HistoryLayout::List => (scroller.origin.x + pad + offset.x, last.item.width),
+        };
+        let y = scroller.origin.y + pad + row_height * row as f32 + offset.y;
+        let height = (row_height - row_gap).max(Pixels::ZERO);
+        Some(Bounds::new(gpui::point(x, y), size(width, height)))
     }
 
     pub fn toggle(tray_rect: Option<TrayRect>, cx: &mut App) {
@@ -298,6 +382,9 @@ impl HistoryWindow {
         self.closing = true;
         self.media_cancel.take();
         self.media.clear();
+        cx.background_executor()
+            .spawn(async { history_store::flush_pending() })
+            .detach();
         registry::forget(RegistryKind::History, cx);
         #[cfg(all(target_os = "macos", not(test)))]
         crate::system::window_visibility::disable_macos_transitions(window);
@@ -365,7 +452,7 @@ impl HistoryWindow {
     pub fn set_filter(&mut self, filter: HistoryFilter, cx: &mut Context<Self>) {
         self.filter = filter;
         self.selected_index = 0;
-        self.scroll.scroll_to_item(0);
+        self.scroll_to_top();
         self.persist_preferences();
         cx.notify();
     }
@@ -373,13 +460,11 @@ impl HistoryWindow {
     pub fn toggle_sort_order(&mut self, cx: &mut Context<Self>) {
         self.sort_order = self.sort_order.toggled();
         self.selected_index = 0;
-        self.scroll.scroll_to_item(0);
+        self.scroll_to_top();
         self.persist_preferences();
         cx.notify();
     }
 
-    /// Steps to the next filter, so the headless render test can cover each
-    /// visible set (including the filtered empty state).
     #[cfg(test)]
     pub fn cycle_filter_for_test(&mut self, cx: &mut Context<Self>) {
         let next = match self.filter {
@@ -395,7 +480,7 @@ impl HistoryWindow {
         let keep_selection_visible = self.selected_is_visible();
         self.layout = self.layout.toggled();
         if keep_selection_visible {
-            self.scroll.scroll_to_item(self.selected_index);
+            self.scroll_to_item_index(self.selected_index, self.last_grid_columns);
         }
         self.persist_preferences();
         cx.notify();
@@ -773,6 +858,7 @@ impl HistoryWindow {
                 this.items = retained;
                 this.media.retain(|id, _| retained_ids.contains(id));
                 this.selected_index = 0;
+                this.scroll_to_top();
                 cx.notify();
             });
         })
@@ -794,13 +880,11 @@ impl HistoryWindow {
         cx.notify();
     }
 
-    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn move_selection(&mut self, delta: isize, grid_columns: usize, cx: &mut Context<Self>) {
         let count = self.visible(cx).len();
         if count == 0 {
             return;
         }
-        // The renderer flips `isKeyboardNavigationActive` on any navigation
-        // key, so the ring appears even when the index is already clamped.
         let already_navigating = self.keyboard_navigation;
         self.keyboard_navigation = true;
         let next = (self.selected_index as isize + delta).clamp(0, count as isize - 1) as usize;
@@ -811,36 +895,42 @@ impl HistoryWindow {
             return;
         }
         self.selected_index = next;
-        self.scroll.scroll_to_item(next);
+        self.scroll_to_item_index(next, grid_columns);
         cx.notify();
     }
 
     fn selected_is_visible(&self) -> bool {
-        if !self.keyboard_navigation {
+        if !self.keyboard_navigation || self.last_row_count == 0 {
             return false;
         }
-        let Some(item) = self.scroll.bounds_for_item(self.selected_index) else {
+        let state = self.scroll.0.borrow();
+        let Some(last) = state.last_item_size else {
             return false;
         };
-        let viewport = self.scroll.bounds();
-        let offset = self.scroll.offset().y;
-        item.bottom() + offset > viewport.top() && item.top() + offset < viewport.bottom()
+        let scroller = state.base_handle.bounds();
+        let offset_y = state.base_handle.offset().y;
+        let row_height = last.contents.height / self.last_row_count as f32;
+        let row = row_for_item(self.selected_index, self.layout, self.last_grid_columns);
+        let row_gap = px(self.row_gap());
+        let item_top = scroller.top()
+            + px(crate::ui::chrome::HISTORY_CONTENT_PAD)
+            + row_height * row as f32
+            + offset_y;
+        let item_bottom = item_top + (row_height - row_gap).max(Pixels::ZERO);
+        item_bottom > scroller.top() && item_top < scroller.bottom()
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.item_menu_open || !self.focus_handle.is_focused(window) {
             return;
         }
-        let columns = if self.layout == HistoryLayout::Grid {
-            grid_layout(window).0 as isize
-        } else {
-            1
-        };
+        let grid_columns = grid_layout(window).0;
+        let columns = columns_for_layout(self.layout, grid_columns) as isize;
         match event.keystroke.key.as_str() {
-            "up" | "k" => self.move_selection(-columns, cx),
-            "down" | "j" => self.move_selection(columns, cx),
-            "left" | "h" => self.move_selection(-1, cx),
-            "right" | "l" => self.move_selection(1, cx),
+            "up" | "k" => self.move_selection(-columns, grid_columns, cx),
+            "down" | "j" => self.move_selection(columns, grid_columns, cx),
+            "left" | "h" => self.move_selection(-1, grid_columns, cx),
+            "right" | "l" => self.move_selection(1, grid_columns, cx),
             "enter" => self.open_index(self.selected_index, window, cx),
             "backspace" | "d" => self.delete_index(self.selected_index, cx),
             "escape" | "q" => self.close(window, cx),
@@ -911,111 +1001,199 @@ impl Render for HistoryWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = active_theme(cx);
         let has_items = !self.items.is_empty();
+        let (columns, card_width) = grid_layout(window);
         let viewport = (window.viewport_size(), window.scale_factor());
         if self.viewport.replace(viewport) != Some(viewport) && self.selected_is_visible() {
-            self.scroll.scroll_to_item(self.selected_index);
+            self.scroll_to_item_index(self.selected_index, columns);
         }
         let has_query = !self.search_query(cx).trim().is_empty();
-        let visible = self.visible(cx).into_iter().cloned().collect::<Vec<_>>();
+        let visible = Rc::new(self.visible(cx).into_iter().cloned().collect::<Vec<_>>());
+        let total_rows = row_count(visible.len(), self.layout, columns);
+        self.last_grid_columns = columns;
+        self.last_card_width = card_width;
+        self.last_item_count = visible.len();
+        self.last_row_count = total_rows;
+
         let polish_available = self.store.read(|config| {
             crate::windows::capture_preview::starred_wallpaper_preset(&config.wallpaper).is_some()
         });
-        let (columns, card_width) = grid_layout(window);
-        let hovered_id = if window.is_window_hovered() {
-            self.hovered_id.as_deref()
-        } else {
-            None
-        };
+        let base_scroll = self.base_scroll_handle();
 
-        let mut scroller = div()
-            .id("history-scroll")
+        let scroller: gpui::AnyElement = if self.loading {
+            div()
+                .id("history-scroll")
+                .debug_selector(|| "history-scroll".to_string())
+                .track_scroll(&base_scroll)
+                .size_full()
+                .overflow_y_scroll()
+                .p(px(crate::ui::chrome::HISTORY_CONTENT_PAD))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .debug_selector(|| "history-loading".to_string())
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.))
+                        .text_color(theme.muted_foreground)
+                        .text_center()
+                        .text_size(px(crate::ui::chrome::TEXT_SM))
+                        .child(crate::ui::icon::spinner_element("history-loading", px(16.)))
+                        .child(div().w_full().child("Loading recent captures…")),
+                )
+                .into_any_element()
+        } else if !has_items {
+            div()
+                .id("history-scroll")
+                .debug_selector(|| "history-scroll".to_string())
+                .track_scroll(&base_scroll)
+                .size_full()
+                .overflow_y_scroll()
+                .p(px(crate::ui::chrome::HISTORY_CONTENT_PAD))
+                .flex()
+                .flex_col()
+                .child(toolbar::empty_state(
+                    crate::ui::chrome::HISTORY_EMPTY_ICON,
+                    "No captures yet",
+                    Some("Take a screenshot or record a video"),
+                    &theme,
+                ))
+                .into_any_element()
+        } else if visible.is_empty() {
+            div()
+                .id("history-scroll")
+                .debug_selector(|| "history-scroll".to_string())
+                .track_scroll(&base_scroll)
+                .size_full()
+                .overflow_y_scroll()
+                .p(px(crate::ui::chrome::HISTORY_CONTENT_PAD))
+                .flex()
+                .flex_col()
+                .child(toolbar::empty_state(
+                    crate::ui::chrome::HISTORY_EMPTY_FILTER_ICON,
+                    if has_query {
+                        "No matching captures"
+                    } else {
+                        self.filter.empty_label()
+                    },
+                    None,
+                    &theme,
+                ))
+                .into_any_element()
+        } else {
+            let layout = self.layout;
+            let row_gap = self.row_gap();
+            let bottom_pad = (crate::ui::chrome::HISTORY_CONTENT_PAD - row_gap).max(0.0);
+            let viewport_width = f32::from(window.viewport_size().width);
+            let inner_width = f32::from(
+                window.pixel_snap(window.viewport_size().width)
+                    - window.pixel_snap(px(crate::ui::chrome::HISTORY_CONTENT_PAD)) * 2.0,
+            )
+            .max(0.0);
+            let window_hovered = window.is_window_hovered();
+            let list_visible = visible.clone();
+            uniform_list(
+                "history-scroll",
+                total_rows,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    let theme = active_theme(cx);
+                    let hovered_id = if window_hovered {
+                        this.hovered_id.as_deref()
+                    } else {
+                        None
+                    };
+                    range
+                        .map(|row_index| {
+                            let item_range =
+                                row_item_range(row_index, list_visible.len(), layout, columns);
+                            match layout {
+                                HistoryLayout::Grid if columns == 1 => {
+                                    let index = item_range.start;
+                                    let entry = &list_visible[index];
+                                    let view = this.item_view(
+                                        entry,
+                                        index,
+                                        hovered_id,
+                                        polish_available,
+                                        &theme,
+                                    );
+                                    let card = item::grid_card(
+                                        &view,
+                                        (card_width - 8.0).max(0.0),
+                                        columns,
+                                        cx,
+                                    );
+                                    let padded = div().p(px(4.0)).child(card);
+                                    #[cfg(feature = "parity")]
+                                    let padded = if view.selected {
+                                        padded.on_children_prepainted(|bounds, _, _| {
+                                            crate::ui::parity::record(
+                                                "history-selected-grid-card",
+                                                bounds,
+                                            );
+                                        })
+                                    } else {
+                                        padded
+                                    };
+                                    div()
+                                        .w(px(inner_width))
+                                        .pb(px(row_gap))
+                                        .child(padded)
+                                        .into_any_element()
+                                }
+                                HistoryLayout::Grid => {
+                                    let mut row = div()
+                                        .w(px(inner_width))
+                                        .pb(px(row_gap))
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(crate::ui::chrome::HISTORY_GRID_GAP));
+                                    for index in item_range {
+                                        let entry = &list_visible[index];
+                                        let view = this.item_view(
+                                            entry,
+                                            index,
+                                            hovered_id,
+                                            polish_available,
+                                            &theme,
+                                        );
+                                        row = row
+                                            .child(item::grid_card(&view, card_width, columns, cx));
+                                    }
+                                    row.into_any_element()
+                                }
+                                HistoryLayout::List => {
+                                    let index = item_range.start;
+                                    let entry = &list_visible[index];
+                                    let view = this.item_view(
+                                        entry,
+                                        index,
+                                        hovered_id,
+                                        polish_available,
+                                        &theme,
+                                    );
+                                    div()
+                                        .w(px(inner_width))
+                                        .pb(px(row_gap))
+                                        .child(item::list_row(&view, viewport_width, cx))
+                                        .into_any_element()
+                                }
+                            }
+                        })
+                        .collect()
+                }),
+            )
             .debug_selector(|| "history-scroll".to_string())
             .track_scroll(&self.scroll)
             .size_full()
-            .overflow_y_scroll()
-            .p(px(crate::ui::chrome::HISTORY_CONTENT_PAD))
-            .flex()
-            .when(self.layout == HistoryLayout::Grid, |el| {
-                el.flex_row()
-                    .flex_wrap()
-                    .content_start()
-                    .gap(px(crate::ui::chrome::HISTORY_GRID_GAP))
-            })
-            .when(self.layout == HistoryLayout::List, |el| {
-                el.flex_col().gap(px(crate::ui::chrome::HISTORY_LIST_GAP))
-            });
-
-        if self.loading {
-            scroller = scroller.flex_col().child(
-                div()
-                    .debug_selector(|| "history-loading".to_string())
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.))
-                    .text_color(theme.muted_foreground)
-                    .text_center()
-                    .text_size(px(crate::ui::chrome::TEXT_SM))
-                    .child(crate::ui::icon::spinner_element("history-loading", px(16.)))
-                    .child(div().w_full().child("Loading recent captures…")),
-            );
-        } else if !has_items {
-            scroller = scroller.flex_col().child(toolbar::empty_state(
-                crate::ui::chrome::HISTORY_EMPTY_ICON,
-                "No captures yet",
-                Some("Take a screenshot or record a video"),
-                &theme,
-            ));
-        } else if visible.is_empty() {
-            scroller = scroller.flex_col().child(toolbar::empty_state(
-                crate::ui::chrome::HISTORY_EMPTY_FILTER_ICON,
-                if has_query {
-                    "No matching captures"
-                } else {
-                    self.filter.empty_label()
-                },
-                None,
-                &theme,
-            ));
-        } else {
-            for (index, entry) in visible.iter().enumerate() {
-                let media = self.media.get(&entry.id).cloned().unwrap_or_default();
-                let view = item::ItemView {
-                    item: entry,
-                    index,
-                    selected: self.keyboard_navigation && index == self.selected_index,
-                    hovered: hovered_id == Some(entry.id.as_str()),
-                    loading: !self.media.contains_key(&entry.id),
-                    thumbnail: media.thumbnail,
-                    features: media.features,
-                    now_ms: self.now_ms,
-                    polish_available: polish_available
-                        && entry.r#type == HistoryItemType::Screenshot,
-                    theme: &theme,
-                };
-                scroller = scroller.child(match self.layout {
-                    HistoryLayout::Grid if columns == 1 => {
-                        let card = item::grid_card(&view, (card_width - 8.0).max(0.0), columns, cx);
-                        let padded = div().p(px(4.0)).child(card);
-                        #[cfg(feature = "parity")]
-                        let padded = if view.selected {
-                            padded.on_children_prepainted(|bounds, _, _| {
-                                crate::ui::parity::record("history-selected-grid-card", bounds);
-                            })
-                        } else {
-                            padded
-                        };
-                        padded.into_any_element()
-                    }
-                    HistoryLayout::Grid => item::grid_card(&view, card_width, columns, cx),
-                    HistoryLayout::List => {
-                        item::list_row(&view, f32::from(window.viewport_size().width), cx)
-                    }
-                });
-            }
-        }
+            .pt(px(crate::ui::chrome::HISTORY_CONTENT_PAD))
+            .px(px(crate::ui::chrome::HISTORY_CONTENT_PAD))
+            .pb(px(bottom_pad))
+            .into_any_element()
+        };
 
         let background =
             if cfg!(target_os = "macos") && !crate::system::reduced_transparency::enabled() {
@@ -1079,7 +1257,7 @@ impl Render for HistoryWindow {
                     .child(scroller)
                     .child(crate::windows::scrollbars::app_vertical(
                         "history-scrollbar",
-                        &self.scroll,
+                        &base_scroll,
                     )),
             );
         crate::ui::window_root::focus_root(content, window, cx)
@@ -1485,7 +1663,11 @@ mod tests {
                 keyboard_navigation: true,
                 hovered_id: None,
                 item_menu_open: false,
-                scroll: ScrollHandle::new(),
+                scroll: UniformListScrollHandle::new(),
+                last_grid_columns: model::GRID_COLUMNS,
+                last_card_width: 0.0,
+                last_item_count: 0,
+                last_row_count: 0,
                 viewport: None,
                 store: store.clone(),
                 focus_handle,
@@ -1715,7 +1897,11 @@ mod tests {
                 keyboard_navigation: false,
                 hovered_id: None,
                 item_menu_open: false,
-                scroll: ScrollHandle::new(),
+                scroll: UniformListScrollHandle::new(),
+                last_grid_columns: model::GRID_COLUMNS,
+                last_card_width: 0.0,
+                last_item_count: 0,
+                last_row_count: 0,
                 viewport: None,
                 store,
                 focus_handle,
@@ -1772,7 +1958,7 @@ mod tests {
                     history.update(cx, |history, cx| {
                         history.selected_index = 0;
                         history.keyboard_navigation = false;
-                        history.scroll.scroll_to_item(0);
+                        history.scroll_to_top();
                         cx.notify();
                     });
                 });
@@ -1835,7 +2021,7 @@ mod tests {
                         history.layout = HistoryLayout::Grid;
                         history.selected_index = 0;
                         history.keyboard_navigation = false;
-                        history.scroll.scroll_to_item(0);
+                        history.scroll_to_top();
                         cx.notify();
                     });
                 });
@@ -1848,7 +2034,7 @@ mod tests {
                 history.update(cx, |history, cx| {
                     history.selected_index = 2;
                     history.keyboard_navigation = true;
-                    history.scroll.scroll_to_item(2);
+                    history.scroll_to_item_index(2, history.last_grid_columns);
                     cx.notify();
                 });
             });
@@ -1885,7 +2071,7 @@ mod tests {
             history.update(cx, |history, cx| {
                 history.selected_index = 2;
                 history.keyboard_navigation = true;
-                history.scroll.scroll_to_item(2);
+                history.scroll_to_item_index(2, history.last_grid_columns);
                 cx.notify();
             });
         });
@@ -1930,30 +2116,33 @@ mod tests {
         });
         visual.settle();
         let first = visual.expect("history-card-first");
-        let selected = visual.expect("history-card-third");
         let scroller = visual.expect("history-scroll");
         let first_offset = first.top() - scroller.top();
-        assert!(selected.top() >= scroller.bottom());
+        assert!(visual
+            .debug_bounds("history-card-third")
+            .is_none_or(|selected| selected.top() >= scroller.bottom()));
         visual.simulate_resize(size(px(142.0), px(364.0)));
         let first = visual.expect("history-card-first");
-        let selected = visual.expect("history-card-third");
         let scroller = visual.expect("history-scroll");
         assert_eq!(first.top() - scroller.top(), first_offset);
         assert!(
-            selected.top() >= scroller.bottom(),
+            visual
+                .debug_bounds("history-card-third")
+                .is_none_or(|selected| selected.top() >= scroller.bottom()),
             "resize must preserve the manually scrolled position"
         );
         let actions = visual.expect("history-toolbar-actions");
         visual.click_at(gpui::point(actions.right() - px(12.0), actions.center().y));
         let first = visual.expect("history-row-first");
-        let selected = visual.expect("history-row-third");
         let scroller = visual.expect("history-scroll");
         assert_eq!(
             first.top() - scroller.top(),
             px(crate::ui::chrome::HISTORY_CONTENT_PAD)
         );
         assert!(
-            selected.top() >= scroller.bottom(),
+            visual
+                .debug_bounds("history-row-third")
+                .is_none_or(|selected| selected.top() >= scroller.bottom()),
             "layout change must preserve the manually scrolled position"
         );
         visual.click_at(gpui::point(actions.right() - px(12.0), actions.center().y));
@@ -1961,7 +2150,7 @@ mod tests {
             history.update(cx, |history, cx| {
                 history.selected_index = 0;
                 history.keyboard_navigation = false;
-                history.scroll.scroll_to_item(0);
+                history.scroll_to_top();
                 window.focus(&history.focus_handle, cx);
                 cx.notify();
             });
@@ -2065,7 +2254,7 @@ mod tests {
                         visual.update(|_, cx| {
                             history.update(cx, |history, cx| {
                                 history.selected_index = index;
-                                history.scroll.scroll_to_item(index);
+                                history.scroll_to_item_index(index, history.last_grid_columns);
                                 cx.notify();
                             });
                         });
@@ -2135,7 +2324,7 @@ mod tests {
                 history.layout = HistoryLayout::List;
                 history.selected_index = 0;
                 history.keyboard_navigation = true;
-                history.scroll.scroll_to_item(0);
+                history.scroll_to_top();
                 cx.notify();
             });
         });
@@ -2190,7 +2379,7 @@ mod tests {
             history.update(cx, |history, cx| {
                 history.layout = HistoryLayout::Grid;
                 history.selected_index = 0;
-                history.scroll.scroll_to_item(0);
+                history.scroll_to_top();
                 cx.notify();
             });
         });
@@ -2469,8 +2658,55 @@ mod tests {
         visual.run_until_parked();
         assert!(history.read_with(visual, |history, _| history.items[0].pinned));
         assert!(visual.debug_bounds("history-pinned-alpha").is_some());
+        history_store::flush_pending();
         let saved: Vec<HistoryItem> =
             serde_json::from_slice(&std::fs::read(&history_path).unwrap()).unwrap();
         assert!(saved[0].pinned);
+    }
+
+    #[herogpui::test]
+    fn history_virtualizes_offscreen_rows_in_grid_and_list_layouts(cx: &mut gpui::TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(ConfigStore::load_at(directory.path().join("config.json")).unwrap());
+        cx.update(|cx| crate::state::set_test_state(cx, store.clone()));
+        let items: Vec<HistoryItem> = (0..50)
+            .map(|index| HistoryItem {
+                id: format!("item-{index}"),
+                timestamp: 100 - index as i64,
+                original_path: String::new(),
+                r#type: HistoryItemType::Screenshot,
+                editor_state: None,
+                duration: None,
+                pinned: false,
+            })
+            .collect();
+
+        let (history, visual) = herogpui::test::open_window(cx, |window, cx| {
+            let mut history = HistoryWindow::new(store.clone(), window, cx);
+            history.loading = false;
+            history.items = items;
+            history.filter = HistoryFilter::All;
+            history.sort_order = HistorySortOrder::Newest;
+            history.layout = HistoryLayout::Grid;
+            history
+        });
+        visual.simulate_resize(size(px(400.0), px(500.0)));
+        visual.settle();
+
+        assert!(visual.debug_bounds("history-card-item-0").is_some());
+        assert!(visual.debug_bounds("history-card-item-1").is_some());
+        assert!(visual.debug_bounds("history-card-item-49").is_none());
+
+        visual.update(|_, cx| {
+            history.update(cx, |history, cx| {
+                history.layout = HistoryLayout::List;
+                history.scroll_to_top();
+                cx.notify();
+            });
+        });
+        visual.settle();
+
+        assert!(visual.debug_bounds("history-row-item-0").is_some());
+        assert!(visual.debug_bounds("history-row-item-49").is_none());
     }
 }

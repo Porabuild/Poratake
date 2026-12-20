@@ -106,6 +106,37 @@ pub fn calculate_layout(
     video_height: f64,
     zoom: Option<ZoomInfo>,
 ) -> Layout {
+    match style.normalized_layout_mode() {
+        "split" => {
+            let pad = default_stage_padding(style, video_width, video_height);
+            return split_scene_layout(
+                style,
+                video_width,
+                video_height,
+                video_width,
+                video_height,
+                pad,
+            )
+            .camera
+            .unwrap_or_default();
+        }
+        "camera-focus" => {
+            let pad = default_stage_padding(style, video_width, video_height);
+            return camera_focus_scene_layout(
+                style,
+                video_width,
+                video_height,
+                video_width,
+                video_height,
+                pad,
+            )
+            .camera
+            .unwrap_or_default();
+        }
+        "screen-only" => return Layout::default(),
+        _ => {}
+    }
+
     let (base_width, base_height) =
         overlay_dimensions(video_width, video_height, &style.size, &style.shape);
     let scale = zoom_scale(zoom);
@@ -133,6 +164,165 @@ pub fn calculate_layout(
         width,
         height,
         border_radius: (style.border_radius / 100.0) * max_border_radius,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneLayout {
+    pub screen: Layout,
+    pub camera: Option<Layout>,
+    pub camera_on_top: bool,
+}
+
+fn default_stage_padding(style: &CameraStyle, canvas_width: f64, canvas_height: f64) -> f64 {
+    let pad = (style.padding.clamp(1.5, 6.0) / 100.0) * canvas_width.min(canvas_height);
+    pad.min(canvas_width * 0.25).min(canvas_height * 0.25)
+}
+
+fn split_scene_layout(
+    style: &CameraStyle,
+    canvas_width: f64,
+    canvas_height: f64,
+    content_width: f64,
+    content_height: f64,
+    stage_pad: f64,
+) -> SceneLayout {
+    let stage_x = stage_pad;
+    let stage_y = stage_pad;
+    let stage_w = (canvas_width - stage_pad * 2.0).max(2.0);
+    let stage_h = (canvas_height - stage_pad * 2.0).max(2.0);
+    let gap = (stage_w * 0.02).max(1.0);
+    let usable_w = (stage_w - gap).max(2.0);
+    let max_screen_w = (usable_w * 0.68).round().max(1.0);
+    let content_aspect = if content_height > 0.0 && content_width > 0.0 {
+        content_width / content_height
+    } else {
+        16.0 / 9.0
+    };
+    let (screen_w, panel_h) = if max_screen_w / content_aspect <= stage_h {
+        (max_screen_w, (max_screen_w / content_aspect).max(1.0))
+    } else {
+        let height = stage_h.max(1.0);
+        let width = (height * content_aspect).min(max_screen_w).max(1.0);
+        (width, height)
+    };
+    let camera_w = (usable_w - screen_w).max(1.0);
+    let panel_top = stage_y + (stage_h - panel_h) / 2.0;
+    let radius_scale = (style.border_radius / 50.0).clamp(0.0, 2.0);
+    let short_panel = panel_h.min(camera_w).min(screen_w);
+    let border_radius = (short_panel * 0.05 * radius_scale).min(short_panel * 0.15);
+
+    SceneLayout {
+        screen: Layout {
+            left: stage_x,
+            top: panel_top,
+            width: screen_w,
+            height: panel_h,
+            border_radius,
+        },
+        camera: Some(Layout {
+            left: stage_x + screen_w + gap,
+            top: panel_top,
+            width: camera_w,
+            height: panel_h,
+            border_radius,
+        }),
+        camera_on_top: true,
+    }
+}
+
+fn camera_focus_scene_layout(
+    style: &CameraStyle,
+    canvas_width: f64,
+    canvas_height: f64,
+    content_width: f64,
+    content_height: f64,
+    stage_pad: f64,
+) -> SceneLayout {
+    let stage_x = stage_pad;
+    let stage_y = stage_pad;
+    let stage_w = (canvas_width - stage_pad * 2.0).max(2.0);
+    let stage_h = (canvas_height - stage_pad * 2.0).max(2.0);
+    let radius_scale = (style.border_radius / 50.0).clamp(0.0, 2.0);
+    let stage_short = stage_w.min(stage_h);
+    let camera_radius = (stage_short * 0.025 * radius_scale).min(stage_short * 0.1);
+
+    let content_aspect = if content_height > 0.0 && content_width > 0.0 {
+        content_width / content_height
+    } else {
+        16.0 / 9.0
+    };
+    let mut inset_w = (stage_w * 0.28).round().max(1.0);
+    let mut inset_h = (inset_w / content_aspect).round().max(1.0);
+    if inset_h > stage_h * 0.38 {
+        inset_h = (stage_h * 0.38).round().max(1.0);
+        inset_w = (inset_h * content_aspect).round().max(1.0);
+    }
+    inset_w = inset_w.min(stage_w * 0.5).max(1.0);
+    inset_h = inset_h.min(stage_h * 0.5).max(1.0);
+    let inset_pad = (stage_short * 0.035).max(1.0);
+    let inset_short = inset_w.min(inset_h);
+    let screen_radius = (inset_short * 0.06 * radius_scale)
+        .min(16.0)
+        .min(inset_short * 0.25);
+
+    SceneLayout {
+        screen: Layout {
+            left: stage_x + stage_w - inset_w - inset_pad,
+            top: stage_y + stage_h - inset_h - inset_pad,
+            width: inset_w,
+            height: inset_h,
+            border_radius: screen_radius,
+        },
+        camera: Some(Layout {
+            left: stage_x,
+            top: stage_y,
+            width: stage_w,
+            height: stage_h,
+            border_radius: camera_radius,
+        }),
+        camera_on_top: false,
+    }
+}
+
+pub fn calculate_scene_layout(
+    style: &CameraStyle,
+    wallpaper_layout: &crate::video::composition::wallpaper::Layout,
+    content_width: f64,
+    content_height: f64,
+    camera_active: bool,
+) -> Option<SceneLayout> {
+    if !camera_active || !style.visible {
+        return None;
+    }
+    let canvas_width = wallpaper_layout.composition_width;
+    let canvas_height = wallpaper_layout.composition_height;
+    let wallpaper_pad = wallpaper_layout.video_x.min(wallpaper_layout.video_y);
+    let stage_pad = if wallpaper_pad > 0.0 {
+        wallpaper_pad
+            .min(canvas_width * 0.25)
+            .min(canvas_height * 0.25)
+    } else {
+        default_stage_padding(style, canvas_width, canvas_height)
+    };
+    match style.normalized_layout_mode() {
+        "split" => Some(split_scene_layout(
+            style,
+            canvas_width,
+            canvas_height,
+            content_width,
+            content_height,
+            stage_pad,
+        )),
+        "camera-focus" => Some(camera_focus_scene_layout(
+            style,
+            canvas_width,
+            canvas_height,
+            content_width,
+            content_height,
+            stage_pad,
+        )),
+        _ => None,
     }
 }
 
@@ -343,7 +533,8 @@ pub(super) fn render(
     config: &RenderConfig<'_>,
     shadows: &mut PathShadowCache,
 ) {
-    if !config.camera_style.visible {
+    if !config.camera_style.visible || config.camera_style.normalized_layout_mode() == "screen-only"
+    {
         return;
     }
     if config.camera_visible_ranges.is_some()
@@ -377,20 +568,44 @@ pub(super) fn render(
         return;
     }
 
-    let left = config.offset_x + layout.left;
-    let top = config.offset_y + layout.top;
+    render_in_layout(
+        canvas,
+        source,
+        layout,
+        config.offset_x,
+        config.offset_y,
+        alpha,
+        config.camera_style,
+        shadows,
+    );
+}
+
+pub(super) fn render_in_layout(
+    canvas: &mut Canvas,
+    source: PixmapRef<'_>,
+    layout: Layout,
+    offset_x: f64,
+    offset_y: f64,
+    alpha: f64,
+    style: &CameraStyle,
+    shadows: &mut PathShadowCache,
+) {
+    if source.width() == 0
+        || source.height() == 0
+        || layout.width <= 0.0
+        || layout.height <= 0.0
+        || alpha <= 0.0
+    {
+        return;
+    }
+
+    let left = offset_x + layout.left;
+    let top = offset_y + layout.top;
 
     canvas.save();
     canvas.set_global_alpha(alpha as f32);
 
-    render_shadow(
-        canvas,
-        left,
-        top,
-        layout,
-        config.camera_style.shadow,
-        shadows,
-    );
+    render_shadow(canvas, left, top, layout, style.shadow, shadows);
 
     let clip = if layout.border_radius > 0.0 {
         rounded_rect_path(
@@ -417,7 +632,7 @@ pub(super) fn render(
         canvas.clip_path(&clip, FillRule::Winding);
     }
 
-    if config.camera_style.mirrored {
+    if style.mirrored {
         let center_x = left + layout.width / 2.0;
         let center_y = top + layout.height / 2.0;
         canvas.translate(center_x as f32, center_y as f32);
@@ -425,7 +640,6 @@ pub(super) fn render(
         canvas.translate(-center_x as f32, -center_y as f32);
     }
 
-    // Cover: the bubble is filled and the overflowing axis is cropped.
     let source_aspect = source.width() as f64 / source.height() as f64;
     let target_aspect = layout.width / layout.height;
     let (draw_width, draw_height, draw_x, draw_y) = if source_aspect > target_aspect {
@@ -685,5 +899,88 @@ mod tests {
         let y = (layout.top + layout.height / 2.0) as u32;
         let index = ((y * 400 + x) * 4) as usize;
         assert!(canvas.pixmap().data()[index + 1] > 100);
+    }
+
+    #[test]
+    fn scene_layout_computes_split_and_camera_focus_and_falls_back_when_inactive() {
+        let wallpaper = crate::video::composition::wallpaper::Layout {
+            composition_width: 1920.0,
+            composition_height: 1080.0,
+            video_x: 0.0,
+            video_y: 0.0,
+            video_clip_radius: 0.0,
+            shadow: None,
+        };
+
+        let mut split_style = style();
+        split_style.layout_mode = "split".into();
+        assert!(calculate_scene_layout(&split_style, &wallpaper, 1920.0, 1080.0, false).is_none());
+        let split = calculate_scene_layout(&split_style, &wallpaper, 1920.0, 1080.0, true)
+            .expect("split layout");
+        let split_cam = split.camera.expect("split camera");
+        assert!(split.camera_on_top);
+        assert!(split.screen.width > split_cam.width * 1.8);
+        assert!(split_cam.left > split.screen.left + split.screen.width);
+        assert!((split.screen.top - split_cam.top).abs() < 1e-6);
+        assert!((split.screen.height - split_cam.height).abs() < 1e-6);
+        assert!((split.screen.border_radius - split_cam.border_radius).abs() < 1e-6);
+
+        let mut focus_style = style();
+        focus_style.layout_mode = "camera-focus".into();
+        assert!(calculate_scene_layout(&focus_style, &wallpaper, 1920.0, 1080.0, false).is_none());
+        let focus = calculate_scene_layout(&focus_style, &wallpaper, 1920.0, 1080.0, true)
+            .expect("camera-focus layout");
+        let focus_cam = focus.camera.expect("focus camera");
+        assert!(!focus.camera_on_top);
+        assert!(focus_cam.width > focus.screen.width * 2.5);
+        assert!(focus.screen.left > focus_cam.left + focus_cam.width * 0.5);
+        assert!(focus.screen.top > focus_cam.top + focus_cam.height * 0.5);
+
+        let pip_style = style();
+        assert!(calculate_scene_layout(&pip_style, &wallpaper, 1920.0, 1080.0, true).is_none());
+
+        let mut screen_only = style();
+        screen_only.layout_mode = "screen-only".into();
+        assert!(calculate_scene_layout(&screen_only, &wallpaper, 1920.0, 1080.0, true).is_none());
+        assert_eq!(
+            calculate_layout(&screen_only, 1920.0, 1080.0, None),
+            Layout::default()
+        );
+    }
+
+    #[test]
+    fn split_layout_preserves_screen_aspect_ratio_for_portrait_and_square_content() {
+        let wallpaper = crate::video::composition::wallpaper::Layout {
+            composition_width: 1920.0,
+            composition_height: 1080.0,
+            video_x: 100.0,
+            video_y: 80.0,
+            video_clip_radius: 14.0,
+            shadow: None,
+        };
+        let mut split_style = style();
+        split_style.layout_mode = "split".into();
+
+        for (content_w, content_h) in [(1080.0, 1920.0), (1080.0, 1080.0), (1920.0, 1080.0)] {
+            let expected_aspect = content_w / content_h;
+            let scene =
+                calculate_scene_layout(&split_style, &wallpaper, content_w, content_h, true)
+                    .expect("split scene");
+            let camera = scene.camera.expect("split camera");
+            let actual_aspect = scene.screen.width / scene.screen.height;
+
+            assert!(
+                (actual_aspect - expected_aspect).abs() < 1e-6,
+                "{content_w}x{content_h}: actual={actual_aspect}, expected={expected_aspect}"
+            );
+            assert!(scene.screen.left >= 0.0);
+            assert!(scene.screen.top >= 0.0);
+            assert!(scene.screen.top + scene.screen.height <= 1080.0 + 1e-6);
+            assert!(camera.left > scene.screen.left + scene.screen.width);
+            assert!(camera.width > 0.0);
+            assert!(camera.left + camera.width <= 1920.0 + 1e-6);
+            assert!((scene.screen.height - camera.height).abs() < 1e-6);
+            assert!((scene.screen.top - camera.top).abs() < 1e-6);
+        }
     }
 }

@@ -110,6 +110,34 @@ pub enum HistoryLayout {
 
 pub const GRID_COLUMNS: usize = 2;
 
+pub fn columns_for_layout(layout: HistoryLayout, grid_columns: usize) -> usize {
+    match layout {
+        HistoryLayout::Grid => grid_columns.max(1),
+        HistoryLayout::List => 1,
+    }
+}
+
+pub fn row_count(item_count: usize, layout: HistoryLayout, grid_columns: usize) -> usize {
+    let columns = columns_for_layout(layout, grid_columns);
+    item_count.div_ceil(columns)
+}
+
+pub fn row_for_item(item_index: usize, layout: HistoryLayout, grid_columns: usize) -> usize {
+    item_index / columns_for_layout(layout, grid_columns)
+}
+
+pub fn row_item_range(
+    row_index: usize,
+    item_count: usize,
+    layout: HistoryLayout,
+    grid_columns: usize,
+) -> std::ops::Range<usize> {
+    let columns = columns_for_layout(layout, grid_columns);
+    let start = row_index.saturating_mul(columns).min(item_count);
+    let end = start.saturating_add(columns).min(item_count);
+    start..end
+}
+
 impl HistoryLayout {
     pub fn toggled(self) -> Self {
         match self {
@@ -302,5 +330,33 @@ mod tests {
         for layout in [HistoryLayout::Grid, HistoryLayout::List] {
             assert_eq!(HistoryLayout::parse(layout.as_str()), layout);
         }
+    }
+
+    #[test]
+    fn virtualized_row_math_chunks_grid_and_list_layouts() {
+        assert_eq!(row_count(0, HistoryLayout::Grid, 2), 0);
+        assert_eq!(row_count(1, HistoryLayout::Grid, 2), 1);
+        assert_eq!(row_count(2, HistoryLayout::Grid, 2), 1);
+        assert_eq!(row_count(3, HistoryLayout::Grid, 2), 2);
+        assert_eq!(row_count(5, HistoryLayout::Grid, 2), 3);
+        assert_eq!(row_count(5, HistoryLayout::Grid, 1), 5);
+        assert_eq!(row_count(5, HistoryLayout::Grid, 0), 5);
+        assert_eq!(row_count(5, HistoryLayout::List, 2), 5);
+
+        assert_eq!(row_for_item(0, HistoryLayout::Grid, 2), 0);
+        assert_eq!(row_for_item(1, HistoryLayout::Grid, 2), 0);
+        assert_eq!(row_for_item(2, HistoryLayout::Grid, 2), 1);
+        assert_eq!(row_for_item(3, HistoryLayout::Grid, 2), 1);
+        assert_eq!(row_for_item(4, HistoryLayout::Grid, 2), 2);
+        assert_eq!(row_for_item(3, HistoryLayout::Grid, 1), 3);
+        assert_eq!(row_for_item(3, HistoryLayout::List, 2), 3);
+
+        assert_eq!(row_item_range(0, 5, HistoryLayout::Grid, 2), 0..2);
+        assert_eq!(row_item_range(1, 5, HistoryLayout::Grid, 2), 2..4);
+        assert_eq!(row_item_range(2, 5, HistoryLayout::Grid, 2), 4..5);
+        assert_eq!(row_item_range(3, 5, HistoryLayout::Grid, 2), 5..5);
+        assert_eq!(row_item_range(0, 0, HistoryLayout::Grid, 2), 0..0);
+        assert_eq!(row_item_range(2, 5, HistoryLayout::Grid, 1), 2..3);
+        assert_eq!(row_item_range(2, 5, HistoryLayout::List, 2), 2..3);
     }
 }

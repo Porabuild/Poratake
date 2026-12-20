@@ -49,6 +49,10 @@ impl Default for CursorStyle {
     }
 }
 
+fn default_camera_layout_mode() -> String {
+    "pip".into()
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CameraStyle {
@@ -60,6 +64,19 @@ pub struct CameraStyle {
     pub padding: f64,
     pub shadow: f64,
     pub mirrored: bool,
+    #[serde(default = "default_camera_layout_mode")]
+    pub layout_mode: String,
+}
+
+impl CameraStyle {
+    pub fn normalized_layout_mode(&self) -> &'static str {
+        match self.layout_mode.as_str() {
+            "split" => "split",
+            "camera-focus" => "camera-focus",
+            "screen-only" => "screen-only",
+            _ => "pip",
+        }
+    }
 }
 
 impl Default for CameraStyle {
@@ -73,6 +90,7 @@ impl Default for CameraStyle {
             padding: 3.0,
             shadow: 100.0,
             mirrored: true,
+            layout_mode: default_camera_layout_mode(),
         }
     }
 }
@@ -128,6 +146,8 @@ pub struct AudioStyle {
     pub mic_audio_enabled: bool,
     pub system_audio_volume: f64,
     pub mic_audio_volume: f64,
+    #[serde(default)]
+    pub mic_noise_reduction: bool,
     pub keyboard_sound_enabled: bool,
     pub keyboard_sound_volume: f64,
     pub keyboard_sound_type: String,
@@ -140,6 +160,7 @@ impl Default for AudioStyle {
             mic_audio_enabled: true,
             system_audio_volume: 1.0,
             mic_audio_volume: 1.0,
+            mic_noise_reduction: false,
             keyboard_sound_enabled: false,
             keyboard_sound_volume: 0.7,
             keyboard_sound_type: "cherry-blue".into(),
@@ -689,5 +710,70 @@ mod tests {
             );
         }
         assert_eq!(slider_step("not-a-slider"), None);
+    }
+
+    #[test]
+    fn camera_style_layout_mode_defaults_normalizes_and_deserializes_legacy_json() {
+        let default = CameraStyle::default();
+        assert_eq!(default.layout_mode, "pip");
+        assert_eq!(default.normalized_layout_mode(), "pip");
+
+        let serialized = serde_json::to_value(&default).expect("serialize camera style");
+        assert_eq!(serialized["layoutMode"], "pip");
+
+        let legacy: CameraStyle = serde_json::from_value(serde_json::json!({
+            "visible": true,
+            "position": "top-left",
+            "shape": "rectangle",
+            "size": "large",
+            "borderRadius": 25.0,
+            "padding": 4.0,
+            "shadow": 50.0,
+            "mirrored": false
+        }))
+        .expect("deserialize legacy camera style");
+        assert_eq!(legacy.layout_mode, "pip");
+        assert_eq!(legacy.normalized_layout_mode(), "pip");
+        assert_eq!(legacy.position, "top-left");
+
+        for (raw, expected) in [
+            ("pip", "pip"),
+            ("split", "split"),
+            ("camera-focus", "camera-focus"),
+            ("screen-only", "screen-only"),
+            ("", "pip"),
+            ("unknown-mode", "pip"),
+        ] {
+            let style = CameraStyle {
+                layout_mode: raw.into(),
+                ..CameraStyle::default()
+            };
+            assert_eq!(style.normalized_layout_mode(), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn audio_style_mic_noise_reduction_defaults_false_and_deserializes_legacy_json() {
+        let default = AudioStyle::default();
+        assert!(!default.mic_noise_reduction);
+
+        let serialized = serde_json::to_value(&default).expect("serialize audio style");
+        assert_eq!(serialized["micNoiseReduction"], false);
+
+        let legacy: AudioStyle = serde_json::from_value(serde_json::json!({
+            "systemAudioEnabled": true,
+            "micAudioEnabled": true,
+            "systemAudioVolume": 0.8,
+            "micAudioVolume": 0.9
+        }))
+        .expect("deserialize legacy audio style");
+        assert!(!legacy.mic_noise_reduction);
+        assert_eq!(legacy.mic_audio_volume, 0.9);
+
+        let enabled: AudioStyle = serde_json::from_value(serde_json::json!({
+            "micNoiseReduction": true
+        }))
+        .expect("deserialize audio style with noise reduction");
+        assert!(enabled.mic_noise_reduction);
     }
 }

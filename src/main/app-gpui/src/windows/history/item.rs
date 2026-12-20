@@ -508,9 +508,14 @@ pub fn list_row(view: &ItemView, width: f32, cx: &mut Context<HistoryWindow>) ->
         .when(view.selected, |el| {
             el.shadow(selection_shadow(theme.primary))
         })
+        .w_full()
         .flex()
         .when(stacked, |el| el.flex_col().items_start())
-        .when(!stacked, |el| el.flex_row().items_center())
+        .when(!stacked, |el| {
+            el.flex_row()
+                .items_center()
+                .min_h(px(LIST_THUMB_HEIGHT + LIST_ROW_PADDING * 2.0 + 4.0))
+        })
         .gap(px(LIST_ROW_GAP))
         .p(px(LIST_ROW_PADDING))
         .rounded(px(chrome::RADIUS_LG))

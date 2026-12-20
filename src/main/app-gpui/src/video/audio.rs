@@ -313,6 +313,239 @@ pub fn time_stretch(samples: &[i16], speed: f64) -> Pcm {
     result
 }
 
+const VOICE_CLARITY_HPF_HZ: f64 = 85.0;
+const VOICE_CLARITY_PRESENCE_HZ: f64 = 3000.0;
+const VOICE_CLARITY_PRESENCE_GAIN_DB: f64 = 2.5;
+const VOICE_CLARITY_PRESENCE_Q: f64 = 1.0;
+const VOICE_CLARITY_RMS_SECONDS: f64 = 0.010;
+const VOICE_CLARITY_ATTACK_SECONDS: f64 = 0.005;
+const VOICE_CLARITY_RELEASE_SECONDS: f64 = 0.080;
+const VOICE_CLARITY_FLOOR_DOWN_SECONDS: f64 = 0.050;
+const VOICE_CLARITY_FLOOR_UP_SECONDS: f64 = 0.400;
+const VOICE_CLARITY_MIN_NOISE_FLOOR: f64 = 0.0015;
+const VOICE_CLARITY_MAX_NOISE_FLOOR: f64 = 0.035;
+const VOICE_CLARITY_INITIAL_NOISE_FLOOR: f64 = 0.008;
+const VOICE_CLARITY_GATE_RATIO: f64 = 2.2;
+const VOICE_CLARITY_FLOOR_GAIN: f64 = 0.12;
+const VOICE_CLARITY_LIMITER_THRESHOLD: f32 = 0.95;
+
+#[derive(Clone, Copy, Debug)]
+struct BiquadCoeffs {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+}
+
+impl BiquadCoeffs {
+    fn identity() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+        }
+    }
+
+    fn butterworth_high_pass(cutoff_hz: f64, sample_rate: f64) -> Self {
+        if !sample_rate.is_finite() || sample_rate <= 0.0 {
+            return Self::identity();
+        }
+        let clamped_hz = cutoff_hz.clamp(1.0, sample_rate * 0.45);
+        let w0 = std::f64::consts::TAU * clamped_hz / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 + cos_w0) * 0.5) / a0,
+            b1: -(1.0 + cos_w0) / a0,
+            b2: ((1.0 + cos_w0) * 0.5) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+        }
+    }
+
+    fn peaking_eq(center_hz: f64, gain_db: f64, q: f64, sample_rate: f64) -> Self {
+        if !sample_rate.is_finite() || sample_rate <= center_hz * 2.2 || q <= 0.0 {
+            return Self::identity();
+        }
+        let a = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = std::f64::consts::TAU * center_hz / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q);
+        let a0 = 1.0 + alpha / a;
+        Self {
+            b0: (1.0 + alpha * a) / a0,
+            b1: (-2.0 * cos_w0) / a0,
+            b2: (1.0 - alpha * a) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha / a) / a0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct BiquadState {
+    z1: f64,
+    z2: f64,
+}
+
+impl BiquadState {
+    fn process(&mut self, coeffs: BiquadCoeffs, input: f64) -> f64 {
+        let output = coeffs.b0 * input + self.z1;
+        self.z1 = coeffs.b1 * input - coeffs.a1 * output + self.z2;
+        self.z2 = coeffs.b2 * input - coeffs.a2 * output;
+        output
+    }
+}
+
+fn smoothing_coeff(time_seconds: f64, sample_rate: f64) -> f64 {
+    if !sample_rate.is_finite() || sample_rate <= 0.0 || time_seconds <= 0.0 {
+        return 1.0;
+    }
+    1.0 - (-1.0 / (time_seconds * sample_rate)).exp()
+}
+
+fn soft_limit(sample: f32) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
+    let abs = sample.abs();
+    if abs <= VOICE_CLARITY_LIMITER_THRESHOLD {
+        return sample;
+    }
+    let headroom = 1.0 - VOICE_CLARITY_LIMITER_THRESHOLD;
+    let excess = (abs - VOICE_CLARITY_LIMITER_THRESHOLD) / headroom;
+    let limited = VOICE_CLARITY_LIMITER_THRESHOLD + headroom * excess.tanh();
+    sample.signum() * limited.min(1.0)
+}
+
+#[derive(Clone, Debug)]
+pub struct VoiceClarityFilter {
+    channels: usize,
+    hpf_coeffs: BiquadCoeffs,
+    presence_coeffs: BiquadCoeffs,
+    hpf_states: Vec<BiquadState>,
+    presence_states: Vec<BiquadState>,
+    rms_coeff: f64,
+    attack_coeff: f64,
+    release_coeff: f64,
+    floor_down_coeff: f64,
+    floor_up_coeff: f64,
+    rms_energy: f64,
+    noise_floor: f64,
+    gain: f64,
+}
+
+impl VoiceClarityFilter {
+    pub fn new(sample_rate: u32, channels: usize) -> Self {
+        let channels = channels.max(1);
+        let fs = f64::from(sample_rate.max(1));
+        Self {
+            channels,
+            hpf_coeffs: BiquadCoeffs::butterworth_high_pass(VOICE_CLARITY_HPF_HZ, fs),
+            presence_coeffs: BiquadCoeffs::peaking_eq(
+                VOICE_CLARITY_PRESENCE_HZ,
+                VOICE_CLARITY_PRESENCE_GAIN_DB,
+                VOICE_CLARITY_PRESENCE_Q,
+                fs,
+            ),
+            hpf_states: vec![BiquadState::default(); channels],
+            presence_states: vec![BiquadState::default(); channels],
+            rms_coeff: smoothing_coeff(VOICE_CLARITY_RMS_SECONDS, fs),
+            attack_coeff: smoothing_coeff(VOICE_CLARITY_ATTACK_SECONDS, fs),
+            release_coeff: smoothing_coeff(VOICE_CLARITY_RELEASE_SECONDS, fs),
+            floor_down_coeff: smoothing_coeff(VOICE_CLARITY_FLOOR_DOWN_SECONDS, fs),
+            floor_up_coeff: smoothing_coeff(VOICE_CLARITY_FLOOR_UP_SECONDS, fs),
+            rms_energy: 0.0,
+            noise_floor: VOICE_CLARITY_INITIAL_NOISE_FLOOR,
+            gain: 1.0,
+        }
+    }
+
+    pub fn process(&mut self, samples: &mut [f32]) {
+        if samples.is_empty() || self.channels == 0 {
+            return;
+        }
+        let channels = self.channels;
+        for frame in samples.chunks_mut(channels) {
+            let mut frame_energy = 0.0_f64;
+            for (channel, sample) in frame.iter_mut().enumerate() {
+                let clean = if sample.is_finite() {
+                    f64::from(*sample)
+                } else {
+                    0.0
+                };
+                let high_passed = self.hpf_states[channel].process(self.hpf_coeffs, clean);
+                *sample = high_passed as f32;
+                frame_energy += high_passed * high_passed;
+            }
+            let mean_sq = frame_energy / frame.len() as f64;
+            self.rms_energy += self.rms_coeff * (mean_sq - self.rms_energy);
+            let rms = self.rms_energy.max(0.0).sqrt();
+
+            if rms < self.noise_floor {
+                self.noise_floor += self.floor_down_coeff * (rms - self.noise_floor);
+            } else if rms <= VOICE_CLARITY_MAX_NOISE_FLOOR * 1.5 {
+                let target_floor = rms.min(VOICE_CLARITY_MAX_NOISE_FLOOR);
+                self.noise_floor += self.floor_up_coeff * (target_floor - self.noise_floor);
+            }
+            self.noise_floor = self
+                .noise_floor
+                .clamp(VOICE_CLARITY_MIN_NOISE_FLOOR, VOICE_CLARITY_MAX_NOISE_FLOOR);
+
+            let threshold = (self.noise_floor * VOICE_CLARITY_GATE_RATIO).clamp(0.006, 0.055);
+            let target_gain = if rms >= threshold {
+                1.0
+            } else {
+                let ratio = (rms / threshold).clamp(0.0, 1.0);
+                VOICE_CLARITY_FLOOR_GAIN + (1.0 - VOICE_CLARITY_FLOOR_GAIN) * ratio.powf(2.5)
+            };
+            let gain_coeff = if target_gain > self.gain {
+                self.attack_coeff
+            } else {
+                self.release_coeff
+            };
+            self.gain += gain_coeff * (target_gain - self.gain);
+
+            for (channel, sample) in frame.iter_mut().enumerate() {
+                let gated = f64::from(*sample) * self.gain;
+                let enhanced = self.presence_states[channel].process(self.presence_coeffs, gated);
+                *sample = soft_limit(enhanced as f32);
+            }
+        }
+    }
+}
+
+pub fn apply_voice_clarity_pcm(samples: &mut [f32], sample_rate: u32, channels: usize) {
+    if samples.is_empty() || sample_rate == 0 || channels == 0 {
+        return;
+    }
+    let mut filter = VoiceClarityFilter::new(sample_rate, channels);
+    filter.process(samples);
+}
+
+pub fn apply_voice_clarity_i16(samples: &mut [i16], sample_rate: u32, channels: usize) {
+    if samples.is_empty() || sample_rate == 0 || channels == 0 {
+        return;
+    }
+    let mut buffer: Vec<f32> = samples
+        .iter()
+        .map(|&sample| f32::from(sample) / 32768.0)
+        .collect();
+    apply_voice_clarity_pcm(&mut buffer, sample_rate, channels);
+    for (target, sample) in samples.iter_mut().zip(buffer) {
+        let clamped = (sample * 32767.0)
+            .round()
+            .clamp(f32::from(i16::MIN), f32::from(i16::MAX));
+        *target = clamped as i16;
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn tone_strength(samples: &[i16], frequency: f64) -> f64 {
     let (real, imaginary, power) = samples.as_chunks::<2>().0.iter().enumerate().fold(
@@ -812,5 +1045,183 @@ mod tests {
             "poratake-missing.m4a"
         ))
         .is_none());
+    }
+
+    fn rms(samples: &[f32]) -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let sum: f64 = samples
+            .iter()
+            .map(|&sample| {
+                let value = f64::from(sample);
+                value * value
+            })
+            .sum();
+        (sum / samples.len() as f64).sqrt()
+    }
+
+    fn stereo_sine_f32(
+        frames: usize,
+        frequency: f64,
+        amplitude: f32,
+        sample_rate: u32,
+    ) -> Vec<f32> {
+        (0..frames)
+            .flat_map(|frame| {
+                let phase =
+                    frame as f64 * frequency * std::f64::consts::TAU / f64::from(sample_rate);
+                let sample = phase.sin() as f32 * amplitude;
+                [sample, sample]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn voice_clarity_attenuates_low_frequency_rumble_and_preserves_midband() {
+        let rate = AUDIO_SAMPLE_RATE;
+        let frames = rate as usize;
+        let steady_start = frames / 2 * 2;
+
+        let mut rumble = stereo_sine_f32(frames, 40.0, 0.3, rate);
+        let rumble_in = rms(&rumble[steady_start..]);
+        apply_voice_clarity_pcm(&mut rumble, rate, 2);
+        let rumble_out = rms(&rumble[steady_start..]);
+
+        let mut passband = stereo_sine_f32(frames, 1000.0, 0.3, rate);
+        let passband_in = rms(&passband[steady_start..]);
+        apply_voice_clarity_pcm(&mut passband, rate, 2);
+        let passband_out = rms(&passband[steady_start..]);
+
+        let mut presence = stereo_sine_f32(frames, 3000.0, 0.2, rate);
+        let presence_in = rms(&presence[steady_start..]);
+        apply_voice_clarity_pcm(&mut presence, rate, 2);
+        let presence_out = rms(&presence[steady_start..]);
+
+        let rumble_ratio = rumble_out / rumble_in;
+        let passband_ratio = passband_out / passband_in;
+        let presence_ratio = presence_out / presence_in;
+
+        assert!(
+            rumble_ratio < 0.30,
+            "40 Hz rumble should be strongly attenuated: ratio={rumble_ratio:.4}"
+        );
+        assert!(
+            (0.90..=1.15).contains(&passband_ratio),
+            "1 kHz passband should be preserved: ratio={passband_ratio:.4}"
+        );
+        assert!(
+            presence_ratio > passband_ratio && presence_ratio > 1.20,
+            "3 kHz presence should be gently boosted: presence={presence_ratio:.4}, mid={passband_ratio:.4}"
+        );
+    }
+
+    #[test]
+    fn voice_clarity_attenuates_low_level_noise_floor_while_preserving_speech() {
+        let rate = AUDIO_SAMPLE_RATE;
+        let frames = rate as usize;
+        let steady_start = frames / 2 * 2;
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut hiss = Vec::with_capacity(frames * 2);
+        for _ in 0..frames {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let unit = ((seed >> 33) as f32 / (u32::MAX >> 1) as f32) * 2.0 - 1.0;
+            let sample = unit * 0.014;
+            hiss.push(sample);
+            hiss.push(sample);
+        }
+        let noise_in = rms(&hiss[steady_start..]);
+        apply_voice_clarity_pcm(&mut hiss, rate, 2);
+        let noise_out = rms(&hiss[steady_start..]);
+
+        let mut speech = stereo_sine_f32(frames, 600.0, 0.28, rate);
+        let speech_in = rms(&speech[steady_start..]);
+        apply_voice_clarity_pcm(&mut speech, rate, 2);
+        let speech_out = rms(&speech[steady_start..]);
+
+        let noise_ratio = noise_out / noise_in;
+        let speech_ratio = speech_out / speech_in;
+
+        assert!(
+            noise_ratio < 0.45,
+            "low-level noise floor should be attenuated: ratio={noise_ratio:.4}"
+        );
+        assert!(
+            speech_ratio > 0.90,
+            "speech-level signal should be preserved: ratio={speech_ratio:.4}"
+        );
+    }
+
+    #[test]
+    fn voice_clarity_prevents_clipping_and_sanitizes_non_finite_samples() {
+        let mut samples = vec![
+            0.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            2.5,
+            -3.0,
+            1.8,
+            -1.8,
+            0.99,
+            -0.99,
+            0.25,
+            -0.25,
+        ];
+        apply_voice_clarity_pcm(&mut samples, AUDIO_SAMPLE_RATE, 2);
+        for &sample in &samples {
+            assert!(sample.is_finite(), "non-finite sample {sample}");
+            assert!(
+                (-1.0..=1.0).contains(&sample),
+                "sample exceeded [-1.0, 1.0]: {sample}"
+            );
+        }
+        let peak = samples.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(peak > 0.90 && peak <= 1.0, "peak={peak}");
+    }
+
+    #[test]
+    fn voice_clarity_streaming_chunks_match_full_buffer_processing() {
+        let rate = AUDIO_SAMPLE_RATE;
+        let mut full = stereo_sine_f32(1200, 440.0, 0.25, rate);
+        let mut chunked = full.clone();
+
+        apply_voice_clarity_pcm(&mut full, rate, 2);
+
+        let mut filter = VoiceClarityFilter::new(rate, 2);
+        let mut offset = 0;
+        for chunk_frames in [17, 63, 240, 512, 368] {
+            let end = (offset + chunk_frames * 2).min(chunked.len());
+            filter.process(&mut chunked[offset..end]);
+            offset = end;
+        }
+        assert_eq!(offset, chunked.len());
+        assert_eq!(full, chunked);
+    }
+
+    #[test]
+    fn voice_clarity_i16_reduces_rumble_and_stays_in_range() {
+        let rate = AUDIO_SAMPLE_RATE;
+        let frames = rate as usize / 2;
+        let mut rumble: Pcm = stereo_sine_f32(frames, 40.0, 0.35, rate)
+            .into_iter()
+            .map(|sample| (sample * 32767.0) as i16)
+            .collect();
+        let before_peak = rumble[frames..]
+            .iter()
+            .map(|sample| sample.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        apply_voice_clarity_i16(&mut rumble, rate, 2);
+        let after_peak = rumble[frames..]
+            .iter()
+            .map(|sample| sample.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            after_peak < before_peak / 3,
+            "before={before_peak}, after={after_peak}"
+        );
     }
 }

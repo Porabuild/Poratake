@@ -325,6 +325,7 @@ fn quit(cx: &mut App) {
                 desktop_icons::show(&service.daemon, HideSource::System);
                 service.config.flush();
                 crate::config::window_state::flush();
+                crate::history_store::flush_pending();
                 service.daemon.stop();
             })
             .await;

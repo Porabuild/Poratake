@@ -1,6 +1,13 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::{Condvar, Mutex};
+use smallvec::SmallVec;
 use tiny_skia::Pixmap;
 
-/// Canvas maps `shadowBlur` to a Gaussian with `sigma = blur / 2`.
 pub fn sigma_for_shadow_blur(blur: f32) -> f32 {
     blur / 2.0
 }
@@ -37,11 +44,219 @@ fn box_kernel(sigma: f32) -> BoxKernel {
 }
 
 const PARALLEL_BLUR_MIN_PIXELS: usize = 65_536;
+const MAX_POOL_WORKERS: usize = 7;
+
+#[derive(Default)]
+struct BlurScratch {
+    data: Vec<u8>,
+    scratch: Vec<u8>,
+    transposed: Vec<u8>,
+    sums_rgba: Vec<[u32; 4]>,
+    sums_alpha: Vec<u32>,
+}
+
+#[derive(Default)]
+struct LineScratch {
+    first: Vec<u8>,
+    second: Vec<u8>,
+}
+
+thread_local! {
+    static BLUR_SCRATCH: RefCell<BlurScratch> = RefCell::new(BlurScratch::default());
+    static LINE_SCRATCH: RefCell<LineScratch> = RefCell::new(LineScratch::default());
+}
+
+struct TaskBatch {
+    work: *const (dyn Fn(usize) + Sync),
+    next: AtomicUsize,
+    total: usize,
+    completed: Mutex<usize>,
+    done: Condvar,
+    panicked: AtomicBool,
+}
+
+unsafe impl Send for TaskBatch {}
+unsafe impl Sync for TaskBatch {}
+
+impl TaskBatch {
+    fn claim(&self) -> Option<usize> {
+        self.next
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < self.total).then_some(current + 1)
+            })
+            .ok()
+    }
+
+    fn is_claimed_out(&self) -> bool {
+        self.next.load(Ordering::Acquire) >= self.total
+    }
+
+    fn cancel_unclaimed(&self) -> usize {
+        let previous = self.next.swap(self.total, Ordering::AcqRel);
+        self.total.saturating_sub(previous)
+    }
+
+    fn complete(&self, count: usize) {
+        let mut completed = self.completed.lock();
+        *completed += count;
+        if *completed >= self.total {
+            self.done.notify_all();
+        }
+    }
+
+    fn run_index(&self, index: usize) {
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let work = unsafe { &*self.work };
+            work(index);
+        }));
+        if outcome.is_err() {
+            self.panicked.store(true, Ordering::Release);
+        }
+        self.complete(1);
+    }
+
+    fn wait_done(&self) {
+        let mut completed = self.completed.lock();
+        while *completed < self.total {
+            self.done.wait(&mut completed);
+        }
+    }
+}
+
+struct BatchGuard<'a>(&'a TaskBatch);
+
+impl Drop for BatchGuard<'_> {
+    fn drop(&mut self) {
+        let skipped = self.0.cancel_unclaimed();
+        if skipped > 0 {
+            self.0.complete(skipped);
+        }
+        self.0.wait_done();
+    }
+}
+
+struct PoolShared {
+    queue: Mutex<VecDeque<Arc<TaskBatch>>>,
+    wake: Condvar,
+}
+
+struct BlurPool {
+    shared: Arc<PoolShared>,
+    workers: usize,
+}
+
+impl BlurPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<BlurPool> = OnceLock::new();
+        POOL.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .saturating_sub(1)
+            .min(MAX_POOL_WORKERS);
+        let shared = Arc::new(PoolShared {
+            queue: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+        });
+        let mut spawned = 0;
+        for index in 0..workers {
+            let shared = shared.clone();
+            let result = std::thread::Builder::new()
+                .name(format!("blur-worker-{index}"))
+                .spawn(move || loop {
+                    let batch_and_index = {
+                        let mut queue = shared.queue.lock();
+                        loop {
+                            while queue.is_empty() {
+                                shared.wake.wait(&mut queue);
+                            }
+                            let Some(batch) = queue.front().cloned() else {
+                                continue;
+                            };
+                            let Some(task_index) = batch.claim() else {
+                                queue.pop_front();
+                                continue;
+                            };
+                            if batch.is_claimed_out() {
+                                queue.pop_front();
+                            }
+                            break (batch, task_index);
+                        }
+                    };
+                    batch_and_index.0.run_index(batch_and_index.1);
+                });
+            if result.is_ok() {
+                spawned += 1;
+            }
+        }
+        Self {
+            shared,
+            workers: spawned,
+        }
+    }
+
+    fn run<F>(&self, total: usize, work: F)
+    where
+        F: Fn(usize) + Sync,
+    {
+        if total == 0 {
+            return;
+        }
+        if total == 1 || self.workers == 0 {
+            for index in 0..total {
+                work(index);
+            }
+            return;
+        }
+        let work_ref: &(dyn Fn(usize) + Sync) = &work;
+        let work_ptr: *const (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(work_ref) };
+        let batch = Arc::new(TaskBatch {
+            work: work_ptr,
+            next: AtomicUsize::new(0),
+            total,
+            completed: Mutex::new(0),
+            done: Condvar::new(),
+            panicked: AtomicBool::new(false),
+        });
+        let guard = BatchGuard(&batch);
+        {
+            let mut queue = self.shared.queue.lock();
+            queue.push_back(batch.clone());
+            self.shared.wake.notify_all();
+        }
+        while let Some(index) = batch.claim() {
+            batch.run_index(index);
+        }
+        drop(guard);
+        if batch.panicked.load(Ordering::Acquire) {
+            panic!("blur worker panicked");
+        }
+    }
+}
+
+fn parallel_chunks<F>(target: &mut [u8], chunk_size: usize, work: F)
+where
+    F: Fn(usize, &mut [u8]) + Sync,
+{
+    if chunk_size == 0 || target.is_empty() {
+        return;
+    }
+    let chunks: SmallVec<[Mutex<&mut [u8]>; 16]> =
+        target.chunks_mut(chunk_size).map(Mutex::new).collect();
+    BlurPool::global().run(chunks.len(), |chunk_idx| {
+        let mut dst_chunk = chunks[chunk_idx].lock();
+        work(chunk_idx, &mut dst_chunk);
+    });
+}
 
 fn worker_count(work_items: usize, min_items_per_worker: usize) -> usize {
     let available = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1);
+        .unwrap_or(1)
+        .min(MAX_POOL_WORKERS + 1);
     (work_items / min_items_per_worker.max(1)).clamp(1, available)
 }
 
@@ -53,27 +268,21 @@ fn transpose_columns_to_rows_parallel(
     rows_per: usize,
 ) {
     let row_bytes = width * 4;
-    std::thread::scope(|scope| {
-        for (chunk_idx, dst_chunk) in target.chunks_mut(rows_per * row_bytes).enumerate() {
-            let y_start = chunk_idx * rows_per;
-            let chunk_rows = dst_chunk.len() / row_bytes;
-            scope.spawn(move || {
-                for dy in 0..chunk_rows {
-                    let y = y_start + dy;
-                    let dst_row = dy * row_bytes;
-                    for x in 0..width {
-                        let from = (x * height + y) * 4;
-                        let to = dst_row + x * 4;
-                        dst_chunk[to..to + 4].copy_from_slice(&columns[from..from + 4]);
-                    }
-                }
-            });
+    parallel_chunks(target, rows_per * row_bytes, |chunk_idx, dst_chunk| {
+        let y_start = chunk_idx * rows_per;
+        let chunk_rows = dst_chunk.len() / row_bytes;
+        for dy in 0..chunk_rows {
+            let y = y_start + dy;
+            let dst_row = dy * row_bytes;
+            for x in 0..width {
+                let from = (x * height + y) * 4;
+                let to = dst_row + x * 4;
+                dst_chunk[to..to + 4].copy_from_slice(&columns[from..from + 4]);
+            }
         }
     });
 }
 
-/// Blurs `pixmap` in place. The buffer is premultiplied BGRA, which box blur
-/// handles correctly because premultiplied channels are linear in coverage.
 pub fn blur(pixmap: &mut Pixmap, sigma: f32) {
     if sigma <= 0.0 {
         return;
@@ -84,39 +293,43 @@ pub fn blur(pixmap: &mut Pixmap, sigma: f32) {
         return;
     }
 
-    let mut data: Vec<u8> = pixmap.data().to_vec();
-    let mut scratch = vec![0u8; data.len()];
-    let mut sums = vec![[0u32; 4]; width];
+    let byte_len = width * height * 4;
     let kernel = box_kernel(sigma);
-    if width * height >= PARALLEL_BLUR_MIN_PIXELS {
-        let h_workers = worker_count(height, 32);
-        let v_workers = worker_count(width, 32);
-        let row_bytes = width * 4;
-        let rows_per = height.div_ceil(h_workers);
-        let cols_per = width.div_ceil(v_workers);
-        let mut transposed = vec![0u8; data.len()];
-        for _ in 0..3 {
-            std::thread::scope(|scope| {
-                for (src_chunk, dst_chunk) in data
-                    .chunks(rows_per * row_bytes)
-                    .zip(scratch.chunks_mut(rows_per * row_bytes))
-                {
+    BLUR_SCRATCH.with_borrow_mut(|bufs| {
+        bufs.data.clear();
+        bufs.data.extend_from_slice(pixmap.data());
+        bufs.scratch.resize(byte_len, 0);
+
+        if width * height >= PARALLEL_BLUR_MIN_PIXELS {
+            let h_workers = worker_count(height, 32);
+            let v_workers = worker_count(width, 32);
+            let row_bytes = width * 4;
+            let rows_per = height.div_ceil(h_workers);
+            let cols_per = width.div_ceil(v_workers);
+            let col_bytes = height * 4;
+            bufs.transposed.resize(byte_len, 0);
+            let data = &mut bufs.data[..byte_len];
+            let scratch = &mut bufs.scratch[..byte_len];
+            let transposed = &mut bufs.transposed[..byte_len];
+
+            for _ in 0..3 {
+                let data_ref: &[u8] = data;
+                parallel_chunks(scratch, rows_per * row_bytes, |chunk_idx, dst_chunk| {
+                    let start = chunk_idx * rows_per * row_bytes;
+                    let src_chunk = &data_ref[start..start + dst_chunk.len()];
                     let chunk_rows = src_chunk.len() / row_bytes;
-                    scope.spawn(move || {
-                        box_blur_horizontal(src_chunk, dst_chunk, width, chunk_rows, kernel);
-                    });
-                }
-            });
-            let scratch_ref = &scratch;
-            std::thread::scope(|scope| {
-                for (chunk_idx, dst_chunk) in
-                    transposed.chunks_mut(cols_per * height * 4).enumerate()
-                {
+                    box_blur_horizontal(src_chunk, dst_chunk, width, chunk_rows, kernel);
+                });
+
+                let scratch_ref: &[u8] = scratch;
+                parallel_chunks(transposed, cols_per * col_bytes, |chunk_idx, dst_chunk| {
                     let x_start = chunk_idx * cols_per;
-                    let chunk_cols = dst_chunk.len() / (height * 4);
-                    scope.spawn(move || {
-                        let mut col_in = vec![0u8; height * 4];
-                        let mut col_out = vec![0u8; height * 4];
+                    let chunk_cols = dst_chunk.len() / col_bytes;
+                    LINE_SCRATCH.with_borrow_mut(|line| {
+                        line.first.resize(col_bytes, 0);
+                        line.second.resize(col_bytes, 0);
+                        let col_in = &mut line.first[..col_bytes];
+                        let col_out = &mut line.second[..col_bytes];
                         for dx in 0..chunk_cols {
                             let x = x_start + dx;
                             for y in 0..height {
@@ -124,23 +337,29 @@ pub fn blur(pixmap: &mut Pixmap, sigma: f32) {
                                 let to = y * 4;
                                 col_in[to..to + 4].copy_from_slice(&scratch_ref[from..from + 4]);
                             }
-                            box_blur_horizontal(&col_in, &mut col_out, height, 1, kernel);
-                            let dst_off = dx * height * 4;
-                            dst_chunk[dst_off..dst_off + height * 4].copy_from_slice(&col_out);
+                            box_blur_horizontal(col_in, col_out, height, 1, kernel);
+                            let dst_off = dx * col_bytes;
+                            dst_chunk[dst_off..dst_off + col_bytes].copy_from_slice(col_out);
                         }
                     });
-                }
-            });
-            transpose_columns_to_rows_parallel(&transposed, &mut data, width, height, rows_per);
+                });
+
+                transpose_columns_to_rows_parallel(transposed, data, width, height, rows_per);
+            }
+            pixmap.data_mut().copy_from_slice(data);
+            return;
         }
-        pixmap.data_mut().copy_from_slice(&data);
-        return;
-    }
-    for _ in 0..3 {
-        box_blur_horizontal(&data, &mut scratch, width, height, kernel);
-        box_blur_vertical(&scratch, &mut data, width, height, kernel, &mut sums);
-    }
-    pixmap.data_mut().copy_from_slice(&data);
+
+        bufs.sums_rgba.resize(width, [0u32; 4]);
+        let data = &mut bufs.data[..byte_len];
+        let scratch = &mut bufs.scratch[..byte_len];
+        let sums = &mut bufs.sums_rgba[..width];
+        for _ in 0..3 {
+            box_blur_horizontal(data, scratch, width, height, kernel);
+            box_blur_vertical(scratch, data, width, height, kernel, sums);
+        }
+        pixmap.data_mut().copy_from_slice(data);
+    });
 }
 
 pub fn blur_transparent(pixmap: &mut Pixmap, sigma: f32) {
@@ -157,112 +376,147 @@ pub fn blur_transparent(pixmap: &mut Pixmap, sigma: f32) {
     let row_width = width + guard * 2;
     let row_bytes = width * 4;
     let column_width = height + guard * 2;
+    let byte_len = width * height * 4;
 
-    if width * height >= PARALLEL_BLUR_MIN_PIXELS {
-        let mut horizontal = vec![0u8; width * height * 4];
-        let h_workers = worker_count(height, 32);
-        let rows_per = height.div_ceil(h_workers);
-        let src_data = pixmap.data();
-        std::thread::scope(|scope| {
-            for (src_chunk, dst_chunk) in src_data
-                .chunks(rows_per * row_bytes)
-                .zip(horizontal.chunks_mut(rows_per * row_bytes))
-            {
+    BLUR_SCRATCH.with_borrow_mut(|bufs| {
+        if width * height >= PARALLEL_BLUR_MIN_PIXELS {
+            bufs.scratch.resize(byte_len, 0);
+            bufs.transposed.resize(byte_len, 0);
+            let horizontal = &mut bufs.scratch[..byte_len];
+            let blurred_cols = &mut bufs.transposed[..byte_len];
+            let h_workers = worker_count(height, 32);
+            let rows_per = height.div_ceil(h_workers);
+            let src_data = pixmap.data();
+            let padded_row_bytes = row_width * 4;
+
+            parallel_chunks(horizontal, rows_per * row_bytes, |chunk_idx, dst_chunk| {
+                let start = chunk_idx * rows_per * row_bytes;
+                let src_chunk = &src_data[start..start + dst_chunk.len()];
                 let chunk_rows = src_chunk.len() / row_bytes;
-                scope.spawn(move || {
-                    let mut first = vec![0u8; row_width * 4];
-                    let mut second = vec![0u8; row_width * 4];
+                LINE_SCRATCH.with_borrow_mut(|line| {
+                    line.first.resize(padded_row_bytes, 0);
+                    line.second.resize(padded_row_bytes, 0);
                     for y in 0..chunk_rows {
-                        first.fill(0);
+                        line.first[..padded_row_bytes].fill(0);
                         let offset = y * row_bytes;
-                        first[guard * 4..guard * 4 + row_bytes]
+                        line.first[guard * 4..guard * 4 + row_bytes]
                             .copy_from_slice(&src_chunk[offset..offset + row_bytes]);
                         for _ in 0..3 {
-                            box_blur_horizontal(&first, &mut second, row_width, 1, kernel);
-                            std::mem::swap(&mut first, &mut second);
+                            box_blur_horizontal(
+                                &line.first[..padded_row_bytes],
+                                &mut line.second[..padded_row_bytes],
+                                row_width,
+                                1,
+                                kernel,
+                            );
+                            std::mem::swap(&mut line.first, &mut line.second);
                         }
                         dst_chunk[offset..offset + row_bytes]
-                            .copy_from_slice(&first[guard * 4..guard * 4 + row_bytes]);
+                            .copy_from_slice(&line.first[guard * 4..guard * 4 + row_bytes]);
                     }
                 });
-            }
-        });
+            });
 
-        let v_workers = worker_count(width, 32);
-        let cols_per = width.div_ceil(v_workers);
-        let mut blurred_cols = vec![0u8; width * height * 4];
-        let horizontal_ref = &horizontal;
-        std::thread::scope(|scope| {
-            for (chunk_idx, dst_chunk) in blurred_cols.chunks_mut(cols_per * height * 4).enumerate()
-            {
-                let x_start = chunk_idx * cols_per;
-                let chunk_cols = dst_chunk.len() / (height * 4);
-                scope.spawn(move || {
-                    let mut first = vec![0u8; column_width * 4];
-                    let mut second = vec![0u8; column_width * 4];
-                    for dx in 0..chunk_cols {
-                        let x = x_start + dx;
-                        first.fill(0);
-                        for y in 0..height {
-                            let from = (y * width + x) * 4;
-                            let to = (y + guard) * 4;
-                            first[to..to + 4].copy_from_slice(&horizontal_ref[from..from + 4]);
+            let v_workers = worker_count(width, 32);
+            let cols_per = width.div_ceil(v_workers);
+            let col_bytes = height * 4;
+            let padded_col_bytes = column_width * 4;
+            let horizontal_ref: &[u8] = horizontal;
+
+            parallel_chunks(
+                blurred_cols,
+                cols_per * col_bytes,
+                |chunk_idx, dst_chunk| {
+                    let x_start = chunk_idx * cols_per;
+                    let chunk_cols = dst_chunk.len() / col_bytes;
+                    LINE_SCRATCH.with_borrow_mut(|line| {
+                        line.first.resize(padded_col_bytes, 0);
+                        line.second.resize(padded_col_bytes, 0);
+                        for dx in 0..chunk_cols {
+                            let x = x_start + dx;
+                            line.first[..padded_col_bytes].fill(0);
+                            for y in 0..height {
+                                let from = (y * width + x) * 4;
+                                let to = (y + guard) * 4;
+                                line.first[to..to + 4]
+                                    .copy_from_slice(&horizontal_ref[from..from + 4]);
+                            }
+                            for _ in 0..3 {
+                                box_blur_horizontal(
+                                    &line.first[..padded_col_bytes],
+                                    &mut line.second[..padded_col_bytes],
+                                    column_width,
+                                    1,
+                                    kernel,
+                                );
+                                std::mem::swap(&mut line.first, &mut line.second);
+                            }
+                            let dst_off = dx * col_bytes;
+                            dst_chunk[dst_off..dst_off + col_bytes]
+                                .copy_from_slice(&line.first[guard * 4..(guard + height) * 4]);
                         }
-                        for _ in 0..3 {
-                            box_blur_horizontal(&first, &mut second, column_width, 1, kernel);
-                            std::mem::swap(&mut first, &mut second);
-                        }
-                        let dst_off = dx * height * 4;
-                        dst_chunk[dst_off..dst_off + height * 4]
-                            .copy_from_slice(&first[guard * 4..(guard + height) * 4]);
-                    }
-                });
-            }
-        });
+                    });
+                },
+            );
 
-        transpose_columns_to_rows_parallel(
-            &blurred_cols,
-            pixmap.data_mut(),
-            width,
-            height,
-            rows_per,
-        );
-        return;
-    }
-
-    let padded_height = height + guard * 2;
-    let mut first = vec![0u8; row_width * 4];
-    let mut second = vec![0u8; row_width * 4];
-    let mut vertical_a = vec![0u8; padded_height * row_bytes];
-    for y in 0..height {
-        first.fill(0);
-        let offset = y * row_bytes;
-        first[guard * 4..guard * 4 + row_bytes]
-            .copy_from_slice(&pixmap.data()[offset..offset + row_bytes]);
-        for _ in 0..3 {
-            box_blur_horizontal(&first, &mut second, row_width, 1, kernel);
-            std::mem::swap(&mut first, &mut second);
+            transpose_columns_to_rows_parallel(
+                blurred_cols,
+                pixmap.data_mut(),
+                width,
+                height,
+                rows_per,
+            );
+            return;
         }
-        let target = (y + guard) * row_bytes;
-        vertical_a[target..target + row_bytes]
-            .copy_from_slice(&first[guard * 4..guard * 4 + row_bytes]);
-    }
-    let mut vertical_b = vec![0u8; padded_height * row_bytes];
-    let mut sums = vec![[0u32; 4]; width];
-    for _ in 0..3 {
-        box_blur_vertical(
-            &vertical_a,
-            &mut vertical_b,
-            width,
-            padded_height,
-            kernel,
-            &mut sums,
-        );
-        std::mem::swap(&mut vertical_a, &mut vertical_b);
-    }
-    pixmap
-        .data_mut()
-        .copy_from_slice(&vertical_a[guard * row_bytes..(guard + height) * row_bytes]);
+
+        let padded_height = height + guard * 2;
+        let padded_bytes = padded_height * row_bytes;
+        let padded_row_bytes = row_width * 4;
+        bufs.data.resize(padded_bytes, 0);
+        bufs.data[..padded_bytes].fill(0);
+        bufs.scratch.resize(padded_bytes, 0);
+        bufs.sums_rgba.resize(width, [0u32; 4]);
+
+        LINE_SCRATCH.with_borrow_mut(|line| {
+            line.first.resize(padded_row_bytes, 0);
+            line.second.resize(padded_row_bytes, 0);
+            for y in 0..height {
+                line.first[..padded_row_bytes].fill(0);
+                let offset = y * row_bytes;
+                line.first[guard * 4..guard * 4 + row_bytes]
+                    .copy_from_slice(&pixmap.data()[offset..offset + row_bytes]);
+                for _ in 0..3 {
+                    box_blur_horizontal(
+                        &line.first[..padded_row_bytes],
+                        &mut line.second[..padded_row_bytes],
+                        row_width,
+                        1,
+                        kernel,
+                    );
+                    std::mem::swap(&mut line.first, &mut line.second);
+                }
+                let target = (y + guard) * row_bytes;
+                bufs.data[target..target + row_bytes]
+                    .copy_from_slice(&line.first[guard * 4..guard * 4 + row_bytes]);
+            }
+        });
+
+        let sums = &mut bufs.sums_rgba[..width];
+        for _ in 0..3 {
+            box_blur_vertical(
+                &bufs.data[..padded_bytes],
+                &mut bufs.scratch[..padded_bytes],
+                width,
+                padded_height,
+                kernel,
+                sums,
+            );
+            std::mem::swap(&mut bufs.data, &mut bufs.scratch);
+        }
+        pixmap
+            .data_mut()
+            .copy_from_slice(&bufs.data[guard * row_bytes..(guard + height) * row_bytes]);
+    });
 }
 
 pub fn blur_alpha(pixmap: &mut Pixmap, sigma: f32) {
@@ -271,74 +525,87 @@ pub fn blur_alpha(pixmap: &mut Pixmap, sigma: f32) {
     }
     let width = pixmap.width() as usize;
     let height = pixmap.height() as usize;
-    let mut data: Vec<u8> = pixmap
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|pixel| pixel[3])
-        .collect();
-    let mut scratch = vec![0u8; data.len()];
-    let mut sums = vec![0u32; width];
+    if width == 0 || height == 0 {
+        return;
+    }
+    let pixels = width * height;
     let kernel = box_kernel(sigma);
     let radius = kernel.radius;
-    for _ in 0..3 {
-        for y in 0..height {
-            let row = y * width;
-            let mut sum = u32::from(data[row]) * radius as u32;
-            for x in 0..=radius.min(width - 1) {
-                sum += u32::from(data[row + x]);
+
+    BLUR_SCRATCH.with_borrow_mut(|bufs| {
+        bufs.data.clear();
+        bufs.data.extend(
+            pixmap
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|pixel| pixel[3]),
+        );
+        bufs.scratch.resize(pixels, 0);
+        bufs.sums_alpha.resize(width, 0);
+
+        let data = &mut bufs.data[..pixels];
+        let scratch = &mut bufs.scratch[..pixels];
+        let sums = &mut bufs.sums_alpha[..width];
+        for _ in 0..3 {
+            for y in 0..height {
+                let row = y * width;
+                let mut sum = u32::from(data[row]) * radius as u32;
+                for x in 0..=radius.min(width - 1) {
+                    sum += u32::from(data[row + x]);
+                }
+                sum += u32::from(data[row + width - 1]) * radius.saturating_sub(width - 1) as u32;
+                for x in 0..width {
+                    scratch[row + x] = filtered(
+                        sum,
+                        data[row + x.saturating_sub(radius + 1)],
+                        data[row + (x + radius + 1).min(width - 1)],
+                        kernel,
+                    );
+                    sum = sum.saturating_sub(u32::from(data[row + x.saturating_sub(radius)]))
+                        + u32::from(data[row + (x + radius + 1).min(width - 1)]);
+                }
             }
-            sum += u32::from(data[row + width - 1]) * radius.saturating_sub(width - 1) as u32;
             for x in 0..width {
-                scratch[row + x] = filtered(
-                    sum,
-                    data[row + x.saturating_sub(radius + 1)],
-                    data[row + (x + radius + 1).min(width - 1)],
-                    kernel,
-                );
-                sum = sum.saturating_sub(u32::from(data[row + x.saturating_sub(radius)]))
-                    + u32::from(data[row + (x + radius + 1).min(width - 1)]);
+                sums[x] = u32::from(scratch[x]) * radius as u32;
             }
-        }
-        for x in 0..width {
-            sums[x] = u32::from(scratch[x]) * radius as u32;
-        }
-        for y in 0..=radius.min(height - 1) {
+            for y in 0..=radius.min(height - 1) {
+                for x in 0..width {
+                    sums[x] += u32::from(scratch[y * width + x]);
+                }
+            }
             for x in 0..width {
-                sums[x] += u32::from(scratch[y * width + x]);
+                sums[x] += u32::from(scratch[(height - 1) * width + x])
+                    * radius.saturating_sub(height - 1) as u32;
+            }
+            for y in 0..height {
+                let row = y * width;
+                let leaving = y.saturating_sub(radius) * width;
+                let entering = (y + radius + 1).min(height - 1) * width;
+                let outer_leaving = y.saturating_sub(radius + 1) * width;
+                for x in 0..width {
+                    data[row + x] = filtered(
+                        sums[x],
+                        scratch[outer_leaving + x],
+                        scratch[entering + x],
+                        kernel,
+                    );
+                    sums[x] = sums[x].saturating_sub(u32::from(scratch[leaving + x]))
+                        + u32::from(scratch[entering + x]);
+                }
             }
         }
-        for x in 0..width {
-            sums[x] += u32::from(scratch[(height - 1) * width + x])
-                * radius.saturating_sub(height - 1) as u32;
+        for (pixel, &alpha) in pixmap
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(data.iter())
+        {
+            pixel[3] = alpha;
         }
-        for y in 0..height {
-            let row = y * width;
-            let leaving = y.saturating_sub(radius) * width;
-            let entering = (y + radius + 1).min(height - 1) * width;
-            let outer_leaving = y.saturating_sub(radius + 1) * width;
-            for x in 0..width {
-                data[row + x] = filtered(
-                    sums[x],
-                    scratch[outer_leaving + x],
-                    scratch[entering + x],
-                    kernel,
-                );
-                sums[x] = sums[x].saturating_sub(u32::from(scratch[leaving + x]))
-                    + u32::from(scratch[entering + x]);
-            }
-        }
-    }
-    for (pixel, alpha) in pixmap
-        .data_mut()
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(data)
-    {
-        pixel[3] = alpha;
-    }
+    });
 }
 
 fn box_blur_horizontal(
@@ -701,5 +968,78 @@ mod tests {
             }
         }
         assert_eq!(parallel_trans.data(), seq_trans.data());
+    }
+
+    #[test]
+    fn repeated_blurs_across_dimensions_reuse_scratch_and_match_output() {
+        let make_pixmap = |width: u32, height: u32| {
+            let mut pixmap = Pixmap::new(width, height).unwrap();
+            for (index, pixel) in pixmap
+                .data_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let alpha = (index.wrapping_mul(53).wrapping_add(17) % 256) as u8;
+                pixel.copy_from_slice(&[alpha / 2, alpha / 3, alpha / 4, alpha]);
+            }
+            pixmap
+        };
+
+        let small_src = make_pixmap(23, 17);
+        let large_src = make_pixmap(320, 256);
+        let bigger_src = make_pixmap(384, 288);
+
+        let mut first_small = small_src.clone();
+        blur(&mut first_small, 3.5);
+        let mut first_small_trans = small_src.clone();
+        blur_transparent(&mut first_small_trans, 3.5);
+        let mut first_small_alpha = small_src.clone();
+        blur_alpha(&mut first_small_alpha, 3.5);
+
+        let mut first_large = large_src.clone();
+        blur(&mut first_large, 5.0);
+        let mut first_large_trans = large_src.clone();
+        blur_transparent(&mut first_large_trans, 5.0);
+
+        let mut bigger = bigger_src.clone();
+        blur(&mut bigger, 4.0);
+        let capacities_after_bigger = BLUR_SCRATCH.with_borrow(|bufs| {
+            (
+                bufs.data.capacity(),
+                bufs.scratch.capacity(),
+                bufs.transposed.capacity(),
+            )
+        });
+        assert!(capacities_after_bigger.0 >= 384 * 288 * 4);
+        assert!(capacities_after_bigger.1 >= 384 * 288 * 4);
+        assert!(capacities_after_bigger.2 >= 384 * 288 * 4);
+
+        let mut second_small = small_src.clone();
+        blur(&mut second_small, 3.5);
+        let mut second_small_trans = small_src.clone();
+        blur_transparent(&mut second_small_trans, 3.5);
+        let mut second_small_alpha = small_src;
+        blur_alpha(&mut second_small_alpha, 3.5);
+
+        let mut second_large = large_src.clone();
+        blur(&mut second_large, 5.0);
+        let mut second_large_trans = large_src;
+        blur_transparent(&mut second_large_trans, 5.0);
+
+        let capacities_after_reuse = BLUR_SCRATCH.with_borrow(|bufs| {
+            (
+                bufs.data.capacity(),
+                bufs.scratch.capacity(),
+                bufs.transposed.capacity(),
+            )
+        });
+        assert_eq!(capacities_after_reuse, capacities_after_bigger);
+        assert_eq!(second_small.data(), first_small.data());
+        assert_eq!(second_small_trans.data(), first_small_trans.data());
+        assert_eq!(second_small_alpha.data(), first_small_alpha.data());
+        assert_eq!(second_large.data(), first_large.data());
+        assert_eq!(second_large_trans.data(), first_large_trans.data());
     }
 }
