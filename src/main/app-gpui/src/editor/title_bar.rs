@@ -509,7 +509,9 @@ impl RenderOnce for TitleBar {
             bar = bar
                 .child(cluster)
                 .child(drag)
-                .child(crate::ui::window_controls::render(window, cx, &theme));
+                .child(crate::ui::window_controls::render_editor(
+                    window, cx, &theme,
+                ));
         }
         #[cfg(feature = "parity")]
         let bar = bar.on_children_prepainted(|bounds, _, _| {

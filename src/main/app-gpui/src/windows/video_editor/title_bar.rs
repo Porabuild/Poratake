@@ -526,7 +526,7 @@ pub fn render(
         .child(name.child(name_content))
         .child(actions);
     if !chrome::is_macos() {
-        bar = bar.child(crate::ui::window_controls::render(window, cx, theme));
+        bar = bar.child(crate::ui::window_controls::render_editor(window, cx, theme));
     }
     bar.into_any_element()
 }
