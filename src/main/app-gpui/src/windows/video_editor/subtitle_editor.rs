@@ -9,7 +9,7 @@ use crate::ui::primitives::icon_label;
 use crate::ui::toolbar;
 use crate::video::composition::segments;
 use crate::video::sidecars::{self, SubtitleData, SubtitleMeta, SubtitleSegment};
-use crate::windows::video_editor::model::VideoEditorState;
+use crate::windows::video_editor::model::{Segment, VideoEditorState};
 use crate::windows::video_editor::panel_kit as kit;
 use crate::windows::video_editor::VideoEditorWindow;
 
@@ -257,6 +257,58 @@ pub fn timeline_time_for_cue(
     cue_start: f64,
 ) -> f64 {
     first_frame_duration + segments::map_video_to_timeline(cue_start.max(0.0), &state.segments)
+}
+
+const JOINED_CUE_GAP: f64 = 0.001;
+
+pub fn subtitles_on_timeline(
+    data: &SubtitleData,
+    segments: &[Segment],
+    first_frame_duration: f64,
+) -> SubtitleData {
+    SubtitleData {
+        segments: data
+            .segments
+            .iter()
+            .flat_map(|cue| cue_on_timeline(cue, segments, first_frame_duration))
+            .collect(),
+        meta: data.meta.clone(),
+    }
+}
+
+fn cue_on_timeline(
+    cue: &SubtitleSegment,
+    segments: &[Segment],
+    first_frame_duration: f64,
+) -> Vec<SubtitleSegment> {
+    let shown = |start: f64, end: f64| SubtitleSegment {
+        start: first_frame_duration + start,
+        end: first_frame_duration + end,
+        text: cue.text.clone(),
+        words: None,
+    };
+    if segments.is_empty() {
+        return vec![shown(cue.start, cue.end)];
+    }
+
+    let mut parts: Vec<SubtitleSegment> = Vec::new();
+    for segment in segments::to_video_segments(segments) {
+        let start = cue.start.max(segment.start_time);
+        let end = cue.end.min(segment.end_time);
+        if end <= start {
+            continue;
+        }
+        let on_timeline =
+            |time: f64| segment.timeline_start + (time - segment.start_time) / segment.speed;
+        let part = shown(on_timeline(start), on_timeline(end));
+        match parts.last_mut() {
+            Some(previous) if (part.start - previous.end).abs() < JOINED_CUE_GAP => {
+                previous.end = part.end;
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts
 }
 
 pub struct CueInputs {
@@ -643,7 +695,52 @@ pub fn render_cue_editor(
 mod tests {
     use super::*;
     use crate::video::sidecars::SubtitleWord;
-    use crate::windows::video_editor::model::Segment;
+
+    fn timeline_segment(start: f64, end: f64, speed: Option<f64>) -> Segment {
+        Segment {
+            id: format!("{start}-{end}"),
+            original_start: start,
+            original_end: end,
+            trim_min_start: start,
+            trim_max_end: end,
+            speed,
+        }
+    }
+
+    fn exported_ranges(segments: &[Segment], first_frame_duration: f64) -> Vec<(f64, f64)> {
+        subtitles_on_timeline(&sample_subtitles(), segments, first_frame_duration)
+            .segments
+            .iter()
+            .map(|cue| (cue.start, cue.end))
+            .collect()
+    }
+
+    #[test]
+    fn exported_cues_follow_trims_cuts_and_speed() {
+        assert_eq!(exported_ranges(&[], 0.0), [(1.0, 4.0), (5.0, 8.0)]);
+        assert_eq!(
+            exported_ranges(&[timeline_segment(2.0, 6.0, None)], 0.0),
+            [(0.0, 2.0), (3.0, 4.0)]
+        );
+        assert_eq!(
+            exported_ranges(&[timeline_segment(4.0, 10.0, Some(2.0))], 0.5),
+            [(1.0, 2.5)]
+        );
+    }
+
+    #[test]
+    fn a_split_without_a_cut_keeps_one_exported_cue() {
+        let split = [
+            timeline_segment(0.0, 2.0, None),
+            timeline_segment(2.0, 8.0, None),
+        ];
+        assert_eq!(exported_ranges(&split, 0.0), [(1.0, 4.0), (5.0, 8.0)]);
+        let cut = [
+            timeline_segment(0.0, 2.0, None),
+            timeline_segment(3.0, 8.0, None),
+        ];
+        assert_eq!(exported_ranges(&cut, 0.0), [(1.0, 3.0), (4.0, 7.0)]);
+    }
 
     fn sample_subtitles() -> SubtitleData {
         SubtitleData {

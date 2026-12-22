@@ -242,6 +242,14 @@ impl VideoEditorWindow {
         else {
             return Err("No subtitles to export".to_string());
         };
+        let data = subtitle_editor::subtitles_on_timeline(
+            data,
+            &self.state.segments,
+            first_frame_duration(&self.state),
+        );
+        if data.segments.is_empty() {
+            return Err("No subtitles are left in the edited video".to_string());
+        }
         if let Some(transcription_format) = format.transcription_format() {
             return crate::video::transcription::export_subtitles_file(
                 &data.segments,
@@ -249,7 +257,7 @@ impl VideoEditorWindow {
                 transcription_format,
             );
         }
-        let content = format.serialize(data);
+        let content = format.serialize(&data);
         if let Some(parent) = destination
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
