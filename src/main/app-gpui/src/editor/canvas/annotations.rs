@@ -47,9 +47,14 @@ pub(super) fn paint_selection_handles(
 pub(super) fn paint_annotations(
     window: &mut gpui::Window,
     bounds: gpui::Bounds<Pixels>,
-    #[cfg_attr(target_os = "linux", expect(unused_variables))] stage_bounds: Option<
-        gpui::Bounds<Pixels>,
-    >,
+    #[cfg_attr(
+        target_os = "linux",
+        expect(
+            unused_variables,
+            reason = "the Linux renderer rounds source rectangles"
+        )
+    )]
+    stage_bounds: Option<gpui::Bounds<Pixels>>,
     snapshot: &CanvasSnapshot,
     halo: Hsla,
     stage_background: [u8; 3],
