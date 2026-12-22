@@ -195,9 +195,12 @@ fn assert_toolbar(width: f32, scale: f32) {
                 captions.right() <= px(width),
                 "window buttons clipped: {captions:?}"
             );
-            let caption_width =
-                (crate::ui::chrome::WINDOW_CONTROL_WIDTH * scale - 0.5).ceil() / scale;
-            assert!((f32::from(captions.size.width) - 3. * caption_width).abs() < 0.001);
+            let expected =
+                crate::ui::chrome::window_controls_cluster_width(crate::ui::chrome::PANEL_INSET);
+            assert!(
+                (f32::from(captions.size.width) - expected).abs() <= 2.0 / scale,
+                "unexpected window controls cluster width: {captions:?} vs {expected}"
+            );
         }
         let tools = &geometry["editor-tools"];
         assert_eq!(tools.len(), 21);

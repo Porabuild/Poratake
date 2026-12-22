@@ -175,7 +175,7 @@ fn overlay_action(
         hovered_card_fill(theme)
     };
     let foreground = if danger {
-        theme.danger
+        theme.danger_text
     } else {
         theme.foreground
     };
@@ -631,6 +631,7 @@ pub fn list_row(view: &ItemView, width: f32, cx: &mut Context<HistoryWindow>) ->
                 "Delete",
                 Button::new(view.element_id("history-row-delete"))
                     .variant(Variant::Ghost)
+                    .recipe("ghost")
                     .is_icon_only(true)
                     .aria_label("Delete")
                     .height(px(chrome::HISTORY_ITEM_ACTION_SIZE))

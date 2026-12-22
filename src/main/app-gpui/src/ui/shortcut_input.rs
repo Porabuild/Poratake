@@ -125,7 +125,9 @@ pub fn render_sized<V: ShortcutRecorder>(
     row.child(
         Button::new(SharedString::from(format!("{id}-shortcut")))
             .when(recording, |el| el.variant(Variant::Primary))
-            .when(!recording, |el| el.variant(Variant::Outline))
+            .when(!recording, |el| {
+                el.variant(Variant::Outline).recipe("ghost")
+            })
             .size(metrics.size)
             .label(display)
             .min_w(px(metrics.min_width))

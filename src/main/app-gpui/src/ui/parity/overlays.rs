@@ -107,6 +107,7 @@ fn capture_all_in_one_tooltips(
         crate::system::capabilities::Feature::ColorPicker,
     );
     let target = usize::from(mode != Mode::Ocr);
+    let settings = usize::from(mode != Mode::Ocr);
     let mut actions = Vec::new();
     if ocr {
         actions.push((2 + target, "ocr"));
@@ -114,13 +115,22 @@ fn capture_all_in_one_tooltips(
     if color {
         actions.push((2 + target + usize::from(ocr), "color"));
     }
-    actions.push((3 + target + usize::from(ocr) + usize::from(color), "close"));
+    if settings == 1 {
+        actions.push((
+            2 + target + usize::from(ocr) + usize::from(color),
+            "settings",
+        ));
+    }
+    actions.push((
+        3 + target + usize::from(ocr) + usize::from(color) + settings,
+        "close",
+    ));
     for (index, label) in actions {
         let controls =
             super::GEOMETRY.with_borrow(|geometry| geometry["all-in-one-controls"].clone());
         assert_eq!(
             controls.len(),
-            4 + target + usize::from(ocr) + usize::from(color)
+            4 + target + usize::from(ocr) + usize::from(color) + settings
         );
         let action = controls[index];
         hover(

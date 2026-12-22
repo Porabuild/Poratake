@@ -162,6 +162,7 @@ fn export_indicator(
         EXPORT_POPOVER_WIDTH,
         Button::new(EXPORT_POPOVER_ID)
             .variant(Variant::Ghost)
+            .recipe("ghost")
             .size(Size::Sm)
             .is_icon_only(true)
             .aria_label("Export")
@@ -249,6 +250,7 @@ pub fn export_popover(
     .child(
         crate::ui::rows::icon_text_button("video-export-popover-cancel", "Cancel", "x", 14.0, 6.0)
             .variant(Variant::Tertiary)
+            .recipe("neutral")
             .recipe("compact")
             .full_width(true)
             .on_press(move |_event, window, cx| on_cancel(window, cx)),
@@ -344,6 +346,7 @@ pub fn project_popover(
                             6.0,
                         )
                         .variant(Variant::Tertiary)
+                        .recipe("neutral")
                         .recipe("compact")
                         .full_width(true)
                         .on_press(move |_event, window, cx| on_copy(window, cx)),
@@ -359,6 +362,7 @@ pub fn project_popover(
                             6.0,
                         )
                         .variant(Variant::Tertiary)
+                        .recipe("neutral")
                         .recipe("compact")
                         .full_width(true)
                         .on_press(move |_event, window, cx| on_reveal(window, cx)),

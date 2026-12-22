@@ -500,7 +500,7 @@ impl RenderOnce for TitleBar {
             .overflow_x_hidden()
             .bg(theme.background)
             .pl(px(chrome::PANEL_INSET))
-            .when(!cfg!(windows), |bar| bar.pr(px(chrome::PANEL_INSET)));
+            .when(macos, |bar| bar.pr(px(chrome::PANEL_INSET)));
         if macos {
             bar = bar
                 .child(crate::ui::window_controls::leading_inset())

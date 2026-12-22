@@ -13,6 +13,7 @@ pub fn ghost_icon(
 ) -> Button {
     Button::new(id)
         .variant(Variant::Ghost)
+        .recipe("ghost")
         .is_icon_only(true)
         .aria_label(label)
         .child(icon_element(icon, px(icon_size)))
@@ -57,6 +58,7 @@ pub fn tertiary_md_icon(
 ) -> Button {
     Button::new(id)
         .variant(Variant::Tertiary)
+        .recipe("neutral")
         .size(Size::Md)
         .width(px(36.0))
         .height(px(36.0))
@@ -88,6 +90,7 @@ pub fn chip(id: impl Into<ElementId>, selected: bool) -> Button {
         } else {
             Variant::Ghost
         })
+        .recipe(if selected { "neutral" } else { "ghost" })
 }
 
 pub fn chip_icon(

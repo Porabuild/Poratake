@@ -392,6 +392,7 @@ fn export_format_button(
         .child(
             Button::new(selector)
                 .variant(Variant::Tertiary)
+                .recipe("neutral")
                 .size(Size::Sm)
                 .label(label)
                 .sx(|el| el.h(px(26.0)).px(px(7.0)).text_size(px(11.0)))
@@ -440,6 +441,7 @@ fn cue_row_card(
                 .child(
                     Button::new(format!("subtitle-cue-seek-{index}"))
                         .variant(Variant::Ghost)
+                        .recipe("ghost")
                         .size(Size::Sm)
                         .label(cue_label)
                         .content(move |_| {
@@ -624,6 +626,7 @@ pub fn render_cue_editor(
                 div().debug_selector(|| "subtitle-add-cue".into()).child(
                     Button::new("subtitle-add-cue")
                         .variant(Variant::Tertiary)
+                        .recipe("neutral")
                         .size(Size::Sm)
                         .label("Add Cue")
                         .content(|_| {

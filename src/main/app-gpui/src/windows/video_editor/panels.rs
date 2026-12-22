@@ -1190,16 +1190,8 @@ fn camera_position_grid(
                 .height(px(24.0))
                 .full_width(true)
                 .radius(px(crate::ui::chrome::RADIUS_3XL))
-                .bg(if selected {
-                    theme.accent
-                } else {
-                    theme.field_background
-                })
-                .hover_bg(if selected {
-                    theme.accent
-                } else {
-                    theme.row_hover
-                })
+                .when(selected, |el| el.bg(theme.accent).hover_bg(theme.accent))
+                .when(!selected, |el| el.recipe("field"))
                 .on_press(cx.listener(move |this, _event, _window, cx| {
                     let value = position.clone();
                     this.update_camera(cx, move |style| style.position = value);
@@ -1368,7 +1360,8 @@ fn audio_panel(
                             if demo { "square" } else { "play" },
                             demo_name,
                         )
-                        .variant(Variant::Tertiary),
+                        .variant(Variant::Tertiary)
+                        .recipe("neutral"),
                         demo_name,
                         cx,
                         move |this, _window, cx| {
@@ -1864,6 +1857,7 @@ fn look_card(
             Button::new(SharedString::from(format!("video-look-{}", look.id)))
                 .aria_label(SharedString::from(format!("{} look", look.name)))
                 .variant(Variant::Ghost)
+                .recipe("ghost")
                 .full_width(true)
                 .radius(px(crate::ui::chrome::RADIUS_3XL))
                 .sx(|el| el.h_auto().p(px(0.0)))
@@ -2837,6 +2831,7 @@ fn export_panel(
             .child(
                 Button::new("export-start")
                     .variant(Variant::Tertiary)
+                    .recipe("neutral")
                     .recipe("compact")
                     .label(styles::format_button_label(&settings.format))
                     .full_width(true)

@@ -287,6 +287,7 @@ pub fn render(
                                 .child(
                                     Button::new("data-editor-template")
                                         .variant(Variant::Ghost)
+                                        .recipe("ghost")
                                         .recipe("compact")
                                         .label("Load Template")
                                         .on_press(cx.listener(|this, _event, _window, cx| {
@@ -296,6 +297,7 @@ pub fn render(
                                 .child(
                                     Button::new("data-editor-example")
                                         .variant(Variant::Ghost)
+                                        .recipe("ghost")
                                         .recipe("compact")
                                         .label("Load Example")
                                         .on_press(cx.listener(|this, _event, _window, cx| {
@@ -321,7 +323,7 @@ pub fn render(
                             .gap(px(8.0))
                             .rounded(px(6.0))
                             .bg(theme.destructive.opacity(0.12))
-                            .text_color(theme.destructive)
+                            .text_color(theme.danger_text)
                             .p(px(10.0))
                             .text_size(px(12.0))
                             .child(icon_element("alert-circle", px(14.0)))
@@ -337,6 +339,7 @@ pub fn render(
                         .child(
                             Button::new("data-editor-cancel")
                                 .variant(Variant::Tertiary)
+                                .recipe("neutral")
                                 .size(Size::Sm)
                                 .label("Cancel")
                                 .on_press(cx.listener(|this, _event, _window, cx| {

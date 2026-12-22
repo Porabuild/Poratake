@@ -60,8 +60,8 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Butto
 pub fn desktop_selected(button: Button, selected: bool, theme: &ThemeVars) -> Button {
     let (surface, hover) = selected_surfaces(
         selected,
-        theme.default,
-        theme.default_hover,
+        theme.row_active,
+        theme.row_active,
         theme.foreground,
     );
     let resting = surface.unwrap_or_else(gpui::transparent_black);
@@ -139,7 +139,7 @@ pub fn selected_surfaces(
     if selected {
         return (Some(selected_surface), selected_hover);
     }
-    (None, foreground.opacity(0.15))
+    (None, foreground.opacity(0.09))
 }
 
 pub const FILLED_GLYPH_SIZE: f32 = 14.0;
@@ -192,7 +192,7 @@ mod tests {
         );
         assert_eq!(
             selected_surfaces(false, selected_surface, selected_hover, foreground),
-            (None, foreground.opacity(0.15))
+            (None, foreground.opacity(0.09))
         );
     }
 

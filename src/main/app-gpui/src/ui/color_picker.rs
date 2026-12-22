@@ -260,6 +260,7 @@ impl Render for ColorPickerPopover {
                         herogpui::components::Tooltip::new(random_name).child(
                             Button::new("color-random")
                                 .variant(Variant::Tertiary)
+                                .recipe("neutral")
                                 .size(Size::Sm)
                                 .is_icon_only(true)
                                 .aria_label(random_name)

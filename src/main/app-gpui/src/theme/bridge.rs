@@ -73,6 +73,8 @@ fn neutral_button_style(washes: &ButtonWashes) -> ButtonStyle {
 
 fn component_themes(vars: &ThemeVars, dark: bool) -> ComponentThemes {
     let washes = button_washes(vars, dark);
+    let overlay_hover = vars.foreground.opacity(if dark { 0.10 } else { 0.08 });
+    let overlay_pressed = vars.foreground.opacity(if dark { 0.14 } else { 0.12 });
     ComponentThemes::default()
         .tooltip(
             ComponentTheme::new(
@@ -102,6 +104,7 @@ fn component_themes(vars: &ThemeVars, dark: bool) -> ComponentThemes {
             ComponentTheme::new(
                 TabsStyle::default()
                     .indicator_shadow(false)
+                    .hover_fill(false)
                     .list_padding(gpui::px(TABS_LIST_PADDING))
                     .text_size(gpui::px(crate::ui::chrome::TEXT_XS)),
             )
@@ -124,7 +127,8 @@ fn component_themes(vars: &ThemeVars, dark: bool) -> ComponentThemes {
         .select(
             ComponentTheme::new(
                 SelectStyle::default()
-                    .variant(FieldVariant::Secondary)
+                    .variant(FieldVariant::Primary)
+                    .row_hover_bg(ComponentColor::Literal(vars.row_hover))
                     .padding_y(gpui::px(SELECT_TRIGGER_PADDING_Y))
                     .trigger_text_size(gpui::px(14.0))
                     .panel_gap(gpui::px(0.0))
@@ -249,8 +253,8 @@ fn component_themes(vars: &ThemeVars, dark: bool) -> ComponentThemes {
                         .size(herogpui::Size::Sm)
                         .foreground(ComponentColor::Literal(vars.foreground.opacity(0.85)))
                         .hover_foreground(ComponentColor::Foreground)
-                        .hover_bg(ComponentColor::Literal(vars.foreground.opacity(0.15)))
-                        .pressed_bg(ComponentColor::Literal(vars.foreground.opacity(0.25)))
+                        .hover_bg(ComponentColor::Literal(overlay_hover))
+                        .pressed_bg(ComponentColor::Literal(overlay_pressed))
                         .radius(gpui::px(crate::ui::chrome::OVERLAY_BUTTON_RADIUS))
                         .style(|el| {
                             use gpui::Styled;
@@ -278,7 +282,7 @@ fn component_themes(vars: &ThemeVars, dark: bool) -> ComponentThemes {
                     ButtonStyle::default()
                         .size(herogpui::Size::Sm)
                         .radius(gpui::px(crate::ui::chrome::VIDEO_ASPECT_RADIUS))
-                        .background(ComponentColor::Literal(vars.muted_background))
+                        .background(ComponentColor::FieldBackground)
                         .foreground(ComponentColor::Muted)
                         .hover_bg(ComponentColor::Role(Color::Accent))
                         .hover_foreground(ComponentColor::RoleForeground(Color::Accent))
@@ -300,20 +304,36 @@ fn component_themes(vars: &ThemeVars, dark: bool) -> ComponentThemes {
                 )
                 .recipe(
                     "muted",
-                    ButtonStyle::default().foreground(ComponentColor::Muted),
+                    ButtonStyle::default()
+                        .foreground(ComponentColor::Muted)
+                        .hover_foreground(ComponentColor::Foreground)
+                        .hover_bg(ComponentColor::Literal(washes.ghost_hover))
+                        .pressed_bg(ComponentColor::Literal(washes.ghost_pressed)),
                 )
                 .recipe("settings-secondary", neutral_button_style(&washes))
-                .recipe("danger", ButtonStyle::default().variant(Variant::Outline))
+                .recipe(
+                    "danger",
+                    ButtonStyle::default()
+                        .variant(Variant::Outline)
+                        .foreground(ComponentColor::Foreground)
+                        .hover_foreground(ComponentColor::Foreground)
+                        .hover_bg(ComponentColor::Literal(washes.ghost_hover))
+                        .pressed_bg(ComponentColor::Literal(washes.ghost_pressed)),
+                )
                 .recipe(
                     "danger-text",
-                    ButtonStyle::default().foreground(ComponentColor::Literal(vars.destructive)),
+                    ButtonStyle::default()
+                        .foreground(ComponentColor::Literal(vars.danger_text))
+                        .hover_foreground(ComponentColor::Literal(vars.danger_text))
+                        .pressed_foreground(ComponentColor::Literal(vars.danger_text)),
                 )
                 .recipe(
                     "overlay",
                     ButtonStyle::default()
                         .foreground(ComponentColor::Literal(vars.foreground.opacity(0.85)))
                         .hover_foreground(ComponentColor::Foreground)
-                        .hover_bg(ComponentColor::Literal(vars.foreground.opacity(0.15)))
+                        .hover_bg(ComponentColor::Literal(overlay_hover))
+                        .pressed_bg(ComponentColor::Literal(overlay_pressed))
                         .radius(gpui::px(crate::ui::chrome::OVERLAY_BUTTON_RADIUS)),
                 )
                 .recipe(
@@ -753,10 +773,14 @@ mod tests {
         let slider = theme.components.slider.resolve(&[]);
         assert_eq!(slider.radius, Some(gpui::px(9999.0)));
         let select = theme.components.select.resolve(&[]);
-        assert_eq!(select.variant, Some(FieldVariant::Secondary));
+        assert_eq!(select.variant, Some(FieldVariant::Primary));
+        assert_eq!(
+            select.row_hover_bg,
+            Some(ComponentColor::Literal(vars.row_hover))
+        );
         let compact = theme.components.select.resolve(&["compact".into()]);
         assert_eq!(compact.height, Some(gpui::px(28.0)));
-        assert_eq!(compact.variant, Some(FieldVariant::Secondary));
+        assert_eq!(compact.variant, Some(FieldVariant::Primary));
         let menu = theme.components.menu.resolve(&[]);
         assert_eq!(menu.panel_gap, Some(gpui::px(0.0)));
         assert_eq!(menu.row_height, Some(gpui::px(36.0)));
@@ -808,11 +832,22 @@ mod tests {
         );
         let danger = theme.components.button.resolve(&["danger".into()]);
         assert_eq!(danger.variant, Some(Variant::Outline));
+        assert_eq!(danger.foreground, Some(ComponentColor::Foreground));
         let danger_text = theme.components.button.resolve(&["danger-text".into()]);
         assert_eq!(
             danger_text.foreground,
-            Some(ComponentColor::Literal(vars.destructive))
+            Some(ComponentColor::Literal(vars.danger_text))
         );
+        assert_eq!(danger_text.hover_bg, None);
+        let neutral_danger = theme
+            .components
+            .button
+            .resolve(&["neutral".into(), "danger-text".into()]);
+        assert_eq!(
+            neutral_danger.foreground,
+            Some(ComponentColor::Literal(vars.danger_text))
+        );
+        assert!(neutral_danger.hover_bg.is_some());
         let preview = theme.components.button.resolve(&["preview".into()]);
         assert_eq!(
             preview.radius,
@@ -871,12 +906,19 @@ mod tests {
                 select.radius,
                 Some(gpui::px(crate::ui::chrome::POPOVER_RADIUS))
             );
+            assert_eq!(select.variant, Some(FieldVariant::Primary));
+            assert_eq!(
+                select.row_hover_bg,
+                Some(ComponentColor::Literal(vars.row_hover))
+            );
 
             let tabs = theme.components.tabs.resolve(&[]);
             assert_eq!(tabs.indicator_shadow, Some(false));
+            assert_eq!(tabs.hover_fill, Some(false));
             assert_eq!(tabs.list_bg, None);
             assert_eq!(tabs.indicator_bg, None);
             let segmented = theme.components.tabs.resolve(&["segmented".into()]);
+            assert_eq!(segmented.hover_fill, Some(false));
             assert_eq!(
                 segmented.radius,
                 Some(gpui::px(crate::ui::chrome::RADIUS_3XL))
@@ -933,9 +975,141 @@ mod tests {
                 })))
             );
 
+            let muted = theme.components.button.resolve(&["muted".into()]);
+            assert_eq!(muted.foreground, Some(ComponentColor::Muted));
+            assert_eq!(muted.hover_foreground, Some(ComponentColor::Foreground));
+            assert_eq!(muted.hover_bg, ghost.hover_bg);
+            assert_eq!(muted.pressed_bg, ghost.pressed_bg);
+
+            let overlay = theme.components.button.resolve(&["overlay".into()]);
+            let overlay_hover = vars.foreground.opacity(if dark { 0.10 } else { 0.08 });
+            let overlay_pressed = vars.foreground.opacity(if dark { 0.14 } else { 0.12 });
+            assert_eq!(
+                overlay.hover_bg,
+                Some(ComponentColor::Literal(overlay_hover))
+            );
+            assert_eq!(
+                overlay.pressed_bg,
+                Some(ComponentColor::Literal(overlay_pressed))
+            );
+            let overlay_trigger = theme.components.button.resolve(&["overlay-trigger".into()]);
+            assert_eq!(
+                overlay_trigger.hover_bg,
+                Some(ComponentColor::Literal(overlay_hover))
+            );
+            assert_eq!(
+                overlay_trigger.pressed_bg,
+                Some(ComponentColor::Literal(overlay_pressed))
+            );
+            assert!(overlay_hover.a < vars.row_active.a);
+
+            let video_aspect = theme.components.button.resolve(&["video-aspect".into()]);
+            assert_eq!(
+                video_aspect.background,
+                Some(ComponentColor::FieldBackground)
+            );
+
             let field = theme.components.button.resolve(&["field".into()]);
             assert_eq!(field.background, Some(ComponentColor::FieldBackground));
             assert_eq!(field.foreground, Some(ComponentColor::FieldForeground));
         }
+    }
+
+    #[herogpui::test]
+    fn hovered_dark_segmented_tab_never_paints_brighter_than_selected_tab(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::theme::color::{mix_srgb, relative_luminance, Srgba};
+        use gpui::{
+            div, point, Context, IntoElement, Modifiers, ParentElement, Render, Styled, Window,
+        };
+        use herogpui::components::{TabItem, Tabs, TabsVariant};
+        use herogpui::test::TestWindowExt;
+
+        struct TabHarness;
+
+        impl Render for TabHarness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let vars = crate::theme::vars::active_theme(cx);
+                let tabs = Tabs::new(
+                    "dark-hover-tabs",
+                    vec![
+                        TabItem::new("direct", "Direct"),
+                        TabItem::new("studio", "Studio"),
+                    ],
+                    "direct",
+                )
+                .variant(TabsVariant::Primary)
+                .recipe("segmented")
+                .selected_key("direct")
+                .w(px(280.0));
+                crate::ui::window_root::focus_root(
+                    div()
+                        .size_full()
+                        .bg(vars.content_background)
+                        .p(px(20.0))
+                        .child(tabs),
+                    window,
+                    cx,
+                )
+            }
+        }
+
+        let (_view, cx) = herogpui::test::open_window(cx, |_, _| TabHarness);
+        let vars = cx.update(|_, cx| {
+            herogpui::init(cx);
+            herogpui::theme::set_reduce_motion(true, cx);
+            let vars = ThemeVars::for_preset(
+                get_theme_preset(DEFAULT_THEME_ID),
+                crate::theme::presets::ThemeMode::Dark,
+                false,
+            );
+            herogpui::theme::set_theme(to_herogpui(&vars, true), cx);
+            vars
+        });
+        cx.settle();
+        cx.simulate_mouse_move(point(px(230.0), px(36.0)), None, Modifiers::none());
+        cx.settle();
+
+        let base = Srgba::from_hsla(vars.content_background);
+        let tray = mix_srgb(
+            Srgba::from_hsla(vars.field_background),
+            base,
+            vars.field_background.a,
+        );
+        let selected = mix_srgb(Srgba::from_hsla(vars.segment), tray, vars.segment.a);
+        let selected_lum = relative_luminance(selected);
+
+        cx.update(|window, _| {
+            let scale = window.scale_factor();
+            for quad in window.painted_quads() {
+                let Some(bg) = quad.background.as_solid() else {
+                    continue;
+                };
+                if bg.a <= 0.0 {
+                    continue;
+                }
+                let bounds = quad.bounds;
+                let left = bounds.left().0 / scale;
+                let right = bounds.right().0 / scale;
+                let top = bounds.top().0 / scale;
+                let bottom = bounds.bottom().0 / scale;
+                let width = bounds.size.width.0 / scale;
+                let inside_studio = left <= 230.0
+                    && right >= 230.0
+                    && top <= 36.0
+                    && bottom >= 36.0
+                    && width < 200.0;
+                if !inside_studio {
+                    continue;
+                }
+                let blended = mix_srgb(Srgba::from_hsla(bg), tray, bg.a);
+                let lum = relative_luminance(blended);
+                assert!(
+                    lum <= selected_lum + 1e-4,
+                    "hovered tab painted brighter quad {bg:?} (lum {lum} > selected {selected_lum})"
+                );
+            }
+        });
     }
 }

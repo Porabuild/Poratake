@@ -60,7 +60,6 @@ pub struct ThemeVars {
     pub muted_foreground: Hsla,
     pub ring: Hsla,
     pub destructive: Hsla,
-    pub default_hover: Hsla,
     pub default_foreground: Hsla,
     pub danger: Hsla,
     pub danger_foreground: Hsla,
@@ -157,7 +156,7 @@ impl ThemeVars {
         let border = border_srgb.to_hsla();
 
         let default_surface_srgb =
-            mix_parsed(surface_srgb, if dark { 78.0 } else { 82.0 }, fg_srgb);
+            mix_parsed(surface_srgb, if dark { 86.0 } else { 82.0 }, fg_srgb);
         let default_surface = default_surface_srgb.to_hsla();
         let accent_hover_target = if relative_luminance(accent_fg_srgb) > 0.5 {
             Srgba::from_hex("#000000")
@@ -172,8 +171,6 @@ impl ThemeVars {
         } else {
             (eclipse, Srgba::parse("oklch(0.594 0.1967 24.63)"))
         };
-        let default_hover =
-            mix_parsed(default_surface_srgb, 96.0, default_foreground_srgb).to_hsla();
         let danger_foreground = snow;
         let (danger_text, success_text) = if dark {
             ("#f87171", "#4ade80")
@@ -207,7 +204,14 @@ impl ThemeVars {
         };
         let sidebar_row_hover = foreground.opacity(if dark { 0.035 } else { 0.06 });
         let sidebar_row_active = if dark {
-            content_surface_fill
+            let minimum = mix_srgb(fg_srgb, sidebar_srgb, 0.075);
+            if contrast_ratio(sidebar_srgb, content_surface_srgb)
+                >= contrast_ratio(sidebar_srgb, minimum)
+            {
+                content_surface_fill
+            } else {
+                minimum.to_hsla()
+            }
         } else {
             foreground.opacity(0.11)
         };
@@ -253,7 +257,6 @@ impl ThemeVars {
             muted_foreground: muted,
             ring: accent.opacity(0.52),
             destructive: Srgba::parse(DESTRUCTIVE).to_hsla(),
-            default_hover,
             default_foreground: default_foreground_srgb.to_hsla(),
             danger: danger_srgb.to_hsla(),
             danger_foreground: danger_foreground.to_hsla(),
@@ -405,7 +408,7 @@ mod tests {
         );
         assert_eq!(
             vars.default,
-            mix_parsed(surface_srgb, if dark { 78.0 } else { 82.0 }, fg_srgb).to_hsla(),
+            mix_parsed(surface_srgb, if dark { 86.0 } else { 82.0 }, fg_srgb).to_hsla(),
             "{preset_id} default"
         );
         assert_eq!(
@@ -453,7 +456,14 @@ mod tests {
             "{preset_id} sidebar-row-hover"
         );
         let expected_sidebar_active = if dark {
-            vars.content_surface_fill
+            let minimum = mix_srgb(fg_srgb, sidebar_srgb, 0.075);
+            if contrast_ratio(sidebar_srgb, content_surface_srgb)
+                >= contrast_ratio(sidebar_srgb, minimum)
+            {
+                vars.content_surface_fill
+            } else {
+                minimum.to_hsla()
+            }
         } else {
             vars.foreground.opacity(0.11)
         };
@@ -722,6 +732,55 @@ mod tests {
                         "{} {mode:?} over {screen:?}: {ratio}",
                         preset.id
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn active_states_exceed_hover_and_segment_stays_above_hover_on_every_preset() {
+        let over = |top: Hsla, below: Srgba| mix_srgb(Srgba::from_hsla(top), below, top.a);
+        for preset in APP_THEME_PRESETS {
+            for (variant, mode, dark) in [
+                (&preset.dark, ThemeMode::Dark, true),
+                (&preset.light, ThemeMode::Light, false),
+            ] {
+                let vars = ThemeVars::resolve(variant, mode, false);
+                let sidebar = Srgba::from_hsla(vars.sidebar_background);
+                let sidebar_active_contrast =
+                    contrast_ratio(over(vars.sidebar_row_active, sidebar), sidebar);
+                let sidebar_hover_contrast =
+                    contrast_ratio(over(vars.sidebar_row_hover, sidebar), sidebar);
+                assert!(
+                    sidebar_active_contrast > sidebar_hover_contrast,
+                    "{} {mode:?} sidebar active ({sidebar_active_contrast}) <= hover ({sidebar_hover_contrast})",
+                    preset.id
+                );
+                for surface in [
+                    vars.background,
+                    vars.content_background,
+                    vars.content_surface_fill,
+                    vars.surface,
+                    vars.overlay,
+                ] {
+                    let base = Srgba::from_hsla(surface);
+                    let active_contrast = contrast_ratio(over(vars.row_active, base), base);
+                    let hover_contrast = contrast_ratio(over(vars.row_hover, base), base);
+                    assert!(
+                        active_contrast > hover_contrast,
+                        "{} {mode:?} row active ({active_contrast}) <= hover ({hover_contrast})",
+                        preset.id
+                    );
+                    if dark {
+                        let tray = over(vars.field_background, base);
+                        let segment_lum = relative_luminance(over(vars.segment, tray));
+                        let hover_lum = relative_luminance(over(vars.row_hover, tray));
+                        assert!(
+                            segment_lum > hover_lum,
+                            "{} {mode:?} segment ({segment_lum}) <= hover ({hover_lum})",
+                            preset.id
+                        );
+                    }
                 }
             }
         }

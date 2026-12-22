@@ -627,6 +627,7 @@ pub fn tertiary_window_button(
     let _ = theme;
     rows::icon_text_button(id, label, icon, 14.0, 8.0)
         .variant(Variant::Tertiary)
+        .recipe("neutral")
         .recipe("compact")
         .is_disabled(disabled)
         .full_width(true)
@@ -644,6 +645,7 @@ pub fn tertiary_text_button(
 ) -> AnyElement {
     let mut button = Button::new(id)
         .variant(Variant::Tertiary)
+        .recipe("neutral")
         .recipe("compact")
         .label(label)
         .is_disabled(disabled)
@@ -665,6 +667,7 @@ pub fn tertiary_spinner_button(
     let label = label.into();
     Button::new(id)
         .variant(Variant::Tertiary)
+        .recipe("neutral")
         .recipe("compact")
         .label(label.clone())
         .is_disabled(true)

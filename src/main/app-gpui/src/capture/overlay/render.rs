@@ -32,8 +32,8 @@ impl AreaOverlay {
         if self.handed_off {
             return;
         }
-        if self.video_settings_open {
-            self.close_video_settings(cx);
+        if self.capture_settings_open {
+            self.close_capture_settings(cx);
             cx.stop_propagation();
             return;
         }
@@ -127,7 +127,7 @@ impl AreaOverlay {
                     return;
                 }
                 if event.keystroke.key == "escape" {
-                    if this.video_settings_open {
+                    if this.capture_settings_open {
                         return;
                     }
                     if this.menu.is_open(cx) {
@@ -169,8 +169,8 @@ impl AreaOverlay {
             }))
             .on_key_down(
                 cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
-                    if this.video_settings_open && event.keystroke.key == "escape" {
-                        this.close_video_settings(cx);
+                    if this.capture_settings_open && event.keystroke.key == "escape" {
+                        this.close_capture_settings(cx);
                         cx.stop_propagation();
                     }
                 }),
@@ -210,13 +210,16 @@ impl AreaOverlay {
             }));
         }
 
-        let show_video_settings = self.video_settings_open
-            && self
-                .all_in_one
-                .is_some_and(|choices| choices.mode == crate::capture::all_in_one::Mode::Record);
+        let active_settings_mode = self
+            .capture_settings_open
+            .then_some(self.all_in_one)
+            .flatten()
+            .map(|choices| choices.mode)
+            .filter(|mode| *mode != crate::capture::all_in_one::Mode::Ocr);
+        let show_settings = active_settings_mode.is_some();
         let tooltip = self.all_in_one.is_some()
             && selection.is_none()
-            && !show_video_settings
+            && !show_settings
             && window.with_id(ROOT_ID, |window| {
                 crate::capture::all_in_one_toolbar::tooltip_visible(window, cx)
             });
@@ -225,33 +228,43 @@ impl AreaOverlay {
             crate::capture::all_in_one_toolbar::render(
                 choices,
                 &self.menu,
-                show_video_settings,
+                show_settings,
                 &theme,
                 cx,
             )
         });
-        let video_settings_modal = show_video_settings.then(|| {
+        let settings_modal = active_settings_mode.and_then(|mode| {
             let top = crate::ui::chrome::OVERLAY_TOOLBAR_TOP
                 + crate::ui::chrome::OVERLAY_BAR_HEIGHT
                 + crate::windows::recording_control::video_settings::MODAL_GAP;
             let max_height = (f32::from(window.viewport_size().height) - top - 16.0).max(200.0);
-            crate::ui::toolbar::overlay_row(top).child(
-                crate::windows::recording_control::video_settings::render_modal(
-                    "all-in-one-video-settings",
-                    &theme,
-                    max_height,
-                    |this, _window, cx| this.close_video_settings(cx),
-                    cx,
-                ),
-            )
+            let modal = match mode {
+                crate::capture::all_in_one::Mode::Record => {
+                    crate::windows::recording_control::video_settings::render_modal(
+                        "all-in-one-video-settings",
+                        &theme,
+                        max_height,
+                        |this, _window, cx| this.close_capture_settings(cx),
+                        cx,
+                    )
+                }
+                crate::capture::all_in_one::Mode::Screenshot => {
+                    crate::capture::screenshot_settings::render_modal(
+                        "all-in-one-screenshot-settings",
+                        &theme,
+                        max_height,
+                        |this, _window, cx| this.close_capture_settings(cx),
+                        cx,
+                    )
+                }
+                crate::capture::all_in_one::Mode::Ocr => return None,
+            };
+            Some(crate::ui::toolbar::overlay_row(top).child(modal))
         });
 
         if self.is_picking_windows() {
-            // `SelectionScrim` takes the hovered target as its rect while
-            // picking, so the candidate window shows through undimmed. The DOM
-            // overlay draws neither a frame nor a name label in this mode.
             let mut picking = root;
-            let hovered_frame = if window_hovered && !show_video_settings {
+            let hovered_frame = if window_hovered && !show_settings {
                 self.hovered_frame()
             } else {
                 None
@@ -266,22 +279,20 @@ impl AreaOverlay {
                         .bg(dim),
                 ),
             };
-            // While picking a window the reference shows the pick-targets
-            // prompt, not the drag one.
             return picking
                 .children(toolbar)
-                .children((!show_video_settings).then(|| {
+                .children((!show_settings).then(|| {
                     prompt(
                         crate::capture::intent::WINDOW_PICK_PROMPT,
                         prompt_top,
                         &theme,
                     )
                 }))
-                .children(video_settings_modal);
+                .children(settings_modal);
         }
 
         if let Some(dimmed) = self.screen_picker_dimmed(window_hovered) {
-            let picking = if dimmed || show_video_settings {
+            let picking = if dimmed || show_settings {
                 root.child(
                     div()
                         .debug_selector(|| "display-picker-dim".to_string())
@@ -294,27 +305,27 @@ impl AreaOverlay {
             };
             return picking
                 .children(toolbar)
-                .children((!show_video_settings).then(|| {
+                .children((!show_settings).then(|| {
                     prompt(
                         crate::capture::intent::DISPLAY_PICK_PROMPT,
                         prompt_top,
                         &theme,
                     )
                 }))
-                .children(video_settings_modal);
+                .children(settings_modal);
         }
 
         let element = match selection {
             None => root
                 .child(div().absolute().inset_0().bg(dim))
                 .children(
-                    (!show_video_settings)
+                    (!show_settings)
                         .then_some(self.pointer)
                         .flatten()
                         .map(|pointer| crosshair_guides(pointer, accent)),
                 )
                 .children(
-                    (self.intent.shows_prompt() && !show_video_settings)
+                    (self.intent.shows_prompt() && !show_settings)
                         .then(|| prompt(self.intent.prompt(), prompt_top, &theme)),
                 ),
             Some((origin, bounds_size)) => {
@@ -437,7 +448,7 @@ impl AreaOverlay {
             }
         };
 
-        element.children(toolbar).children(video_settings_modal)
+        element.children(toolbar).children(settings_modal)
     }
 }
 
@@ -468,8 +479,8 @@ impl AreaOverlay {
             }
             return;
         }
-        if self.video_settings_open {
-            self.close_video_settings(cx);
+        if self.capture_settings_open {
+            self.close_capture_settings(cx);
             return;
         }
         if self.menu.is_present(cx) {

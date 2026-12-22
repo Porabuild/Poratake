@@ -130,6 +130,7 @@ pub(super) fn render(
     .padding(px(4.))
     .gap(px(4.))
     .row_padding_x(px(8.))
+    .row_hover_bg(theme.row_hover)
     .indicator(|selected| {
         if selected {
             icon_element("check", px(10.))

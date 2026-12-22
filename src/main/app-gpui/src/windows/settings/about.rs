@@ -128,6 +128,7 @@ fn update_section(
                 el.child(
                     rows::icon_text_button("about-check-updates", "Check", "refresh-cw", 16.0, 8.0)
                         .variant(Variant::Ghost)
+                        .recipe("ghost")
                         .size(Size::Sm)
                         .on_press(cx.listener(|this, _event, _window, cx| {
                             this.check_for_updates(cx);
@@ -149,7 +150,7 @@ fn update_section(
                         .w_full()
                         .overflow_hidden()
                         .rounded_full()
-                        .bg(theme.muted_background)
+                        .bg(theme.field_background)
                         .child(
                             div()
                                 .h_full()
@@ -453,6 +454,7 @@ pub fn render(
                         8.0,
                     )
                     .variant(Variant::Ghost)
+                    .recipe("ghost")
                     .size(Size::Sm)
                     .on_press(move |_event, _window, _cx| {
                         desktop::open_url(&source_url);
@@ -467,6 +469,7 @@ pub fn render(
                         8.0,
                     )
                     .variant(Variant::Ghost)
+                    .recipe("ghost")
                     .size(Size::Sm)
                     .on_press(move |_event, _window, _cx| {
                         desktop::open_url(&license_url);
@@ -475,6 +478,7 @@ pub fn render(
                 .child(
                     Button::new("about-notices-button")
                         .variant(Variant::Ghost)
+                        .recipe("ghost")
                         .size(Size::Sm)
                         .label(SharedString::from("Third-party Notices"))
                         .on_press(move |_event, _window, _cx| {
