@@ -1112,4 +1112,233 @@ mod tests {
             }
         });
     }
+
+    struct ColorProbe(std::rc::Rc<std::cell::Cell<gpui::Hsla>>);
+
+    impl gpui::Element for ColorProbe {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<gpui::ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _id: Option<&gpui::GlobalElementId>,
+            _inspector_id: Option<&gpui::InspectorElementId>,
+            window: &mut gpui::Window,
+            cx: &mut gpui::App,
+        ) -> (gpui::LayoutId, ()) {
+            self.0.set(window.text_style().color);
+            (window.request_layout(gpui::Style::default(), [], cx), ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _id: Option<&gpui::GlobalElementId>,
+            _inspector_id: Option<&gpui::InspectorElementId>,
+            _bounds: gpui::Bounds<gpui::Pixels>,
+            _state: &mut (),
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::App,
+        ) {
+        }
+
+        fn paint(
+            &mut self,
+            _id: Option<&gpui::GlobalElementId>,
+            _inspector_id: Option<&gpui::InspectorElementId>,
+            _bounds: gpui::Bounds<gpui::Pixels>,
+            _req: &mut (),
+            _pre: &mut (),
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::App,
+        ) {
+        }
+    }
+
+    #[herogpui::test]
+    fn switching_tabs_clears_hover_text_color_on_previous_active_tab(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{
+            div, point, Context, Hsla, IntoElement, Modifiers, MouseButton, ParentElement, Render,
+            SharedString, Styled, Window,
+        };
+        use herogpui::components::{TabItem, Tabs, TabsVariant};
+        use herogpui::test::TestWindowExt;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct SwitchTabsHarness {
+            selected: SharedString,
+            colors: [Rc<Cell<Hsla>>; 2],
+        }
+
+        impl Render for SwitchTabsHarness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let vars = crate::theme::vars::active_theme(cx);
+                let tabs = Tabs::new(
+                    "switch-hover-tabs",
+                    vec![
+                        TabItem::new("direct", "Direct")
+                            .trigger(ColorProbe(self.colors[0].clone())),
+                        TabItem::new("studio", "Studio")
+                            .trigger(ColorProbe(self.colors[1].clone())),
+                    ],
+                    "direct",
+                )
+                .variant(TabsVariant::Primary)
+                .recipe("segmented")
+                .selected_key(self.selected.clone())
+                .full_width(true)
+                .w(px(280.0))
+                .on_selection_change(cx.listener(
+                    |this, key: &SharedString, _, cx| {
+                        this.selected = key.clone();
+                        cx.notify();
+                    },
+                ));
+                crate::ui::window_root::focus_root(
+                    div()
+                        .size_full()
+                        .bg(vars.content_background)
+                        .p(px(20.0))
+                        .child(tabs),
+                    window,
+                    cx,
+                )
+            }
+        }
+
+        let colors = [
+            Rc::new(Cell::new(gpui::transparent_black())),
+            Rc::new(Cell::new(gpui::transparent_black())),
+        ];
+        let (_view, cx) = herogpui::test::open_window(cx, {
+            let colors = colors.clone();
+            move |_, _| SwitchTabsHarness {
+                selected: "direct".into(),
+                colors,
+            }
+        });
+        let vars = cx.update(|_, cx| {
+            herogpui::init(cx);
+            herogpui::theme::set_reduce_motion(true, cx);
+            let vars = ThemeVars::for_preset(
+                get_theme_preset(DEFAULT_THEME_ID),
+                crate::theme::presets::ThemeMode::Dark,
+                false,
+            );
+            herogpui::theme::set_theme(to_herogpui(&vars, true), cx);
+            vars
+        });
+        cx.settle();
+        assert_eq!(colors[0].get(), vars.foreground);
+        assert_eq!(colors[1].get(), vars.muted_foreground);
+
+        let direct_pt = point(px(90.0), px(36.0));
+        let studio_pt = point(px(230.0), px(36.0));
+
+        cx.simulate_mouse_move(studio_pt, None, Modifiers::none());
+        cx.settle();
+        assert_eq!(colors[1].get(), vars.foreground);
+
+        cx.simulate_mouse_down(studio_pt, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(studio_pt, MouseButton::Left, Modifiers::none());
+        cx.settle();
+        assert_eq!(colors[0].get(), vars.muted_foreground);
+        assert_eq!(colors[1].get(), vars.foreground);
+
+        cx.simulate_mouse_move(direct_pt, None, Modifiers::none());
+        cx.settle();
+        assert_eq!(colors[0].get(), vars.foreground);
+
+        cx.simulate_mouse_down(direct_pt, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(direct_pt, MouseButton::Left, Modifiers::none());
+        cx.settle();
+        assert_eq!(colors[0].get(), vars.foreground);
+        assert_eq!(colors[1].get(), vars.muted_foreground);
+    }
+
+    #[herogpui::test]
+    fn re_enabling_group_hover_after_leaving_group_keeps_resting_text_color(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{div, point, prelude::*, Context, Hsla, Modifiers, Render, Styled, Window};
+        use herogpui::test::TestWindowExt;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct GroupHoverHarness {
+            enabled: bool,
+            color: Rc<Cell<Hsla>>,
+            muted: Hsla,
+            bright: Hsla,
+        }
+
+        impl Render for GroupHoverHarness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let bright = self.bright;
+                crate::ui::window_root::focus_root(
+                    div().group("hover-grp").w(px(80.0)).h(px(30.0)).child(
+                        div()
+                            .id("hover-grp-child")
+                            .text_color(self.muted)
+                            .when(self.enabled, |el| {
+                                el.group_hover("hover-grp", move |style| style.text_color(bright))
+                            })
+                            .child(ColorProbe(self.color.clone())),
+                    ),
+                    window,
+                    cx,
+                )
+            }
+        }
+
+        let muted = gpui::hsla(0.0, 0.0, 0.5, 1.0);
+        let bright = gpui::hsla(0.0, 0.0, 1.0, 1.0);
+        let color = Rc::new(Cell::new(muted));
+        let (view, cx) = herogpui::test::open_window(cx, {
+            let color = color.clone();
+            move |_, _| GroupHoverHarness {
+                enabled: true,
+                color,
+                muted,
+                bright,
+            }
+        });
+        cx.settle();
+        assert_eq!(color.get(), muted);
+
+        cx.simulate_mouse_move(point(px(20.0), px(15.0)), None, Modifiers::none());
+        cx.settle();
+        assert_eq!(color.get(), bright);
+
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.enabled = false;
+                cx.notify();
+            });
+        });
+        cx.settle();
+        assert_eq!(color.get(), muted);
+
+        cx.simulate_mouse_move(point(px(200.0), px(15.0)), None, Modifiers::none());
+        cx.settle();
+
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.enabled = true;
+                cx.notify();
+            });
+        });
+        cx.settle();
+        assert_eq!(color.get(), muted);
+    }
 }
