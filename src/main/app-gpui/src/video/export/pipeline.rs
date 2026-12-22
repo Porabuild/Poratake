@@ -224,6 +224,11 @@ pub(super) fn compose_pixmap(
         .unwrap_or(adjusted);
 
     update_frame_pixmap(session.decoder, video_time, &mut session.video_frame);
+    if session.video_frame.is_none() {
+        return Err(format!(
+            "the recording could not be decoded at {video_time:.2} seconds"
+        ));
+    }
     match session.camera {
         Some(camera) => update_frame_pixmap(camera, video_time, &mut session.camera_frame),
         None => session.camera_frame = None,
