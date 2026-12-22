@@ -1656,7 +1656,7 @@ impl SettingsWindow {
             return;
         };
         match crate::update::launch_installer(&installer) {
-            Ok(()) => cx.quit(),
+            Ok(()) => crate::intents::dispatch(crate::system::tray::Intent::Quit, None, cx),
             Err(message) => {
                 if let Ok(mut cell) = self.update.lock() {
                     cell.publish(crate::update::Status::Error { message });
