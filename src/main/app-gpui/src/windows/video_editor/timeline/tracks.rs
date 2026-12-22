@@ -885,18 +885,15 @@ pub fn render(
                         .overflow_x_scroll()
                         .on_scroll(cx.listener({
                             let scroll = timeline.scroll.clone();
-                            move |this, event: &ScrollEvent, _window, cx| {
-                                let delta = event.delta.pixel_delta(px(TRACK_HEIGHT));
-                                if event.modifiers.platform || event.modifiers.control {
-                                    let pointer =
-                                        f32::from(event.position.x - scroll.bounds().left())
-                                            .max(0.0);
-                                    this.zoom_timeline_at(f32::from(delta.y), pointer, cx);
+                            move |this, event: &ScrollEvent, window, cx| {
+                                if !event.modifiers.platform && !event.modifiers.control {
                                     return;
                                 }
-                                if event.modifiers.shift && f32::from(delta.x) == 0.0 {
-                                    this.scroll_timeline_by(f32::from(delta.y), total_width, cx);
-                                }
+                                window.prevent_default();
+                                let delta = event.delta.pixel_delta(px(TRACK_HEIGHT));
+                                let pointer =
+                                    f32::from(event.position.x - scroll.bounds().left()).max(0.0);
+                                this.zoom_timeline_at(f32::from(delta.y), pointer, cx);
                             }
                         }))
                         .on_mouse_down(

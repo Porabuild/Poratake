@@ -119,6 +119,7 @@ pub fn render(
         .child(
             div()
                 .id("timeline-ruler-scroll")
+                .debug_selector(|| "timeline-ruler-scroll".into())
                 .track_scroll(scroll)
                 .relative()
                 .flex_1()
@@ -126,7 +127,8 @@ pub fn render(
                 .cursor_pointer()
                 .on_scroll(cx.listener({
                     let scroll = scroll.clone();
-                    move |this, event: &ScrollEvent, _window, cx| {
+                    move |this, event: &ScrollEvent, window, cx| {
+                        window.prevent_default();
                         let delta = event.delta.pixel_delta(px(TRACK_HEIGHT));
                         if event.modifiers.platform || event.modifiers.control {
                             let pointer =
@@ -139,7 +141,7 @@ pub fn render(
                         } else {
                             f32::from(delta.x)
                         };
-                        this.scroll_timeline_by(amount, total_width, cx);
+                        this.scroll_timeline_by(-amount, total_width, cx);
                     }
                 }))
                 .on_mouse_down(
