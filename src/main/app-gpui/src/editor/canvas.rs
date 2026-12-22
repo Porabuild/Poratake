@@ -1,7 +1,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{canvas, div, img, prelude::*, px, App, Hsla, Pixels, RenderOnce, ScrollHandle, Styled};
+use gpui::{
+    canvas, div, img, prelude::*, px, App, Hsla, Pixels, RenderOnce, ScrollEvent, ScrollHandle,
+    Styled,
+};
 use herogpui::gpui;
 
 use crate::editor::annotations::Annotation;
@@ -797,6 +800,11 @@ impl RenderOnce for EditorCanvas {
             .track_scroll(&self.scroll)
             .size_full()
             .overflow_scroll()
+            .on_scroll(|event: &ScrollEvent, window, cx| {
+                if event.modifiers.secondary(cx) {
+                    window.prevent_default();
+                }
+            })
             .bg(theme.background)
             .child(
                 div()

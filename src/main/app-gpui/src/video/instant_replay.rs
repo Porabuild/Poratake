@@ -125,7 +125,8 @@ fn next_action(
         (Phase::Interrupted, true) => SyncAction::Restart,
         (Phase::Active, true) => match synced {
             Some(previous)
-                if capture_pipeline_changed(&previous.pipeline_start, &next.pipeline_start) =>
+                if capture_pipeline_changed(&previous.pipeline_start, &next.pipeline_start)
+                    || microphone_reset_to_default(&previous.configure, &next.configure) =>
             {
                 SyncAction::Restart
             }
@@ -256,6 +257,16 @@ fn capture_pipeline_changed(
         || previous.output_width != next.output_width
         || previous.output_height != next.output_height
         || previous.capture_cursor != next.capture_cursor
+}
+
+fn microphone_reset_to_default(
+    previous: &InstantReplayConfigureRequest,
+    next: &InstantReplayConfigureRequest,
+) -> bool {
+    let selects_device = |request: &InstantReplayConfigureRequest| {
+        request.mic_device_id.is_some() || request.mic_device_name.is_some()
+    };
+    selects_device(previous) && !selects_device(next)
 }
 
 fn current_theme_params(cx: &App) -> (bool, String) {
@@ -1040,6 +1051,16 @@ mod tests {
                 &snapshot(&device_change)
             ),
             SyncAction::Configure
+        );
+
+        assert_eq!(
+            next_action(
+                Phase::Active,
+                true,
+                Some(&snapshot(&device_change)),
+                &current
+            ),
+            SyncAction::Restart
         );
 
         let mut pipeline_change = config;

@@ -514,8 +514,8 @@ impl OnboardingWindow {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .bg(crate::ui::colors::green_500(0.1))
-                            .text_color(crate::ui::colors::green_500(1.0))
+                            .bg(theme.success_text.opacity(0.1))
+                            .text_color(theme.success_text)
                             .child(icon_element("keyboard", px(32.0))),
                     )
                     .child(
@@ -606,8 +606,8 @@ impl OnboardingWindow {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .bg(crate::ui::colors::green_500(0.1))
-                            .text_color(crate::ui::colors::green_500(1.0))
+                            .bg(theme.success_text.opacity(0.1))
+                            .text_color(theme.success_text)
                             .child(icon_element("keyboard", px(32.0))),
                     )
                     .child(
@@ -885,7 +885,7 @@ fn status_card(
 ) -> gpui::AnyElement {
     let status = if ready { "check" } else { "clock" };
     let status_color = if ready {
-        crate::ui::colors::green_500(1.0)
+        theme.success_text
     } else {
         theme.muted_foreground
     };
@@ -1011,7 +1011,7 @@ fn permission_card(
 ) -> gpui::AnyElement {
     let status = if granted { "check" } else { "x" };
     let status_color = if granted {
-        crate::ui::colors::green_500(1.0)
+        theme.success_text
     } else {
         theme.destructive
     };

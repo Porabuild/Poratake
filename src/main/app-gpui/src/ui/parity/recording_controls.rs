@@ -83,6 +83,7 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path, sc
         let window = cx.update(|cx| {
             crate::state::state(cx).config.update(|config| {
                 config.storage.recordings_path = recordings.to_string_lossy().into_owned();
+                config.recording.mode = "studio".into();
                 config.recording.start_delay = 3.;
                 config.recording.mic_enabled = false;
                 config.recording.camera.enabled = false;
@@ -689,6 +690,7 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path, sc
         .unwrap();
         let window = cx.update(|cx| {
             crate::state::state(cx).config.update(|config| {
+                config.recording.mode = "studio".into();
                 config.recording.start_delay = 0.;
                 config.recording.camera.enabled = false;
             });

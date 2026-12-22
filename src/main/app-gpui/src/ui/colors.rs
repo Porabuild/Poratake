@@ -118,23 +118,13 @@ pub const VIDEO_DRAWING_TOOLS: [Tool; 10] = [
 
 pub const MONO_FONT: &str = crate::ui::font::MONO_FONT;
 
-/// Tailwind `red-500` / `red-400`. The history item actions use these fixed
-/// palette colours rather than the theme's `--danger`.
-/// Tailwind `green-500`, used by the cloud connection test message.
 fn parsed(hex: &str) -> gpui::Hsla {
     crate::theme::color::Srgba::parse(hex).to_hsla()
 }
 
-static GREEN_500: LazyLock<gpui::Hsla> = LazyLock::new(|| parsed("#22c55e"));
-static RED_500: LazyLock<gpui::Hsla> = LazyLock::new(|| parsed("#ef4444"));
-static RED_400: LazyLock<gpui::Hsla> = LazyLock::new(|| parsed("#f87171"));
 static ORANGE_500: LazyLock<gpui::Hsla> = LazyLock::new(|| parsed("#f97316"));
 static BLUE_500: LazyLock<gpui::Hsla> = LazyLock::new(|| parsed("#3b82f6"));
 static PURPLE_500: LazyLock<gpui::Hsla> = LazyLock::new(|| parsed("#a855f7"));
-
-pub fn green_500(alpha: f32) -> gpui::Hsla {
-    GREEN_500.opacity(alpha)
-}
 
 pub fn orange_500(alpha: f32) -> gpui::Hsla {
     ORANGE_500.opacity(alpha)
@@ -146,14 +136,6 @@ pub fn blue_500(alpha: f32) -> gpui::Hsla {
 
 pub fn purple_500(alpha: f32) -> gpui::Hsla {
     PURPLE_500.opacity(alpha)
-}
-
-pub fn red_500(alpha: f32) -> gpui::Hsla {
-    RED_500.opacity(alpha)
-}
-
-pub fn red_400(alpha: f32) -> gpui::Hsla {
-    RED_400.opacity(alpha)
 }
 
 pub fn black(alpha: f32) -> gpui::Hsla {

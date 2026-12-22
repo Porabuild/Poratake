@@ -1,3 +1,4 @@
+mod audio_device_watch;
 pub mod camera_devices;
 pub mod camera_preview;
 pub mod desktop_helper;

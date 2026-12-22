@@ -85,7 +85,8 @@ impl SettingsWindow {
                 );
                 let current = get(self.config());
                 let value = rows::selected_value(&items, &current)
-                    .or_else(|| rows::selected_value(&items, "auto"));
+                    .or_else(|| rows::selected_value(&items, "auto"))
+                    .or_else(|| rows::selected_value(&items, "mp4"));
                 Select::new(SharedString::from(format!("{}-select", item.id)), items)
                     .aria_label(item.label)
                     .variant(FieldVariant::Secondary)
@@ -181,7 +182,7 @@ impl SettingsWindow {
                 return self.path_picker_row(item, *kind, theme, cx);
             }
             Control::CloudTestConnection => {
-                let status = self.cloud_test_status();
+                let status = self.cloud_test_status(theme);
                 let mut row = div()
                     .flex()
                     .flex_row()

@@ -45,10 +45,10 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, IMF2DBuffer, IMFAsyncCallback,
-    IMFAsyncResult, IMFAttributes, IMFByteStream, IMFByteStream_Impl, IMFDXGIDeviceManager,
-    IMFMediaSink, IMFMediaType, IMFSample, IMFSinkWriter,
-    MF_MPEG4SINK_MAX_CODED_SEQUENCES_PER_FRAGMENT, MF_MPEG4SINK_MIN_FRAGMENT_DURATION,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+    CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMF2DBuffer, IMFAsyncCallback, IMFAsyncResult,
+    IMFAttributes, IMFByteStream, IMFByteStream_Impl, IMFDXGIDeviceManager, IMFMediaSink,
+    IMFMediaType, IMFSample, IMFSinkWriter, MF_MPEG4SINK_MIN_FRAGMENT_DURATION,
     MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
     MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
@@ -61,8 +61,9 @@ use windows::Win32::Media::MediaFoundation::{
     MFInvokeCallback, MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup,
     MFVideoFormat_ARGB32, eAVEncCommonRateControlMode_Quality, msoBegin, msoCurrent,
 };
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
-use windows::core::{BOOL, IUnknown, Interface, Ref, implement};
+use windows::core::{BOOL, GUID, IUnknown, Interface, Ref, implement};
 
 const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
@@ -72,6 +73,10 @@ const AAC_BIT_RATE: u32 = 192_000;
 const AAC_BITS_PER_SAMPLE: u32 = 16;
 const AAC_BLOCK_ALIGN: u32 = AAC_CHANNELS * AAC_BITS_PER_SAMPLE / 8;
 const REPLAY_GOP_SECONDS: u32 = 2;
+const HNS_PER_SECOND: i64 = 10_000_000;
+const KEYFRAME_INTERVAL_HNS: i64 = REPLAY_GOP_SECONDS as i64 * HNS_PER_SECOND;
+const IDLE_FRAME_INTERVAL_HNS: i64 = HNS_PER_SECOND / 2;
+const LATE_FRAME_ALLOWANCE_HNS: i64 = HNS_PER_SECOND / 10;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ControllerPhase {
@@ -1102,19 +1107,18 @@ fn run_replay_worker(
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {
-                if start_sender.is_none() {
-                    runtime.timeline.observe(unsafe { MFGetSystemTime() });
-                    if let Err(error) = runtime.drain_live_muxed_audio() {
-                        fail_worker(
-                            error,
-                            &mut runtime,
-                            &shared,
-                            &mut start_sender,
-                            &mut failure_sender,
-                            generation,
-                        );
-                        break;
-                    }
+                if start_sender.is_none()
+                    && let Err(error) = runtime.advance_idle_timeline(unsafe { MFGetSystemTime() })
+                {
+                    fail_worker(
+                        error,
+                        &mut runtime,
+                        &shared,
+                        &mut start_sender,
+                        &mut failure_sender,
+                        generation,
+                    );
+                    break;
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -1194,6 +1198,11 @@ fn audio_recording_config(config: &ReplayConfig) -> RecordingConfig {
     }
 }
 
+fn idle_frame_source(last_source: i64, now: i64) -> Option<i64> {
+    let next = last_source.saturating_add(IDLE_FRAME_INTERVAL_HNS);
+    (now >= next.saturating_add(LATE_FRAME_ALLOWANCE_HNS)).then_some(next)
+}
+
 struct ReplayRuntime {
     capture: Option<WindowsCapture>,
     encoder: Option<ReplayEncoder>,
@@ -1201,6 +1210,7 @@ struct ReplayRuntime {
     frames: LatestFrameReceiver<Direct3D11CaptureFrame>,
     capture_controls: Receiver<FrameMessage>,
     timeline: VideoTimeline,
+    last_frame_source: i64,
     include_audio: bool,
     mic_enabled: bool,
     mic_device_id: Option<String>,
@@ -1272,6 +1282,7 @@ impl ReplayRuntime {
             frames,
             capture_controls,
             timeline: VideoTimeline::new(frame_rate),
+            last_frame_source: 0,
             include_audio: config.include_audio,
             mic_enabled: config.mic_enabled,
             mic_device_id: config.mic_device_id.clone(),
@@ -1319,7 +1330,30 @@ impl ReplayRuntime {
             .ok_or_else(|| RecorderError::capture("Instant replay encoder is unavailable"))?;
         encoder.write(frame, content, timestamp, self.timeline.frame_duration())?;
         self.timeline.commit(timestamp);
+        self.last_frame_source = source_time;
         Ok(true)
+    }
+
+    fn advance_idle_timeline(&mut self, now: i64) -> Result<(), RecorderError> {
+        if let Some(source_time) = idle_frame_source(self.last_frame_source, now) {
+            self.repeat_last_frame(source_time)?;
+        }
+        self.timeline.observe(now);
+        self.drain_live_muxed_audio()
+    }
+
+    fn repeat_last_frame(&mut self, source_time: i64) -> Result<(), RecorderError> {
+        let Some(timestamp) = self.timeline.timestamp_for(source_time) else {
+            return Ok(());
+        };
+        let encoder = self
+            .encoder
+            .as_mut()
+            .ok_or_else(|| RecorderError::capture("Instant replay encoder is unavailable"))?;
+        encoder.repeat_last(timestamp, self.timeline.frame_duration())?;
+        self.timeline.commit(timestamp);
+        self.last_frame_source = source_time;
+        Ok(())
     }
 
     fn sync_with_first_frame(&self, source_time: i64) {
@@ -1628,7 +1662,10 @@ struct ReplayEncoder {
     writer: Option<IMFSinkWriter>,
     media_sink: Option<IMFMediaSink>,
     byte_stream: Option<IMFByteStream>,
+    codec_api: Option<ICodecAPI>,
     pending_sample: Option<IMFSample>,
+    last_slot: Option<usize>,
+    next_keyframe: i64,
     video_stream_index: u32,
     audio_stream_index: Option<u32>,
     active_codec: WindowsVideoCodec,
@@ -1802,11 +1839,15 @@ impl ReplayEncoder {
             }
         }
 
+        let codec_api = codec_api_for_stream(&writer, video_stream_index);
         Ok(Self {
             writer: Some(writer),
             media_sink: Some(sink_guard.disarm()),
             byte_stream: Some(byte_stream),
+            codec_api,
             pending_sample: None,
+            last_slot: None,
+            next_keyframe: KEYFRAME_INTERVAL_HNS,
             video_stream_index,
             audio_stream_index,
             active_codec,
@@ -1935,7 +1976,6 @@ impl ReplayEncoder {
         }
 
         let slot = self.acquire_texture()?;
-        let texture = self.textures[slot].clone();
         let surface = frame.Surface().map_err(|error| {
             RecorderError::capture(format!("Failed to access captured surface: {error}"))
         })?;
@@ -1950,16 +1990,8 @@ impl ReplayEncoder {
             (true, _) => self.fit_crop_frame(&source, slot)?,
             (false, true) => self.tone_map_frame(&source, slot)?,
             (false, false) => {
-                let source_resource: ID3D11Resource = source.cast().map_err(|error| {
-                    RecorderError::capture(format!(
-                        "Failed to access captured texture resource: {error}"
-                    ))
-                })?;
-                let target_resource: ID3D11Resource = texture.cast().map_err(|error| {
-                    RecorderError::capture(format!(
-                        "Failed to access encoder texture resource: {error}"
-                    ))
-                })?;
+                let source_resource = texture_resource(&source)?;
+                let target_resource = texture_resource(&self.textures[slot])?;
                 unsafe {
                     self.context.CopySubresourceRegion(
                         &target_resource,
@@ -1975,11 +2007,31 @@ impl ReplayEncoder {
             }
         }
 
-        let buffer =
-            unsafe { MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &texture, 0, false) }
-                .map_err(|error| {
-                    RecorderError::capture(format!("Failed to wrap encoder texture: {error}"))
-                })?;
+        self.queue_texture(slot, timestamp, duration)
+    }
+
+    fn repeat_last(&mut self, timestamp: i64, duration: i64) -> Result<(), RecorderError> {
+        let Some(last_slot) = self.last_slot else {
+            return Ok(());
+        };
+        let slot = self.acquire_texture()?;
+        let source = texture_resource(&self.textures[last_slot])?;
+        let target = texture_resource(&self.textures[slot])?;
+        unsafe { self.context.CopyResource(&target, &source) };
+        self.queue_texture(slot, timestamp, duration)
+    }
+
+    fn queue_texture(
+        &mut self,
+        slot: usize,
+        timestamp: i64,
+        duration: i64,
+    ) -> Result<(), RecorderError> {
+        let texture = &self.textures[slot];
+        let buffer = unsafe { MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false) }
+            .map_err(|error| {
+                RecorderError::capture(format!("Failed to wrap encoder texture: {error}"))
+            })?;
         let plane: IMF2DBuffer = buffer.cast().map_err(|error| {
             RecorderError::capture(format!("Failed to access encoder texture planes: {error}"))
         })?;
@@ -2019,15 +2071,30 @@ impl ReplayEncoder {
         }
         self.write_pending_sample(timestamp)?;
         self.pending_sample = Some(sample);
+        self.last_slot = Some(slot);
         Ok(())
+    }
+
+    fn request_due_keyframe(&mut self, timestamp: i64) {
+        if timestamp < self.next_keyframe {
+            return;
+        }
+        self.next_keyframe = timestamp.saturating_add(KEYFRAME_INTERVAL_HNS);
+        if let Some(codec_api) = self.codec_api.as_ref() {
+            unsafe {
+                let _ =
+                    codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1_u32));
+            }
+        }
     }
 
     fn write_pending_sample(&mut self, end_timestamp: i64) -> Result<(), RecorderError> {
         let Some(sample) = self.pending_sample.take() else {
             return Ok(());
         };
+        let timestamp = unsafe { sample.GetSampleTime() }.map_err(mf_attribute_error)?;
+        self.request_due_keyframe(timestamp);
         unsafe {
-            let timestamp = sample.GetSampleTime().map_err(mf_attribute_error)?;
             sample
                 .SetSampleDuration(end_timestamp.saturating_sub(timestamp).max(1))
                 .map_err(mf_attribute_error)?;
@@ -2082,6 +2149,7 @@ impl ReplayEncoder {
             return;
         }
         self.pending_sample.take();
+        self.codec_api.take();
         self.writer.take();
         if let Some(sink) = self.media_sink.take() {
             unsafe {
@@ -2105,6 +2173,22 @@ impl ReplayEncoder {
 impl Drop for ReplayEncoder {
     fn drop(&mut self) {
         self.shutdown_media_foundation();
+    }
+}
+
+fn texture_resource(texture: &ID3D11Texture2D) -> Result<ID3D11Resource, RecorderError> {
+    texture.cast().map_err(|error| {
+        RecorderError::capture(format!("Failed to access texture resource: {error}"))
+    })
+}
+
+fn codec_api_for_stream(writer: &IMFSinkWriter, stream_index: u32) -> Option<ICodecAPI> {
+    let mut service = std::ptr::null_mut();
+    unsafe {
+        writer
+            .GetServiceForStream(stream_index, &GUID::zeroed(), &ICodecAPI::IID, &mut service)
+            .ok()?;
+        (!service.is_null()).then(|| ICodecAPI::from_raw(service))
     }
 }
 
@@ -2166,7 +2250,6 @@ fn open_fmp4_sink_writer(
 
     if let Ok(sink_attributes) = sink_guard.as_ref().cast::<IMFAttributes>() {
         unsafe {
-            let _ = sink_attributes.SetUINT32(&MF_MPEG4SINK_MAX_CODED_SEQUENCES_PER_FRAGMENT, 1);
             let _ = sink_attributes.SetUINT64(&MF_MPEG4SINK_MIN_FRAGMENT_DURATION, 0);
         }
     }
@@ -2408,6 +2491,17 @@ mod tests {
     use crate::com::MtaInterface;
     use std::collections::HashMap;
     use windows::Win32::Media::MediaFoundation::{IMFAsyncCallback_Impl, MFBYTESTREAM_IS_SEEKABLE};
+
+    #[test]
+    fn idle_frames_repeat_behind_now_so_late_captures_still_land() {
+        let last = 100 * HNS_PER_SECOND;
+        let due = last + IDLE_FRAME_INTERVAL_HNS + LATE_FRAME_ALLOWANCE_HNS;
+        assert_eq!(idle_frame_source(last, due - 1), None);
+        assert_eq!(
+            idle_frame_source(last, due),
+            Some(due - LATE_FRAME_ALLOWANCE_HNS)
+        );
+    }
 
     fn make_request(method: &str, params: Option<HashMap<String, serde_json::Value>>) -> Request {
         Request {

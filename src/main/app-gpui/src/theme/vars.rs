@@ -10,6 +10,7 @@ use crate::theme::presets::{
 
 const MUTED_BG_FLOOR: f32 = 4.5;
 const MUTED_PANEL_FLOOR: f32 = 4.0;
+const STATUS_TEXT_FLOOR: f32 = 4.5;
 const MUTED_MIN_FRACTION: f32 = 0.30;
 const MUTED_MAX_FRACTION: f32 = 0.85;
 const PLACEHOLDER_FLOOR: f32 = 5.0;
@@ -63,6 +64,8 @@ pub struct ThemeVars {
     pub default_foreground: Hsla,
     pub danger: Hsla,
     pub danger_foreground: Hsla,
+    pub danger_text: Hsla,
+    pub success_text: Hsla,
 }
 
 impl Default for ThemeVars {
@@ -172,6 +175,19 @@ impl ThemeVars {
         let default_hover =
             mix_parsed(default_surface_srgb, 96.0, default_foreground_srgb).to_hsla();
         let danger_foreground = snow;
+        let (danger_text, success_text) = if dark {
+            ("#f87171", "#4ade80")
+        } else {
+            ("#b91c1c", "#166534")
+        };
+        let status_text = |hex| {
+            readable_text_color(
+                Srgba::from_hex(hex),
+                fg_srgb,
+                &[bg_srgb, content_srgb, content_surface_srgb, surface_srgb],
+            )
+            .to_hsla()
+        };
 
         let background = bg_srgb.to_hsla();
         let foreground = fg_srgb.to_hsla();
@@ -244,6 +260,8 @@ impl ThemeVars {
             default_foreground: default_foreground_srgb.to_hsla(),
             danger: danger_srgb.to_hsla(),
             danger_foreground: danger_foreground.to_hsla(),
+            danger_text: status_text(danger_text),
+            success_text: status_text(success_text),
         }
     }
 
@@ -258,6 +276,18 @@ impl ThemeVars {
         };
         Self::resolve(variant, mode, reduced_transparency)
     }
+}
+
+fn readable_text_color(color: Srgba, foreground: Srgba, backgrounds: &[Srgba]) -> Srgba {
+    const MIX_STEPS: u8 = 20;
+    (0..=MIX_STEPS)
+        .map(|step| mix_srgb(foreground, color, f32::from(step) / f32::from(MIX_STEPS)))
+        .find(|candidate| {
+            backgrounds
+                .iter()
+                .all(|background| contrast_ratio(*candidate, *background) >= STATUS_TEXT_FLOOR)
+        })
+        .unwrap_or(foreground)
 }
 
 pub struct ActiveTheme(ThemeVars);
@@ -452,6 +482,15 @@ mod tests {
         };
         assert_eq!(vars.segment, expected_segment, "{preset_id} segment");
 
+        for (role, color) in [("danger", vars.danger_text), ("success", vars.success_text)] {
+            for background in [bg_srgb, content_srgb, content_surface_srgb, surface_srgb] {
+                let ratio = contrast_ratio(Srgba::from_hsla(color), background);
+                assert!(
+                    ratio >= STATUS_TEXT_FLOOR,
+                    "{preset_id} {mode:?} {role} text: {ratio}"
+                );
+            }
+        }
         assert!(
             contrast_ratio(muted_srgb, bg_srgb) >= MUTED_BG_FLOOR - 1e-3,
             "{preset_id} {mode:?} muted/bg contrast"

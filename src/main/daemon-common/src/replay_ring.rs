@@ -5,9 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const MAX_BOX_SIZE: usize = 256 * 1024 * 1024;
+use crate::fmp4_boxes::{
+    BoxHeaderStatus, find_next_known_top_level_box, next_child_box, parse_box_header, parse_tfdt,
+    read_u24_be, read_u32_be,
+};
+use crate::fmp4_fragment::{FragmentSamples, Keyframe, SampleDefaults, rescale};
+
 const DEFAULT_FRAGMENT_DURATION_MS: u64 = 2_000;
 const RETENTION_HEADROOM_MS: u64 = 2_000;
+const ORIGIN_TIMESCALE: u32 = 1_000_000_000;
 
 static NEXT_RING_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -102,12 +108,36 @@ struct ReplayFragment {
     storage: FragmentStorage,
     duration_ms: u64,
     track_tfdts: HashMap<u32, u64>,
+    keyframe: Option<Keyframe>,
 }
 
 #[derive(Clone, Debug, Default)]
 struct TrackMetadata {
     timescales: HashMap<u32, u32>,
-    default_sample_durations: HashMap<u32, u32>,
+    sample_defaults: HashMap<u32, SampleDefaults>,
+    video_track: Option<u32>,
+}
+
+impl TrackMetadata {
+    fn shared_origin(&self, first_tfdts: &HashMap<u32, u64>) -> HashMap<u32, u64> {
+        if self.video_track.is_none() {
+            return first_tfdts.clone();
+        }
+        let origin = first_tfdts
+            .iter()
+            .filter_map(|(track_id, &ticks)| {
+                let &timescale = self.timescales.get(track_id)?;
+                Some((ticks, timescale))
+            })
+            .min_by_key(|&(ticks, timescale)| rescale(ticks, timescale, ORIGIN_TIMESCALE));
+        let Some((ticks, origin_scale)) = origin else {
+            return first_tfdts.clone();
+        };
+        self.timescales
+            .iter()
+            .map(|(&track_id, &timescale)| (track_id, rescale(ticks, origin_scale, timescale)))
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -116,9 +146,13 @@ struct SnapshotFragment {
     track_tfdts: HashMap<u32, u64>,
 }
 
+type TrimmedFragment = (Vec<u8>, HashMap<u32, u64>);
+
 #[derive(Clone, Debug)]
 pub struct ReplaySaveSnapshot {
     init_segment: Arc<Vec<u8>>,
+    metadata: TrackMetadata,
+    leading_keyframe: Keyframe,
     fragments: Vec<SnapshotFragment>,
     total_duration_ms: u64,
 }
@@ -165,6 +199,26 @@ impl ReplaySaveSnapshot {
         result
     }
 
+    fn trimmed_leading_fragment(&self) -> Result<Option<TrimmedFragment>, String> {
+        let Some(video_track) = self.metadata.video_track else {
+            return Ok(None);
+        };
+        if self.leading_keyframe.index == 0 {
+            return Ok(None);
+        }
+        let source = self.fragments[0].storage.read_bytes()?;
+        let mut samples = FragmentSamples::parse(&source, 0, &self.metadata.sample_defaults)
+            .ok_or_else(|| "failed to parse the first replay fragment".to_string())?;
+        samples.drop_before_sample(
+            video_track,
+            self.leading_keyframe.index,
+            &self.metadata.timescales,
+        );
+        let bytes = samples.serialize(&source);
+        let tfdts = parse_fragment_moof(&bytes, &self.metadata).track_tfdts;
+        Ok(Some((bytes, tfdts)))
+    }
+
     fn write_temp_and_rename(
         &self,
         temp_path: &Path,
@@ -178,11 +232,19 @@ impl ReplaySaveSnapshot {
             .map_err(|error| format!("failed to write replay init segment: {error}"))?;
         let mut bytes_written = self.init_segment.len() as u64;
 
-        let mut base_tfdt = self.fragments[0].track_tfdts.clone();
+        let mut leading = self.trimmed_leading_fragment()?;
+        let mut base_tfdt = self.metadata.shared_origin(
+            leading
+                .as_ref()
+                .map_or(&self.fragments[0].track_tfdts, |(_, tfdts)| tfdts),
+        );
         for (index, fragment) in self.fragments.iter().enumerate() {
             let sequence_number = u32::try_from(index + 1)
                 .map_err(|_| "replay fragment count exceeded u32::MAX".to_string())?;
-            let mut raw = fragment.storage.read_bytes()?;
+            let mut raw = match leading.take() {
+                Some((bytes, _)) => bytes,
+                None => fragment.storage.read_bytes()?,
+            };
             patch_fragment_moof(&mut raw, sequence_number, &mut base_tfdt);
             writer
                 .write_all(&raw)
@@ -214,7 +276,9 @@ pub struct Fmp4ReplayRing {
     metadata: TrackMetadata,
     pending: Vec<u8>,
     pending_ftyp: Option<Vec<u8>>,
-    pending_moof: Option<Vec<u8>>,
+    pending_moof: Option<(u64, Vec<u8>)>,
+    stream_position: u64,
+    track_clocks: HashMap<u32, u64>,
     fragments: VecDeque<ReplayFragment>,
     buffered_ms: u64,
     ram_bytes: u64,
@@ -233,6 +297,8 @@ impl Fmp4ReplayRing {
             pending: Vec::new(),
             pending_ftyp: None,
             pending_moof: None,
+            stream_position: 0,
+            track_clocks: HashMap::new(),
             fragments: VecDeque::new(),
             buffered_ms: 0,
             ram_bytes: 0,
@@ -259,6 +325,8 @@ impl Fmp4ReplayRing {
         self.pending.clear();
         self.pending_ftyp = None;
         self.pending_moof = None;
+        self.stream_position = 0;
+        self.track_clocks.clear();
         self.fragments.clear();
         self.buffered_ms = 0;
         self.ram_bytes = 0;
@@ -299,15 +367,19 @@ impl Fmp4ReplayRing {
                     } else {
                         self.pending.drain(..span.total_len).collect()
                     };
-                    self.handle_top_level_box(span.box_type, box_bytes);
+                    let position = self.stream_position;
+                    self.stream_position += span.total_len as u64;
+                    self.handle_top_level_box(span.box_type, position, box_bytes);
                 }
                 BoxHeaderStatus::Invalid => {
                     if let Some(pos) = find_next_known_top_level_box(&self.pending, 1) {
                         self.pending.drain(..pos);
+                        self.stream_position += pos as u64;
                         continue;
                     }
                     let drop_len = self.pending.len().saturating_sub(7);
                     self.pending.drain(..drop_len);
+                    self.stream_position += drop_len as u64;
                     break;
                 }
             }
@@ -328,7 +400,7 @@ impl Fmp4ReplayRing {
                 b"mdat" => {
                     if let Some(mut moof) = local_moof.take() {
                         moof.extend_from_slice(&bytes[offset..next_offset]);
-                        self.append_fragment(moof, duration_ms_hint);
+                        self.append_fragment(moof, 0, duration_ms_hint);
                     }
                 }
                 _ => {}
@@ -371,7 +443,15 @@ impl Fmp4ReplayRing {
                 break;
             }
         }
-        let start_index = self.fragments.len() - selected_count;
+        let start_index = self.keyframe_start(self.fragments.len() - selected_count);
+        let leading_keyframe = self.fragments[start_index].keyframe.unwrap_or_default();
+        let trimmed_ms = self
+            .metadata
+            .video_track
+            .and_then(|track_id| self.metadata.timescales.get(&track_id))
+            .map_or(0, |&scale| {
+                ticks_to_ms(leading_keyframe.ticks_before, scale)
+            });
         let fragments = self
             .fragments
             .iter()
@@ -381,14 +461,31 @@ impl Fmp4ReplayRing {
                 track_tfdts: fragment.track_tfdts.clone(),
             })
             .collect();
+        let buffered_ms: u64 = self
+            .fragments
+            .iter()
+            .skip(start_index)
+            .map(|fragment| fragment.duration_ms)
+            .sum();
         Ok(ReplaySaveSnapshot {
             init_segment,
+            metadata: self.metadata.clone(),
+            leading_keyframe,
             fragments,
-            total_duration_ms: accumulated_ms,
+            total_duration_ms: buffered_ms.saturating_sub(trimmed_ms),
         })
     }
 
-    fn handle_top_level_box(&mut self, box_type: [u8; 4], box_bytes: Vec<u8>) {
+    fn keyframe_start(&self, wanted: usize) -> usize {
+        let has_keyframe = |index: &usize| self.fragments[*index].keyframe.is_some();
+        (0..=wanted)
+            .rev()
+            .find(has_keyframe)
+            .or_else(|| (wanted..self.fragments.len()).find(has_keyframe))
+            .unwrap_or(wanted)
+    }
+
+    fn handle_top_level_box(&mut self, box_type: [u8; 4], position: u64, box_bytes: Vec<u8>) {
         match &box_type {
             b"ftyp" => {
                 self.pending_ftyp = Some(box_bytes);
@@ -399,19 +496,51 @@ impl Fmp4ReplayRing {
                 self.set_init_segment(init);
             }
             b"moof" => {
-                self.pending_moof = Some(box_bytes);
+                self.pending_moof = Some((position, box_bytes));
             }
             b"mdat" => {
-                if let Some(mut moof) = self.pending_moof.take() {
+                if let Some((position, mut moof)) = self.pending_moof.take() {
                     moof.extend_from_slice(&box_bytes);
-                    self.append_fragment(moof, None);
+                    self.append_fragment(moof, position, None);
                 }
             }
             _ => {}
         }
     }
 
-    fn append_fragment(&mut self, fragment_bytes: Vec<u8>, duration_ms_hint: Option<u64>) {
+    fn make_self_contained(
+        &mut self,
+        bytes: Vec<u8>,
+        position: u64,
+    ) -> (Vec<u8>, Option<Keyframe>) {
+        let Some(mut samples) =
+            FragmentSamples::parse(&bytes, position, &self.metadata.sample_defaults)
+        else {
+            return (bytes, Some(Keyframe::default()));
+        };
+        let keyframe = match self.metadata.video_track {
+            Some(track_id) => samples.first_keyframe(track_id),
+            None => Some(Keyframe::default()),
+        };
+        if samples.is_self_contained() {
+            return (bytes, keyframe);
+        }
+        for track in &mut samples.tracks {
+            let clock = self.track_clocks.entry(track.track_id).or_default();
+            let decode_time = track.decode_time.unwrap_or(*clock);
+            track.decode_time = Some(decode_time);
+            *clock = decode_time.saturating_add(track.duration_ticks());
+        }
+        (samples.serialize(&bytes), keyframe)
+    }
+
+    fn append_fragment(
+        &mut self,
+        fragment_bytes: Vec<u8>,
+        position: u64,
+        duration_ms_hint: Option<u64>,
+    ) {
+        let (fragment_bytes, keyframe) = self.make_self_contained(fragment_bytes, position);
         let parsed = parse_fragment_moof(&fragment_bytes, &self.metadata);
         let duration_ms = self.resolve_fragment_duration(&parsed, duration_ms_hint);
         let len = fragment_bytes.len() as u64;
@@ -422,6 +551,7 @@ impl Fmp4ReplayRing {
             storage: FragmentStorage::Ram(Arc::new(fragment_bytes)),
             duration_ms,
             track_tfdts: parsed.track_tfdts,
+            keyframe,
         });
         self.buffered_ms = self.buffered_ms.saturating_add(duration_ms);
         self.ram_bytes = self.ram_bytes.saturating_add(len);
@@ -429,6 +559,9 @@ impl Fmp4ReplayRing {
     }
 
     fn resolve_fragment_duration(&self, parsed: &ParsedMoof, duration_ms_hint: Option<u64>) -> u64 {
+        if parsed.video_duration_ms > 0 {
+            return parsed.video_duration_ms;
+        }
         if parsed.duration_ms > 0 {
             return parsed.duration_ms;
         }
@@ -587,104 +720,6 @@ enum SpillAttempt {
     NoneInRam,
 }
 
-#[derive(Clone, Copy)]
-struct BoxSpan {
-    box_type: [u8; 4],
-    header_len: usize,
-    total_len: usize,
-}
-
-enum BoxHeaderStatus {
-    Incomplete,
-    Invalid,
-    Valid(BoxSpan),
-}
-
-fn parse_box_header(data: &[u8]) -> BoxHeaderStatus {
-    if data.len() < 8 {
-        return BoxHeaderStatus::Incomplete;
-    }
-    let size32 = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-    let box_type = [data[4], data[5], data[6], data[7]];
-    if !box_type.iter().all(|&byte| (0x20..=0x7E).contains(&byte)) {
-        return BoxHeaderStatus::Invalid;
-    }
-    let (header_len, total_u64) = match size32 {
-        0 => return BoxHeaderStatus::Invalid,
-        1 => {
-            if data.len() < 16 {
-                return BoxHeaderStatus::Incomplete;
-            }
-            let size64 = u64::from_be_bytes([
-                data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
-            ]);
-            if size64 < 16 {
-                return BoxHeaderStatus::Invalid;
-            }
-            (16_usize, size64)
-        }
-        2..=7 => return BoxHeaderStatus::Invalid,
-        other => (8_usize, u64::from(other)),
-    };
-    let Ok(total_len) = usize::try_from(total_u64) else {
-        return BoxHeaderStatus::Invalid;
-    };
-    if total_len > MAX_BOX_SIZE {
-        return BoxHeaderStatus::Invalid;
-    }
-    BoxHeaderStatus::Valid(BoxSpan {
-        box_type,
-        header_len,
-        total_len,
-    })
-}
-
-fn is_known_top_level_box(box_type: &[u8; 4]) -> bool {
-    matches!(
-        box_type,
-        b"ftyp" | b"moov" | b"moof" | b"mdat" | b"styp" | b"sidx" | b"free" | b"skip" | b"mfra"
-    )
-}
-
-fn find_next_known_top_level_box(data: &[u8], start: usize) -> Option<usize> {
-    if data.len() < start.saturating_add(8) {
-        return None;
-    }
-    (start..=data.len() - 8).find(|&index| {
-        matches!(
-            parse_box_header(&data[index..]),
-            BoxHeaderStatus::Valid(span) if is_known_top_level_box(&span.box_type)
-        )
-    })
-}
-
-fn next_child_box(data: &[u8], offset: usize) -> Option<(BoxSpan, usize)> {
-    let slice = data.get(offset..)?;
-    let BoxHeaderStatus::Valid(span) = parse_box_header(slice) else {
-        return None;
-    };
-    let next_offset = offset.checked_add(span.total_len)?;
-    if next_offset > data.len() {
-        return None;
-    }
-    Some((span, next_offset))
-}
-
-fn read_u32_be(data: &[u8], offset: usize) -> Option<u32> {
-    let bytes: [u8; 4] = data.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
-    Some(u32::from_be_bytes(bytes))
-}
-
-fn read_u64_be(data: &[u8], offset: usize) -> Option<u64> {
-    let bytes: [u8; 8] = data.get(offset..offset.checked_add(8)?)?.try_into().ok()?;
-    Some(u64::from_be_bytes(bytes))
-}
-
-fn read_u24_be(data: &[u8], offset: usize) -> Option<u32> {
-    let bytes = data.get(offset..offset.checked_add(3)?)?;
-    Some(u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]))
-}
-
 fn ticks_to_ms(ticks: u64, timescale: u32) -> u64 {
     if ticks == 0 || timescale == 0 {
         return 0;
@@ -709,18 +744,25 @@ fn parse_moov_metadata(moov_payload: &[u8], metadata: &mut TrackMetadata) {
 fn parse_trak_metadata(trak_payload: &[u8], metadata: &mut TrackMetadata) {
     let mut track_id: Option<u32> = None;
     let mut timescale: Option<u32> = None;
+    let mut is_video = false;
     let mut offset = 0_usize;
     while let Some((span, next_offset)) = next_child_box(trak_payload, offset) {
         let payload = &trak_payload[offset + span.header_len..next_offset];
         match &span.box_type {
             b"tkhd" => track_id = parse_tkhd_track_id(payload),
-            b"mdia" => timescale = parse_mdia_timescale(payload),
+            b"mdia" => {
+                timescale = parse_mdia_timescale(payload);
+                is_video = is_video_media(payload);
+            }
             _ => {}
         }
         offset = next_offset;
     }
     if let (Some(id), Some(scale)) = (track_id, timescale.filter(|&scale| scale > 0)) {
         metadata.timescales.insert(id, scale);
+        if is_video {
+            metadata.video_track.get_or_insert(id);
+        }
     }
 }
 
@@ -748,17 +790,37 @@ fn parse_mdia_timescale(mdia_payload: &[u8]) -> Option<u32> {
     None
 }
 
+fn is_video_media(mdia_payload: &[u8]) -> bool {
+    let mut offset = 0_usize;
+    while let Some((span, next_offset)) = next_child_box(mdia_payload, offset) {
+        if span.box_type == *b"hdlr" {
+            let payload = &mdia_payload[offset + span.header_len..next_offset];
+            return payload.get(8..12) == Some(b"vide");
+        }
+        offset = next_offset;
+    }
+    false
+}
+
 fn parse_mvex_metadata(mvex_payload: &[u8], metadata: &mut TrackMetadata) {
     let mut offset = 0_usize;
     while let Some((span, next_offset)) = next_child_box(mvex_payload, offset) {
         if span.box_type == *b"trex" {
             let payload = &mvex_payload[offset + span.header_len..next_offset];
-            if let (Some(track_id), Some(default_duration)) =
-                (read_u32_be(payload, 4), read_u32_be(payload, 12))
-            {
-                metadata
-                    .default_sample_durations
-                    .insert(track_id, default_duration);
+            if let (Some(track_id), Some(duration), Some(size), Some(flags)) = (
+                read_u32_be(payload, 4),
+                read_u32_be(payload, 12),
+                read_u32_be(payload, 16),
+                read_u32_be(payload, 20),
+            ) {
+                metadata.sample_defaults.insert(
+                    track_id,
+                    SampleDefaults {
+                        duration,
+                        size,
+                        flags,
+                    },
+                );
             }
         }
         offset = next_offset;
@@ -768,6 +830,7 @@ fn parse_mvex_metadata(mvex_payload: &[u8], metadata: &mut TrackMetadata) {
 #[derive(Default)]
 struct ParsedMoof {
     duration_ms: u64,
+    video_duration_ms: u64,
     track_tfdts: HashMap<u32, u64>,
 }
 
@@ -826,7 +889,12 @@ fn parse_traf_box(traf_payload: &[u8], metadata: &TrackMetadata, parsed: &mut Pa
     }
 
     let default_sample_duration = tfhd_default_duration
-        .or_else(|| metadata.default_sample_durations.get(&track_id).copied())
+        .or_else(|| {
+            metadata
+                .sample_defaults
+                .get(&track_id)
+                .map(|defaults| defaults.duration)
+        })
         .filter(|&duration| duration > 0);
     let mut total_ticks = 0_u64;
     for trun in trun_payloads {
@@ -836,7 +904,11 @@ fn parse_traf_box(traf_payload: &[u8], metadata: &TrackMetadata, parsed: &mut Pa
     if total_ticks > 0
         && let Some(&timescale) = metadata.timescales.get(&track_id)
     {
-        parsed.duration_ms = parsed.duration_ms.max(ticks_to_ms(total_ticks, timescale));
+        let duration_ms = ticks_to_ms(total_ticks, timescale);
+        parsed.duration_ms = parsed.duration_ms.max(duration_ms);
+        if metadata.video_track == Some(track_id) {
+            parsed.video_duration_ms = duration_ms;
+        }
     }
 }
 
@@ -856,14 +928,6 @@ fn parse_tfhd(payload: &[u8]) -> Option<(u32, Option<u32>)> {
         None
     };
     Some((track_id, default_duration))
-}
-
-fn parse_tfdt(payload: &[u8]) -> Option<u64> {
-    match *payload.first()? {
-        0 => read_u32_be(payload, 4).map(u64::from),
-        1 => read_u64_be(payload, 4),
-        _ => None,
-    }
 }
 
 fn parse_trun_duration_ticks(payload: &[u8], default_sample_duration: Option<u32>) -> u64 {
@@ -999,6 +1063,7 @@ fn find_traf_track_id(traf_payload: &[u8]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fmp4_fragment::fixtures::{DELTA, KEY, SinkTrack, media_foundation_fragment};
 
     fn box_u32(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let total = (8 + payload.len()) as u32;
@@ -1225,6 +1290,76 @@ mod tests {
             offset = next_offset;
         }
         (saw_moov, fragments)
+    }
+
+    fn build_sink_init_segment() -> Vec<u8> {
+        let mut moov = Vec::new();
+        for (track_id, handler) in [(1_u32, b"vide"), (2, b"soun")] {
+            let mut hdlr = vec![0; 8];
+            hdlr.extend_from_slice(handler);
+            let mut mdia = build_mdhd(0, 1_000);
+            mdia.extend_from_slice(&box_u32(b"hdlr", &hdlr));
+            let mut trak = build_tkhd(0, track_id);
+            trak.extend_from_slice(&box_u32(b"mdia", &mdia));
+            moov.extend_from_slice(&box_u32(b"trak", &trak));
+        }
+        let mut init = build_ftyp();
+        init.extend_from_slice(&box_u32(b"uuid", &[0; 31]));
+        init.extend_from_slice(&box_u32(b"moov", &moov));
+        init
+    }
+
+    #[test]
+    fn media_foundation_clips_start_on_a_keyframe_and_stay_readable_after_eviction() {
+        let mut stream = build_sink_init_segment();
+        for index in 0..12_u8 {
+            let flags = if index % 3 == 1 { KEY } else { DELTA };
+            let video = [(500, DELTA, index), (500, flags, 100 + index)];
+            let audio = [(250, 0, 200), (250, 0, 201), (250, 0, 202), (250, 0, 203)];
+            let fragment = media_foundation_fragment(
+                stream.len() as u64,
+                &[
+                    SinkTrack {
+                        track_id: 1,
+                        samples: &video,
+                    },
+                    SinkTrack {
+                        track_id: 2,
+                        samples: &audio,
+                    },
+                ],
+            );
+            stream.extend_from_slice(&fragment);
+        }
+        let mut ring = Fmp4ReplayRing::new(ReplayRingConfig {
+            max_duration_ms: 4_000,
+            max_ram_bytes: 1024 * 1024,
+            spill_dir: None,
+        });
+        for chunk in stream.chunks(97) {
+            ring.push_bytes(chunk);
+        }
+        assert_eq!(ring.stats().buffered_ms, 6_000);
+
+        let snapshot = ring.snapshot_for_save(None).expect("snapshot");
+        assert_eq!(snapshot.duration_ms(), 4_500);
+        let dir = unique_temp_dir("sink");
+        let output = dir.join("clip.mp4");
+        snapshot.write_to_path(&output).expect("write clip");
+        let file = std::fs::read(&output).expect("read clip");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (_, saved) = inspect_saved_fragments(&file);
+        assert_eq!(saved.len(), 5);
+        assert_eq!(saved[0], (1, HashMap::from([(1, 0), (2, 0)])));
+        assert_eq!(saved[1], (2, HashMap::from([(1, 500), (2, 500)])));
+        let first_moof = file.windows(4).position(|kind| kind == b"moof").unwrap() - 4;
+        let (_, moof_end) = next_child_box(&file, first_moof).unwrap();
+        let (_, mdat_end) = next_child_box(&file, moof_end).unwrap();
+        assert_eq!(
+            file[moof_end + 8..mdat_end],
+            [107, 107, 107, 107, 202, 202, 202, 202, 203, 203, 203, 203]
+        );
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {

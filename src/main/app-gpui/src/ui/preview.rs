@@ -4,6 +4,7 @@ use gpui::{div, prelude::*, px, AnyElement, App, SharedString, Window};
 use herogpui::components::{Button, Tooltip, TooltipPlacement, Variant};
 use herogpui::gpui;
 
+use crate::theme::color::{contrast_ratio, Srgba};
 use crate::theme::vars::ThemeVars;
 use crate::ui::icon::{icon_element, Icon};
 use crate::ui::{chrome, tooltip::NativeTooltipPresenter};
@@ -116,15 +117,13 @@ pub fn circle(
         Some(tooltip.into()),
         placement,
         presenter,
-        move |button| {
-            if busy {
-                button.child(crate::ui::icon::spinner_element(
-                    gpui::ElementId::Name(format!("{icon}-spinner").into()),
-                    px(chrome::BUTTON_XS_ICON),
-                ))
-            } else {
-                button.child(icon_element(icon, px(chrome::BUTTON_XS_ICON)))
-            }
+        None,
+        match busy {
+            true => crate::ui::icon::spinner_element(
+                gpui::ElementId::Name(format!("{icon}-spinner").into()),
+                px(chrome::BUTTON_XS_ICON),
+            ),
+            false => icon_element(icon, px(chrome::BUTTON_XS_ICON)),
         },
         on_click,
     )
@@ -149,9 +148,53 @@ pub fn pill(
         tooltip,
         placement,
         presenter,
-        move |button| button.label(label),
+        Some(label.into()),
+        label.into_any_element(),
         on_click,
     )
+}
+
+fn readable_on(fill: gpui::Hsla, theme: &ThemeVars) -> gpui::Hsla {
+    if fill == theme.primary {
+        return theme.primary_foreground;
+    }
+    let fill = Srgba::from_hsla(fill);
+    let contrast = |color| contrast_ratio(Srgba::from_hsla(color), fill);
+    if contrast(theme.background) > contrast(theme.foreground) {
+        return theme.background;
+    }
+    theme.foreground
+}
+
+#[derive(gpui::IntoElement)]
+struct HoverTint {
+    id: SharedString,
+    button: Button,
+    content: AnyElement,
+    hover_foreground: Option<gpui::Hsla>,
+}
+
+impl RenderOnce for HoverTint {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let hover = window.use_keyed_state(self.id.clone(), cx, |_, _| false);
+        let tint = self.hover_foreground.filter(|_| *hover.read(cx));
+        div()
+            .id(self.id)
+            .flex()
+            .on_hover(move |over, _, cx| {
+                hover.update(cx, |hovered, cx| {
+                    *hovered = *over;
+                    cx.notify();
+                })
+            })
+            .child(
+                self.button.child(
+                    div()
+                        .when_some(tint, |el, color| el.text_color(color))
+                        .child(self.content),
+                ),
+            )
+    }
 }
 
 fn chip(
@@ -164,7 +207,8 @@ fn chip(
     tooltip: Option<SharedString>,
     placement: TooltipPlacement,
     presenter: &Arc<NativeTooltipPresenter>,
-    content: impl FnOnce(Button) -> Button + 'static,
+    label: Option<SharedString>,
+    content: AnyElement,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let id = id.into();
@@ -175,8 +219,8 @@ fn chip(
     let button = Button::new(id.clone())
         .variant(Variant::Ghost)
         .is_icon_only(icon_only)
-        .when_some(tooltip.clone().filter(|_| icon_only), |button, tooltip| {
-            button.aria_label(tooltip)
+        .when_some(label.or_else(|| tooltip.clone()), |button, label| {
+            button.aria_label(label)
         })
         .is_disabled(disabled)
         .recipe(recipe)
@@ -196,7 +240,12 @@ fn chip(
             on_click(window, cx);
             cx.stop_propagation();
         });
-    let button = content(button);
+    let button = HoverTint {
+        id: format!("{id}-hover").into(),
+        button,
+        content,
+        hover_foreground: (!disabled).then(|| readable_on(hover_bg, theme)),
+    };
     match tooltip {
         Some(tooltip) => {
             let hover_placement = if icon_only {
@@ -225,6 +274,28 @@ fn chip(
             presenter.wrap(id, tooltip, hover_placement, tip, trigger.child(button))
         }
         None => button.into_any_element(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::presets::{ThemeMode, APP_THEME_PRESETS};
+
+    #[test]
+    fn hovered_preview_controls_stay_readable_in_every_theme() {
+        for preset in APP_THEME_PRESETS {
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                let theme = ThemeVars::for_preset(preset, mode, false);
+                for fill in [theme.primary, theme.destructive] {
+                    let ratio = contrast_ratio(
+                        Srgba::from_hsla(readable_on(fill, &theme)),
+                        Srgba::from_hsla(fill),
+                    );
+                    assert!(ratio >= 3.0, "{} {mode:?}: {ratio}", preset.id);
+                }
+            }
+        }
     }
 }
 

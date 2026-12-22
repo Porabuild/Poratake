@@ -4611,7 +4611,7 @@ try {
                 $process.Kill()
                 if (-not $process.WaitForExit(5000)) { $safeToDeleteProfile = $false }
             } catch {
-                $safeToDeleteProfile = $false
+                if (-not $process.WaitForExit(5000)) { $safeToDeleteProfile = $false }
             }
         }
     }

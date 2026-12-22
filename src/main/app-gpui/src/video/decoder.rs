@@ -552,7 +552,7 @@ mod backend {
             }
 
             let pool = crate::video::frame_pool::FramePool::new(2);
-            let Some((reader, info, initial_frame)) = open_reader_with_fallback(&path, &pool)
+            let Some((mut reader, info, initial_frame)) = open_reader_with_fallback(&path, &pool)
             else {
                 let _ = info_tx.try_send(None);
                 let _ = MFShutdown();
@@ -617,14 +617,14 @@ mod backend {
                         (resolved != (info.width, info.height)).then_some(resolved)
                     }),
                 };
-                let frame = read_frame(&reader, time, info, &mut cursor, &pool).map(|frame| {
-                    match target_size {
+                let frame = reader
+                    .read_frame(&path, time, info, &mut cursor, &pool)
+                    .map(|frame| match target_size {
                         Some((width, height)) if (width, height) != (frame.width, frame.height) => {
                             downscale_bgra_frame(&frame, width, height, &preview_pool)
                         }
                         _ => frame,
-                    }
-                });
+                    });
                 reply.send(frame);
             }
 
@@ -634,23 +634,55 @@ mod backend {
         }
     }
 
+    struct ActiveReader {
+        source: IMFSourceReader,
+        hardware: bool,
+    }
+
+    impl ActiveReader {
+        unsafe fn read_frame(
+            &mut self,
+            path: &Path,
+            time: f64,
+            info: VideoInfo,
+            cursor: &mut DecodeCursor,
+            pool: &crate::video::frame_pool::FramePool,
+        ) -> Option<DecodedFrame> {
+            let frame = read_frame(&self.source, time, info, cursor, pool);
+            if frame.is_some() || !self.hardware {
+                return frame;
+            }
+            self.source = open_reader_with_mode(path, false)?;
+            self.hardware = false;
+            cursor.clear();
+            read_frame(&self.source, time, info, cursor, pool)
+        }
+    }
+
     unsafe fn open_reader_with_fallback(
         path: &Path,
         pool: &crate::video::frame_pool::FramePool,
-    ) -> Option<(IMFSourceReader, VideoInfo, Option<TimedFrame>)> {
-        if let Some(reader) = open_reader_with_mode(path, true) {
-            let mut info = describe(&reader);
+    ) -> Option<(ActiveReader, VideoInfo, Option<TimedFrame>)> {
+        if let Some(source) = open_reader_with_mode(path, true) {
+            let mut info = describe(&source);
             let initial = info
                 .is_valid()
-                .then(|| probe_initial_frame(&reader, &mut info, pool))
+                .then(|| probe_initial_frame(&source, &mut info, pool))
                 .flatten();
             if let Some(initial) = initial {
+                let reader = ActiveReader {
+                    source,
+                    hardware: true,
+                };
                 return Some((reader, info, Some(initial)));
             }
-            drop(reader);
         }
-        let reader = open_reader_with_mode(path, false)?;
-        let info = describe(&reader);
+        let source = open_reader_with_mode(path, false)?;
+        let info = describe(&source);
+        let reader = ActiveReader {
+            source,
+            hardware: false,
+        };
         Some((reader, info, None))
     }
 
@@ -1047,6 +1079,62 @@ mod backend {
             };
             assert!(cursor.needs_seek(9_000_000));
             assert!(cursor.needs_seek(16_000_000));
+        }
+
+        #[test]
+        fn a_reader_that_dies_mid_stream_reopens_in_software() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("clip.mp4");
+            let settings = crate::video::encoder::Settings {
+                width: 64,
+                height: 64,
+                frame_rate: 30,
+                bitrate: 1_000_000,
+                has_audio: false,
+            };
+            let mut encoder = crate::video::encoder::Encoder::create(&path, settings).unwrap();
+            for _ in 0..10 {
+                encoder.write_frame(vec![128; 64 * 64 * 4]).unwrap();
+            }
+            encoder.finish_cancellable(&|| false).unwrap();
+
+            let pool = crate::video::frame_pool::FramePool::new(2);
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+                let mut reader = ActiveReader {
+                    source: open_reader_with_mode(&path, false).unwrap(),
+                    hardware: true,
+                };
+                let info = describe(&reader.source);
+                let mut cursor = DecodeCursor {
+                    current: None,
+                    next: None,
+                };
+                let mut media_source = std::ptr::null_mut();
+                reader
+                    .source
+                    .GetServiceForStream(
+                        MF_SOURCE_READER_MEDIASOURCE.0 as u32,
+                        &GUID::zeroed(),
+                        &IMFMediaSource::IID,
+                        &mut media_source,
+                    )
+                    .unwrap();
+                IMFMediaSource::from_raw(media_source).Shutdown().unwrap();
+                assert!(read_frame(&reader.source, 0.1, info, &mut cursor, &pool).is_none());
+
+                let frame = reader.read_frame(&path, 0.1, info, &mut cursor, &pool);
+
+                assert_eq!(
+                    frame.map(|frame| (frame.width, frame.height)),
+                    Some((64, 64))
+                );
+                assert!(!reader.hardware);
+                drop(reader);
+                let _ = MFShutdown();
+                CoUninitialize();
+            }
         }
 
         #[test]

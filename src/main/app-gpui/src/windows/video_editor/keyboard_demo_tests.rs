@@ -1193,6 +1193,55 @@ fn empty_and_short_timeline_lanes_fill_the_viewport(cx: &mut gpui::TestAppContex
 }
 
 #[herogpui::test]
+fn modified_wheel_over_the_timeline_zooms_or_pans_exactly_once(cx: &mut gpui::TestAppContext) {
+    use herogpui::test::TestWindowExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    test_state(cx, directory.path());
+    let (editor, cx) = cx.add_window_view(|_, cx| {
+        let mut editor = VideoEditorWindow::new_for_test(None, cx);
+        editor.state.source_duration = Some(600.0);
+        editor.state.segments = vec![model::Segment::spanning(600.0)];
+        editor.pixels_per_second = 40.0;
+        editor
+    });
+    cx.settle();
+    let wheel = |cx: &mut gpui::VisualTestContext, selector: &'static str, modifiers| {
+        let bounds = cx.expect(selector);
+        cx.simulate_event(gpui::ScrollEvent {
+            position: gpui::point(bounds.left(), bounds.center().y),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-60.0))),
+            modifiers,
+            ..Default::default()
+        });
+        cx.settle();
+        cx.read(|cx| {
+            let editor = editor.read(cx);
+            (editor.tracks_scroll.offset().x, editor.pixels_per_second)
+        })
+    };
+
+    for selector in ["timeline-tracks-scroll", "timeline-ruler-scroll"] {
+        cx.update(|_, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.pixels_per_second = 40.0;
+                editor.set_timeline_scroll(0.0);
+                cx.notify();
+            })
+        });
+        cx.settle();
+
+        let (offset, scale) = wheel(cx, selector, gpui::Modifiers::control());
+        assert_eq!(offset, px(0.0), "{selector}");
+        assert_ne!(scale, 40.0, "{selector}");
+
+        let (offset, panned_scale) = wheel(cx, selector, gpui::Modifiers::shift());
+        assert_eq!(offset, px(-60.0), "{selector}");
+        assert_eq!(panned_scale, scale, "{selector}");
+    }
+}
+
+#[herogpui::test]
 fn clicking_after_the_video_does_not_add_an_out_of_range_clip(cx: &mut gpui::TestAppContext) {
     use herogpui::test::TestWindowExt;
 

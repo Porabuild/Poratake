@@ -114,8 +114,8 @@ fn update_section(
                     } else {
                         div()
                             .text_color(match status {
-                                Status::UpToDate => crate::ui::colors::green_500(1.0),
-                                Status::Error { .. } => crate::ui::colors::red_500(1.0),
+                                Status::UpToDate => theme.success_text,
+                                Status::Error { .. } => theme.danger_text,
                                 Status::Unsupported => theme.muted_foreground,
                                 _ => theme.foreground,
                             })
@@ -232,7 +232,7 @@ fn update_section(
         section = section.child(
             div()
                 .text_size(px(chrome::TEXT_XS))
-                .text_color(crate::ui::colors::red_500(1.0))
+                .text_color(theme.danger_text)
                 .child(message.clone()),
         );
     }

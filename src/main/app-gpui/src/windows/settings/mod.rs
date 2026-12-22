@@ -80,6 +80,10 @@ impl SettingsWindow {
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         cx.observe(&shortcut_search, |_, _, cx| cx.notify())
             .detach();
+        if let Some(capabilities) = crate::state::recorder_capabilities_entity(cx) {
+            cx.observe(&capabilities, |_, _, cx| cx.notify()).detach();
+        }
+        crate::state::prefetch_recorder_capabilities(cx);
         let (config_revision, config) = store.snapshot();
 
         Self {
@@ -122,7 +126,7 @@ impl SettingsWindow {
     /// The DOM keeps the label fixed at "Test Connection" and expresses the
     /// outcome through a leading icon plus a coloured message beside it, so the
     /// row needs the whole status rather than a label.
-    pub fn cloud_test_status(&self) -> CloudTestStatus {
+    pub fn cloud_test_status(&self, theme: &ThemeVars) -> CloudTestStatus {
         let complete = crate::cloud::provider_fields_complete(&self.config.cloud);
         let running = matches!(self.cloud_test, CloudTest::Running);
         CloudTestStatus {
@@ -136,15 +140,14 @@ impl SettingsWindow {
             disabled: !complete || running,
             unconfigured: !complete,
             message: match self.cloud_test {
-                CloudTest::Passed => Some((
-                    "Connection successful!".to_string(),
-                    crate::ui::colors::green_500(1.0),
-                )),
+                CloudTest::Passed => {
+                    Some(("Connection successful!".to_string(), theme.success_text))
+                }
                 CloudTest::Failed => Some((
                     self.cloud_test_error
                         .clone()
                         .unwrap_or_else(|| "Connection failed".to_string()),
-                    crate::ui::colors::red_500(1.0),
+                    theme.danger_text,
                 )),
                 _ => None,
             },
@@ -942,7 +945,8 @@ fn sidebar(
                             .is_bare(true),
                     )
                     .when(searching, |el| {
-                        el.child(
+                        el.child(crate::ui::icon_button::with_tooltip_below(
+                            "Clear search",
                             Button::new("settings-search-clear")
                                 .aria_label("Clear settings search")
                                 .variant(Variant::Ghost)
@@ -958,7 +962,7 @@ fn sidebar(
                                     cx.notify();
                                 }))
                                 .child(icon_element("x", px(14.0))),
-                        )
+                        ))
                     }),
             )
         })
@@ -1656,7 +1660,7 @@ impl SettingsWindow {
             return;
         };
         match crate::update::launch_installer(&installer) {
-            Ok(()) => cx.quit(),
+            Ok(()) => crate::intents::dispatch(crate::system::tray::Intent::Quit, None, cx),
             Err(message) => {
                 if let Ok(mut cell) = self.update.lock() {
                     cell.publish(crate::update::Status::Error { message });

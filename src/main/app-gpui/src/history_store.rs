@@ -88,6 +88,12 @@ impl HistoryWriter {
             .map(|(_, items)| items.clone()))
     }
 
+    fn discard_pending(&self, path: &Path) -> io::Result<()> {
+        let target = normalize_history_target(path)?;
+        self.pending.lock().remove(&target);
+        Ok(())
+    }
+
     fn flush(&self) {
         self.flush_pending();
     }
@@ -111,6 +117,17 @@ impl Drop for HistoryWriter {
             let _ = worker.join();
         }
     }
+}
+
+fn is_current_pending(
+    pending: &parking_lot::Mutex<HashMap<PathBuf, (u64, Vec<HistoryItem>)>>,
+    target: &Path,
+    revision: u64,
+) -> bool {
+    pending
+        .lock()
+        .get(target)
+        .is_some_and(|(current, _)| *current == revision)
 }
 
 fn clear_pending_if_current(
@@ -153,13 +170,22 @@ fn run_history_writer(
         while let Ok(next) = rx.try_recv() {
             apply(next, &mut batch, &mut waiters);
         }
-        for (target, (revision, items)) in batch.drain() {
-            match saver(&target, &items) {
-                Ok(warning) => log_backup_warning(warning.as_deref()),
-                Err(error) => eprintln!("[history] failed to save {}: {error}", target.display()),
+        batch.retain(|target, (revision, items)| {
+            if !is_current_pending(&pending, target, *revision) {
+                return false;
             }
-            clear_pending_if_current(&pending, &target, revision);
-        }
+            match saver(target, items) {
+                Ok(warning) => {
+                    log_backup_warning(warning.as_deref());
+                    clear_pending_if_current(&pending, target, *revision);
+                    false
+                }
+                Err(error) => {
+                    eprintln!("[history] failed to save {}: {error}", target.display());
+                    true
+                }
+            }
+        });
         for reply in waiters.drain(..) {
             let _ = reply.send(());
         }
@@ -182,7 +208,11 @@ fn enqueue_history_save(path: &Path, items: &[HistoryItem]) -> io::Result<Option
 
 fn persist_history_sync(path: &Path, items: &[HistoryItem]) -> io::Result<Option<String>> {
     flush_pending();
-    save_history_to(path, items)
+    let warning = save_history_to(path, items)?;
+    if let Some(writer) = HISTORY_WRITER.get() {
+        writer.discard_pending(path)?;
+    }
+    Ok(warning)
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -1956,6 +1986,53 @@ mod tests {
         let saved: Vec<HistoryItem> =
             serde_json::from_slice(&fs::read(&history_path).unwrap()).unwrap();
         assert_eq!(saved, second);
+    }
+
+    #[test]
+    fn a_failed_background_save_stays_pending_until_it_succeeds() {
+        let directory = tempfile::tempdir().unwrap();
+        let history_path = directory.path().join("history.json");
+        let items = vec![item("a", &directory.path().join("a.png"))];
+        let attempts = AtomicU64::new(0);
+        let writer = HistoryWriter::with_saver(move |path, items| {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            save_history_to(path, items)
+        });
+
+        writer.enqueue(&history_path, &items).unwrap();
+        writer.flush_pending();
+        writer.flush_pending();
+
+        assert_eq!(writer.pending_snapshot(&history_path).unwrap(), None);
+        let saved: Vec<HistoryItem> =
+            serde_json::from_slice(&fs::read(&history_path).unwrap()).unwrap();
+        assert_eq!(saved, items);
+    }
+
+    #[test]
+    fn a_discarded_save_never_overwrites_newer_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let history_path = directory.path().join("history.json");
+        let stale = vec![item("stale", &directory.path().join("stale.png"))];
+        let newer = vec![item("newer", &directory.path().join("newer.png"))];
+        let attempts = AtomicU64::new(0);
+        let writer = HistoryWriter::with_saver(move |path, items| {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            save_history_to(path, items)
+        });
+        writer.enqueue(&history_path, &stale).unwrap();
+        writer.flush_pending();
+        save_history_to(&history_path, &newer).unwrap();
+        writer.discard_pending(&history_path).unwrap();
+        writer.flush_pending();
+
+        let saved: Vec<HistoryItem> =
+            serde_json::from_slice(&fs::read(&history_path).unwrap()).unwrap();
+        assert_eq!(saved, newer);
     }
 
     #[test]

@@ -146,13 +146,7 @@ impl OptionSource {
         match self {
             Self::Static(options) => options.to_vec(),
             Self::Themes => crate::theme::presets::theme_options(),
-            Self::RecordingContainers => {
-                if cfg!(target_os = "linux") {
-                    vec![("mp4", "MP4"), ("mkv", "MKV")]
-                } else {
-                    vec![("mp4", "MP4")]
-                }
-            }
+            Self::RecordingContainers => video_settings::container_options(capabilities),
             Self::RecordingCodecs => {
                 let mut options = vec![
                     ("auto", "Auto (Best HW)"),
