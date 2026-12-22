@@ -15,6 +15,7 @@ pub const SCROLL_CAPTURE_AUTO_SCROLL_EVENT: &str = "scroll-capture:auto-scroll";
 pub const SCROLL_CAPTURE_CURSOR_EVENT: &str = "scroll-capture:cursor";
 pub const SCROLL_CAPTURE_SCROLL_ENDED_EVENT: &str = "scroll-capture:scroll-ended";
 pub const SYSTEM_EXIT_EVENT: &str = "system:exit";
+pub const SYSTEM_READY_EVENT: &str = "system:ready";
 pub const TIMER_CONTROL_CANCEL_EVENT: &str = "timer-control:cancel";
 pub const TIMER_CONTROL_COMPLETED_EVENT: &str = "timer-control:completed";
 pub const TIMER_CONTROL_HEIGHT: i32 = 52;
@@ -940,9 +941,9 @@ pub struct InstantReplayConfigureRequest {
     pub include_audio: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mic_enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub mic_device_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub mic_device_name: Option<String>,
 }
 
@@ -2030,6 +2031,19 @@ mod tests {
             serde_json::from_value::<InstantReplayConfigureRequest>(configure_wire)
                 .expect("deserialize configure"),
             configure
+        );
+        let system_default_mic = serde_json::to_value(InstantReplayConfigureRequest {
+            mic_enabled: Some(true),
+            ..InstantReplayConfigureRequest::default()
+        })
+        .expect("serialize system default microphone");
+        assert_eq!(
+            system_default_mic,
+            serde_json::json!({
+                "micEnabled": true,
+                "micDeviceId": null,
+                "micDeviceName": null
+            })
         );
 
         let hud = InstantReplayHudRequest {

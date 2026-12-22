@@ -36,6 +36,7 @@ impl KeepAlive {
                                 crate::theme::watcher::window_theme_mode(window.appearance()),
                                 cx,
                             );
+                            crate::video::instant_replay::sync_config(cx);
                         });
                     Self {
                         _appearance_subscription: appearance_subscription,

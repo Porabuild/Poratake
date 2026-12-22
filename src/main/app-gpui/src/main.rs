@@ -485,6 +485,10 @@ fn main() {
             windows::onboarding::OnboardingWindow::open(cx, config.clone());
         }
 
+        if !defer_daemon {
+            video::instant_replay::sync_config(cx);
+        }
+
         // A screenshot path passed on the CLI opens the editor directly,
         // mirroring Electron's open-file flow. A tray intent id instead --
         // `--intent open-settings` -- runs that menu item, which is the only
@@ -584,9 +588,7 @@ fn main() {
                 }
             }
             Some(path) => open_path(cx, path.to_owned(), true),
-            None => {
-                video::instant_replay::auto_start_if_enabled(cx);
-            }
+            None => {}
         }
         system::memory::schedule_idle_reclaim(cx);
     });

@@ -1,5 +1,8 @@
+use poratake_daemon_common::contract::ScreenRecorderCapabilities;
+
 use crate::config::schema::SettingsConfig;
 use crate::system::capabilities::{is_supported, Feature};
+use crate::windows::recording_control::video_settings;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CategoryGroup {
@@ -136,7 +139,10 @@ pub enum OptionSource {
 }
 
 impl OptionSource {
-    pub fn resolve(self) -> Vec<(&'static str, &'static str)> {
+    pub fn resolve(
+        self,
+        capabilities: Option<&ScreenRecorderCapabilities>,
+    ) -> Vec<(&'static str, &'static str)> {
         match self {
             Self::Static(options) => options.to_vec(),
             Self::Themes => crate::theme::presets::theme_options(),
@@ -157,6 +163,7 @@ impl OptionSource {
                 if cfg!(target_os = "macos") {
                     options.push(("prores", "ProRes (macOS Studio)"));
                 }
+                options.retain(|(codec, _)| video_settings::codec_available(codec, capabilities));
                 options
             }
         }
@@ -650,8 +657,6 @@ fn is_replay_hud_corner_visible(config: &SettingsConfig) -> bool {
 }
 
 fn recording_items() -> Vec<Item> {
-    use crate::windows::recording_control::video_settings;
-
     vec![
         select!(
             "recording.mode",
@@ -761,7 +766,13 @@ fn recording_items() -> Vec<Item> {
                 max: 100.0,
                 step: 1.0,
                 unit: " Mbps",
-                get: |config| f64::from(config.recording.effective_bitrate_mbps()),
+                get: |config| {
+                    f64::from(
+                        config
+                            .recording
+                            .effective_bitrate_mbps(crate::system::work_area::primary_pixel_size()),
+                    )
+                },
                 set: |config, value| {
                     config.recording.bitrate_mbps = value.round().clamp(2.0, 100.0) as u32;
                     config.recording.quality_preset = "custom".into();

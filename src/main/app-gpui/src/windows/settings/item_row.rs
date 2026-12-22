@@ -80,9 +80,12 @@ impl SettingsWindow {
             }
             Control::Select { options, get, set } => {
                 let set = *set;
-                let items = rows::picker_items(options.resolve());
+                let items = rows::picker_items(
+                    options.resolve(crate::state::cached_recorder_capabilities(cx).as_ref()),
+                );
                 let current = get(self.config());
-                let value = rows::selected_value(&items, &current);
+                let value = rows::selected_value(&items, &current)
+                    .or_else(|| rows::selected_value(&items, "auto"));
                 Select::new(SharedString::from(format!("{}-select", item.id)), items)
                     .aria_label(item.label)
                     .variant(FieldVariant::Secondary)

@@ -244,6 +244,9 @@ pub fn default_upload_to_cloud_shortcut() -> String {
 }
 
 pub fn default_toggle_instant_replay_shortcut() -> String {
+    if cfg!(target_os = "macos") {
+        return String::new();
+    }
     format!("{}+R", default_global_shortcut_modifiers())
 }
 

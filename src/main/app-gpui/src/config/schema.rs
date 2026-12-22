@@ -430,12 +430,13 @@ impl RecordingSettings {
         }
     }
 
-    pub fn effective_bitrate_mbps(&self) -> u32 {
+    pub fn effective_bitrate_mbps(&self, source_size: (u32, u32)) -> u32 {
         if self.quality_preset == "custom" {
             return self.bitrate_mbps.clamp(2, 100);
         }
         Self::preset_bitrate_mbps(
             &self.quality_preset,
+            source_size,
             &self.resolution,
             self.frame_rate,
             &self.codec,
@@ -444,23 +445,26 @@ impl RecordingSettings {
 
     pub fn sync_preset_bitrate(&mut self) {
         if self.quality_preset != "custom" {
-            self.bitrate_mbps = Self::preset_bitrate_mbps(
-                &self.quality_preset,
-                &self.resolution,
-                self.frame_rate,
-                &self.codec,
-            );
+            self.bitrate_mbps =
+                self.effective_bitrate_mbps(crate::system::work_area::primary_pixel_size());
         }
     }
 
     pub fn preset_bitrate_mbps(
         quality_preset: &str,
+        source_size: (u32, u32),
         resolution: &str,
         frame_rate: u32,
         codec: &str,
     ) -> u32 {
-        let (width, height) =
-            poratake_daemon_common::contract::resolution_bounds(resolution).unwrap_or((1920, 1080));
+        let (max_width, max_height) =
+            poratake_daemon_common::contract::resolution_bounds(resolution).unzip();
+        let (width, height) = poratake_daemon_common::contract::resolve_scaled_dimensions(
+            source_size.0,
+            source_size.1,
+            max_width,
+            max_height,
+        );
         let kbps = poratake_daemon_common::contract::recording_bitrate_kbps(
             width,
             height,
@@ -855,19 +859,28 @@ mod tests {
 
     #[test]
     fn recording_settings_preset_bitrate_mbps_matches_resolution_preset_and_codec() {
-        let default_mbps = RecordingSettings::preset_bitrate_mbps("medium", "native", 60, "auto");
+        const FULL_HD: (u32, u32) = (1920, 1080);
+        const UHD: (u32, u32) = (3840, 2160);
+        const RETINA: (u32, u32) = (3456, 2234);
+        let preset = RecordingSettings::preset_bitrate_mbps;
+        let default_mbps = preset("medium", FULL_HD, "native", 60, "auto");
         assert_eq!(default_mbps, 15);
 
-        let low = RecordingSettings::preset_bitrate_mbps("low", "1080p", 60, "h264");
-        let high = RecordingSettings::preset_bitrate_mbps("high", "1080p", 60, "h264");
+        let low = preset("low", FULL_HD, "1080p", 60, "h264");
+        let high = preset("high", FULL_HD, "1080p", 60, "h264");
         assert!(low < default_mbps && default_mbps < high);
 
-        let av1 = RecordingSettings::preset_bitrate_mbps("medium", "1080p", 60, "av1");
-        let hevc = RecordingSettings::preset_bitrate_mbps("medium", "1080p", 60, "hevc");
+        let av1 = preset("medium", FULL_HD, "1080p", 60, "av1");
+        let hevc = preset("medium", FULL_HD, "1080p", 60, "hevc");
         assert!(av1 < hevc && hevc < default_mbps);
 
-        let uhd = RecordingSettings::preset_bitrate_mbps("medium", "2160p", 60, "h264");
+        let uhd = preset("medium", UHD, "2160p", 60, "h264");
         assert!(uhd > default_mbps && uhd <= 100);
+
+        let retina = preset("medium", RETINA, "native", 60, "h264");
+        assert!(retina > 3 * default_mbps && retina < uhd);
+        assert_eq!(preset("medium", FULL_HD, "2160p", 60, "h264"), default_mbps);
+        assert_eq!(preset("medium", UHD, "1080p", 60, "h264"), default_mbps);
     }
 
     #[test]

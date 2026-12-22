@@ -138,19 +138,20 @@ pub fn recording_features(path: &Path) -> RecordingFeatures {
     }
 }
 
-pub fn create_direct_recording_path(directory: &Path, container: &str) -> Result<PathBuf, String> {
-    create_direct_recording_path_at(directory, container, chrono::Local::now())
-}
-
-fn create_direct_recording_path_at(
+pub fn unique_media_path(
     directory: &Path,
+    naming_pattern: &str,
+    kind: &str,
     container: &str,
     at: chrono::DateTime<chrono::Local>,
-) -> Result<PathBuf, String> {
+) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(directory).map_err(|error| {
-        format!(
-            "Could not create recording directory {}. {error}",
-            directory.display()
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "Could not create recording directory {}. {error}",
+                directory.display()
+            ),
         )
     })?;
     let extension = match container {
@@ -158,9 +159,13 @@ fn create_direct_recording_path_at(
         "mov" => "mov",
         _ => "mp4",
     };
-    let pattern = crate::config::schema::default_naming_pattern();
-    let generated =
-        crate::editor::filename::generate_filename(&pattern, "Recording", extension, at);
+    let default_pattern = crate::config::schema::default_naming_pattern();
+    let pattern = if naming_pattern.trim().is_empty() {
+        default_pattern.as_str()
+    } else {
+        naming_pattern
+    };
+    let generated = crate::editor::filename::generate_filename(pattern, kind, extension, at);
     let ext_suffix = format!(".{extension}");
     let stem = generated
         .strip_suffix(&ext_suffix)
@@ -229,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn create_direct_recording_path_uses_container_extension_and_avoids_collisions() {
+    fn unique_media_path_uses_pattern_and_extension_and_avoids_collisions() {
         let dir = tempfile::tempdir().expect("temp dir");
         let target_dir = dir.path().join("nested");
         let at = chrono::Local
@@ -237,7 +242,11 @@ mod tests {
             .single()
             .expect("timestamp");
 
-        let first = create_direct_recording_path_at(&target_dir, "mp4", at).expect("mp4 path");
+        let path = |pattern: &str, kind: &str, container: &str| {
+            unique_media_path(&target_dir, pattern, kind, container, at).expect("media path")
+        };
+
+        let first = path("", "Recording", "mp4");
         assert_eq!(
             first,
             target_dir.join("Recording 2026-12-19 at 10.30.45.mp4")
@@ -245,20 +254,22 @@ mod tests {
         assert!(target_dir.is_dir());
 
         std::fs::write(&first, []).expect("occupy first path");
-        let second =
-            create_direct_recording_path_at(&target_dir, "unknown", at).expect("collision path");
+        let second = path("", "Recording", "unknown");
         assert_eq!(
             second,
             target_dir.join("Recording 2026-12-19 at 10.30.45 2.mp4")
         );
 
-        let mkv = create_direct_recording_path_at(&target_dir, "mkv", at).expect("mkv path");
+        let mkv = path("", "Recording", "mkv");
         assert_eq!(mkv, target_dir.join("Recording 2026-12-19 at 10.30.45.mkv"));
 
-        let mov = create_direct_recording_path_at(&target_dir, "mov", at).expect("mov path");
+        let mov = path("", "Recording", "mov");
         assert_eq!(mov, target_dir.join("Recording 2026-12-19 at 10.30.45.mov"));
 
-        let live = create_direct_recording_path(&target_dir, "mp4").expect("live path");
-        assert_eq!(live.extension().and_then(|ext| ext.to_str()), Some("mp4"));
+        let replay = path("", "Replay", "mp4");
+        assert_eq!(replay, target_dir.join("Replay 2026-12-19 at 10.30.45.mp4"));
+
+        let custom = path("%type-%Y", "Replay", "mkv");
+        assert_eq!(custom, target_dir.join("Replay-2026.mkv"));
     }
 }

@@ -961,6 +961,18 @@ pub fn run() {
                 }
                 json!({})
             }
+            ("screen-recorder", "capabilities") => json!({
+                "encoders": [
+                    {"codec": "hevc", "backend": "videotoolbox", "hardware": true, "canDecodeLocally": true},
+                    {"codec": "h264", "backend": "videotoolbox", "hardware": true, "canDecodeLocally": true},
+                    {"codec": "prores", "backend": "videotoolbox", "hardware": true, "canDecodeLocally": true},
+                ],
+                "supportsMuxedAudio": true,
+                "supportsOutputScaling": true,
+                "supportsCursorCapture": true,
+                "supportsFragmentedMp4": true,
+                "supportsMkv": false,
+            }),
             ("recording-overlay", "hide") => {
                 if let Some(fixture) = recording_outline_hide_barrier.take() {
                     std::thread::spawn(move || {
