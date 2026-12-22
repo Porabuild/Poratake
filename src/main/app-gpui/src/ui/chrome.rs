@@ -44,7 +44,9 @@ pub const ZOOM_INSET: f32 = PANEL_INSET;
 pub const ZOOM_PAD: f32 = 3.0;
 pub const ZOOM_GAP: f32 = 2.0;
 pub const ZOOM_RESET_MIN: f32 = 56.0;
-pub const EDITOR_MIN_WIDTH: f32 = 950.0;
+pub const EDITOR_DEFAULT_WIDTH: f32 = 1280.0;
+pub const EDITOR_DEFAULT_HEIGHT: f32 = 800.0;
+pub const EDITOR_MIN_WIDTH: f32 = 1240.0;
 pub const EDITOR_MIN_HEIGHT: f32 = 650.0;
 pub const EDITOR_SCREEN_PAD: f32 = 40.0;
 pub const WINDOW_CONTROL_WIDTH: f32 = 46.0;
@@ -292,8 +294,6 @@ pub fn overlay_handle_rects(width: f32, height: f32) -> [(f32, f32, f32, f32); 1
 }
 
 pub fn editor_window_size(
-    image_width: f32,
-    image_height: f32,
     work_width: f32,
     work_height: f32,
     stored: Option<(f32, f32)>,
@@ -302,19 +302,7 @@ pub fn editor_window_size(
     let max_height = (work_height - EDITOR_SCREEN_PAD * 2.0).max(1.0);
     let min_width = EDITOR_MIN_WIDTH.min(max_width);
     let min_height = EDITOR_MIN_HEIGHT.min(max_height);
-    let mut width = image_width;
-    let mut height = image_height + EDITOR_TITLE_BAR_HEIGHT;
-    if width > max_width || height > max_height {
-        let scale_x = max_width / image_width.max(1.0);
-        let scale_y = (max_height - EDITOR_TITLE_BAR_HEIGHT).max(0.0) / image_height.max(1.0);
-        let scale = scale_x.min(scale_y);
-        width = (image_width * scale).floor();
-        height = (image_height * scale).floor() + EDITOR_TITLE_BAR_HEIGHT;
-    }
-    if let Some((stored_width, stored_height)) = stored {
-        width = stored_width.min(max_width);
-        height = stored_height.min(max_height);
-    }
+    let (width, height) = stored.unwrap_or((EDITOR_DEFAULT_WIDTH, EDITOR_DEFAULT_HEIGHT));
     (
         width.clamp(min_width, max_width),
         height.clamp(min_height, max_height),
@@ -448,30 +436,26 @@ mod tests {
     fn editor_chrome_matches_electron() {
         assert_eq!(Size::Sm.icon_control_size(), px(32.0));
         assert_eq!(
-            editor_window_size(200.0, 140.0, 1920.0, 1080.0, None),
-            (950.0, 650.0)
+            editor_window_size(1920.0, 1080.0, None),
+            (EDITOR_DEFAULT_WIDTH, EDITOR_DEFAULT_HEIGHT)
         );
         assert_eq!(
-            editor_window_size(200.0, 140.0, 1920.0, 1080.0, Some((1656.0, 976.0))),
+            editor_window_size(1920.0, 1080.0, Some((1656.0, 976.0))),
             (1656.0, 976.0)
         );
-        let scale = (1840.0_f32 / 4000.0).min((1000.0 - EDITOR_TITLE_BAR_HEIGHT) / 3000.0);
         assert_eq!(
-            editor_window_size(4000.0, 3000.0, 1920.0, 1080.0, None),
-            (
-                (4000.0 * scale).floor().max(EDITOR_MIN_WIDTH),
-                ((3000.0 * scale).floor() + EDITOR_TITLE_BAR_HEIGHT).max(EDITOR_MIN_HEIGHT)
-            )
+            editor_window_size(1920.0, 1080.0, Some((950.0, 650.0))),
+            (EDITOR_MIN_WIDTH, EDITOR_MIN_HEIGHT)
         );
     }
 
     #[test]
     fn editor_fits_small_work_areas_with_and_without_a_saved_size() {
         for stored in [None, Some((1656.0, 976.0)), Some((300.0, 200.0))] {
-            let (width, height) = editor_window_size(1200.0, 800.0, 800.0, 600.0, stored);
+            let (width, height) = editor_window_size(800.0, 600.0, stored);
             assert_eq!((width, height), (720.0, 520.0));
         }
-        let (width, height) = editor_window_size(1200.0, 800.0, 50.0, 30.0, None);
+        let (width, height) = editor_window_size(50.0, 30.0, None);
         assert_eq!((width, height), (1.0, 1.0));
     }
 

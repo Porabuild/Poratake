@@ -485,6 +485,7 @@ impl RenderOnce for TitleBar {
             .track_scroll(&reveal.scroll);
 
         let drag = crate::ui::window_controls::drag_area("editor-title-drag")
+            .debug_selector(|| "editor-title-drag".into())
             .flex_1()
             .min_w_0()
             .h_full();

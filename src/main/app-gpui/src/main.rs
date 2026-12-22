@@ -153,9 +153,7 @@ pub(crate) fn open_editor_with_image(
         })
         .unwrap_or((1920.0, 1080.0));
     let stored = crate::config::window_state::get(crate::config::window_state::SCREENSHOT_EDITOR);
-    let (image_width, image_height) = image.dimensions();
-    let (width, height) =
-        chrome::editor_window_size(image_width, image_height, work_width, work_height, stored);
+    let (width, height) = chrome::editor_window_size(work_width, work_height, stored);
     let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
     let width = f32::from(bounds.size.width);
     let height = f32::from(bounds.size.height);
