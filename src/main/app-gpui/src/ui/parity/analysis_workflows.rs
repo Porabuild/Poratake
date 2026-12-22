@@ -250,6 +250,8 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path) {
 
 fn wait_for_pending_analyses(cx: &mut HeadlessAppContext, expected: usize) {
     use crate::capture::coordinator::CoordinatorHandle;
+    let capture_and_analysis =
+        std::time::Duration::from_millis(crate::daemon::REQUEST_TIMEOUT_MS * 2);
     let started = std::time::Instant::now();
     loop {
         cx.run_until_parked();
@@ -262,7 +264,10 @@ fn wait_for_pending_analyses(cx: &mut HeadlessAppContext, expected: usize) {
         {
             break;
         }
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(
+            started.elapsed() < capture_and_analysis,
+            "analysis never finished"
+        );
         std::thread::yield_now();
     }
 }

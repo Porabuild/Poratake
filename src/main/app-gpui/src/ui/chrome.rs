@@ -219,6 +219,8 @@ pub fn overlay_prompt_top(tooltip: bool) -> f32 {
 pub const OVERLAY_PROMPT_PX: f32 = 16.0;
 pub const OVERLAY_PROMPT_PY: f32 = 6.0;
 pub const OVERLAY_PROMPT_SIZE: f32 = 14.0;
+pub const OVERLAY_PROMPT_FILL: f32 = 0.9;
+pub const OVERLAY_PROMPT_MUTED: f32 = 0.8;
 pub const OVERLAY_LABEL_RADIUS: f32 = RADIUS_MD;
 pub const OVERLAY_LABEL_PX: f32 = 8.0;
 pub const OVERLAY_LABEL_PY: f32 = 4.0;

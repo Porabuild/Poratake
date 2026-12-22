@@ -17,10 +17,19 @@ pub(super) struct Entry {
     pub(super) frame: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LayerBacking {
+    Transparent,
+    Effects,
+    Image,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LayerSlot {
     Committed,
     Below,
+    Selected,
+    Draft,
     Above,
 }
 

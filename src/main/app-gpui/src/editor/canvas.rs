@@ -107,7 +107,7 @@ pub struct EditorCanvas {
     pub text_overlay: Option<gpui::AnyElement>,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn preview_tile(tile: &crate::editor::export::PreviewEdgeImage, zoom: f32) -> impl IntoElement {
     let size = tile.image.size(0);
     div()
@@ -128,7 +128,7 @@ fn preview_tile(tile: &crate::editor::export::PreviewEdgeImage, zoom: f32) -> im
         )
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn paint_image_tiles(
     window: &mut gpui::Window,
     bounds: gpui::Bounds<Pixels>,
@@ -305,7 +305,7 @@ impl RenderOnce for EditorCanvas {
             .when(!transparent_backdrop, |el| el.bg(frame_surface));
 
         if !layered_composite && !rounded_composite && !snap.image_tiles.is_empty() {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             {
                 let tiles = snap.image_tiles.clone();
                 let (width, height) = (snap.image_width, snap.image_height);
@@ -320,7 +320,7 @@ impl RenderOnce for EditorCanvas {
                     .inset_0(),
                 );
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", windows)))]
             for tile in &snap.image_tiles {
                 frame = frame.child(preview_tile(tile, snap.zoom));
             }
@@ -543,7 +543,7 @@ impl RenderOnce for EditorCanvas {
             let inset_color_hex = self.snapshot.borrow().inset_color.clone();
             backdrop = match rendered {
                 Some(_) if layered_composite && has_preview_edges => backdrop,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 Some(image) if !self.snapshot.borrow().backdrop_tiles.is_empty() => {
                     let tiles = self.snapshot.borrow().backdrop_tiles.clone();
                     let size = image.size(0);
@@ -638,7 +638,7 @@ impl RenderOnce for EditorCanvas {
                 );
             }
             if layered_composite {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 if let Some(image) = self.snapshot.borrow().backdrop.as_ref() {
                     let tiles = self.snapshot.borrow().preview_edges.clone();
                     if !tiles.is_empty() {
@@ -657,7 +657,7 @@ impl RenderOnce for EditorCanvas {
                         );
                     }
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(any(target_os = "macos", windows)))]
                 for edge in &self.snapshot.borrow().preview_edges {
                     backdrop = backdrop.child(preview_tile(edge, zoom));
                 }

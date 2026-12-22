@@ -7,10 +7,10 @@ pub(super) fn prompt(
     theme: &crate::theme::vars::ThemeVars,
 ) -> gpui::AnyElement {
     use crate::ui::chrome;
-    let muted = theme.foreground.opacity(0.60);
+    let muted = theme.foreground.opacity(chrome::OVERLAY_PROMPT_MUTED);
     let pill = div()
         .rounded_full()
-        .bg(theme.background.opacity(0.42))
+        .bg(theme.background.opacity(chrome::OVERLAY_PROMPT_FILL))
         .border_1()
         .border_color(theme.hairline_soft)
         .flex()

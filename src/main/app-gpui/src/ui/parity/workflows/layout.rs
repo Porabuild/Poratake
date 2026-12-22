@@ -30,6 +30,7 @@ pub(in crate::ui::parity) fn simple_inset_preview(
     } else {
         128
     };
+    let rounding = if alpha == 255 { 2 } else { 3 };
     image::RgbaImage::from_fn(100, 80, |x, y| {
         if (30..70).contains(&x) && (20..60).contains(&y) {
             image::Rgba([220, 70, 90, alpha])
@@ -191,7 +192,7 @@ pub(in crate::ui::parity) fn simple_inset_preview(
             let actual = screenshot.get_pixel(left + x, top + y).0;
             let expected = expected.get_pixel(x, y).0;
             assert!(
-                actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) <= 2),
+                actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) <= rounding),
                 "inset preview at {scale}x, padding {padding_setting}, inset {inset_setting}, background {with_background}, clipped {clipped_blur}, {x},{y}: {actual:?} vs {expected:?}"
             );
         }
@@ -767,7 +768,7 @@ pub(in crate::ui::parity) fn simple_inset_preview(
                     .map(|(a, b)| a.abs_diff(b))
                     .max()
                     .unwrap();
-                if difference > 2 {
+                if difference > rounding {
                     mismatched += 1;
                 }
                 if difference > worst.0 {

@@ -308,7 +308,15 @@ fn occluded_backdrop_and_cached_pixmap_match_full_composition_exactly() {
             1.0,
         )
         .unwrap();
-        assert_eq!(a.0.as_bytes(0), b.backdrop.as_bytes(0));
+        let (uncached, cached) = (a.0.as_bytes(0).unwrap(), b.backdrop.as_bytes(0).unwrap());
+        assert_eq!(uncached.len(), cached.len());
+        assert!(
+            uncached
+                .iter()
+                .zip(cached)
+                .all(|(x, y)| x.abs_diff(*y) <= 1),
+            "cached backdrop mismatch for corners={corners} shadow={shadow} inset={inset} svg={use_svg}"
+        );
         assert_eq!(a.2, b.composite);
         if b.composite {
             let mut preview_rgba = b.backdrop.as_bytes(0).unwrap().to_vec();

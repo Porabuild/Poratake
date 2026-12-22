@@ -237,7 +237,7 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path) {
         [0, 0, 0, 255],
         "an empty image must not paint pixels"
     );
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", windows)) {
         for y in [2, 50, 97] {
             let blended = screenshot.get_pixel(480, y).0;
             assert!(blended.iter().zip([128_u8, 0, 128, 255]).all(|(a, b)| a.abs_diff(b) <= 2), "a narrow crop across two source pixels must preserve their blend at y={y}: {blended:?}");

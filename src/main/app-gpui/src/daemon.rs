@@ -40,7 +40,7 @@ use poratake_daemon_common::geometry::{CaptureAreaRequest, CaptureWindowRequest}
 use poratake_daemon_common::qrcode::{QrDetectRequest, QrDetectResult};
 use serde_json::{json, Value};
 
-const REQUEST_TIMEOUT_MS: u64 = 30_000;
+pub(crate) const REQUEST_TIMEOUT_MS: u64 = 30_000;
 const MAX_RESTART_ATTEMPTS: u32 = 5;
 const RESTART_BACKOFF_BASE_MS: u64 = 1_000;
 const QUIT_GRACE_MS: u64 = 500;

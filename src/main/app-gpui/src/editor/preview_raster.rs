@@ -148,7 +148,7 @@ mod sprites;
 pub use aligned::aligned_image;
 #[cfg(test)]
 pub use bounds::is_rasterized;
-pub use cache::{advance_frame, clear, clear_cache, end_frame, LayerSlot};
+pub use cache::{advance_frame, clear, clear_cache, end_frame, LayerBacking, LayerSlot};
 #[cfg(test)]
 pub use cache::{begin_frame, FrameKeys};
 #[cfg(test)]

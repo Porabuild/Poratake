@@ -678,4 +678,30 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn overlay_prompts_stay_readable_over_any_screen_content() {
+        use crate::ui::chrome::{OVERLAY_PROMPT_FILL, OVERLAY_PROMPT_MUTED};
+
+        for preset in APP_THEME_PRESETS {
+            for (variant, mode) in [
+                (&preset.dark, ThemeMode::Dark),
+                (&preset.light, ThemeMode::Light),
+            ] {
+                let vars = ThemeVars::resolve(variant, mode, false);
+                let background = Srgba::from_hsla(vars.background);
+                let foreground = Srgba::from_hsla(vars.foreground);
+                for screen in ["#000000", "#ffffff"].map(Srgba::parse) {
+                    let pill = mix_srgb(background, screen, OVERLAY_PROMPT_FILL);
+                    let muted = mix_srgb(foreground, pill, OVERLAY_PROMPT_MUTED);
+                    let ratio = contrast_ratio(muted, pill);
+                    assert!(
+                        ratio >= 4.5,
+                        "{} {mode:?} over {screen:?}: {ratio}",
+                        preset.id
+                    );
+                }
+            }
+        }
+    }
 }
