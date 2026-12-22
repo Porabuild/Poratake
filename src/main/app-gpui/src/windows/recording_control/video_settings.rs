@@ -246,6 +246,23 @@ pub(crate) fn container_options(
     vec![("mp4", "MP4")]
 }
 
+pub(crate) fn effective_container<'a>(
+    container: &'a str,
+    capabilities: Option<&ScreenRecorderCapabilities>,
+) -> &'a str {
+    if supports_mkv_container(capabilities) {
+        return container;
+    }
+    "mp4"
+}
+
+pub(crate) fn effective_codec<'a>(mode: &str, codec: &'a str) -> &'a str {
+    if codec == "prores" && mode != "studio" {
+        return "auto";
+    }
+    codec
+}
+
 fn best_encoder_for_codec<'a>(
     capabilities: &'a ScreenRecorderCapabilities,
     codec: &str,
@@ -465,11 +482,7 @@ fn render_video_tab<V: 'static>(
         estimated_mb_per_min(effective_bitrate)
     );
     let effective_post_stop = settings.effective_post_stop_action().to_string();
-    let effective_container = if supports_mkv_container(capabilities) {
-        settings.container.clone()
-    } else {
-        "mp4".to_string()
-    };
+    let effective_container = effective_container(&settings.container, capabilities);
 
     let mode_tabs = Tabs::new(
         SharedString::from(format!("{id_prefix}-mode")),
@@ -563,12 +576,13 @@ fn render_video_tab<V: 'static>(
         }))
         .into_any_element();
 
+    let codec = effective_codec(&settings.mode, &settings.codec);
     let codec_items = rows::picker_items(codec_options(
         &settings.mode,
         capabilities,
         chrome::is_macos(),
     ));
-    let codec_value = rows::selected_value(&codec_items, &settings.codec);
+    let codec_value = rows::selected_value(&codec_items, codec);
     let codec_select = Select::new(
         SharedString::from(format!("{id_prefix}-codec")),
         codec_items,
@@ -592,7 +606,7 @@ fn render_video_tab<V: 'static>(
     .into_any_element();
 
     let container_items = rows::picker_items(container_options(capabilities));
-    let container_value = rows::selected_value(&container_items, &effective_container);
+    let container_value = rows::selected_value(&container_items, effective_container);
     let container_select = Select::new(
         SharedString::from(format!("{id_prefix}-container")),
         container_items,
@@ -614,7 +628,7 @@ fn render_video_tab<V: 'static>(
     }))
     .into_any_element();
 
-    let codec_hint_text = codec_hint(&settings.codec, capabilities);
+    let codec_hint_text = codec_hint(codec, capabilities);
 
     let bitrate_slider = rows::slider_control(
         SharedString::from(format!("{id_prefix}-bitrate")),

@@ -80,8 +80,12 @@ impl SettingsWindow {
             }
             Control::Select { options, get, set } => {
                 let set = *set;
-                let items = rows::picker_items(options.resolve());
-                let current = get(self.config());
+                let capabilities = crate::state::cached_recorder_capabilities(cx);
+                let config = self.config();
+                let items =
+                    rows::picker_items(options.resolve(&config.recording, capabilities.as_ref()));
+                let current =
+                    options.displayed_value(get(config), &config.recording, capabilities.as_ref());
                 let value = rows::selected_value(&items, &current);
                 Select::new(SharedString::from(format!("{}-select", item.id)), items)
                     .aria_label(item.label)

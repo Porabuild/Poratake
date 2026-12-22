@@ -80,6 +80,10 @@ impl SettingsWindow {
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         cx.observe(&shortcut_search, |_, _, cx| cx.notify())
             .detach();
+        if let Some(capabilities) = crate::state::recorder_capabilities_entity(cx) {
+            cx.observe(&capabilities, |_, _, cx| cx.notify()).detach();
+        }
+        crate::state::prefetch_recorder_capabilities(cx);
         let (config_revision, config) = store.snapshot();
 
         Self {
