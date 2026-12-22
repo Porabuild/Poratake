@@ -3048,6 +3048,7 @@ fn auto_redact_skips_matching_existing_redact_bounds() {
 #[herogpui::test]
 fn every_tool_fits_the_toolbar_and_a_drag_area_at_the_minimum_width(cx: &mut gpui::TestAppContext) {
     use crate::ui::chrome::{EDITOR_MIN_HEIGHT, EDITOR_MIN_WIDTH};
+    let button = herogpui::components::Size::Sm.icon_control_size();
 
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("capture.png");
@@ -3081,7 +3082,7 @@ fn every_tool_fits_the_toolbar_and_a_drag_area_at_the_minimum_width(cx: &mut gpu
         cx.settle();
         let spare = cx.expect("editor-title-drag").size.width;
         assert!(
-            spare >= px(40.),
+            spare >= button,
             "{tool:?} leaves {spare:?} to drag the window"
         );
     }
