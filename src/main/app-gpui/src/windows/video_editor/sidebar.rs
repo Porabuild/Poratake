@@ -187,8 +187,13 @@ pub fn tab_rail(
                             button
                                 .bg(theme.sidebar_row_active)
                                 .hover_bg(theme.sidebar_row_active)
+                                .text_color(theme.foreground)
                         })
-                        .when(!is_active, |button| button.recipe("muted-action"))
+                        .when(!is_active, |button| {
+                            button
+                                .recipe("muted-action")
+                                .hover_bg(theme.sidebar_row_hover)
+                        })
                         .size(Size::Sm)
                         .is_icon_only(true)
                         .aria_label(label)

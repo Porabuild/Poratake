@@ -9,7 +9,7 @@ use crate::ui::rows;
 use crate::ui::toolbar;
 use crate::windows::settings::registry::{Control, Item, PathKind};
 use crate::windows::settings::SettingsWindow;
-use herogpui::components::{Button, FieldVariant, Select, Size, SliderSize, Tooltip, Variant};
+use herogpui::components::{Button, Select, Size, SliderSize, Tooltip, Variant};
 
 /// `SettingsSelect` is `w-40 shrink-0`.
 const CONTROL_WIDTH: f32 = 160.0;
@@ -89,7 +89,6 @@ impl SettingsWindow {
                     .or_else(|| rows::selected_value(&items, "mp4"));
                 Select::new(SharedString::from(format!("{}-select", item.id)), items)
                     .aria_label(item.label)
-                    .variant(FieldVariant::Secondary)
                     .value(value.clone())
                     .w(px(CONTROL_WIDTH))
                     .on_selection_change(cx.listener(
@@ -194,6 +193,7 @@ impl SettingsWindow {
                         let spinning = status.spinning;
                         Button::new(SharedString::from(format!("{}-test", item.id)))
                             .variant(Variant::Outline)
+                            .recipe("ghost")
                             .size(Size::Md)
                             .label("Test Connection")
                             .content(move |_| {
@@ -394,7 +394,6 @@ impl SettingsWindow {
         let value = rows::selected_value(&items, &current);
 
         Select::new(SharedString::from(id), items)
-            .variant(FieldVariant::Secondary)
             .value(value.clone())
             .full_width(true)
             .placeholder(placeholder)
@@ -545,7 +544,7 @@ impl SettingsWindow {
         // rather than on the page. Clicking the icon reveals this shell's
         // clickable chips, so the default view is Electron's.
         let tokens_open = self.extras_open.contains(NAMING_TOKENS_KEY);
-        let code_background = theme.muted_background;
+        let code_background = theme.field_background;
         let muted = theme.muted_foreground;
         let token_rows: Vec<(SharedString, SharedString)> =
             crate::editor::filename::available_tokens(chrono::Local::now())
@@ -616,13 +615,11 @@ impl SettingsWindow {
         if tokens_open {
             block = block.child(tokens);
         }
-        // `{patternError && <p className="text-sm text-destructive">}` is its own
-        // line, and the preview line is always shown.
         if let Some(message) = error {
             block = block.child(
                 div()
                     .text_size(px(chrome::TEXT_SM))
-                    .text_color(theme.danger)
+                    .text_color(theme.danger_text)
                     .child(message.to_string()),
             );
         }
@@ -637,10 +634,9 @@ impl SettingsWindow {
                     .text_color(theme.muted_foreground)
                     .child("Preview:")
                     .child(
-                        // `<code className="rounded bg-muted px-1.5 py-0.5 text-xs">`.
                         div()
                             .rounded(px(crate::ui::chrome::RADIUS_MD))
-                            .bg(theme.muted_background)
+                            .bg(theme.field_background)
                             .px(px(6.0))
                             .py(px(2.0))
                             .text_size(px(chrome::TEXT_XS))
@@ -821,7 +817,7 @@ fn level_meter(level: f32, active: bool, theme: &ThemeVars) -> gpui::Div {
                 .bg(if index < filled {
                     theme.primary
                 } else {
-                    theme.muted_background
+                    theme.field_background
                 }),
         );
     }

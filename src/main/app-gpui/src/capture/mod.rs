@@ -553,6 +553,7 @@ pub mod desktop_icons;
 pub mod intent;
 pub mod ocr;
 pub mod overlay;
+pub mod screenshot_settings;
 pub mod scroll;
 pub mod selection;
 pub mod timer;

@@ -57,7 +57,7 @@ pub fn error(text: impl Into<SharedString>, theme: &ThemeVars) -> AnyElement {
         .flex()
         .justify_center()
         .text_size(px(chrome::TEXT_XS))
-        .text_color(theme.destructive)
+        .text_color(theme.danger_text)
         .child(text.into())
         .into_any_element()
 }

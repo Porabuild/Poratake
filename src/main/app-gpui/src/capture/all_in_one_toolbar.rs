@@ -12,6 +12,7 @@ use crate::ui::menu::{MenuBuilder, MenuHandle, MenuItem, MenuPlacement};
 use crate::ui::toolbar;
 
 const COLOR_LABEL: &str = "Pick color";
+const SCREENSHOT_SETTINGS_LABEL: &str = "Screenshot settings";
 const VIDEO_SETTINGS_LABEL: &str = "Video settings";
 const CLOSE_LABEL: &str = "Close";
 const MODE_TABS_ID: &str = "all-in-one-mode";
@@ -24,7 +25,7 @@ const TARGET_ICON_GROUP_WIDTH: f32 =
 pub fn render(
     choices: Choices,
     menu: &MenuHandle,
-    video_settings_open: bool,
+    settings_open: bool,
     theme: &ThemeVars,
     cx: &mut Context<AreaOverlay>,
 ) -> AnyElement {
@@ -107,15 +108,19 @@ pub fn render(
                     cx,
                 ))
             })
-            .when(choices.mode == Mode::Record, |el| {
+            .when(choices.mode != Mode::Ocr, |el| {
+                let (id, label) = match choices.mode {
+                    Mode::Record => ("all-in-one-video-settings", VIDEO_SETTINGS_LABEL),
+                    _ => ("all-in-one-screenshot-settings", SCREENSHOT_SETTINGS_LABEL),
+                };
                 el.child(toolbar_button(
-                    "all-in-one-video-settings",
+                    id,
                     "sliders-horizontal",
-                    VIDEO_SETTINGS_LABEL,
-                    video_settings_open,
+                    label,
+                    settings_open,
                     theme,
                     |this, window, cx| {
-                        this.toggle_video_settings(window, cx);
+                        this.toggle_capture_settings(window, cx);
                     },
                     cx,
                 ))
@@ -143,6 +148,7 @@ pub(super) fn tooltip_visible(window: &mut Window, cx: &mut gpui::App) -> bool {
             [
                 Mode::Ocr.label(),
                 COLOR_LABEL,
+                SCREENSHOT_SETTINGS_LABEL,
                 VIDEO_SETTINGS_LABEL,
                 CLOSE_LABEL,
             ]
@@ -162,12 +168,12 @@ fn mode_group_width(count: usize) -> f32 {
 }
 
 fn mode_trigger(mode: Mode, active: bool, theme: &ThemeVars) -> AnyElement {
-    let hovered = theme.muted_foreground;
     let resting = if active {
         theme.foreground
     } else {
-        hovered.opacity(0.6)
+        theme.muted_foreground
     };
+    let hovered = theme.foreground;
     div()
         .size(px(chrome::OVERLAY_BUTTON_SIZE))
         .flex()
@@ -190,13 +196,17 @@ fn toolbar_button(
     on_click: impl Fn(&mut AreaOverlay, &mut Window, &mut Context<AreaOverlay>) + 'static,
     cx: &mut Context<AreaOverlay>,
 ) -> AnyElement {
-    toolbar::tooltip_button_at(
-        toolbar::selected_icon(id, icon, selected, theme, tooltip),
-        herogpui::components::TooltipPlacement::Bottom,
-        tooltip,
-        cx,
-        on_click,
-    )
+    div()
+        .flex_shrink_0()
+        .debug_selector(move || id.to_string())
+        .child(toolbar::tooltip_button_at(
+            toolbar::selected_icon(id, icon, selected, theme, tooltip),
+            herogpui::components::TooltipPlacement::Bottom,
+            tooltip,
+            cx,
+            on_click,
+        ))
+        .into_any_element()
 }
 
 fn target_menu_placement() -> MenuPlacement {
@@ -259,7 +269,7 @@ fn target_menu(choices: Choices, menu: &MenuHandle, cx: &mut Context<AreaOverlay
                     let focus = window.focused(cx);
                     if let Some(owner) = owner.upgrade() {
                         owner.update(cx, |this, cx| {
-                            this.close_video_settings(cx);
+                            this.close_capture_settings(cx);
                             this.set_all_in_one_menu_focus(focus);
                         });
                     }

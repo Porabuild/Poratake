@@ -160,11 +160,8 @@ fn action_button(
     action: EditorAction,
     handlers: &EditorHandlers,
     disabled: bool,
-    size: impl Fn(Button) -> Button,
 ) -> AnyElement {
-    action_button_spinning(
-        id, icon, label, hint, action, handlers, disabled, size, false,
-    )
+    action_button_spinning(id, icon, label, hint, action, handlers, disabled, false)
 }
 
 fn action_button_spinning(
@@ -175,7 +172,6 @@ fn action_button_spinning(
     action: EditorAction,
     handlers: &EditorHandlers,
     disabled: bool,
-    size: impl Fn(Button) -> Button,
     spinning: bool,
 ) -> AnyElement {
     let run = handlers.action(action);
@@ -198,8 +194,13 @@ fn action_button_spinning(
         } else {
             herogpui::components::TooltipPlacement::Bottom
         })
+        .sx(|el| el.flex_shrink_0())
         .child(
-            size(Button::new(id))
+            Button::new(id)
+                .size(Size::Sm)
+                .width(px(chrome::TOOL_OPTION_HEIGHT))
+                .height(px(chrome::TOOL_OPTION_HEIGHT))
+                .is_icon_only(true)
                 .aria_label(label)
                 .variant(Variant::Ghost)
                 .recipe(recipe)
@@ -313,7 +314,6 @@ impl RenderOnce for TitleBar {
             EditorAction::Copy,
             &handlers,
             self.is_copying,
-            |button| button.size(Size::Sm).is_icon_only(true),
             self.is_copying,
         ));
         tool_items.push(action_button(
@@ -324,7 +324,6 @@ impl RenderOnce for TitleBar {
             EditorAction::Save,
             &handlers,
             false,
-            |button| button.size(Size::Sm).is_icon_only(true),
         ));
         tool_items.push(action_button_spinning(
             "action-cloud",
@@ -340,7 +339,6 @@ impl RenderOnce for TitleBar {
             EditorAction::CloudUpload,
             &handlers,
             self.is_uploading,
-            |button| button.size(Size::Sm).is_icon_only(true),
             self.is_uploading,
         ));
         tool_items.push(action_button_spinning(
@@ -355,7 +353,6 @@ impl RenderOnce for TitleBar {
             EditorAction::Pin,
             &handlers,
             self.is_pinning,
-            |button| button.size(Size::Sm).is_icon_only(true),
             self.is_pinning,
         ));
 
@@ -443,7 +440,6 @@ impl RenderOnce for TitleBar {
                 EditorAction::AutoRedact,
                 &handlers,
                 self.is_auto_redacting,
-                |button| button.size(Size::Sm).is_icon_only(true),
                 self.is_auto_redacting,
             ),
         ];
@@ -500,7 +496,7 @@ impl RenderOnce for TitleBar {
             .overflow_x_hidden()
             .bg(theme.background)
             .pl(px(chrome::PANEL_INSET))
-            .when(!cfg!(windows), |bar| bar.pr(px(chrome::PANEL_INSET)));
+            .when(macos, |bar| bar.pr(px(chrome::PANEL_INSET)));
         if macos {
             bar = bar
                 .child(crate::ui::window_controls::leading_inset())
@@ -592,5 +588,109 @@ mod tests {
         let mut divider = group_divider(&theme);
         assert_eq!(divider.style().size.width, Some(px(9.0).into()));
         assert_eq!(divider.style().flex_shrink, Some(0.0));
+    }
+
+    #[herogpui::test]
+    fn all_toolbar_buttons_share_uniform_compact_footprint(cx: &mut gpui::TestAppContext) {
+        use herogpui::test::TestWindowExt;
+
+        struct Row;
+
+        impl gpui::Render for Row {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let theme = ThemeVars::default();
+                let handlers = EditorHandlers {
+                    on_option: std::rc::Rc::new(|_, _, _| {}),
+                    on_action: std::rc::Rc::new(|_, _, _| {}),
+                };
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(div().debug_selector(|| "tb-tool".into()).child(tool_button(
+                        Tool::Pen,
+                        "p",
+                        true,
+                        &handlers,
+                        &theme,
+                    )))
+                    .child(
+                        div()
+                            .debug_selector(|| "tb-extra".into())
+                            .child(extra_tool_button(
+                                ExtraTool::Spotlight,
+                                "aperture",
+                                "Shift+S",
+                                false,
+                                &handlers,
+                                &theme,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "tb-compact".into())
+                            .child(compact_action(
+                                "tb-undo",
+                                "rotate-ccw",
+                                "Undo",
+                                "Ctrl+Z".into(),
+                                EditorAction::Undo,
+                                &handlers,
+                                false,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "tb-action".into())
+                            .child(action_button(
+                                "tb-save",
+                                "save",
+                                "Save",
+                                "Ctrl+S".into(),
+                                EditorAction::Save,
+                                &handlers,
+                                false,
+                            )),
+                    )
+                    .child(div().debug_selector(|| "tb-spinning".into()).child(
+                        action_button_spinning(
+                            "tb-copy",
+                            "copy",
+                            "Copy",
+                            "Ctrl+C".into(),
+                            EditorAction::Copy,
+                            &handlers,
+                            false,
+                            false,
+                        ),
+                    ))
+            }
+        }
+
+        let (_view, cx) = herogpui::test::open_window(cx, |_, _| Row);
+        cx.update(|_, cx| {
+            herogpui::theme::set_theme(
+                crate::theme::bridge::to_herogpui(&ThemeVars::default(), true),
+                cx,
+            );
+        });
+        cx.settle();
+        let expected = gpui::size(
+            px(chrome::TOOL_OPTION_HEIGHT),
+            px(chrome::TOOL_OPTION_HEIGHT),
+        );
+        for selector in [
+            "tb-tool",
+            "tb-extra",
+            "tb-compact",
+            "tb-action",
+            "tb-spinning",
+        ] {
+            assert_eq!(cx.expect(selector).size, expected, "{selector}");
+        }
     }
 }

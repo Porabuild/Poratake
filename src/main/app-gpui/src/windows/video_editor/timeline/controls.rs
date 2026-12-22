@@ -58,9 +58,8 @@ pub fn render(
                             px(16.0),
                         ))
                         .variant(Variant::Ghost)
+                        .recipe("field")
                         .radius(px(chrome::RADIUS_3XL))
-                        .bg(theme.field_background)
-                        .hover_bg(theme.row_hover)
                         .size(Size::Md)
                         .is_icon_only(true)
                         .aria_label(play_name)

@@ -49,9 +49,18 @@ pub const EDITOR_DEFAULT_HEIGHT: f32 = 800.0;
 pub const EDITOR_MIN_WIDTH: f32 = 1240.0;
 pub const EDITOR_MIN_HEIGHT: f32 = 650.0;
 pub const EDITOR_SCREEN_PAD: f32 = 40.0;
-pub const WINDOW_CONTROL_WIDTH: f32 = 46.0;
+pub const WINDOW_CONTROL_WIDTH: f32 = 32.0;
+pub const WINDOW_CONTROL_HEIGHT: f32 = 28.0;
+pub const WINDOW_CONTROL_GAP: f32 = 2.0;
+pub const WINDOW_CONTROL_RADIUS: f32 = RADIUS_3XL;
+pub const WINDOW_CONTROL_INSET: f32 = 6.0;
 pub const TRAFFIC_LIGHT_INSET: f32 = 120.0;
 pub const MACOS_TITLE_LEADING_INSET: f32 = 80.0;
+
+#[cfg(any(test, feature = "parity"))]
+pub const fn window_controls_cluster_width(edge_inset: f32) -> f32 {
+    WINDOW_CONTROL_WIDTH * 3.0 + WINDOW_CONTROL_GAP * 2.0 + edge_inset
+}
 
 pub fn is_macos() -> bool {
     cfg!(target_os = "macos")

@@ -12,7 +12,7 @@ use crate::ui::chrome;
 use crate::ui::colors;
 
 static CLOSE_HOVER: LazyLock<Hsla> = LazyLock::new(|| Srgba::parse("#c42b1c").to_hsla());
-const GLYPH: f32 = 10.0;
+const GLYPH: f32 = 12.0;
 
 #[derive(Clone, Copy)]
 enum Glyph {
@@ -25,7 +25,8 @@ enum Glyph {
 #[derive(Clone, Copy)]
 struct CaptionMetrics {
     height: f32,
-    glyph_top_inset: f32,
+    top_inset: f32,
+    right_inset: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -33,17 +34,18 @@ struct CaptionStyle {
     ink: Hsla,
     hover_bg: Hsla,
     hover_fg: Hsla,
-    glyph_top_inset: f32,
 }
 
 const STANDARD_METRICS: CaptionMetrics = CaptionMetrics {
     height: chrome::TITLE_BAR_HEIGHT,
-    glyph_top_inset: 0.0,
+    top_inset: 0.0,
+    right_inset: chrome::WINDOW_CONTROL_INSET,
 };
 
 const EDITOR_METRICS: CaptionMetrics = CaptionMetrics {
     height: chrome::EDITOR_TITLE_BAR_HEIGHT,
-    glyph_top_inset: chrome::PANEL_INSET,
+    top_inset: chrome::PANEL_INSET,
+    right_inset: chrome::PANEL_INSET,
 };
 
 pub fn render(window: &mut Window, cx: &mut App, theme: &ThemeVars) -> AnyElement {
@@ -176,6 +178,33 @@ fn paint_drag_strip(
         .into_any_element()
 }
 
+fn caption_styles(theme: &ThemeVars) -> (CaptionStyle, CaptionStyle) {
+    let neutral = CaptionStyle {
+        ink: theme.muted_foreground,
+        hover_bg: theme.foreground.opacity(0.09),
+        hover_fg: theme.foreground,
+    };
+    let close = CaptionStyle {
+        ink: theme.muted_foreground,
+        hover_bg: *CLOSE_HOVER,
+        hover_fg: colors::white(1.0),
+    };
+    (neutral, close)
+}
+
+fn captions_container(metrics: CaptionMetrics) -> Stateful<Div> {
+    div()
+        .id("window-controls")
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_none()
+        .h(px(metrics.height))
+        .pt(px(metrics.top_inset))
+        .pr(px(metrics.right_inset))
+        .gap(px(chrome::WINDOW_CONTROL_GAP))
+}
+
 fn windows_captions(
     window: &mut Window,
     cx: &mut App,
@@ -183,24 +212,8 @@ fn windows_captions(
     metrics: CaptionMetrics,
 ) -> AnyElement {
     let maximized = window.is_maximized();
-    let neutral = CaptionStyle {
-        ink: theme.muted_foreground,
-        hover_bg: theme.row_hover,
-        hover_fg: theme.foreground,
-        glyph_top_inset: metrics.glyph_top_inset,
-    };
-    let close = CaptionStyle {
-        ink: theme.muted_foreground,
-        hover_bg: *CLOSE_HOVER,
-        hover_fg: colors::white(1.0),
-        glyph_top_inset: metrics.glyph_top_inset,
-    };
-    div()
-        .id("window-controls")
-        .flex()
-        .flex_row()
-        .flex_none()
-        .h(px(metrics.height))
+    let (neutral, close) = caption_styles(theme);
+    captions_container(metrics)
         .child(caption(
             "win-min",
             WindowControlArea::Min,
@@ -232,20 +245,18 @@ fn windows_captions(
         .into_any_element()
 }
 
-fn caption(
+fn caption_view(
     id: &'static str,
     area: WindowControlArea,
     glyph: Glyph,
     style: CaptionStyle,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    let (hover, hovered) = crate::ui::primitives::hover_flag(id, window, cx);
+    hovered: bool,
+) -> Stateful<Div> {
     div()
         .id(id)
         .w(px(chrome::WINDOW_CONTROL_WIDTH))
-        .h_full()
-        .pt(px(style.glyph_top_inset))
+        .h(px(chrome::WINDOW_CONTROL_HEIGHT))
+        .rounded(px(chrome::WINDOW_CONTROL_RADIUS))
         .flex()
         .flex_row()
         .items_center()
@@ -255,14 +266,34 @@ fn caption(
         .window_control_area(area)
         .text_color(if hovered { style.hover_fg } else { style.ink })
         .when(hovered, |caption| caption.bg(style.hover_bg))
-        .on_hover({
-            let hover = hover.clone();
-            move |over: &bool, _window, cx| {
-                crate::ui::primitives::track_hover(&hover, *over, cx);
-            }
-        })
         .child(caption_glyph(glyph, style.ink))
-        .into_any_element()
+}
+
+fn caption(
+    id: &'static str,
+    area: WindowControlArea,
+    glyph: Glyph,
+    style: CaptionStyle,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let (hover, hovered) = crate::ui::primitives::hover_flag(id, window, cx);
+    let button = caption_view(id, area, glyph, style, hovered).on_hover({
+        let hover = hover.clone();
+        move |over: &bool, _window, cx| {
+            crate::ui::primitives::track_hover(&hover, *over, cx);
+        }
+    });
+    #[cfg(not(windows))]
+    let button = button
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, _| match area {
+            WindowControlArea::Min => window.minimize_window(),
+            WindowControlArea::Max => window.zoom_window(),
+            WindowControlArea::Close => window.remove_window(),
+            _ => {}
+        });
+    button.into_any_element()
 }
 
 fn caption_glyph(glyph: Glyph, fallback: Hsla) -> AnyElement {
@@ -290,10 +321,10 @@ fn caption_glyph(glyph: Glyph, fallback: Hsla) -> AnyElement {
 }
 
 fn glyph_svg(glyph: Glyph) -> (&'static str, &'static [u8]) {
-    const MIN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="white" stroke-width="1.05"><path d="M0 5 L10 5"/></svg>"#;
-    const MAX: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="white" stroke-width="1.05"><path d="M0.5 0.5 L9.5 0.5 L9.5 9.5 L0.5 9.5 Z"/></svg>"#;
-    const RESTORE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="white" stroke-width="1.05"><path d="M2.5 0.5 L9.5 0.5 L9.5 7.5 M0.5 2.5 L7.5 2.5 L7.5 9.5 L0.5 9.5 Z"/></svg>"#;
-    const CLOSE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="white" stroke-width="1.05"><path d="M0.5 0.5 L9.5 9.5 M9.5 0.5 L0.5 9.5"/></svg>"#;
+    const MIN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="white" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6 L9.5 6"/></svg>"#;
+    const MAX: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="white" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="8" height="8" rx="1.6"/></svg>"#;
+    const RESTORE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="white" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="3.4" width="6.8" height="6.8" rx="1.4"/><path d="M3.8 3.4 V2.4 A1 1 0 0 1 4.8 1.4 H9.2 A1 1 0 0 1 10.2 2.4 V6.8 A1 1 0 0 1 9.2 7.8 H8.6"/></svg>"#;
+    const CLOSE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="white" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 2.5 L9.5 9.5 M9.5 2.5 L2.5 9.5"/></svg>"#;
 
     match glyph {
         Glyph::Min => ("poratake-caption:min", MIN),
@@ -308,7 +339,7 @@ mod tests {
     use super::*;
 
     fn glyph_center_y(metrics: CaptionMetrics) -> f32 {
-        metrics.glyph_top_inset + (metrics.height - metrics.glyph_top_inset) / 2.0
+        metrics.top_inset + (metrics.height - metrics.top_inset) / 2.0
     }
 
     #[test]
@@ -319,21 +350,118 @@ mod tests {
     #[test]
     fn standard_and_editor_captions_align_their_glyph_centers() {
         assert_eq!(STANDARD_METRICS.height, chrome::TITLE_BAR_HEIGHT);
-        assert_eq!(STANDARD_METRICS.glyph_top_inset, 0.0);
+        assert_eq!(STANDARD_METRICS.top_inset, 0.0);
+        assert_eq!(STANDARD_METRICS.right_inset, chrome::WINDOW_CONTROL_INSET);
         assert_eq!(glyph_center_y(STANDARD_METRICS), 20.0);
 
         assert_eq!(EDITOR_METRICS.height, chrome::EDITOR_TITLE_BAR_HEIGHT);
-        assert_eq!(EDITOR_METRICS.glyph_top_inset, chrome::PANEL_INSET);
+        assert_eq!(EDITOR_METRICS.top_inset, chrome::PANEL_INSET);
+        assert_eq!(EDITOR_METRICS.right_inset, chrome::PANEL_INSET);
         assert_eq!(glyph_center_y(EDITOR_METRICS), 30.0);
+
+        assert_eq!(
+            chrome::window_controls_cluster_width(chrome::WINDOW_CONTROL_INSET),
+            106.0
+        );
+        assert_eq!(
+            chrome::window_controls_cluster_width(chrome::PANEL_INSET),
+            112.0
+        );
+        const {
+            assert!(chrome::WINDOW_CONTROL_HEIGHT < chrome::TITLE_BAR_HEIGHT);
+            assert!(chrome::WINDOW_CONTROL_HEIGHT < chrome::EDITOR_TITLE_BAR_HEIGHT);
+        }
 
         for glyph in [Glyph::Min, Glyph::Max, Glyph::Restore, Glyph::Close] {
             let (_, svg) = glyph_svg(glyph);
+            let text = std::str::from_utf8(svg).unwrap();
             assert!(
-                std::str::from_utf8(svg)
-                    .unwrap()
-                    .contains("stroke-width=\"1.05\""),
-                "expected refined 1.05 caption stroke"
+                text.contains("stroke-width=\"1.3\""),
+                "expected 1.3 caption stroke"
+            );
+            assert!(
+                text.contains("stroke-linecap=\"round\""),
+                "expected rounded caption stroke cap"
             );
         }
+    }
+
+    #[herogpui::test]
+    fn hovered_window_controls_paint_compact_rounded_pills(cx: &mut gpui::TestAppContext) {
+        use gpui::Context;
+        use herogpui::test::TestWindowExt;
+
+        struct ControlsHarness;
+
+        impl gpui::Render for ControlsHarness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = crate::theme::vars::ThemeVars::default();
+                let (neutral, close) = caption_styles(&theme);
+                let cluster = captions_container(EDITOR_METRICS)
+                    .child(caption_view(
+                        "win-min",
+                        WindowControlArea::Min,
+                        Glyph::Min,
+                        neutral,
+                        false,
+                    ))
+                    .child(caption_view(
+                        "win-max",
+                        WindowControlArea::Max,
+                        Glyph::Max,
+                        neutral,
+                        true,
+                    ))
+                    .child(caption_view(
+                        "win-close",
+                        WindowControlArea::Close,
+                        Glyph::Close,
+                        close,
+                        true,
+                    ));
+                crate::ui::window_root::focus_root(
+                    div().size_full().bg(theme.background).child(cluster),
+                    window,
+                    cx,
+                )
+            }
+        }
+
+        let (_view, cx) = herogpui::test::open_window(cx, |_, _| ControlsHarness);
+        cx.update(|_, cx| {
+            herogpui::init(cx);
+        });
+        cx.settle();
+
+        let theme = crate::theme::vars::ThemeVars::default();
+        let neutral_hover = theme.foreground.opacity(0.09);
+        cx.update(|window, _| {
+            let scale = window.scale_factor();
+            let pills: Vec<_> = window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| {
+                    let w = quad.bounds.size.width.0 / scale;
+                    let h = quad.bounds.size.height.0 / scale;
+                    (w - chrome::WINDOW_CONTROL_WIDTH).abs() < 0.5
+                        && (h - chrome::WINDOW_CONTROL_HEIGHT).abs() < 0.5
+                })
+                .collect();
+            assert_eq!(pills.len(), 2, "expected hovered max and close pills");
+            for pill in &pills {
+                assert!(pill.bounds.size.height.0 / scale < chrome::TITLE_BAR_HEIGHT);
+                assert!(pill.bounds.size.height.0 / scale < chrome::EDITOR_TITLE_BAR_HEIGHT);
+                assert_eq!(
+                    pill.corner_radii.top_left.0 / scale,
+                    chrome::WINDOW_CONTROL_RADIUS
+                );
+            }
+            assert!(pills
+                .iter()
+                .any(|pill| pill.background.as_solid() == Some(neutral_hover)));
+            assert!(pills
+                .iter()
+                .any(|pill| pill.background.as_solid() == Some(*CLOSE_HOVER)));
+        });
     }
 }

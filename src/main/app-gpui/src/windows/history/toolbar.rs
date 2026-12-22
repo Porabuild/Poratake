@@ -115,12 +115,12 @@ pub fn toolbar(
             gpui::FontWeight::NORMAL
         })
         .when(active, |el| {
-            el.bg(theme.sidebar_row_active)
-                .hover_bg(theme.sidebar_row_active)
+            el.bg(theme.row_active)
+                .hover_bg(theme.row_active)
                 .text_color(theme.foreground)
         })
         .when(!active, |el| {
-            el.recipe("muted-action").hover_bg(theme.sidebar_row_hover)
+            el.recipe("muted-action").hover_bg(theme.row_hover)
         })
         .on_press(cx.listener(move |this, _event, _window, cx| {
             this.set_filter(option, cx);

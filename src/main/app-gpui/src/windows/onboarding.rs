@@ -482,6 +482,7 @@ impl OnboardingWindow {
                     .child(
                         Button::new(id)
                             .variant(Variant::Secondary)
+                            .recipe("neutral")
                             .recipe("compact")
                             .is_icon_only(true)
                             .aria_label(format!("Copy {label} command"))
@@ -719,6 +720,7 @@ impl OnboardingWindow {
                         8.0,
                     )
                     .variant(Variant::Secondary)
+                    .recipe("neutral")
                     .full_width(true)
                         .on_press(|_event, _window, _cx| {
                             crate::system::permissions::open_keyboard_shortcut_preferences();
@@ -1077,6 +1079,7 @@ fn permission_card(
                         div().mt(px(12.0)).child(
                             Button::new(id)
                                 .variant(Variant::Secondary)
+                                .recipe("neutral")
                                 .height(px(36.0))
                                 .label("Open System Preferences")
                                 .on_press(move |_event, _window, _cx| open()),
@@ -1161,6 +1164,7 @@ impl Render for OnboardingWindow {
                             4.0,
                         )
                         .variant(Variant::Ghost)
+                        .recipe("ghost")
                         .height(px(36.0))
                         .full_width(true)
                         .on_press(cx.listener(|this, _event, _window, cx| this.back(cx))),
@@ -1189,6 +1193,7 @@ impl Render for OnboardingWindow {
                 .child(
                     Button::new("onboarding-next")
                         .variant(Variant::Tertiary)
+                        .recipe("neutral")
                         .height(px(36.0))
                         .label("Next")
                         .content(|_| {

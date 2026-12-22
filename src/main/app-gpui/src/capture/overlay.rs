@@ -144,7 +144,7 @@ pub struct AreaOverlay {
     menu_trigger_focus: Option<gpui::FocusHandle>,
     menu_activation_key: Option<&'static str>,
     menu_return_focus: bool,
-    video_settings_open: bool,
+    capture_settings_open: bool,
     capabilities_subscription: Option<gpui::Subscription>,
     #[cfg(any(windows, target_os = "macos"))]
     parked: bool,
@@ -195,7 +195,7 @@ impl AreaOverlay {
             menu_trigger_focus: None,
             menu_activation_key: None,
             menu_return_focus: false,
-            video_settings_open: false,
+            capture_settings_open: false,
             capabilities_subscription: None,
             #[cfg(any(windows, target_os = "macos"))]
             parked: false,
@@ -223,7 +223,7 @@ impl AreaOverlay {
         self.menu_trigger_focus = None;
         self.menu_activation_key = None;
         self.menu_return_focus = false;
-        self.video_settings_open = false;
+        self.capture_settings_open = false;
         self.capabilities_subscription = None;
         self.rect = None;
         self.handed_off = false;
@@ -612,7 +612,7 @@ impl AreaOverlay {
         let label = picked.label();
         let window_id = picked.window_id;
         self.all_in_one = None;
-        self.video_settings_open = false;
+        self.capture_settings_open = false;
         self.picking_windows = false;
         self.hovered_window = None;
         self.interaction = None;
@@ -735,34 +735,37 @@ impl AreaOverlay {
         )
     }
 
-    pub fn toggle_video_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self
+    pub fn toggle_capture_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mode) = self
             .all_in_one
-            .is_some_and(|choices| choices.mode == crate::capture::all_in_one::Mode::Record)
-        {
+            .map(|choices| choices.mode)
+            .filter(|mode| *mode != crate::capture::all_in_one::Mode::Ocr)
+        else {
             return;
-        }
-        if self.video_settings_open {
-            self.close_video_settings(cx);
+        };
+        if self.capture_settings_open {
+            self.close_capture_settings(cx);
             return;
         }
         self.menu.close(window, cx);
-        self.video_settings_open = true;
-        if self.capabilities_subscription.is_none() {
-            if let Some(capabilities) = crate::state::recorder_capabilities_entity(cx) {
-                self.capabilities_subscription =
-                    Some(cx.observe(&capabilities, |_, _, cx| cx.notify()));
+        self.capture_settings_open = true;
+        if mode == crate::capture::all_in_one::Mode::Record {
+            if self.capabilities_subscription.is_none() {
+                if let Some(capabilities) = crate::state::recorder_capabilities_entity(cx) {
+                    self.capabilities_subscription =
+                        Some(cx.observe(&capabilities, |_, _, cx| cx.notify()));
+                }
             }
+            crate::state::prefetch_recorder_capabilities(cx);
         }
-        crate::state::prefetch_recorder_capabilities(cx);
         cx.notify();
     }
 
-    pub fn close_video_settings(&mut self, cx: &mut Context<Self>) {
-        if !self.video_settings_open {
+    pub fn close_capture_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.capture_settings_open {
             return;
         }
-        self.video_settings_open = false;
+        self.capture_settings_open = false;
         cx.notify();
     }
 
@@ -773,12 +776,12 @@ impl AreaOverlay {
     ) {
         use crate::capture::all_in_one::Mode as AioMode;
         self.stop_color_picker(cx);
-        if mode != AioMode::Record {
-            self.video_settings_open = false;
-        }
         let Some(choices) = &mut self.all_in_one else {
             return;
         };
+        if choices.mode != mode {
+            self.capture_settings_open = false;
+        }
         choices.mode = mode;
         choices.target = match mode {
             AioMode::Screenshot => self.all_in_one_targets[0],
@@ -891,7 +894,7 @@ impl AreaOverlay {
     }
 
     pub fn start_color_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.video_settings_open = false;
+        self.capture_settings_open = false;
         self.menu.close(window, cx);
         window.focus(&self.focus_handle, cx);
         let Some(excluded_window_ids) = capture_overlay_window_ids(window, cx) else {
