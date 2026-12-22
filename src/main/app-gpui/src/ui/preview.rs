@@ -163,6 +163,32 @@ fn readable_on(fill: gpui::Hsla, theme: &ThemeVars) -> gpui::Hsla {
     theme.foreground
 }
 
+#[derive(gpui::IntoElement)]
+struct HoverTint {
+    id: SharedString,
+    button: Button,
+    content: AnyElement,
+    hover_foreground: Option<gpui::Hsla>,
+}
+
+impl RenderOnce for HoverTint {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (hover, hovered) = crate::ui::primitives::hover_flag(&self.id, window, cx);
+        let tint = self.hover_foreground.filter(|_| hovered);
+        div()
+            .id(self.id)
+            .flex()
+            .on_hover(move |over, _, cx| crate::ui::primitives::track_hover(&hover, *over, cx))
+            .child(
+                self.button.child(
+                    div()
+                        .when_some(tint, |el, color| el.text_color(color))
+                        .child(self.content),
+                ),
+            )
+    }
+}
+
 fn chip(
     id: impl Into<gpui::ElementId>,
     recipe: &'static str,
@@ -182,8 +208,6 @@ fn chip(
     let debug_selector = format!("{id}-tooltip-trigger");
     let surface = theme.content_surface_fill.opacity(0.92);
     let foreground = theme.foreground;
-    let hover_foreground = readable_on(hover_bg, theme);
-    let hover_group = SharedString::from(format!("{id}-hover"));
     let button = Button::new(id.clone())
         .variant(Variant::Ghost)
         .is_icon_only(icon_only)
@@ -207,17 +231,13 @@ fn chip(
         .on_press(move |_event, window, cx| {
             on_click(window, cx);
             cx.stop_propagation();
-        })
-        .child(
-            div()
-                .when(!disabled, |el| {
-                    el.group_hover(hover_group.clone(), |style| {
-                        style.text_color(hover_foreground)
-                    })
-                })
-                .child(content),
-        );
-    let button = div().group(hover_group).flex().child(button);
+        });
+    let button = HoverTint {
+        id: format!("{id}-hover").into(),
+        button,
+        content,
+        hover_foreground: (!disabled).then(|| readable_on(hover_bg, theme)),
+    };
     match tooltip {
         Some(tooltip) => {
             let hover_placement = if icon_only {
