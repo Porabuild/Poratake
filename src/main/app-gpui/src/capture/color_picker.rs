@@ -434,7 +434,7 @@ pub fn render_interactive(
                 .child(HINT),
         );
 
-    let wrapper = div().child(card);
+    let wrapper = crate::ui::font::root().child(card);
     #[cfg(feature = "parity")]
     let wrapper = wrapper.on_children_prepainted(|bounds, _, _| {
         crate::ui::parity::record("color-picker-card", bounds);

@@ -49,8 +49,12 @@ pub const FONT_SIZES: [f64; 11] = [
     12.0, 16.0, 20.0, 28.0, 32.0, 40.0, 48.0, 64.0, 72.0, 84.0, 92.0,
 ];
 
-pub const FONT_FAMILIES: [(&str, &str); 3] =
-    [("serif", "Serif"), ("mono", "Mono"), ("comic", "Comic")];
+pub const FONT_FAMILIES: [(&str, &str); 4] = [
+    (crate::editor::annotations::DEFAULT_TEXT_FONT, "Sans"),
+    ("serif", "Serif"),
+    ("mono", "Mono"),
+    ("comic", "Comic"),
+];
 
 pub const SPOTLIGHT_OPACITIES: [(f64, &str); 4] =
     [(0.35, "35%"), (0.58, "58%"), (0.75, "75%"), (0.88, "88%")];
@@ -251,6 +255,18 @@ pub fn number_preview_glyph(style: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_text_font_can_be_chosen_in_both_editors() {
+        let image = crate::config::schema::EditorPreferences::default();
+        let video = crate::windows::video_editor::styles::DrawingToolSettings::default();
+        for default in [image.text_font_family, video.text_font_family] {
+            assert!(
+                FONT_FAMILIES.iter().any(|(key, _)| *key == default),
+                "{default} is missing from the font menu"
+            );
+        }
+    }
 
     #[test]
     fn formats_number_display_values_like_the_renderer() {
