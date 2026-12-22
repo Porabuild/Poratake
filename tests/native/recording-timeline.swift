@@ -173,6 +173,48 @@ struct RecordingTimelineTests {
         return buffer!
     }
 
+    static func verifyMicrophoneSwitchKeepsTimeline() {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let writer = try! AVAssetWriter(outputURL: url, fileType: .m4a)
+        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 48_000,
+            AVNumberOfChannelsKey: 2,
+            AVEncoderBitRateKey: 192_000,
+        ])
+        input.expectsMediaDataInRealTime = true
+        precondition(writer.canAdd(input))
+        writer.add(input)
+        precondition(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        let recorder = ScreenCaptureRecorder()
+        recorder.testStartTimeline()
+        recorder.testProcessSample(sample(at: 100), type: .screen)
+        recorder.testConfigureMicrophone(writer: writer, input: input, writtenVideo: true)
+        let clock = CMClockGetHostTimeClock()
+        recorder.testSetMicrophoneClocks(clock, clock)
+        for (source, ticks) in [(NSObject(), 10_100..<10_110), (NSObject(), 10_135..<10_155)] {
+            for tick in ticks {
+                let time = CMTime(value: Int64(tick), timescale: 100)
+                recorder.testSetCameraClockTime(time)
+                recorder.testContinueMicrophone(recorder.testAdjustedSample(audioSample(), at: time)!, source: source)
+            }
+        }
+        finishMicrophone(recorder)
+        var end = CMTime.zero
+        for (start, duration) in recorder.testMicrophoneWrites {
+            precondition(abs(CMTimeGetSeconds(CMTimeSubtract(start, end))) < 0.0001, "Microphone switch left a gap at \(CMTimeGetSeconds(end))")
+            end = CMTimeAdd(start, duration)
+        }
+        precondition(abs(CMTimeGetSeconds(end) - 1.55) < 0.0001, "Microphone switch ended at \(CMTimeGetSeconds(end))")
+        let done = DispatchSemaphore(value: 0)
+        writer.finishWriting { done.signal() }
+        precondition(done.wait(timeout: .now() + 15) == .success)
+        precondition(writer.status == .completed)
+        print("Microphone switch kept later audio on the recording timeline")
+    }
+
     static func verifyPlanarMicrophonePadding() {
         let monoOutput = URL(fileURLWithPath: NSTemporaryDirectory() + "poratake-mono-mic-\(UUID().uuidString).m4a")
         defer { try? FileManager.default.removeItem(at: monoOutput) }
@@ -823,6 +865,7 @@ struct RecordingTimelineTests {
         print("Microphone AAC writer completed without overlapping sample buffers")
 
         verifyPlanarMicrophonePadding()
+        verifyMicrophoneSwitchKeepsTimeline()
 
         let staticPath = ProcessInfo.processInfo.environment["PORATAKE_TEST_STATIC_AUDIO_OUTPUT"]
         let staticOutput = URL(fileURLWithPath: staticPath ?? NSTemporaryDirectory() + "poratake-static-audio-\(UUID().uuidString).m4a")

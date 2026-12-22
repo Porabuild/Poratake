@@ -84,6 +84,7 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
 
     private var micAudioOutputPath: String?
     private var micPendingStartTime: CMTime?
+    private var micSource: AnyObject?
     private var micPauseAnchor: CMTime = .zero
     private var lastMicWriteEndTime: CMTime?
 
@@ -1262,7 +1263,15 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         guard acceptsSample else { return }
 
         micSampleCount += 1
+        realignMicrophoneIfSourceChanged(connection)
         writeMicAudioSample(sampleBuffer, clock: micCaptureSession?.synchronizationClock)
+    }
+
+    private func realignMicrophoneIfSourceChanged(_ source: AnyObject) {
+        let previous = micSource
+        micSource = source
+        guard let previous, previous !== source, micPendingStartTime == nil else { return }
+        micPendingStartTime = .zero
     }
 
     private func writeMicAudioSample(_ rawSampleBuffer: CMSampleBuffer, clock: CMClock? = nil) {
@@ -1950,6 +1959,7 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         systemAudioGapRemainder = .zero
         micAudioOutputPath = nil
         micPendingStartTime = nil
+        micSource = nil
         micPauseAnchor = .zero
         lastMicWriteEndTime = nil
         firstMicTime = nil
@@ -2433,7 +2443,8 @@ extension ScreenCaptureRecorder: SCStreamOutput {
 
     var testMicrophoneEnd: CMTime? { lastMicWriteEndTime }
 
-    func testContinueMicrophone(_ sampleBuffer: CMSampleBuffer) {
+    func testContinueMicrophone(_ sampleBuffer: CMSampleBuffer, source: AnyObject? = nil) {
+        if let source { realignMicrophoneIfSourceChanged(source) }
         writeMicAudioSample(sampleBuffer)
     }
 
