@@ -14,11 +14,22 @@ final class InstantReplayModule: Module {
         recorder.onStateChanged = { [weak self] status in
             self?.emit(event: "state", data: status.dictionary)
         }
-        recorder.onError = { [weak self] code, message in
+        recorder.onError = { [weak self] code, message, fatal in
             self?.emit(event: "error", data: [
                 "code": code,
                 "message": message,
+                "fatal": fatal,
             ])
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: nil
+        ) { [recorder] _ in
+            recorder.discardBuffer()
+        }
+        DispatchQueue.global(qos: .utility).async {
+            ReplaySpillDirectoryName.removeOrphans(in: FileManager.default.temporaryDirectory)
         }
     }
 
@@ -145,7 +156,7 @@ final class InstantReplayModule: Module {
         }
     }
 
-    private struct ValidationError: Error {
+    struct ValidationError: Error {
         let message: String
     }
 
@@ -261,7 +272,7 @@ final class InstantReplayModule: Module {
         return .success(config)
     }
 
-    private static func parseConfigureUpdate(from params: [String: AnyCodable]) -> Result<InstantReplayConfigureUpdate, ValidationError> {
+    static func parseConfigureUpdate(from params: [String: AnyCodable]) -> Result<InstantReplayConfigureUpdate, ValidationError> {
         var update = InstantReplayConfigureUpdate()
 
         switch parseOptionalInt(params["bufferDurationSeconds"], range: 15...1200, field: "bufferDurationSeconds") {

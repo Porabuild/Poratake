@@ -61,6 +61,47 @@ private func allocateReplayTempIdentifier() -> UInt64 {
     return value
 }
 
+struct ReplaySpillDirectoryName: Equatable {
+    private static let prefix = "poratake-replay"
+
+    let pid: pid_t
+    let ringID: UInt64
+    let epoch: UInt64
+
+    var text: String {
+        "\(Self.prefix)-\(pid)-\(ringID)-\(epoch)"
+    }
+
+    private var isOwnerGone: Bool {
+        kill(pid, 0) == -1 && errno == ESRCH
+    }
+}
+
+extension ReplaySpillDirectoryName {
+    init?(parsing name: String) {
+        let parts = name.dropFirst(Self.prefix.count + 1).split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              let pid = pid_t(parts[0]), pid > 0,
+              let ringID = UInt64(parts[1]),
+              let epoch = UInt64(parts[2]) else {
+            return nil
+        }
+        self.init(pid: pid, ringID: ringID, epoch: epoch)
+        guard text == name else { return nil }
+    }
+
+    static func removeOrphans(in baseDirectory: URL) {
+        let fileManager = FileManager.default
+        let entries = try? fileManager.contentsOfDirectory(atPath: baseDirectory.path)
+        for name in (entries ?? []).compactMap(ReplaySpillDirectoryName.init(parsing:)) where name.isOwnerGone {
+            let path = baseDirectory.appendingPathComponent(name.text).path
+            let attributes = try? fileManager.attributesOfItem(atPath: path)
+            guard attributes?[.type] as? FileAttributeType == .typeDirectory else { continue }
+            try? fileManager.removeItem(atPath: path)
+        }
+    }
+}
+
 private final class SpillDirectoryGuard: @unchecked Sendable {
     let url: URL
 
@@ -629,7 +670,7 @@ private enum IsoBmffBox {
     static func patchFragmentMoof(
         _ fragmentData: inout Data,
         sequenceNumber: UInt32,
-        baseTfdt: inout [UInt32: UInt64]
+        baseTfdt: [UInt32: UInt64]
     ) {
         fragmentData.withUnsafeMutableBytes { mutableBuffer in
             let readBuffer = UnsafeRawBufferPointer(mutableBuffer)
@@ -641,7 +682,7 @@ private enum IsoBmffBox {
                         start: offset + child.span.headerLength,
                         end: child.nextOffset,
                         sequenceNumber: sequenceNumber,
-                        baseTfdt: &baseTfdt
+                        baseTfdt: baseTfdt
                     )
                 }
                 offset = child.nextOffset
@@ -654,7 +695,7 @@ private enum IsoBmffBox {
         start: Int,
         end: Int,
         sequenceNumber: UInt32,
-        baseTfdt: inout [UInt32: UInt64]
+        baseTfdt: [UInt32: UInt64]
     ) {
         let readBuffer = UnsafeRawBufferPointer(buffer)
         var offset = start
@@ -666,7 +707,7 @@ private enum IsoBmffBox {
                     writeUInt32BE(sequenceNumber, to: buffer, at: payloadStart + 4)
                 }
             case traf:
-                patchTrafTfdt(buffer, start: payloadStart, end: child.nextOffset, baseTfdt: &baseTfdt)
+                patchTrafTfdt(buffer, start: payloadStart, end: child.nextOffset, baseTfdt: baseTfdt)
             default:
                 break
             }
@@ -678,10 +719,11 @@ private enum IsoBmffBox {
         _ buffer: UnsafeMutableRawBufferPointer,
         start: Int,
         end: Int,
-        baseTfdt: inout [UInt32: UInt64]
+        baseTfdt: [UInt32: UInt64]
     ) {
         let readBuffer = UnsafeRawBufferPointer(buffer)
-        guard let trackId = findTrafTrackId(in: readBuffer, start: start, end: end) else { return }
+        guard let trackId = findTrafTrackId(in: readBuffer, start: start, end: end),
+              let base = baseTfdt[trackId] else { return }
         var offset = start
         while let child = nextChild(in: readBuffer, offset: offset, limit: end) {
             if child.span.boxType == tfdt {
@@ -695,12 +737,10 @@ private enum IsoBmffBox {
                 case 0 where payloadLength >= 8:
                     guard let original32 = readUInt32BE(readBuffer, at: payloadStart + 4) else { break }
                     let original = UInt64(original32)
-                    let base = resolvedBaseTfdt(trackId: trackId, original: original, in: &baseTfdt)
                     let rebased = original > base ? original - base : 0
                     writeUInt32BE(UInt32(truncatingIfNeeded: rebased), to: buffer, at: payloadStart + 4)
                 case 1 where payloadLength >= 12:
                     guard let original = readUInt64BE(readBuffer, at: payloadStart + 4) else { break }
-                    let base = resolvedBaseTfdt(trackId: trackId, original: original, in: &baseTfdt)
                     let rebased = original > base ? original - base : 0
                     writeUInt64BE(rebased, to: buffer, at: payloadStart + 4)
                 default:
@@ -709,18 +749,6 @@ private enum IsoBmffBox {
             }
             offset = child.nextOffset
         }
-    }
-
-    private static func resolvedBaseTfdt(
-        trackId: UInt32,
-        original: UInt64,
-        in baseTfdt: inout [UInt32: UInt64]
-    ) -> UInt64 {
-        if let existing = baseTfdt[trackId] {
-            return existing
-        }
-        baseTfdt[trackId] = original
-        return original
     }
 
     private static func findTrafTrackId(
@@ -744,11 +772,18 @@ private enum IsoBmffBox {
 final class InstantReplaySaveSnapshot: @unchecked Sendable {
     private let initSegment: Data
     private let fragments: [SnapshotFragment]
+    private let timescales: [UInt32: UInt32]
     let durationMilliseconds: UInt64
 
-    fileprivate init(initSegment: Data, fragments: [SnapshotFragment], durationMilliseconds: UInt64) {
+    fileprivate init(
+        initSegment: Data,
+        fragments: [SnapshotFragment],
+        timescales: [UInt32: UInt32],
+        durationMilliseconds: UInt64
+    ) {
         self.initSegment = initSegment
         self.fragments = fragments
+        self.timescales = timescales
         self.durationMilliseconds = durationMilliseconds
     }
 
@@ -788,6 +823,21 @@ final class InstantReplaySaveSnapshot: @unchecked Sendable {
         }
     }
 
+    private func sharedOriginTfdts() -> [UInt32: UInt64] {
+        var starts: [UInt32: UInt64] = [:]
+        for fragment in fragments {
+            starts.merge(fragment.trackTfdts) { first, _ in first }
+        }
+        let origin = starts.compactMap { trackID, start in
+            timescales[trackID].map { Double(start) / Double($0) }
+        }.min()
+        guard let origin else { return starts }
+        for (trackID, timescale) in timescales where starts[trackID] != nil {
+            starts[trackID] = UInt64((origin * Double(timescale)).rounded())
+        }
+        return starts
+    }
+
     private func writeTempAndFinalize(tempURL: URL, outputURL: URL) throws -> InstantReplaySavedFile {
         let fileManager = FileManager.default
         guard fileManager.createFile(atPath: tempURL.path, contents: nil) else {
@@ -813,13 +863,13 @@ final class InstantReplaySaveSnapshot: @unchecked Sendable {
             try fileHandle.write(contentsOf: initSegment)
             bytesWritten = bytesWritten &+ UInt64(initSegment.count)
 
-            var baseTfdt = fragments[0].trackTfdts
+            let baseTfdt = sharedOriginTfdts()
             for (index, fragment) in fragments.enumerated() {
                 guard let sequenceNumber = UInt32(exactly: index + 1) else {
                     throw InstantReplayRingError.writeFailed("Replay fragment count exceeded UInt32.max")
                 }
                 var raw = try fragment.storage.readData()
-                IsoBmffBox.patchFragmentMoof(&raw, sequenceNumber: sequenceNumber, baseTfdt: &baseTfdt)
+                IsoBmffBox.patchFragmentMoof(&raw, sequenceNumber: sequenceNumber, baseTfdt: baseTfdt)
                 try fileHandle.write(contentsOf: raw)
                 bytesWritten = bytesWritten &+ UInt64(raw.count)
             }
@@ -1088,6 +1138,7 @@ final class InstantReplayRingBuffer: @unchecked Sendable {
             return InstantReplaySaveSnapshot(
                 initSegment: initData,
                 fragments: snapshotFragments,
+                timescales: metadata.timescales,
                 durationMilliseconds: accumulatedMilliseconds
             )
         }
@@ -1273,9 +1324,12 @@ final class InstantReplayRingBuffer: @unchecked Sendable {
             return existing
         }
         spillEpoch &+= 1
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let dirName = "poratake-replay-\(pid)-\(ringID)-\(spillEpoch)"
-        let dirURL = spillBaseDirectory.appendingPathComponent(dirName, isDirectory: true)
+        let name = ReplaySpillDirectoryName(
+            pid: ProcessInfo.processInfo.processIdentifier,
+            ringID: ringID,
+            epoch: spillEpoch
+        )
+        let dirURL = spillBaseDirectory.appendingPathComponent(name.text, isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
         } catch {

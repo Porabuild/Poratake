@@ -436,8 +436,8 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             )
         }
 
-        cameraEnabled = config.cameraEnabled
-        if config.cameraEnabled {
+        cameraEnabled = config.recordsCamera
+        if config.recordsCamera {
             let videoDir = (config.outputPath as NSString).deletingLastPathComponent
             let cameraOutputPath = (videoDir as NSString).appendingPathComponent("camera.mov")
             cameraRecorder.configure(
@@ -1173,6 +1173,9 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
     private func startCameraDuringRecording() throws {
         guard let config = config else {
             throw RecorderError.configuration("Recording config not set")
+        }
+        guard !config.isDirect else {
+            throw RecorderError.configuration("The camera cannot be recorded in direct mode")
         }
 
         let videoDir = (config.outputPath as NSString).deletingLastPathComponent

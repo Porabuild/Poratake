@@ -101,6 +101,8 @@ struct AnyCodable: Codable {
             try container.encode(array.map { AnyCodable($0) })
         case let dict as [String: Any]:
             try container.encode(dict.mapValues { AnyCodable($0) })
+        case let integer as any BinaryInteger & Encodable:
+            try container.encode(integer)
         default:
             try container.encodeNil()
         }
