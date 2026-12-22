@@ -859,6 +859,50 @@ fn pre_recording_preferences_follow_the_entry_scope(cx: &mut gpui::TestAppContex
     });
 }
 
+#[herogpui::test]
+fn the_camera_cannot_join_a_direct_recording(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Arc::new(
+        crate::config::store::ConfigStore::load_at(dir.path().join("config.json")).unwrap(),
+    );
+    cx.update(|cx| {
+        herogpui::init(cx);
+        crate::state::set_test_state(cx, config);
+        RecordingControl::open(
+            cx,
+            RecordingTarget::Area,
+            ScreenRect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 360,
+            },
+            None,
+            None,
+            None,
+            PreferenceScope::Global,
+        );
+        let control = registry::handle(RegistryKind::RecordingControl, cx)
+            .unwrap()
+            .downcast::<RecordingControl>()
+            .unwrap();
+        control
+            .update(cx, |control, _, cx| {
+                control.mode = Mode::Recording;
+                control.project = Some(dir.path().join("Recording.mp4"));
+                assert!(control.is_direct_recording());
+                assert!(!control.set_camera(true, cx));
+                assert!(!control.camera);
+
+                control.project = Some(dir.path().join("Recording.poratake"));
+                assert!(!control.is_direct_recording());
+                control.mode = Mode::PreRecording;
+            })
+            .unwrap();
+        registry::close(RegistryKind::RecordingControl, cx);
+    });
+}
+
 #[test]
 fn camera_bubble_sits_in_the_recording_area_bottom_right() {
     assert_eq!(

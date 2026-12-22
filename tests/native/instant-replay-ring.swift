@@ -16,6 +16,9 @@ struct InstantReplayRingTests {
         try testRebasesV0AndV1TfdtsAcrossTwoTracksAndRenumbersMfhd()
         try testDurationResolutionFallbackHierarchy()
         try testRamCapAndDiskSpillWithInFlightSnapshotAndCleanup()
+        try testSharedOriginKeepsOffsetOfTrackMissingFromFirstFragment()
+        try testSweepRemovesOnlySpillDirectoriesOfDeadProcesses()
+        try testResetRemovesSpillDirectory()
         print("Instant replay fMP4 ring buffer tests passed")
     }
 
@@ -328,11 +331,12 @@ struct InstantReplayRingTests {
     }
 
     private static func testRebasesV0AndV1TfdtsAcrossTwoTracksAndRenumbersMfhd() throws {
-        let initSegment = buildInitSegment(tracks: [(0, 1, 90_000, 90_000), (1, 2, 48_000, 48_000)])
+        let initSegment = buildInitSegment(tracks: [(0, 1, 600, 600), (1, 2, 48_000, 48_000)])
         let ring = InstantReplayRingBuffer(maxDurationSeconds: 6, maxRamBytes: 1024 * 1024, diskSpillEnabled: false)
         ring.setInitSegment(initSegment)
 
-        let baseV1: UInt64 = 5_000_000_000
+        let baseV0: UInt64 = 62_500_000
+        let baseV1: UInt64 = 5_000_000_480
         for index in UInt64(0)..<6 {
             var segment = boxU32("styp", payload: Data("msdh".utf8))
             segment.append(boxU32("sidx", payload: Data(repeating: 0, count: 16)))
@@ -341,7 +345,7 @@ struct InstantReplayRingTests {
             segment.append(buildFragment(
                 sequenceNumber: UInt32(index + 10),
                 tracks: [
-                    TrackFragSpec(trackId: 1, tfdtVersion: 0, tfdt: (index + 5) * 180_000, tfhdDefaultDuration: nil, trunDurations: nil, sampleCount: 2),
+                    TrackFragSpec(trackId: 1, tfdtVersion: 0, tfdt: baseV0 + index * 1_200, tfhdDefaultDuration: nil, trunDurations: nil, sampleCount: 2),
                     TrackFragSpec(trackId: 2, tfdtVersion: 1, tfdt: baseV1 + index * 96_000, tfhdDefaultDuration: nil, trunDurations: nil, sampleCount: 2),
                 ],
                 mdatPayloadLength: 48
@@ -373,16 +377,105 @@ struct InstantReplayRingTests {
         precondition(inspected.fragments[1].sequence == 2)
         precondition(inspected.fragments[2].sequence == 3)
         precondition(inspected.fragments[0].tfdts[1] == 0)
-        precondition(inspected.fragments[1].tfdts[1] == 180_000)
-        precondition(inspected.fragments[2].tfdts[1] == 360_000)
-        precondition(inspected.fragments[0].tfdts[2] == 0)
-        precondition(inspected.fragments[1].tfdts[2] == 96_000)
-        precondition(inspected.fragments[2].tfdts[2] == 192_000)
+        precondition(inspected.fragments[1].tfdts[1] == 1_200)
+        precondition(inspected.fragments[2].tfdts[1] == 2_400)
+        precondition(inspected.fragments[0].tfdts[2] == 480)
+        precondition(inspected.fragments[1].tfdts[2] == 96_480)
+        precondition(inspected.fragments[2].tfdts[2] == 192_480)
 
         let overwriteSaved = try snapshot.write(to: outputURL)
         precondition(overwriteSaved == saved)
         let directoryEntries = try FileManager.default.contentsOfDirectory(atPath: outputURL.deletingLastPathComponent().path)
         precondition(directoryEntries == ["clip.mp4"])
+    }
+
+    private static func testSharedOriginKeepsOffsetOfTrackMissingFromFirstFragment() throws {
+        let ring = InstantReplayRingBuffer(maxDurationSeconds: 30, maxRamBytes: 1024 * 1024)
+        ring.setInitSegment(buildInitSegment(tracks: [(0, 1, 90_000, 90_000), (0, 2, 48_000, 48_000)]))
+        ring.pushFragment(buildFragment(
+            sequenceNumber: 1,
+            tracks: [
+                TrackFragSpec(trackId: 2, tfdtVersion: 0, tfdt: 480_000, tfhdDefaultDuration: nil, trunDurations: nil, sampleCount: 2),
+            ],
+            mdatPayloadLength: 32
+        ))
+        ring.pushFragment(buildFragment(
+            sequenceNumber: 2,
+            tracks: [
+                TrackFragSpec(trackId: 1, tfdtVersion: 0, tfdt: 945_000, tfhdDefaultDuration: nil, trunDurations: nil, sampleCount: 2),
+                TrackFragSpec(trackId: 2, tfdtVersion: 0, tfdt: 576_000, tfhdDefaultDuration: nil, trunDurations: nil, sampleCount: 2),
+            ],
+            mdatPayloadLength: 32
+        ))
+
+        let tempDir = try makeTempDir(label: "origin")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let outputURL = tempDir.appendingPathComponent("clip.mp4")
+        _ = try ring.snapshotForSave().write(to: outputURL)
+        let fragments = inspectSavedFile(try Data(contentsOf: outputURL)).fragments
+        precondition(fragments.map(\.tfdts) == [[2: 0], [1: 45_000, 2: 96_000]])
+    }
+
+    private static func exitedProcessID() throws -> pid_t {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try process.run()
+        process.waitUntilExit()
+        return process.processIdentifier
+    }
+
+    private static func testSweepRemovesOnlySpillDirectoriesOfDeadProcesses() throws {
+        let base = try makeTempDir(label: "sweep")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let dead = try exitedProcessID()
+        let orphan = ReplaySpillDirectoryName(pid: dead, ringID: 3, epoch: 1).text
+        let kept = [
+            ReplaySpillDirectoryName(pid: getpid(), ringID: 1, epoch: 1).text,
+            ReplaySpillDirectoryName(pid: 1, ringID: 1, epoch: 1).text,
+            "poratake-replay-\(dead)",
+            "poratake-replay-\(dead)-1",
+            "poratake-replay-\(dead)-1-1-1",
+            "poratake-replay-\(dead)-1-x",
+            "poratake-replay-0-1-1",
+            "poratake-replay--\(dead)-1-1",
+            "poratake-replay-+\(dead)-1-1",
+            "other-replay-xx-\(dead)-1-1",
+            "poratake_replay-\(dead)-1-1",
+        ]
+        for name in kept + [orphan] {
+            let directory = base.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data([1]).write(to: directory.appendingPathComponent("segment.m4s"))
+        }
+        let file = ReplaySpillDirectoryName(pid: dead, ringID: 9, epoch: 9).text
+        try Data([1]).write(to: base.appendingPathComponent(file))
+
+        ReplaySpillDirectoryName.removeOrphans(in: base)
+
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: base.path)
+        precondition(Set(remaining) == Set(kept + [file]), "Unexpected sweep result: \(remaining)")
+    }
+
+    private static func testResetRemovesSpillDirectory() throws {
+        let base = try makeTempDir(label: "reset")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let ring = InstantReplayRingBuffer(
+            maxDurationSeconds: 20,
+            maxRamBytes: 1,
+            diskSpillEnabled: true,
+            spillBaseDirectory: base
+        )
+        ring.setInitSegment(buildInitSegment(tracks: [(0, 1, 90_000, 90_000)]))
+        ring.pushFragment(buildFragment(
+            sequenceNumber: 1,
+            tracks: [TrackFragSpec(trackId: 1, tfdtVersion: 0, tfdt: 0, tfhdDefaultDuration: nil, trunDurations: nil, sampleCount: 2)],
+            mdatPayloadLength: 32
+        ))
+        guard let directory = ring.activeSpillDirectoryURL else { fatalError("Expected active spill directory") }
+        precondition(ReplaySpillDirectoryName(parsing: directory.lastPathComponent)?.pid == getpid())
+        ring.reset()
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: base.path)
+        precondition(remaining.isEmpty)
     }
 
     private static func testDurationResolutionFallbackHierarchy() throws {

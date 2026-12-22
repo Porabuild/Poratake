@@ -26,6 +26,40 @@ fn assert_recording_action_contrast(
     println!("{action} glyph contrast: {contrast:.2}:1");
 }
 
+fn capture_video_settings(
+    cx: &mut HeadlessAppContext,
+    window: gpui::AnyWindowHandle,
+    output: &Path,
+) {
+    use crate::windows::recording_control::{video_settings, RecordingControl};
+
+    let control = window.downcast::<RecordingControl>().unwrap();
+    let toggle = |cx: &mut HeadlessAppContext| {
+        control
+            .update(cx, |control, window, cx| {
+                control.toggle_video_settings(window, cx)
+            })
+            .unwrap();
+        settle(cx, window);
+    };
+    toggle(cx);
+    for tab in ["video", "replay"] {
+        cx.update(|cx| {
+            video_settings::set_active_modal_tab(tab, cx);
+            video_settings::notify_recording_views_only(cx);
+        });
+        settle(cx, window);
+        capture(
+            cx,
+            window,
+            output,
+            &format!("record-control-settings-{tab}"),
+        );
+    }
+    cx.update(|cx| video_settings::set_active_modal_tab("video", cx));
+    toggle(cx);
+}
+
 pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path, scale: f32) {
     use crate::video::recorder::{self, RecorderState, RecordingTarget};
     use crate::windows::recording_control::RecordingControl;
@@ -99,6 +133,7 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path, sc
         };
         capture(cx, window, output, &format!("{prefix}-default"));
         if area {
+            capture_video_settings(cx, window, output);
             #[cfg(target_os = "macos")]
             assert_recording_action_contrast(cx, window, 0, "Start recording");
             let image = cx.capture_screenshot(window).unwrap();

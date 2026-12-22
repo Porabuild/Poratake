@@ -1091,8 +1091,8 @@ mod tests {
         use crate::theme::presets::{get_theme_preset, ThemeMode, DEFAULT_THEME_ID};
 
         let preset = get_theme_preset(DEFAULT_THEME_ID);
-        let dark = ThemeVars::for_preset(preset, ThemeMode::Dark);
-        let light = ThemeVars::for_preset(preset, ThemeMode::Light);
+        let dark = ThemeVars::for_preset(preset, ThemeMode::Dark, false);
+        let light = ThemeVars::for_preset(preset, ThemeMode::Light, false);
         let unselected = Clip::new("v1".into(), false, 0.0, 2.0);
         let selected = Clip::new("v2".into(), true, 0.0, 2.0);
         let tint = Srgba::parse(unselected.gradient.0);

@@ -71,6 +71,7 @@ pub fn title_desc_stack(
     div()
         .flex()
         .flex_col()
+        .min_w_0()
         .gap(px(2.0))
         .child(label_weighted(title, weight, theme))
         .child(hint(desc, theme))

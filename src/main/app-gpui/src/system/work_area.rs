@@ -165,6 +165,53 @@ pub fn display_preference_id(id: gpui::DisplayId) -> Option<i64> {
     i64::try_from(u64::from(id)).ok()
 }
 
+pub const FALLBACK_PIXEL_SIZE: (u32, u32) = (1920, 1080);
+
+#[cfg(all(target_os = "macos", not(test)))]
+pub fn primary_pixel_size() -> (u32, u32) {
+    use cocoa::appkit::NSScreen;
+    use cocoa::base::nil;
+    use cocoa::foundation::NSArray;
+
+    unsafe {
+        let screens = NSScreen::screens(nil);
+        if NSArray::count(screens) == 0 {
+            return FALLBACK_PIXEL_SIZE;
+        }
+        let primary = screens.objectAtIndex(0);
+        let size = primary.frame().size;
+        scaled_pixel_size(
+            size.width as f32,
+            size.height as f32,
+            primary.backingScaleFactor() as f32,
+        )
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+pub fn primary_pixel_size() -> (u32, u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+    let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    scaled_pixel_size(width as f32, height as f32, 1.0)
+}
+
+#[cfg(any(test, not(any(target_os = "macos", windows))))]
+pub fn primary_pixel_size() -> (u32, u32) {
+    FALLBACK_PIXEL_SIZE
+}
+
+pub fn scaled_pixel_size(width: f32, height: f32, scale: f32) -> (u32, u32) {
+    let size = (
+        (width * scale).round() as u32,
+        (height * scale).round() as u32,
+    );
+    if size.0 == 0 || size.1 == 0 {
+        return FALLBACK_PIXEL_SIZE;
+    }
+    size
+}
+
 pub fn capture_scale_factor(display: &dyn gpui::PlatformDisplay, cx: &mut gpui::App) -> f32 {
     #[cfg(target_os = "macos")]
     if let Some(scale) = macos_display_scale_factor(u64::from(display.id()) as u32) {
@@ -519,6 +566,12 @@ mod tests {
     use super::*;
     use gpui::{point, size};
     use herogpui::gpui;
+
+    #[test]
+    fn pixel_sizes_apply_the_display_scale_and_reject_empty_displays() {
+        assert_eq!(scaled_pixel_size(1728.0, 1117.0, 2.0), (3456, 2234));
+        assert_eq!(scaled_pixel_size(0.0, 1117.0, 2.0), FALLBACK_PIXEL_SIZE);
+    }
 
     fn bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
         Bounds {

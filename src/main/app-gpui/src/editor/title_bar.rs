@@ -57,7 +57,7 @@ fn group_divider(theme: &crate::theme::vars::ThemeVars) -> gpui::Div {
 
 fn toolbar_pill(theme: &crate::theme::vars::ThemeVars) -> gpui::Div {
     crate::ui::primitives::inset_panel(theme)
-        .h(px(36.0))
+        .h(px(chrome::TITLE_BAR_PILL_HEIGHT))
         .px(px(4.0))
         .flex()
         .flex_row()
@@ -575,7 +575,14 @@ mod tests {
             Some(px(chrome::CONTENT_SURFACE_RADIUS).into())
         );
         assert_eq!(pill.style().border_color, Some(theme.hairline_soft));
-        assert_eq!(pill.style().size.height, Some(px(36.0).into()));
+        assert_eq!(
+            pill.style().size.height,
+            Some(px(chrome::TITLE_BAR_PILL_HEIGHT).into())
+        );
+        assert_eq!(
+            chrome::EDITOR_TRAFFIC_LIGHTS.y + px(chrome::TRAFFIC_LIGHT_SIZE / 2.0),
+            px(chrome::PANEL_INSET + chrome::TITLE_BAR_PILL_HEIGHT / 2.0)
+        );
     }
 
     #[test]

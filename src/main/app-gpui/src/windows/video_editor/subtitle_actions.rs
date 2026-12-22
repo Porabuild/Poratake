@@ -238,6 +238,14 @@ impl VideoEditorWindow {
         let Some(data) = self
             .subtitles
             .as_ref()
+            .map(|data| {
+                subtitle_editor::timeline_cues(
+                    data,
+                    &self.state,
+                    first_frame_duration(&self.state),
+                    format,
+                )
+            })
             .filter(|data| !data.segments.is_empty())
         else {
             return Err("No subtitles to export".to_string());
@@ -249,7 +257,7 @@ impl VideoEditorWindow {
                 transcription_format,
             );
         }
-        let content = format.serialize(data);
+        let content = format.serialize(&data);
         if let Some(parent) = destination
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())

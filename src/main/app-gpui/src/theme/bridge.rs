@@ -405,6 +405,7 @@ mod tests {
         let vars = ThemeVars::for_preset(
             get_theme_preset(DEFAULT_THEME_ID),
             crate::theme::presets::ThemeMode::Dark,
+            false,
         );
         let theme = to_herogpui(&vars, true);
         let layout = &theme.layout;
@@ -438,6 +439,7 @@ mod tests {
                     } else {
                         crate::theme::presets::ThemeMode::Light
                     },
+                    false,
                 );
                 let theme = to_herogpui(&vars, dark);
                 let colors = &theme.colors;
@@ -500,6 +502,7 @@ mod tests {
                 } else {
                     crate::theme::presets::ThemeMode::Light
                 },
+                false,
             );
             let theme = to_herogpui(&vars, dark);
             let surface = &theme.layout.surface_shadow;
@@ -526,6 +529,7 @@ mod tests {
         let vars = ThemeVars::for_preset(
             get_theme_preset(DEFAULT_THEME_ID),
             crate::theme::presets::ThemeMode::Dark,
+            false,
         );
         let theme = to_herogpui(&vars, true);
 
@@ -544,6 +548,7 @@ mod tests {
                     } else {
                         crate::theme::presets::ThemeMode::Light
                     },
+                    false,
                 );
                 let theme = to_herogpui(&vars, dark);
 
@@ -568,6 +573,7 @@ mod tests {
         let vars = ThemeVars::for_preset(
             get_theme_preset(DEFAULT_THEME_ID),
             crate::theme::presets::ThemeMode::Dark,
+            false,
         );
         let theme = to_herogpui(&vars, true);
 
@@ -588,6 +594,7 @@ mod tests {
         let vars = ThemeVars::for_preset(
             get_theme_preset(DEFAULT_THEME_ID),
             crate::theme::presets::ThemeMode::Dark,
+            false,
         );
         let theme = to_herogpui(&vars, true);
         let compact = theme.components.menu.resolve(&["compact".into()]);
@@ -615,6 +622,7 @@ mod tests {
         let vars = ThemeVars::for_preset(
             get_theme_preset(DEFAULT_THEME_ID),
             crate::theme::presets::ThemeMode::Dark,
+            false,
         );
         let theme = to_herogpui(&vars, true);
         let select = theme.components.select.resolve(&[]);
@@ -663,6 +671,7 @@ mod tests {
         let vars = ThemeVars::for_preset(
             get_theme_preset("does-not-exist"),
             crate::theme::presets::ThemeMode::Light,
+            false,
         );
         let theme = to_herogpui(&vars, false);
         assert_eq!(theme.id.as_ref(), "poratake");
@@ -673,6 +682,7 @@ mod tests {
         let vars = ThemeVars::for_preset(
             get_theme_preset(DEFAULT_THEME_ID),
             crate::theme::presets::ThemeMode::Dark,
+            false,
         );
         let theme = to_herogpui(&vars, true);
 
@@ -689,6 +699,7 @@ mod tests {
         let vars = ThemeVars::for_preset(
             get_theme_preset(DEFAULT_THEME_ID),
             crate::theme::presets::ThemeMode::Dark,
+            false,
         );
         let theme = to_herogpui(&vars, true);
 
@@ -706,6 +717,7 @@ mod tests {
         let vars = ThemeVars::for_preset(
             get_theme_preset(DEFAULT_THEME_ID),
             crate::theme::presets::ThemeMode::Dark,
+            false,
         );
         let theme = to_herogpui(&vars, true);
         let compact = theme.components.menu.resolve(&["compact".into()]);
@@ -730,6 +742,7 @@ mod tests {
         let vars = ThemeVars::for_preset(
             get_theme_preset(DEFAULT_THEME_ID),
             crate::theme::presets::ThemeMode::Dark,
+            false,
         );
         let theme = to_herogpui(&vars, true);
         let slider = theme.components.slider.resolve(&[]);
@@ -813,7 +826,7 @@ mod tests {
                 false,
             ),
         ] {
-            let vars = ThemeVars::resolve(variant, mode);
+            let vars = ThemeVars::resolve(variant, mode, false);
             let theme = to_herogpui(&vars, dark);
 
             let popover = theme.components.popover.resolve(&[]);

@@ -301,6 +301,7 @@ jobs:
           pids=()
 
           for test in \
+            tests/native/instant-replay-recovery.swift \
             tests/native/recording-display-selection.swift \
             tests/native/recording-empty-video.swift \
             tests/native/recording-module-error-order.swift \
@@ -380,6 +381,7 @@ jobs:
           "$RUNNER_TEMP/screenshot-capture-geometry-test"
           "$RUNNER_TEMP/display-coordinates-test"
           "$RUNNER_TEMP/instant-replay-ring-test"
+          "$RUNNER_TEMP/instant-replay-recovery-test"
           "$RUNNER_TEMP/ocr-bounding-boxes-test"
           "$RUNNER_TEMP/recording-display-selection-test"
           "$RUNNER_TEMP/recording-empty-video-test"

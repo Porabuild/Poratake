@@ -33,7 +33,6 @@ use herogpui::gpui;
 use crate::system::native::{self, NativeCommand, NativeEvent};
 use crate::system::tray::{Intent, TrayMenuState};
 use crate::theme::presets::{resolve_theme_mode, ThemeMode};
-#[cfg(any(windows, target_os = "linux"))]
 use crate::theme::watcher;
 use crate::ui::chrome;
 
@@ -167,7 +166,7 @@ pub(crate) fn open_editor_with_image(
                 px(chrome::EDITOR_MIN_WIDTH.min(width)),
                 px(chrome::EDITOR_MIN_HEIGHT.min(height)),
             )),
-            gpui::point(px(14.0), px(18.0)),
+            chrome::EDITOR_TRAFFIC_LIGHTS,
         ),
         |window, cx| {
             native::register_dock_window(window.window_handle().window_id(), cx);
@@ -380,19 +379,17 @@ fn main() {
         // the first `init_theme` below publishes the app's resolved tokens.
         herogpui::init(cx);
         theme::vars::init_theme(cx, mode, &settings.appearance.theme);
-        #[cfg(any(windows, target_os = "linux"))]
-        {
-            let system_theme = watcher::spawn();
-            cx.spawn(async move |cx| {
-                while let Ok(event) = system_theme.recv().await {
-                    cx.update(|cx| {
-                        watcher::apply_system_event(event, cx);
-                        video::instant_replay::sync_config(cx);
-                    });
-                }
-            })
-            .detach();
-        }
+        let system_theme = watcher::spawn();
+        cx.spawn(async move |cx| {
+            while let Ok(event) = system_theme.recv().await {
+                cx.update(|cx| {
+                    watcher::apply_system_event(event, cx);
+                    #[cfg(any(windows, target_os = "linux"))]
+                    video::instant_replay::sync_config(cx);
+                });
+            }
+        })
+        .detach();
         editor::actions::init_bindings(cx);
         capture::overlay::init_bindings(cx);
         video::instant_replay::install_event_watcher(cx);
@@ -483,6 +480,10 @@ fn main() {
 
         if windows::onboarding::OnboardingWindow::should_show(&config) {
             windows::onboarding::OnboardingWindow::open(cx, config.clone());
+        }
+
+        if !defer_daemon {
+            video::instant_replay::sync_config(cx);
         }
 
         // A screenshot path passed on the CLI opens the editor directly,
@@ -584,9 +585,7 @@ fn main() {
                 }
             }
             Some(path) => open_path(cx, path.to_owned(), true),
-            None => {
-                video::instant_replay::auto_start_if_enabled(cx);
-            }
+            None => {}
         }
         system::memory::schedule_idle_reclaim(cx);
     });

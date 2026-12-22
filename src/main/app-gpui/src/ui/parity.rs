@@ -910,7 +910,12 @@ fn capture_macos_shell_windows(cx: &mut HeadlessAppContext, output: &Path, scale
     for (category, name) in [
         (Category::General, "settings-general"),
         (Category::Appearance, "settings-appearance"),
+        (Category::Screenshot, "settings-screenshot"),
+        (Category::Recording, "settings-recording"),
+        (Category::Devices, "settings-devices"),
+        (Category::Storage, "settings-storage"),
         (Category::Shortcuts, "settings-shortcuts"),
+        (Category::Cloud, "settings-cloud"),
         (Category::About, "settings-about"),
     ] {
         let _ = settings.update(cx, |view, _, cx| view.select_category(category, cx));

@@ -231,6 +231,13 @@ async fn wait_for_cancellation(signal: Option<&FrameCancellation>) {
 
 const STREAM_SEEK_PREROLL: f64 = 2.0;
 
+fn bounded_time(time: f64, info: VideoInfo) -> f64 {
+    if info.duration <= 0.0 {
+        return time.max(0.0);
+    }
+    time.clamp(0.0, info.duration)
+}
+
 pub(crate) fn needs_stream_seek(previous: f64, requested: f64) -> bool {
     requested < previous || requested - previous > STREAM_SEEK_PREROLL
 }
@@ -796,13 +803,6 @@ mod backend {
             self.replace_current(None);
             self.replace_next(None);
         }
-    }
-
-    fn bounded_time(time: f64, info: VideoInfo) -> f64 {
-        if info.duration <= 0.0 {
-            return time.max(0.0);
-        }
-        time.clamp(0.0, info.duration)
     }
 
     unsafe fn set_reader_position(reader: &IMFSourceReader, position: i64) -> Option<()> {
@@ -1386,7 +1386,7 @@ mod backend {
         if wait.is_interrupted() {
             return None;
         }
-        let time = time.max(0.0).next_up();
+        let time = bounded_time(time, media.video).next_up();
         if let Some(decoder) = decoder.as_mut() {
             if let Some(next) = decoder.next.take_if(|next| next.timestamp <= time) {
                 decoder.advance(next);
@@ -2333,6 +2333,96 @@ printf '\042\000\000\377'
                 std::fs::read(directory.path().join("ffmpeg.calls")).unwrap(),
                 b"idp"
             );
+        }
+
+        #[test]
+        fn requests_past_the_end_hold_the_last_frame_without_restarting() {
+            let directory = fake_ffmpeg();
+            let ffmpeg = directory.path().join("ffmpeg");
+            std::fs::write(
+                &ffmpeg,
+                r#"#!/bin/sh
+printf x >> "$0.calls"
+case "$*" in
+  *'-ss 10.000000'*)
+    printf '[Parsed_showinfo] n:0 pts:19 pts_time:9.5\n' >&2
+    printf '\021\000\000\377'
+    ;;
+esac
+"#,
+            )
+            .unwrap();
+            let media = MediaInfo {
+                video: VideoInfo {
+                    width: 1,
+                    height: 1,
+                    duration: 10.0,
+                    frame_rate: 2.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut decoder = None;
+            for time in [13.0, 13.5, 60.0] {
+                let frame = read_frame(
+                    &ffmpeg,
+                    &directory.path().join("camera.mov"),
+                    time,
+                    media,
+                    &mut decoder,
+                    FrameWait::default(),
+                )
+                .unwrap_or_else(|| panic!("no frame at {time}s"));
+                assert_eq!(frame.bgra.as_slice(), [17, 0, 0, 255]);
+            }
+            assert_eq!(
+                std::fs::read(directory.path().join("ffmpeg.calls")).unwrap(),
+                b"x"
+            );
+        }
+
+        #[test]
+        #[ignore = "requires development FFmpeg"]
+        fn a_short_clip_holds_its_last_frame_past_the_end() {
+            let ffmpeg = crate::video::ffmpeg_path();
+            let directory = tempfile::tempdir().unwrap();
+            let source = directory.path().join("camera.mp4");
+            let encoded = ProcessCommand::new(&ffmpeg)
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=64x64:rate=12",
+                    "-frames:v",
+                    "12",
+                    "-c:v",
+                    "mpeg4",
+                ])
+                .arg(&source)
+                .status()
+                .unwrap();
+            assert!(encoded.success());
+            let media = describe(&ffmpeg, &source).expect("clip metadata");
+            let read = |time, decoder: &mut Option<DecoderProcess>| {
+                read_frame(&ffmpeg, &source, time, media, decoder, FrameWait::default())
+                    .unwrap_or_else(|| panic!("no frame at {time}s"))
+            };
+            let last = read(11.0 / 12.0, &mut None);
+            let mut decoder = None;
+            read(3.5, &mut decoder);
+            let process = decoder.as_ref().map(|decoder| decoder.child.id());
+            assert!(process.is_some());
+            for time in [3.5, 3.6, 30.0] {
+                let held = read(time, &mut decoder);
+                assert_eq!(held.bgra.as_slice(), last.bgra.as_slice(), "{time}s");
+                assert_eq!(
+                    decoder.as_ref().map(|decoder| decoder.child.id()),
+                    process,
+                    "FFmpeg restarted at {time}s"
+                );
+            }
         }
 
         #[test]
@@ -3971,6 +4061,19 @@ mod tests {
             ..Default::default()
         }
         .is_valid());
+    }
+
+    #[test]
+    fn requested_times_stay_within_a_known_duration() {
+        let info = VideoInfo {
+            duration: 4.0,
+            ..Default::default()
+        };
+        assert_eq!(bounded_time(-1.0, info), 0.0);
+        assert_eq!(bounded_time(2.5, info), 2.5);
+        assert_eq!(bounded_time(9.0, info), 4.0);
+        assert_eq!(bounded_time(9.0, VideoInfo::default()), 9.0);
+        assert_eq!(bounded_time(-1.0, VideoInfo::default()), 0.0);
     }
 
     #[test]

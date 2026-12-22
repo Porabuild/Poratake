@@ -59,8 +59,9 @@ final class ReplayHudPanel {
     private var screenObserver: NSObjectProtocol?
 
     @MainActor
-    var windowID: CGWindowID? {
-        guard let number = panel?.windowNumber, number > 0 else { return nil }
+    func prepare() -> CGWindowID? {
+        let number = preparedPanel().panel.windowNumber
+        guard number > 0 else { return nil }
         return CGWindowID(exactly: number)
     }
 
@@ -120,7 +121,7 @@ final class ReplayHudPanel {
             cancelFlashTimer()
             flashingSaved = false
             flashLabel = nil
-            teardownPanel()
+            orderOutPanel()
             return
         case .pillAndToast, .toastOnly:
             break
@@ -145,7 +146,7 @@ final class ReplayHudPanel {
         flashingSaved = false
         flashLabel = nil
         cancelFlashTimer()
-        teardownPanel()
+        orderOutPanel()
     }
 
     @MainActor
@@ -177,7 +178,7 @@ final class ReplayHudPanel {
     @MainActor
     private func refreshPresentation() {
         guard shouldShowPanel() else {
-            teardownPanel()
+            orderOutPanel()
             return
         }
 
@@ -187,21 +188,29 @@ final class ReplayHudPanel {
         let size = measurePillSize(for: displayText)
         let frame = panelFrame(for: size)
 
-        if let panel, let pillView {
-            panel.appearance = NSAppearance(named: state.dark ? .darkAqua : .aqua)
-            pillView.configure(
-                text: displayText,
-                dark: state.dark,
-                dotColor: dotColor,
-                accentColor: accent,
-                highlighted: flashingSaved
-            )
-            panel.setFrame(frame, display: true)
-            pillView.frame = NSRect(origin: .zero, size: frame.size)
-            pillView.needsLayout = true
-            panel.orderFrontRegardless()
-            return
+        let (panel, pillView) = preparedPanel()
+        panel.appearance = NSAppearance(named: state.dark ? .darkAqua : .aqua)
+        pillView.configure(
+            text: displayText,
+            dark: state.dark,
+            dotColor: dotColor,
+            accentColor: accent,
+            highlighted: flashingSaved
+        )
+        panel.setFrame(frame, display: true)
+        pillView.frame = NSRect(origin: .zero, size: frame.size)
+        pillView.needsLayout = true
+        panel.alphaValue = 1
+        panel.orderFrontRegardless()
+        installScreenObserver()
+        if RecordingCaptureWindowRegistry.shared.register(panel) != nil {
+            updateRecordingFilter()
         }
+    }
+
+    @MainActor
+    private func preparedPanel() -> (panel: FloatingPanel, pillView: ReplayHudPillView) {
+        if let panel, let pillView { return (panel, pillView) }
 
         var config = FloatingPanelConfig()
         config.cornerRadius = Self.pillHeight / 2
@@ -210,37 +219,35 @@ final class ReplayHudPanel {
         config.canBecomeKey = false
         config.escapeToClose = false
 
+        let frame = NSRect(x: 0, y: 0, width: Self.minPillWidth, height: Self.pillHeight)
         let createdPanel = FloatingPanel(contentRect: frame, config: config)
         createdPanel.ignoresMouseEvents = true
         createdPanel.sharingType = .none
         createdPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        createdPanel.appearance = NSAppearance(named: state.dark ? .darkAqua : .aqua)
 
-        let createdView = ReplayHudPillView(frame: NSRect(origin: .zero, size: frame.size))
-        createdView.configure(
-            text: displayText,
-            dark: state.dark,
-            dotColor: dotColor,
-            accentColor: accent,
-            highlighted: flashingSaved
-        )
+        let createdView = ReplayHudPillView(frame: frame)
         createdPanel.setThemedContentView(createdView)
-        createdPanel.orderFrontRegardless()
-
         panel = createdPanel
         pillView = createdView
-        installScreenObserver()
+        return (createdPanel, createdView)
     }
 
     @MainActor
-    private func teardownPanel() {
+    private func orderOutPanel() {
         removeScreenObserver()
-        guard let existingPanel = panel else { return }
-        existingPanel.alphaValue = 0
+        guard let panel, panel.isVisible else { return }
+        panel.alphaValue = 0
         CATransaction.flush()
-        existingPanel.orderOut(nil)
-        panel = nil
-        pillView = nil
+        panel.orderOut(nil)
+        RecordingCaptureWindowRegistry.shared.unregister(panel)
+        updateRecordingFilter()
+    }
+
+    @MainActor
+    private func updateRecordingFilter() {
+        Task { @MainActor in
+            try? await RecordingCaptureWindowRegistry.shared.updateFilterIfNeeded()
+        }
     }
 
     @MainActor

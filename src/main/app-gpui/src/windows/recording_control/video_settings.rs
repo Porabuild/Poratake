@@ -11,6 +11,7 @@ use poratake_daemon_common::contract::{
 
 use crate::config::schema::{RecordingSettings, SettingsConfig};
 use crate::system::capabilities::{is_supported, Feature};
+use crate::system::work_area::primary_pixel_size;
 use crate::theme::vars::ThemeVars;
 use crate::ui::chrome;
 use crate::ui::icon::icon_element;
@@ -148,7 +149,9 @@ pub(crate) fn format_bytes_short(bytes: u64) -> String {
 }
 
 pub(crate) fn replay_storage_summary(settings: &RecordingSettings) -> String {
-    let video_kbps = settings.effective_bitrate_mbps().saturating_mul(1_000);
+    let video_kbps = settings
+        .effective_bitrate_mbps(primary_pixel_size())
+        .saturating_mul(1_000);
     let audio_kbps = u32::from(settings.system_audio) * 192 + u32::from(settings.mic_enabled) * 128;
     let replay = &settings.instant_replay;
     let estimate = estimate_replay_storage(
@@ -217,7 +220,7 @@ pub(crate) fn estimated_mb_per_min(bitrate_mbps: u32) -> u32 {
 pub(crate) fn mode_subtitle(mode: &str) -> &'static str {
     match mode {
         "studio" => "Multi-track .poratake bundle with separate audio, camera, and cursor layers.",
-        _ => "Ready-to-share video file with muxed audio and zero post-processing.",
+        _ => "Ready-to-share video file. Camera and device recordings use Studio.",
     }
 }
 
@@ -260,6 +263,29 @@ fn best_encoder_for_codec<'a>(
                 .iter()
                 .find(|encoder| encoder.codec == codec)
         })
+}
+
+pub(crate) fn codec_available(
+    codec: &str,
+    capabilities: Option<&ScreenRecorderCapabilities>,
+) -> bool {
+    if codec == "auto" {
+        return true;
+    }
+    let Some(capabilities) = capabilities else {
+        return true;
+    };
+    capabilities.encoders.is_empty() || best_encoder_for_codec(capabilities, codec).is_some()
+}
+
+pub(crate) fn effective_codec(
+    codec: &str,
+    capabilities: Option<&ScreenRecorderCapabilities>,
+) -> String {
+    if codec_available(codec, capabilities) {
+        return codec.to_string();
+    }
+    "auto".to_string()
 }
 
 fn best_auto_encoder(capabilities: &ScreenRecorderCapabilities) -> Option<&EncoderCapability> {
@@ -310,7 +336,7 @@ fn annotated_codec_label(
     }
     match best_encoder_for_codec(capabilities, codec) {
         Some(encoder) => format!("{base} · {}", backend_label(encoder)),
-        None => format!("{base} · Unavailable"),
+        None => base.to_string(),
     }
 }
 
@@ -340,23 +366,32 @@ pub(crate) fn codec_options(
             annotated_codec_label("ProRes", "prores", capabilities),
         ));
     }
+    options.retain(|(codec, _)| codec_available(codec, capabilities));
     options
+}
+
+fn codec_name(codec: &str) -> &'static str {
+    match codec {
+        "av1" => "AV1",
+        "hevc" => "HEVC",
+        "prores" => "ProRes",
+        _ => "H.264",
+    }
 }
 
 pub(crate) fn codec_hint(
     codec: &str,
     capabilities: Option<&ScreenRecorderCapabilities>,
 ) -> Option<String> {
-    let has_probe = capabilities.is_some_and(|caps| !caps.encoders.is_empty());
+    if !codec_available(codec, capabilities) {
+        return Some(format!(
+            "No {} encoder was detected on this system, so recordings use Auto.",
+            codec_name(codec)
+        ));
+    }
     let encoder = capabilities.and_then(|caps| best_encoder_for_codec(caps, codec));
     match codec {
         "av1" => {
-            if has_probe && encoder.is_none() {
-                return Some(
-                    "No AV1 encoder detected on this system; recording will fall back to H.264."
-                        .into(),
-                );
-            }
             if encoder.is_some_and(|enc| !enc.can_decode_locally) {
                 return Some(
                     "AV1 cannot be decoded locally on this system; install an AV1 decoder or choose H.264 for universal playback."
@@ -369,12 +404,6 @@ pub(crate) fn codec_hint(
             )
         }
         "hevc" => {
-            if has_probe && encoder.is_none() {
-                return Some(
-                    "No HEVC encoder detected on this system; recording will fall back to H.264."
-                        .into(),
-                );
-            }
             if encoder.is_some_and(|enc| !enc.can_decode_locally) {
                 return Some(
                     "HEVC cannot be decoded locally on this system; install the HEVC codec or choose H.264 for universal playback."
@@ -454,12 +483,13 @@ fn field_column(label: &'static str, control: AnyElement, theme: &ThemeVars) -> 
 fn render_video_tab<V: 'static>(
     id_prefix: &'static str,
     settings: &RecordingSettings,
+    saved_codec: &str,
     capabilities: Option<&ScreenRecorderCapabilities>,
     theme: &ThemeVars,
     cx: &mut Context<V>,
 ) -> Vec<AnyElement> {
     let is_direct = settings.mode == "direct";
-    let effective_bitrate = settings.effective_bitrate_mbps();
+    let effective_bitrate = settings.effective_bitrate_mbps(primary_pixel_size());
     let bitrate_summary = format!(
         "{effective_bitrate} Mbps · ~{} MB/min",
         estimated_mb_per_min(effective_bitrate)
@@ -614,7 +644,7 @@ fn render_video_tab<V: 'static>(
     }))
     .into_any_element();
 
-    let codec_hint_text = codec_hint(&settings.codec, capabilities);
+    let codec_hint_text = codec_hint(saved_codec, capabilities);
 
     let bitrate_slider = rows::slider_control(
         SharedString::from(format!("{id_prefix}-bitrate")),
@@ -796,7 +826,7 @@ fn render_replay_tab<V: 'static>(
     let live_status = crate::video::instant_replay::last_status();
     let is_active = crate::video::instant_replay::is_active();
     let is_saving = crate::video::instant_replay::is_saving();
-    let is_paused = crate::video::instant_replay::is_paused_for_recording();
+    let is_paused = replay.enabled && crate::video::instant_replay::is_paused();
     let badge_duration = if is_active && live_status.target_duration_seconds > 0 {
         live_status.target_duration_seconds
     } else {
@@ -1193,6 +1223,8 @@ pub(crate) fn render_modal<V: 'static>(
     let mut settings = config.recording.clone();
     settings.normalize();
     let capabilities = crate::state::cached_recorder_capabilities(cx);
+    let saved_codec = settings.codec.clone();
+    settings.codec = effective_codec(&saved_codec, capabilities.as_ref());
     let replay_supported = is_supported(Feature::InstantReplay);
     let active_tab = active_modal_tab(cx);
 
@@ -1222,7 +1254,14 @@ pub(crate) fn render_modal<V: 'static>(
 
     let sections = match active_tab {
         "replay" => render_replay_tab(id_prefix, &config, &settings, theme, cx),
-        _ => render_video_tab(id_prefix, &settings, capabilities.as_ref(), theme, cx),
+        _ => render_video_tab(
+            id_prefix,
+            &settings,
+            &saved_codec,
+            capabilities.as_ref(),
+            theme,
+            cx,
+        ),
     };
 
     let tab_header = tab_bar.map(|tabs| {
@@ -1250,6 +1289,7 @@ pub(crate) fn render_modal<V: 'static>(
         .pt(px(14.0))
         .pb(px(16.0))
         .bg(theme.content_background)
+        .rounded_b(px(chrome::MODAL_RADIUS - 1.0))
         .max_h(px(body_max_h))
         .overflow_y_scroll()
         .children(sections);
@@ -1402,7 +1442,13 @@ mod tests {
         assert!(av1_hint.contains("cannot be decoded locally"), "{av1_hint}");
 
         let hevc_hint = codec_hint("hevc", Some(&caps)).expect("hevc fallback warning");
-        assert!(hevc_hint.contains("fall back to H.264"), "{hevc_hint}");
+        assert!(hevc_hint.contains("recordings use Auto"), "{hevc_hint}");
+        assert_eq!(effective_codec("hevc", Some(&caps)), "auto");
+        assert_eq!(effective_codec("av1", Some(&caps)), "av1");
+        assert_eq!(effective_codec("av1", None), "av1");
+        let options = codec_options("direct", Some(&caps), true);
+        assert!(!options.iter().any(|(codec, _)| codec == "hevc"));
+        assert!(options.iter().any(|(codec, _)| codec == "auto"));
 
         assert_eq!(codec_hint("h264", Some(&caps)), None);
         assert_eq!(codec_hint("auto", Some(&caps)), None);

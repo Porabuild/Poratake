@@ -2992,6 +2992,10 @@ fn title_reserves_native_window_controls(cx: &mut gpui::TestAppContext) {
     };
     assert_eq!(title.left(), px(expected));
     assert!(title.bottom() <= px(chrome::EDITOR_TITLE_BAR_HEIGHT));
+    assert_eq!(
+        title.center().y,
+        chrome::EDITOR_TRAFFIC_LIGHTS.y + px(chrome::TRAFFIC_LIGHT_SIZE / 2.0)
+    );
 }
 
 #[herogpui::test]
@@ -3873,13 +3877,13 @@ fn subtitle_cue_editor_edits_seeks_splits_merges_persists_and_exports(
                 .unwrap();
             assert!(std::fs::read_to_string(&srt_path)
                 .unwrap()
-                .contains("00:00:01,500 --> 00:00:04,500"));
+                .contains("00:00:00,750 --> 00:00:02,250"));
             assert!(std::fs::read_to_string(&vtt_path)
                 .unwrap()
-                .starts_with("WEBVTT\n\n00:00:01.500 --> 00:00:04.500"));
+                .starts_with("WEBVTT\n\n00:00:00.750 --> 00:00:02.250"));
             assert!(std::fs::read_to_string(&txt_path)
                 .unwrap()
-                .contains("[00:01] Edited line one Line two"));
+                .contains("[00:00] Edited line one Line two"));
         });
     });
 
