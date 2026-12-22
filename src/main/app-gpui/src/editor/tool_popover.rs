@@ -477,7 +477,14 @@ mod tests {
         });
         cx.click("tool-option-text");
         let text = cx.expect("tool-option-text-body");
-        assert_eq!(text.size, gpui::size(px(160.), px(196.)));
+        assert_eq!(text.size, gpui::size(px(160.), px(236.)));
+        for family in ["serif", "sans"] {
+            cx.click(&format!("tool-choice-text-{family}"));
+            assert_eq!(
+                editor.read_with(cx, |editor, _| editor.text_font_family.clone()),
+                family
+            );
+        }
         cx.press("escape");
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(110));
