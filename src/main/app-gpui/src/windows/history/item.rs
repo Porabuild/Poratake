@@ -11,6 +11,7 @@ use crate::theme::vars::ThemeVars;
 use crate::ui::chrome;
 use crate::ui::colors::{black, transparent, white};
 use crate::ui::icon::icon_element;
+use crate::ui::icon_button;
 use crate::ui::menu::{MenuBuilder, MenuEntry, MenuItem};
 use crate::video::project::RecordingFeatures;
 use crate::windows::history::model::format_relative_time;
@@ -608,7 +609,8 @@ pub fn list_row(view: &ItemView, width: f32, cx: &mut Context<HistoryWindow>) ->
             );
         }
         row = row
-            .child(
+            .child(icon_button::with_tooltip(
+                "Show in folder",
                 Button::new(view.element_id("history-row-reveal"))
                     .variant(Variant::Ghost)
                     .is_icon_only(true)
@@ -624,18 +626,16 @@ pub fn list_row(view: &ItemView, width: f32, cx: &mut Context<HistoryWindow>) ->
                         cx.stop_propagation();
                         this.reveal_index(index, cx);
                     })),
-            )
-            .child({
-                let foreground = crate::ui::colors::red_400(1.0);
-                // `text-red-400 hover:bg-red-500/20`.
-                let surface_hover = crate::ui::colors::red_500(0.2);
+            ))
+            .child(icon_button::with_tooltip(
+                "Delete",
                 Button::new(view.element_id("history-row-delete"))
                     .variant(Variant::Ghost)
                     .is_icon_only(true)
                     .aria_label("Delete")
                     .height(px(chrome::HISTORY_ITEM_ACTION_SIZE))
-                    .text_color(foreground)
-                    .hover_bg(surface_hover)
+                    .text_color(theme.danger_text)
+                    .hover_bg(theme.danger_text.opacity(0.2))
                     .child(icon_element(
                         "trash-2",
                         px(chrome::HISTORY_ITEM_ACTION_ICON),
@@ -643,8 +643,8 @@ pub fn list_row(view: &ItemView, width: f32, cx: &mut Context<HistoryWindow>) ->
                     .on_press(cx.listener(move |this, _event, _window, cx| {
                         cx.stop_propagation();
                         this.delete_index(index, cx);
-                    }))
-            });
+                    })),
+            ));
     }
 
     with_item_menu(view, row, cx)

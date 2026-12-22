@@ -178,7 +178,7 @@ impl SettingsWindow {
                 return self.path_picker_row(item, *kind, theme, cx);
             }
             Control::CloudTestConnection => {
-                let status = self.cloud_test_status();
+                let status = self.cloud_test_status(theme);
                 let mut row = div()
                     .flex()
                     .flex_row()
