@@ -274,7 +274,7 @@ impl Render for ColorPickerPopover {
             )
             .child(
                 ColorField::new("color-hex", current)
-                    .variant(FieldVariant::Secondary)
+                    .variant(FieldVariant::Primary)
                     .state(self.hex_field.clone())
                     .full_width(true)
                     .height(px(HEX_ROW_HEIGHT))
@@ -328,7 +328,8 @@ pub fn control(
             press_change(&!open, window, cx);
             cx.stop_propagation();
         })
-        .variant(Variant::Secondary)
+        .variant(Variant::Ghost)
+        .recipe("field")
         .width(px(TRIGGER_WIDTH))
         .height(px(chrome::TOOL_OPTION_HEIGHT))
         .padding_x(px(chrome::TOOL_OPTION_PAD_X))
@@ -399,6 +400,47 @@ mod tests {
             })
         });
         assert!(square, "the swatch must not shrink into a narrow pill");
+    }
+
+    #[herogpui::test]
+    fn dark_color_trigger_uses_subtle_field_surface_not_secondary_default(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let vars = crate::theme::vars::ThemeVars::default();
+        let (_view, cx) = herogpui::test::open_window(cx, |_, _| Trigger);
+        cx.update(|_, cx| {
+            herogpui::theme::set_reduce_motion(true, cx);
+            herogpui::theme::set_theme(crate::theme::bridge::to_herogpui(&vars, true), cx);
+        });
+        cx.settle();
+        assert_eq!(cx.expect("color-trigger").size.width, px(TRIGGER_WIDTH));
+        cx.update(|window, _| {
+            let scale = window.scale_factor();
+            let min_width = (TRIGGER_WIDTH - 1.0) * scale;
+            let expected_height = chrome::TOOL_OPTION_HEIGHT * scale;
+            let mut saw_field_bg = false;
+            for quad in window.painted_quads() {
+                if quad.bounds.size.width.0 < min_width {
+                    continue;
+                }
+                let Some(bg) = quad.background.as_solid() else {
+                    continue;
+                };
+                assert_ne!(
+                    bg, vars.default,
+                    "color trigger must not use opaque secondary default background"
+                );
+                if bg == vars.field_background
+                    && (quad.bounds.size.height.0 - expected_height).abs() < 0.5
+                {
+                    saw_field_bg = true;
+                }
+            }
+            assert!(
+                saw_field_bg,
+                "color trigger must paint with subtle field_background"
+            );
+        });
     }
 
     fn round_trip(hex: &str) {

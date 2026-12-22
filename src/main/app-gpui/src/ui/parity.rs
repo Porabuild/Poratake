@@ -211,7 +211,7 @@ fn assert_toolbar(width: f32, scale: f32) {
                 "tool {index}: {bounds:?}"
             );
             if index != 10 && index != 14 {
-                let edge = if index >= 17 { 32. } else { 28. };
+                let edge = crate::ui::chrome::TOOL_OPTION_HEIGHT;
                 assert_eq!(bounds.size, size(px(edge), px(edge)), "tool {index}");
             }
             if let Some(previous) = index.checked_sub(1).map(|index| tools[index]) {
