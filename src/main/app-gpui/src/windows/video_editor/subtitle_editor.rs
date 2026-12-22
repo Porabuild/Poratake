@@ -81,6 +81,44 @@ impl SubtitleExportFormat {
     }
 }
 
+pub fn timeline_cues(
+    data: &SubtitleData,
+    state: &VideoEditorState,
+    first_frame_duration: f64,
+    format: SubtitleExportFormat,
+) -> SubtitleData {
+    let video_segments = segments::to_video_segments(&state.segments);
+    let occurrences = match format {
+        SubtitleExportFormat::Srt | SubtitleExportFormat::Vtt => usize::MAX,
+        SubtitleExportFormat::Txt => 1,
+    };
+    let mut cues: Vec<SubtitleSegment> = data
+        .segments
+        .iter()
+        .flat_map(|cue| {
+            segments::map_video_range_to_timeline(
+                cue.start,
+                cue.end,
+                &video_segments,
+                first_frame_duration,
+            )
+            .into_iter()
+            .take(occurrences)
+            .map(|(start, end)| SubtitleSegment {
+                start,
+                end,
+                text: cue.text.clone(),
+                words: None,
+            })
+        })
+        .collect();
+    cues.sort_by(|left, right| left.start.total_cmp(&right.start));
+    SubtitleData {
+        segments: cues,
+        meta: data.meta.clone(),
+    }
+}
+
 pub fn format_cue_timestamp(seconds: f64) -> String {
     sidecars::format_caption_timestamp(seconds, '.', false)
 }
@@ -751,6 +789,58 @@ mod tests {
         assert!(SubtitleExportFormat::Txt
             .serialize(&data)
             .contains("[00:01] Hello brave world"));
+    }
+
+    #[test]
+    fn exported_cues_follow_the_edited_timeline() {
+        let segment = |start: f64, end: f64, speed: Option<f64>| Segment {
+            id: format!("{start}-{end}"),
+            original_start: start,
+            original_end: end,
+            trim_min_start: 0.0,
+            trim_max_end: 20.0,
+            speed,
+        };
+        let state = VideoEditorState {
+            segments: vec![
+                segment(6.0, 10.0, Some(2.0)),
+                segment(12.0, 14.0, None),
+                segment(2.0, 6.0, None),
+            ],
+            ..Default::default()
+        };
+        let mut data = sample_subtitles();
+        data.segments.push(SubtitleSegment {
+            start: 10.5,
+            end: 11.5,
+            text: "Removed cue".into(),
+            words: None,
+        });
+
+        let cues = |format| {
+            timeline_cues(&data, &state, 0.5, format)
+                .segments
+                .into_iter()
+                .map(|cue| (cue.start, cue.end, cue.text))
+                .collect::<Vec<_>>()
+        };
+        for format in [SubtitleExportFormat::Srt, SubtitleExportFormat::Vtt] {
+            assert_eq!(
+                cues(format),
+                [
+                    (0.5, 1.5, "Second cue".to_string()),
+                    (4.5, 6.5, "Hello brave world".to_string()),
+                    (7.5, 8.5, "Second cue".to_string()),
+                ]
+            );
+        }
+        assert_eq!(
+            cues(SubtitleExportFormat::Txt),
+            [
+                (0.5, 1.5, "Second cue".to_string()),
+                (4.5, 6.5, "Hello brave world".to_string()),
+            ]
+        );
     }
 
     #[herogpui::test]
