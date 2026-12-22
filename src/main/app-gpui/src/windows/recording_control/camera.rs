@@ -182,7 +182,7 @@ impl RecordingControl {
         true
     }
 
-    fn is_direct_recording(&self) -> bool {
+    pub(super) fn is_direct_recording(&self) -> bool {
         self.mode == Mode::Recording
             && self
                 .project

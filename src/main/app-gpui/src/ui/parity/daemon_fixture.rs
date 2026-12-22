@@ -623,28 +623,28 @@ pub fn run() {
             }),
             ("media-devices", "list") => {
                 let kinds = &request.params.as_ref().unwrap()["kinds"];
-                assert_eq!(kinds.as_array().unwrap().len(), 1);
-                match kinds[0].as_str().unwrap() {
-                    "microphone" => json!({
-                        "microphones": [
-                            {"id": "mic-internal", "label": "Built-in microphone"},
-                            {"id": "mic-usb", "label": "USB microphone with a deliberately long device name"}
-                        ],
-                        "cameras": [],
-                        "defaultMicrophoneId": "mic-internal",
-                        "defaultCameraId": null
-                    }),
-                    "camera" => json!({
-                        "microphones": [],
-                        "cameras": [
-                            {"id": "camera-internal", "label": "Built-in camera"},
-                            {"id": "camera-usb", "label": "USB camera with a deliberately long device name"}
-                        ],
-                        "defaultMicrophoneId": null,
-                        "defaultCameraId": "camera-internal"
-                    }),
-                    kind => panic!("unexpected device kind: {kind}"),
+                let requested = |kind: &str| kinds.as_array().unwrap().contains(&json!(kind));
+                let mut devices = json!({
+                    "microphones": [],
+                    "cameras": [],
+                    "defaultMicrophoneId": null,
+                    "defaultCameraId": null
+                });
+                if requested("microphone") {
+                    devices["microphones"] = json!([
+                        {"id": "mic-internal", "label": "Built-in microphone"},
+                        {"id": "mic-usb", "label": "USB microphone with a deliberately long device name"}
+                    ]);
+                    devices["defaultMicrophoneId"] = json!("mic-internal");
                 }
+                if requested("camera") {
+                    devices["cameras"] = json!([
+                        {"id": "camera-internal", "label": "Built-in camera"},
+                        {"id": "camera-usb", "label": "USB camera with a deliberately long device name"}
+                    ]);
+                    devices["defaultCameraId"] = json!("camera-internal");
+                }
+                devices
             }
             ("recording-control", "listIOSDevices") => json!({"devices": []}),
             ("recording-control", "setTooltip") => json!({"visible": false}),

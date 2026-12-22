@@ -435,11 +435,6 @@ impl SettingsWindow {
         let current = self.path_for(kind);
         let custom = !current.is_empty();
         let browse_name = "Choose folder";
-        // `<div className="space-y-2"><Label>Save Location</Label><div
-        // className="flex gap-2">…`: the label sits *above* the field, and the
-        // label text is hard-coded rather than taken from the registry. Laying
-        // it out beside the field instead crushes it to nothing, because the
-        // field row is `w-full`.
         let mut row = div()
             .flex()
             .flex_row()
@@ -500,7 +495,7 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(rows::label("Save Location", theme))
+            .child(rows::label(item.label, theme))
             .child(row)
             .into_any_element()
     }

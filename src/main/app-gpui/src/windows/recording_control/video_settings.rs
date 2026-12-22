@@ -1289,6 +1289,7 @@ pub(crate) fn render_modal<V: 'static>(
         .pt(px(14.0))
         .pb(px(16.0))
         .bg(theme.content_background)
+        .rounded_b(px(chrome::MODAL_RADIUS - 1.0))
         .max_h(px(body_max_h))
         .overflow_y_scroll()
         .children(sections);
