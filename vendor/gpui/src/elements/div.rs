@@ -2398,11 +2398,32 @@ impl Interactivity {
                     );
                 }
 
+                self.clear_stale_hover_state(element_state.as_mut());
                 let style = self.compute_style_internal(None, element_state.as_mut(), window, cx);
                 let layout_id = f(style, window, cx);
                 (layout_id, element_state)
             },
         )
+    }
+
+    fn clear_stale_hover_state(&self, element_state: Option<&mut InteractiveElementState>) {
+        let Some(element_state) = element_state else {
+            return;
+        };
+        if self.hover_style.is_none() && self.group_hover_style.is_none() {
+            element_state.hover_state.take();
+            return;
+        }
+        let Some(hover_state) = element_state.hover_state.as_ref() else {
+            return;
+        };
+        let mut state = hover_state.borrow_mut();
+        if self.hover_style.is_none() {
+            state.element = false;
+        }
+        if self.group_hover_style.is_none() {
+            state.group = false;
+        }
     }
 
     /// Commit the bounds of this element according to this interactivity state's configured styles.
@@ -2463,6 +2484,7 @@ impl Interactivity {
             |element_state, window| {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
+                self.clear_stale_hover_state(element_state.as_mut());
                 let style = self.compute_style_internal(None, element_state.as_mut(), window, cx);
 
                 if let Some(element_state) = element_state.as_mut() {
