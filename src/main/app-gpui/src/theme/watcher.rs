@@ -3,7 +3,6 @@
 #[cfg(any(windows, target_os = "linux"))]
 use std::thread;
 
-#[cfg(any(windows, target_os = "linux"))]
 use smol::channel::Receiver;
 
 use crate::theme::presets::ThemeMode;
@@ -22,18 +21,24 @@ pub fn needs_refresh(selected: ThemeMode, applied: ThemeMode, current: ThemeMode
 /// Re-applies the theme from the freshly-read OS mode, but only when the user
 /// follows the system and the mode actually changed. An explicit light/dark
 /// choice must survive OS changes underneath it.
-#[cfg(any(windows, target_os = "linux"))]
 pub enum SystemAppearanceEvent {
+    #[cfg(any(windows, target_os = "linux"))]
     Mode(ThemeMode),
     Contrast,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 pub fn apply_system_event(event: SystemAppearanceEvent, cx: &mut gpui::App) {
     match event {
+        #[cfg(any(windows, target_os = "linux"))]
         SystemAppearanceEvent::Mode(mode) => apply_system_mode(mode, cx),
         SystemAppearanceEvent::Contrast => cx.refresh_windows(),
     }
+    let config = crate::state::state(cx).config.get();
+    vars::sync_reduced_transparency(
+        cx,
+        &config.appearance.theme,
+        crate::system::reduced_transparency::refresh(),
+    );
 }
 
 pub fn apply_system_mode(mode: ThemeMode, cx: &mut gpui::App) {
@@ -75,6 +80,42 @@ pub fn spawn() -> Receiver<SystemAppearanceEvent> {
         .ok();
     #[cfg(not(windows))]
     drop(tx);
+    rx
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {
+    static NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification:
+        &'static objc2_foundation::NSString;
+}
+
+#[cfg(target_os = "macos")]
+fn workspace_notifications() -> objc2::rc::Retained<objc2_foundation::NSNotificationCenter> {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    unsafe {
+        let workspace: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+        msg_send![&workspace, notificationCenter]
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn spawn() -> Receiver<SystemAppearanceEvent> {
+    let (tx, rx) = smol::channel::unbounded();
+    let changed = block2::RcBlock::new(move |_| {
+        let _ = tx.try_send(SystemAppearanceEvent::Contrast);
+    });
+    unsafe {
+        workspace_notifications().addObserverForName_object_queue_usingBlock(
+            Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
+            None,
+            None,
+            &changed,
+        );
+    }
     rx
 }
 
@@ -258,6 +299,23 @@ mod tests {
             ThemeMode::Dark,
             ThemeMode::Light,
             ThemeMode::Light
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn accessibility_display_changes_reach_the_theme_channel() {
+        let events = spawn();
+        assert!(events.is_empty());
+        unsafe {
+            workspace_notifications().postNotificationName_object(
+                NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+                None,
+            );
+        }
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SystemAppearanceEvent::Contrast)
         ));
     }
 
