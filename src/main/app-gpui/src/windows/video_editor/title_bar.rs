@@ -374,7 +374,7 @@ pub fn render(
     cx: &mut Context<VideoEditorWindow>,
 ) -> AnyElement {
     let mut primary_pill = crate::ui::primitives::inset_panel(theme)
-        .h(px(36.0))
+        .h(px(chrome::TITLE_BAR_PILL_HEIGHT))
         .px(px(3.0))
         .flex()
         .flex_row()
@@ -452,7 +452,7 @@ pub fn render(
         ));
 
     let sidebar_pill = crate::ui::primitives::inset_panel(theme)
-        .h(px(36.0))
+        .h(px(chrome::TITLE_BAR_PILL_HEIGHT))
         .px(px(3.0))
         .flex()
         .flex_shrink_0()

@@ -3,6 +3,7 @@ mod drawing_actions;
 pub mod drawing_overlay;
 pub mod drawing_paint;
 mod export_controller;
+mod focus_picker;
 mod layout;
 pub mod looks;
 mod media;
@@ -310,7 +311,7 @@ impl VideoEditorWindow {
             let mut options = crate::windows::app_window_options_with_lights(
                 bounds,
                 Some(min_size),
-                gpui::point(px(14.0), px(18.0)),
+                crate::ui::chrome::EDITOR_TRAFFIC_LIGHTS,
             );
             options.focus = focus;
             options.display_id = display.map(|display| display.id());
