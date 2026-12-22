@@ -1,3 +1,4 @@
+use super::audio_device_watch::AudioDeviceWatcher;
 use super::recorder_types::{RecorderError, RecordingConfig, StagedAsset};
 use crate::com::retain_process_mta;
 use crate::mf::{create_attributes, wide_path};
@@ -15,8 +16,8 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE,
-    IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eMultimedia, eRender,
+    EDataFlow, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eMultimedia, eRender,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFByteStream, IMFSinkWriter, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
@@ -65,6 +66,13 @@ impl AudioKind {
         }
     }
 
+    fn flow(self) -> EDataFlow {
+        match self {
+            Self::System => eRender,
+            Self::Microphone => eCapture,
+        }
+    }
+
     fn index(self) -> usize {
         match self {
             Self::System => 0,
@@ -77,6 +85,12 @@ impl AudioKind {
 pub struct AudioDevice {
     pub id: Option<String>,
     pub name: Option<String>,
+}
+
+impl AudioDevice {
+    fn follows_default(&self) -> bool {
+        microphone_selectors(self.id.as_deref(), self.name.as_deref()) == [None, None]
+    }
 }
 
 enum AudioCommand {
@@ -688,6 +702,14 @@ fn run_audio_worker(
         }
     };
 
+    let watcher = match watch_devices(kind) {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            let _ = ready.send(Err(error.clone()));
+            let _ = completion.send(Err(error));
+            return;
+        }
+    };
     let mut capture = match WasapiCapture::new(kind, device.id.as_deref(), device.name.as_deref()) {
         Ok(capture) => capture,
         Err(error) => {
@@ -723,10 +745,12 @@ fn run_audio_worker(
     let mut processor = AudioProcessor::new(sink, capture.format, clock);
     processor.set_active(true);
     let mut capture = Some(capture);
+    let mut selected = Some(device);
     let mut fatal = false;
     let result = loop {
         match receive_audio_command(&commands, capture.is_some()) {
             Ok(Some(AudioCommand::Reconfigure(device, response))) => {
+                selected = device.clone();
                 let _ = response.send(reconfigure_capture(
                     kind,
                     device,
@@ -753,6 +777,13 @@ fn run_audio_worker(
             }
         }
 
+        if let Some(device) = &selected
+            && should_reopen(device, capture.is_some(), &watcher)
+        {
+            let _ = reconfigure_capture(kind, Some(device.clone()), &mut capture, &mut processor);
+            continue;
+        }
+
         let Some(active) = capture.as_ref() else {
             continue;
         };
@@ -770,11 +801,17 @@ fn run_audio_worker(
                 kind.label()
             )));
         }
-        if let Err(error) = active.drain(&mut processor) {
-            capture = None;
-            processor.abort();
-            fatal = true;
-            break Err(error);
+        match active.drain(&mut processor) {
+            Ok(()) => {}
+            Err(DrainError::DeviceLost) => {
+                let _ = reconfigure_capture(kind, selected.clone(), &mut capture, &mut processor);
+            }
+            Err(DrainError::Processing(error)) => {
+                capture = None;
+                processor.abort();
+                fatal = true;
+                break Err(error);
+            }
         }
     };
 
@@ -807,6 +844,25 @@ fn receive_audio_command(
 
 fn audio_controller_disconnected() -> RecorderError {
     RecorderError::stop("Audio recording controller disconnected")
+}
+
+fn device_enumerator() -> Result<IMMDeviceEnumerator, RecorderError> {
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(|error| {
+        RecorderError::configuration(format!("Failed to open Windows audio devices: {error}"))
+    })
+}
+
+fn watch_devices(kind: AudioKind) -> Result<AudioDeviceWatcher, RecorderError> {
+    AudioDeviceWatcher::register(device_enumerator()?, kind.flow()).map_err(|error| {
+        RecorderError::configuration(format!("Failed to watch Windows audio devices: {error}"))
+    })
+}
+
+fn should_reopen(device: &AudioDevice, is_capturing: bool, watcher: &AudioDeviceWatcher) -> bool {
+    if is_capturing {
+        return device.follows_default() && watcher.take_default_change();
+    }
+    watcher.take_change()
 }
 
 fn reconfigure_capture(
@@ -858,6 +914,11 @@ pub(super) struct AudioFormat {
     pub(super) floating_point: bool,
 }
 
+enum DrainError {
+    DeviceLost,
+    Processing(RecorderError),
+}
+
 struct WasapiCapture {
     client: IAudioClient,
     capture: IAudioCaptureClient,
@@ -872,14 +933,7 @@ impl WasapiCapture {
         device_id: Option<&str>,
         device_name: Option<&str>,
     ) -> Result<Self, RecorderError> {
-        let enumerator: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(
-                |error| {
-                    RecorderError::configuration(format!(
-                        "Failed to open Windows audio devices: {error}"
-                    ))
-                },
-            )?;
+        let enumerator = device_enumerator()?;
         let device = select_device(&enumerator, kind, device_id, device_name)?;
         let client: IAudioClient =
             unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|error| {
@@ -974,13 +1028,10 @@ impl WasapiCapture {
         self.started = false;
     }
 
-    fn drain(&self, processor: &mut AudioProcessor) -> Result<(), RecorderError> {
+    fn drain(&self, processor: &mut AudioProcessor) -> Result<(), DrainError> {
         loop {
-            let packet_size = unsafe { self.capture.GetNextPacketSize() }.map_err(|error| {
-                RecorderError::capture(format!(
-                    "Audio device became unavailable while recording: {error}"
-                ))
-            })?;
+            let packet_size =
+                unsafe { self.capture.GetNextPacketSize() }.map_err(|_| DrainError::DeviceLost)?;
             if packet_size == 0 {
                 return Ok(());
             }
@@ -999,11 +1050,7 @@ impl WasapiCapture {
                     Some(&mut qpc_position),
                 )
             }
-            .map_err(|error| {
-                RecorderError::capture(format!(
-                    "Audio device became unavailable while reading a packet: {error}"
-                ))
-            })?;
+            .map_err(|_| DrainError::DeviceLost)?;
 
             let result = processor.process(AudioPacket {
                 data,
@@ -1011,10 +1058,9 @@ impl WasapiCapture {
                 flags,
                 qpc_position: qpc_position.min(i64::MAX as u64) as i64,
             });
-            let release = unsafe { self.capture.ReleaseBuffer(frames) }.map_err(|error| {
-                RecorderError::capture(format!("Failed to release captured audio: {error}"))
-            });
-            result?;
+            let release =
+                unsafe { self.capture.ReleaseBuffer(frames) }.map_err(|_| DrainError::DeviceLost);
+            result.map_err(DrainError::Processing)?;
             release?;
         }
     }
@@ -2161,6 +2207,18 @@ mod tests {
     #[test]
     fn microphone_selection_ignores_empty_values() {
         assert_eq!(microphone_selectors(Some(" "), Some("")), [None, None]);
+    }
+
+    #[test]
+    fn only_unselected_devices_follow_the_windows_default() {
+        assert!(AudioDevice::default().follows_default());
+        assert!(
+            !AudioDevice {
+                id: Some("endpoint-id".to_string()),
+                name: None,
+            }
+            .follows_default()
+        );
     }
 
     fn stereo_48k_f32_format(channel_mask: Option<u32>) -> AudioFormat {
