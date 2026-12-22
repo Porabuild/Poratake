@@ -1234,27 +1234,38 @@ struct RecordingTimelineTests {
         tracker.testStartBuffered(bounds: initialBounds, videoPath: videoPath, windowID: 42, now: 10.0)
 
         var lookups = 0
+        let still = NSPoint(x: 10, y: 10)
         let movedBounds = CGRect(x: 300, y: 400, width: 640, height: 480)
-        for step in 0..<10 {
-            let area = tracker.testTrackedArea(now: 10.0 + Double(step) * 0.015) { _ in
+        func area(
+            at position: NSPoint,
+            mayBeMoving: Bool = false,
+            now: TimeInterval,
+            window: CGRect = movedBounds
+        ) -> CGRect {
+            tracker.testTrackedArea(at: position, mayBeMoving: mayBeMoving, now: now) { _ in
                 lookups += 1
-                return movedBounds
+                return window
             }
-            precondition(area == initialBounds)
         }
-        precondition(lookups == 0)
 
-        let refreshed = tracker.testTrackedArea(now: 10.25) { _ in
-            lookups += 1
-            return movedBounds
+        precondition(area(at: still, now: 10.0) == movedBounds && lookups == 1)
+        for step in 1...10 {
+            precondition(area(at: still, now: 10.0 + Double(step) * 0.015, window: initialBounds) == movedBounds)
         }
-        precondition(refreshed == movedBounds && lookups == 1)
+        precondition(lookups == 1)
+        precondition(area(at: still, now: 10.25, window: initialBounds) == initialBounds && lookups == 2)
 
-        let cachedAgain = tracker.testTrackedArea(now: 10.35) { _ in
-            lookups += 1
-            return initialBounds
+        for step in 1...10 {
+            let offset = CGFloat(step) * 5
+            let dragged = movedBounds.offsetBy(dx: offset, dy: offset)
+            let position = NSPoint(x: still.x + offset, y: still.y)
+            precondition(area(at: position, now: 10.25 + Double(step) * 0.001, window: dragged) == dragged)
         }
-        precondition(cachedAgain == movedBounds && lookups == 1)
+        precondition(lookups == 12)
+
+        let settled = NSPoint(x: 60, y: 10)
+        precondition(area(at: settled, mayBeMoving: true, now: 10.261, window: initialBounds) == initialBounds)
+        precondition(area(at: settled, now: 10.262) == initialBounds && lookups == 13)
 
         for index in 0..<10 {
             tracker.testRecordEvent(
@@ -1418,6 +1429,11 @@ struct RecordingTimelineTests {
         precondition(directConfig.captureCursor)
         precondition(!directConfig.trackCursor)
         precondition(directConfig.fragmented)
+        var cameraConfig = directConfig
+        cameraConfig.cameraEnabled = true
+        precondition(!cameraConfig.recordsCamera)
+        cameraConfig.mode = "studio"
+        precondition(cameraConfig.recordsCamera)
 
         let overriddenConfig = ScreenRecorderModule.makeRecordingConfig(
             from: [
@@ -1477,6 +1493,16 @@ struct RecordingTimelineTests {
             micEnabled: true
         )
         precondition(directRecorder.testVideoWriterFragmentInterval?.isValid == false)
+        let userCameraFile = directDir.appendingPathComponent("camera.mov")
+        let userCameraData = Data("user footage".utf8)
+        try! userCameraData.write(to: userCameraFile)
+        do {
+            try directRecorder.setCamera(enabled: true)
+            preconditionFailure("Direct recording started the camera")
+        } catch {
+            precondition(error.localizedDescription == "The camera cannot be recorded in direct mode")
+        }
+        precondition((try? Data(contentsOf: userCameraFile)) == userCameraData)
         directRecorder.testProcessSample(sample(at: 100, size: 64, fill: 0x44), type: .screen)
         directRecorder.testSetCameraClockTime(CMTime(value: 101, timescale: 1))
         for tick in 0..<20 {

@@ -1,6 +1,6 @@
 use poratake_daemon_common::contract::ScreenRecorderCapabilities;
 
-use crate::config::schema::{RecordingSettings, SettingsConfig};
+use crate::config::schema::SettingsConfig;
 use crate::system::capabilities::{is_supported, Feature};
 use crate::windows::recording_control::video_settings;
 
@@ -141,48 +141,27 @@ pub enum OptionSource {
 impl OptionSource {
     pub fn resolve(
         self,
-        recording: &RecordingSettings,
         capabilities: Option<&ScreenRecorderCapabilities>,
-    ) -> Vec<(String, String)> {
+    ) -> Vec<(&'static str, &'static str)> {
         match self {
-            Self::Static(options) => owned_options(options.iter().copied()),
-            Self::Themes => owned_options(crate::theme::presets::theme_options()),
-            Self::RecordingContainers => {
-                owned_options(video_settings::container_options(capabilities))
-            }
-            Self::RecordingCodecs => video_settings::codec_options(
-                &recording.mode,
-                capabilities,
-                cfg!(target_os = "macos"),
-            ),
-        }
-    }
-
-    pub fn displayed_value(
-        self,
-        saved: String,
-        recording: &RecordingSettings,
-        capabilities: Option<&ScreenRecorderCapabilities>,
-    ) -> String {
-        match self {
-            Self::RecordingContainers => {
-                video_settings::effective_container(&saved, capabilities).to_string()
-            }
+            Self::Static(options) => options.to_vec(),
+            Self::Themes => crate::theme::presets::theme_options(),
+            Self::RecordingContainers => video_settings::container_options(capabilities),
             Self::RecordingCodecs => {
-                video_settings::effective_codec(&recording.mode, &saved).to_string()
+                let mut options = vec![
+                    ("auto", "Auto (Best HW)"),
+                    ("av1", "AV1"),
+                    ("hevc", "HEVC (H.265)"),
+                    ("h264", "H.264 (Compatible)"),
+                ];
+                if cfg!(target_os = "macos") {
+                    options.push(("prores", "ProRes (macOS Studio)"));
+                }
+                options.retain(|(codec, _)| video_settings::codec_available(codec, capabilities));
+                options
             }
-            Self::Static(_) | Self::Themes => saved,
         }
     }
-}
-
-fn owned_options(
-    options: impl IntoIterator<Item = (&'static str, &'static str)>,
-) -> Vec<(String, String)> {
-    options
-        .into_iter()
-        .map(|(value, label)| (value.to_string(), label.to_string()))
-        .collect()
 }
 
 pub enum Control {
@@ -778,7 +757,13 @@ fn recording_items() -> Vec<Item> {
                 max: 100.0,
                 step: 1.0,
                 unit: " Mbps",
-                get: |config| f64::from(config.recording.effective_bitrate_mbps()),
+                get: |config| {
+                    f64::from(
+                        config
+                            .recording
+                            .effective_bitrate_mbps(crate::system::work_area::primary_pixel_size()),
+                    )
+                },
                 set: |config, value| {
                     config.recording.bitrate_mbps = value.round().clamp(2.0, 100.0) as u32;
                     config.recording.quality_preset = "custom".into();
@@ -1263,38 +1248,6 @@ fn cloud_items() -> Vec<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn recording_selects_always_offer_the_value_they_display() {
-        let capabilities = ScreenRecorderCapabilities {
-            supports_mkv: false,
-            ..Default::default()
-        };
-        for mode in ["direct", "studio"] {
-            let recording = RecordingSettings {
-                mode: mode.into(),
-                ..Default::default()
-            };
-            for (source, saved) in [
-                (OptionSource::RecordingContainers, "mkv"),
-                (OptionSource::RecordingContainers, "mp4"),
-                (OptionSource::RecordingCodecs, "auto"),
-                (OptionSource::RecordingCodecs, "hevc"),
-            ] {
-                let options = source.resolve(&recording, Some(&capabilities));
-                let shown = source.displayed_value(saved.into(), &recording, Some(&capabilities));
-                assert!(
-                    options.iter().any(|(value, _)| *value == shown),
-                    "{mode} {saved} shows {shown}, which is not offered"
-                );
-            }
-        }
-        let direct = RecordingSettings::default();
-        assert_eq!(
-            OptionSource::RecordingCodecs.displayed_value("prores".into(), &direct, None),
-            "auto"
-        );
-    }
 
     /// The switch writes the Run entry through `set_open_at_login` the moment
     /// it flips, in the same breath as `updateConfig` calls

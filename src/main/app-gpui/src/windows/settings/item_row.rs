@@ -80,13 +80,13 @@ impl SettingsWindow {
             }
             Control::Select { options, get, set } => {
                 let set = *set;
-                let capabilities = crate::state::cached_recorder_capabilities(cx);
-                let config = self.config();
-                let items =
-                    rows::picker_items(options.resolve(&config.recording, capabilities.as_ref()));
-                let current =
-                    options.displayed_value(get(config), &config.recording, capabilities.as_ref());
-                let value = rows::selected_value(&items, &current);
+                let items = rows::picker_items(
+                    options.resolve(crate::state::cached_recorder_capabilities(cx).as_ref()),
+                );
+                let current = get(self.config());
+                let value = rows::selected_value(&items, &current)
+                    .or_else(|| rows::selected_value(&items, "auto"))
+                    .or_else(|| rows::selected_value(&items, "mp4"));
                 Select::new(SharedString::from(format!("{}-select", item.id)), items)
                     .aria_label(item.label)
                     .variant(FieldVariant::Secondary)

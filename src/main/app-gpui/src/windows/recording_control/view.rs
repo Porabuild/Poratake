@@ -189,7 +189,7 @@ impl Render for RecordingControl {
                 stop_name,
                 toolbar::button("recording-stop", stop_name)
                     .is_disabled(stopping)
-                    .child(toolbar::filled_glyph(theme.destructive, false))
+                    .child(toolbar::filled_glyph(theme.danger, false))
                     .on_press(cx.listener(|this, _, window, cx| {
                         this.finish(false, window, cx);
                     })),

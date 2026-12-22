@@ -1307,7 +1307,7 @@ mod tests {
         let preset =
             crate::theme::presets::get_theme_preset(crate::theme::presets::DEFAULT_THEME_ID);
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            let theme = ThemeVars::for_preset(preset, mode);
+            let theme = ThemeVars::for_preset(preset, mode, false);
             let color = sidebar_surface_background(&theme, mode, false);
             assert_eq!(color, theme.sidebar_background);
             assert_eq!(color.a, 1.0);

@@ -20,6 +20,11 @@ pub fn enabled() -> bool {
     enabled_with(&CACHE, Instant::now(), platform_reduced_transparency)
 }
 
+pub fn refresh() -> bool {
+    *CACHE.lock() = None;
+    enabled()
+}
+
 fn enabled_with(
     cache: &Mutex<Option<(Instant, bool)>>,
     now: Instant,

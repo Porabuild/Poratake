@@ -20,6 +20,7 @@ class CursorTracker: SyncableTracker {
     private let windowAreaLock = NSLock()
     private var cachedWindowArea: CGRect?
     private var cachedWindowAreaTime: TimeInterval = 0
+    private var cachedWindowAreaPosition: NSPoint?
     private let windowAreaCacheInterval: TimeInterval = 0.2
 
     private var pollingTimer: DispatchSourceTimer?
@@ -42,7 +43,7 @@ class CursorTracker: SyncableTracker {
 
     private var isSynced: Bool = false
     private var syncTime: Date?
-    private var pendingEvents: [(position: NSPoint, type: String, button: String?, cursor: String?, wallTime: Date)] = []
+    private var pendingEvents: [(x: Double, y: Double, type: String, button: String?, cursor: String?, wallTime: Date)] = []
     private var writeBuffer = Data()
     private var bufferedEventCount: Int = 0
     private var lastFlushTime: TimeInterval = 0
@@ -80,6 +81,7 @@ class CursorTracker: SyncableTracker {
         windowAreaLock.lock()
         cachedWindowArea = windowID != nil ? bounds : nil
         cachedWindowAreaTime = now
+        cachedWindowAreaPosition = nil
         windowAreaLock.unlock()
 
         let videoDir = (videoPath as NSString).deletingLastPathComponent
@@ -122,9 +124,8 @@ class CursorTracker: SyncableTracker {
             for event in pendingEvents {
                 let timestamp = event.wallTime.timeIntervalSince(syncTime!)
                 let adjustedTimestamp = max(0, timestamp)
-                let (x, y) = normalizePosition(event.position)
                 writeEvent(
-                    timestamp: adjustedTimestamp, x: x, y: y, type: event.type, button: event.button, cursor: event.cursor)
+                    timestamp: adjustedTimestamp, x: event.x, y: event.y, type: event.type, button: event.button, cursor: event.cursor)
             }
             pendingEvents.removeAll()
         }
@@ -184,6 +185,7 @@ class CursorTracker: SyncableTracker {
         windowAreaLock.lock()
         cachedWindowArea = nil
         cachedWindowAreaTime = 0
+        cachedWindowAreaPosition = nil
         windowAreaLock.unlock()
 
         guard let finalized else {
@@ -333,10 +335,15 @@ class CursorTracker: SyncableTracker {
         return Date().timeIntervalSince(start) - totalPausedTime
     }
 
-    private func normalizePosition(_ screenPos: NSPoint) -> (x: Double, y: Double) {
+    private func normalizePosition(_ screenPos: NSPoint, isClick: Bool) -> (x: Double, y: Double) {
         let mainScreenHeight = NSScreen.screens.first?.frame.height ?? bounds.height
         let topLeftY = mainScreenHeight - screenPos.y
-        let area = trackedArea()
+        let area = trackedArea(
+            at: screenPos,
+            mayBeMoving: isClick || NSEvent.pressedMouseButtons != 0,
+            now: ProcessInfo.processInfo.systemUptime,
+            lookup: lookupWindowBounds
+        )
 
         let relX = max(0, min(1, (screenPos.x - area.origin.x) / area.width))
         let relY = max(0, min(1, (topLeftY - area.origin.y) / area.height))
@@ -358,11 +365,9 @@ class CursorTracker: SyncableTracker {
         )
     }
 
-    private func trackedArea() -> CGRect {
-        trackedArea(now: ProcessInfo.processInfo.systemUptime, lookup: lookupWindowBounds)
-    }
-
     private func trackedArea(
+        at position: NSPoint,
+        mayBeMoving: Bool,
         now: TimeInterval,
         lookup: (CGWindowID) -> CGRect?
     ) -> CGRect {
@@ -371,7 +376,8 @@ class CursorTracker: SyncableTracker {
         }
 
         windowAreaLock.lock()
-        if let cached = cachedWindowArea, now - cachedWindowAreaTime < windowAreaCacheInterval {
+        if let cached = cachedWindowArea, !mayBeMoving, position == cachedWindowAreaPosition,
+           now - cachedWindowAreaTime < windowAreaCacheInterval {
             windowAreaLock.unlock()
             return cached
         }
@@ -382,6 +388,7 @@ class CursorTracker: SyncableTracker {
         windowAreaLock.lock()
         cachedWindowArea = resolved
         cachedWindowAreaTime = now
+        cachedWindowAreaPosition = position
         windowAreaLock.unlock()
 
         return resolved
@@ -407,7 +414,7 @@ class CursorTracker: SyncableTracker {
             return
         }
 
-        let (x, y) = normalizePosition(screenPos)
+        let (x, y) = normalizePosition(screenPos, isClick: false)
 
         if !force {
             if abs(x - lastNormalizedX) < movementThreshold
@@ -429,7 +436,7 @@ class CursorTracker: SyncableTracker {
             if isSynced {
                 writeEvent(timestamp: getCurrentTimestamp(), x: x, y: y, type: "move", button: nil, cursor: cursorType)
             } else {
-                pendingEvents.append((position: screenPos, type: "move", button: nil, cursor: cursorType, wallTime: Date()))
+                pendingEvents.append((x: x, y: y, type: "move", button: nil, cursor: cursorType, wallTime: Date()))
             }
         }
     }
@@ -437,7 +444,7 @@ class CursorTracker: SyncableTracker {
     private func recordClick(at screenPos: NSPoint, type: String, button: String) {
         guard !isPaused else { return }
 
-        let (x, y) = normalizePosition(screenPos)
+        let (x, y) = normalizePosition(screenPos, isClick: true)
         lastPosition = screenPos
         lastNormalizedX = x
         lastNormalizedY = y
@@ -449,7 +456,7 @@ class CursorTracker: SyncableTracker {
             if isSynced {
                 writeEvent(timestamp: getCurrentTimestamp(), x: x, y: y, type: type, button: button, cursor: cursorType)
             } else {
-                pendingEvents.append((position: screenPos, type: type, button: button, cursor: cursorType, wallTime: Date()))
+                pendingEvents.append((x: x, y: y, type: type, button: button, cursor: cursorType, wallTime: Date()))
             }
         }
     }
@@ -537,8 +544,13 @@ class CursorTracker: SyncableTracker {
         syncQueue.sync { bufferedEventCount }
     }
 
-    func testTrackedArea(now: TimeInterval, lookup: (CGWindowID) -> CGRect?) -> CGRect {
-        trackedArea(now: now, lookup: lookup)
+    func testTrackedArea(
+        at position: NSPoint,
+        mayBeMoving: Bool = false,
+        now: TimeInterval,
+        lookup: (CGWindowID) -> CGRect?
+    ) -> CGRect {
+        trackedArea(at: position, mayBeMoving: mayBeMoving, now: now, lookup: lookup)
     }
 #endif
 }

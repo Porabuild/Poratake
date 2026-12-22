@@ -611,7 +611,7 @@ pub fn add_item(item: HistoryItem, max_items: usize, enabled: bool) -> AddOutcom
         item,
         max_items,
         delete_files_on_evict,
-        enqueue_history_save,
+        persist_history_sync,
     )
 }
 

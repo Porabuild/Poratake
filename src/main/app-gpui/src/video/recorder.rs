@@ -40,6 +40,7 @@ pub struct RecordingConfig {
     pub track_cursor: bool,
     pub frame_rate: u32,
     pub output_path: PathBuf,
+    pub pixel_size: (u32, u32),
     pub settings: RecordingSettings,
 }
 
@@ -105,20 +106,6 @@ pub fn create_project(store: &ConfigStore) -> std::io::Result<PathBuf> {
     create_project_in_directory(&directory, generated)
 }
 
-pub fn create_recording_output(
-    directory: &Path,
-    settings: &RecordingSettings,
-) -> std::io::Result<PathBuf> {
-    let mut normalized = settings.clone();
-    normalized.normalize();
-    if normalized.mode == "studio" {
-        let generated = project_name_for_pattern("", chrono::Local::now());
-        return create_project_in_directory(directory, generated);
-    }
-    crate::video::project::create_direct_recording_path(directory, &normalized.container)
-        .map_err(std::io::Error::other)
-}
-
 pub(crate) fn resolved_direct_container(container: &str, supports_mkv: bool) -> String {
     if container == "mkv" && !supports_mkv {
         return "mp4".into();
@@ -129,19 +116,24 @@ pub(crate) fn resolved_direct_container(container: &str, supports_mkv: bool) -> 
     }
 }
 
-pub fn create_recording_output_for_store(
+pub fn create_recording_output(
     store: &ConfigStore,
     supports_mkv: bool,
+    needs_project: bool,
 ) -> std::io::Result<PathBuf> {
     let config = store.get();
     let mut settings = config.recording;
     settings.normalize();
-    if settings.mode == "studio" {
+    if needs_project || settings.mode == "studio" {
         return create_project(store);
     }
-    settings.container = resolved_direct_container(&settings.container, supports_mkv);
-    let directory = recordings_dir(store);
-    create_recording_output(&directory, &settings)
+    crate::video::project::unique_media_path(
+        &recordings_dir(store),
+        &config.storage.naming_pattern,
+        "Recording",
+        &resolved_direct_container(&settings.container, supports_mkv),
+        chrono::Local::now(),
+    )
 }
 
 pub fn start(
@@ -151,16 +143,14 @@ pub fn start(
     if is_recording() {
         anyhow::bail!("a recording is already active");
     }
-    let paused_replay = crate::video::instant_replay::pause_for_recording(daemon);
+    crate::video::instant_replay::pause_for_recording(daemon);
     let request = start_request(config);
     #[cfg(windows)]
     if let Err(error) = set_camera_content_protection(daemon, true) {
         if let Err(rollback_error) = set_camera_content_protection(daemon, false) {
             eprintln!("[recorder] camera content protection rollback failed: {rollback_error}");
         }
-        if paused_replay {
-            crate::video::instant_replay::resume_after_recording_with_daemon(daemon);
-        }
+        crate::video::instant_replay::resume_after_recording();
         return Err(error.context("camera preview protection failed"));
     }
     let result = match daemon.screen_recorder().start(&request) {
@@ -172,9 +162,7 @@ pub fn start(
             if let Err(error) = set_camera_content_protection(daemon, false) {
                 eprintln!("[recorder] camera content protection rollback failed: {error}");
             }
-            if paused_replay {
-                crate::video::instant_replay::resume_after_recording_with_daemon(daemon);
-            }
+            crate::video::instant_replay::resume_after_recording();
             let context = format!("screen-recorder start failed: {error}");
             return Err(error.context(context));
         }
@@ -201,16 +189,8 @@ fn start_request(config: &RecordingConfig) -> ScreenRecorderStartRequest {
             Some((width, height)) => (Some(width), Some(height)),
             None => (None, None),
         };
-    let bitrate_mbps = if settings.quality_preset == "custom" {
-        settings.bitrate_mbps
-    } else {
-        RecordingSettings::preset_bitrate_mbps(
-            &settings.quality_preset,
-            &settings.resolution,
-            config.frame_rate,
-            &settings.codec,
-        )
-    };
+    settings.frame_rate = config.frame_rate;
+    let bitrate_mbps = settings.effective_bitrate_mbps(config.pixel_size);
     let container = if is_direct {
         settings.container
     } else {
@@ -325,7 +305,7 @@ pub fn complete_stop(daemon: &DaemonHandle) {
         eprintln!("[recorder] camera content protection failed: {error}");
     }
     apply(Transition::Stopped);
-    crate::video::instant_replay::resume_after_recording_with_daemon(daemon);
+    crate::video::instant_replay::resume_after_recording();
 }
 
 #[cfg(target_os = "macos")]
@@ -348,7 +328,7 @@ pub fn restore_after_failed_stop(previous: RecorderState) {
 
 pub fn force_idle() {
     apply(Transition::Stopped);
-    crate::video::instant_replay::resume_after_recording_idle();
+    crate::video::instant_replay::resume_after_recording();
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -458,6 +438,7 @@ mod tests {
             track_cursor: false,
             frame_rate: 60,
             output_path: PathBuf::from("capture.mp4"),
+            pixel_size: (1920, 1080),
             settings: RecordingSettings::default(),
         };
 
@@ -499,6 +480,7 @@ mod tests {
             track_cursor: false,
             frame_rate: 120,
             output_path: PathBuf::from("clip.mkv"),
+            pixel_size: (1920, 1080),
             settings: RecordingSettings {
                 mode: "direct".into(),
                 quality_preset: "custom".into(),
@@ -524,6 +506,7 @@ mod tests {
             keyboard_enabled: true,
             track_cursor: true,
             output_path: PathBuf::from("take.poratake"),
+            pixel_size: (1920, 1080),
             settings: RecordingSettings {
                 mode: "studio".into(),
                 quality_preset: "high".into(),
@@ -550,42 +533,74 @@ mod tests {
         assert!(studio_request.validate().is_ok());
     }
 
+    fn store_with(
+        directory: &Path,
+        apply: impl FnOnce(&mut crate::config::schema::SettingsConfig),
+    ) -> ConfigStore {
+        let store = ConfigStore::load_at(directory.join("config.json")).unwrap();
+        store.update(|config| {
+            config.storage.recordings_path = directory.to_string_lossy().into_owned();
+            apply(config);
+        });
+        store
+    }
+
     #[test]
-    fn create_recording_output_switches_between_direct_file_and_studio_project() {
+    fn recording_output_follows_the_mode_and_naming_pattern() {
         let dir = tempfile::tempdir().unwrap();
-        let direct_mp4 =
-            create_recording_output(dir.path(), &RecordingSettings::default()).unwrap();
-        assert!(!crate::video::project::is_project(&direct_mp4));
-        assert_eq!(
-            direct_mp4.extension().and_then(|ext| ext.to_str()),
-            Some("mp4")
-        );
-        assert!(!direct_mp4.exists());
+        let store = store_with(dir.path(), |config| {
+            config.storage.naming_pattern = "Demo".into();
+        });
+        let direct = create_recording_output(&store, false, false).unwrap();
+        assert_eq!(direct, dir.path().join("Demo.mp4"));
+        assert!(!direct.exists());
 
-        let direct_mkv = create_recording_output(
-            dir.path(),
-            &RecordingSettings {
-                mode: "direct".into(),
-                container: "mkv".into(),
-                ..RecordingSettings::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            direct_mkv.extension().and_then(|ext| ext.to_str()),
-            Some("mkv")
-        );
-
-        let studio = create_recording_output(
-            dir.path(),
-            &RecordingSettings {
-                mode: "studio".into(),
-                ..RecordingSettings::default()
-            },
-        )
-        .unwrap();
+        store.update(|config| config.recording.mode = "studio".into());
+        let studio = create_recording_output(&store, false, false).unwrap();
         assert!(crate::video::project::is_project(&studio));
         assert!(studio.is_dir());
+    }
+
+    #[test]
+    fn camera_and_device_recordings_use_a_project_even_in_direct_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(dir.path(), |config| {
+            config.recording.mode = "direct".into();
+        });
+        let output = create_recording_output(&store, false, true).unwrap();
+        assert!(crate::video::project::is_project(&output));
+        assert!(output.is_dir());
+    }
+
+    #[test]
+    fn preset_bitrate_follows_the_captured_pixels() {
+        let bitrate = |pixel_size| {
+            start_request(&RecordingConfig {
+                x: 0,
+                y: 0,
+                width: 1728,
+                height: 1117,
+                display_id: None,
+                window_id: None,
+                excluded_window_ids: Vec::new(),
+                include_audio: false,
+                mic_enabled: false,
+                mic_device_id: None,
+                camera_enabled: false,
+                camera_device_id: None,
+                ios_device_id: None,
+                ios_device_name: None,
+                keyboard_enabled: false,
+                track_cursor: false,
+                frame_rate: 60,
+                output_path: PathBuf::from("capture.mp4"),
+                pixel_size,
+                settings: RecordingSettings::default(),
+            })
+            .bitrate_kbps
+        };
+        assert_eq!(bitrate((1920, 1080)), Some(15_000));
+        assert_eq!(bitrate((3456, 2234)), Some(56_000));
     }
 
     #[test]
@@ -595,18 +610,16 @@ mod tests {
         assert_eq!(resolved_direct_container("mp4", false), "mp4");
 
         let dir = tempfile::tempdir().unwrap();
-        let store = ConfigStore::load_at(dir.path().join("config.json")).unwrap();
-        store.update(|config| {
-            config.storage.recordings_path = dir.path().to_string_lossy().into_owned();
+        let store = store_with(dir.path(), |config| {
             config.recording.mode = "direct".into();
             config.recording.container = "mkv".into();
         });
-        let coerced = create_recording_output_for_store(&store, false).unwrap();
+        let coerced = create_recording_output(&store, false, false).unwrap();
         assert_eq!(
             coerced.extension().and_then(|ext| ext.to_str()),
             Some("mp4")
         );
-        let kept = create_recording_output_for_store(&store, true).unwrap();
+        let kept = create_recording_output(&store, true, false).unwrap();
         assert_eq!(kept.extension().and_then(|ext| ext.to_str()), Some("mkv"));
     }
 

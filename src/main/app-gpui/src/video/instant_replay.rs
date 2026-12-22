@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use gpui::{App, Hsla};
@@ -8,7 +7,7 @@ use parking_lot::Mutex;
 use poratake_daemon_common::contract::{
     InstantReplayConfigureRequest, InstantReplayHudRequest, InstantReplaySaveRequest,
     InstantReplayStartRequest, InstantReplayStatus, INSTANT_REPLAY_ERROR_EVENT,
-    INSTANT_REPLAY_STATE_EVENT, SYSTEM_EXIT_EVENT,
+    INSTANT_REPLAY_STATE_EVENT, SYSTEM_EXIT_EVENT, SYSTEM_READY_EVENT,
 };
 
 use crate::config::schema::SettingsConfig;
@@ -17,14 +16,10 @@ use crate::system::capabilities::{is_supported, Feature};
 use crate::theme::color::Srgba;
 use crate::theme::presets::ThemeMode;
 use crate::theme::vars::{active_mode, active_theme};
+use crate::windows::recording_control::video_settings::{effective_codec, supports_mkv_container};
 
-use super::replay_transitions::ReplayTransitions;
+const MAX_UNEXPECTED_EXITS: u32 = 3;
 
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-static STARTING: AtomicBool = AtomicBool::new(false);
-static SAVING: AtomicBool = AtomicBool::new(false);
-static PAUSED_FOR_RECORDING: AtomicBool = AtomicBool::new(false);
-static TRANSITIONS: ReplayTransitions = ReplayTransitions::new();
 static STATE: Mutex<ReplayCoordinatorState> = Mutex::new(ReplayCoordinatorState::new());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,17 +33,41 @@ enum CoordinatorSignal {
     RefreshUi,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Starting,
+    Active,
+    Interrupted,
+    Stopping,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncAction {
+    Keep,
+    Start,
+    Stop,
+    Restart,
+    Configure,
+}
+
 struct ReplayCoordinatorState {
+    phase: Phase,
+    saving: bool,
+    held_for_recording: bool,
+    unexpected_exits: u32,
     status: InstantReplayStatus,
     last_synced: Option<SyncedReplaySnapshot>,
-    last_start_request: Option<InstantReplayStartRequest>,
-    last_daemon: Option<DaemonHandle>,
     signal_tx: Option<smol::channel::Sender<CoordinatorSignal>>,
 }
 
 impl ReplayCoordinatorState {
     const fn new() -> Self {
         Self {
+            phase: Phase::Idle,
+            saving: false,
+            held_for_recording: false,
+            unexpected_exits: 0,
             status: InstantReplayStatus {
                 active: false,
                 buffered_seconds: 0.0,
@@ -60,10 +79,60 @@ impl ReplayCoordinatorState {
                 saving: false,
             },
             last_synced: None,
-            last_start_request: None,
-            last_daemon: None,
             signal_tx: None,
         }
+    }
+
+    fn enter_idle(&mut self) {
+        self.phase = Phase::Idle;
+        self.status = InstantReplayStatus::default();
+        self.last_synced = None;
+    }
+
+    fn apply_daemon_status(&mut self, status: InstantReplayStatus) {
+        if !matches!(self.phase, Phase::Active | Phase::Interrupted) {
+            return;
+        }
+        if status.active && status.buffered_seconds >= f64::from(status.target_duration_seconds) {
+            self.unexpected_exits = 0;
+        }
+        self.phase = if status.active {
+            Phase::Active
+        } else {
+            Phase::Interrupted
+        };
+        self.status = status;
+    }
+
+    fn record_unexpected_exit(&mut self) -> bool {
+        self.enter_idle();
+        self.unexpected_exits += 1;
+        self.unexpected_exits > MAX_UNEXPECTED_EXITS
+    }
+}
+
+fn next_action(
+    phase: Phase,
+    wanted: bool,
+    synced: Option<&SyncedReplaySnapshot>,
+    next: &SyncedReplaySnapshot,
+) -> SyncAction {
+    match (phase, wanted) {
+        (Phase::Starting | Phase::Stopping, _) | (Phase::Idle, false) => SyncAction::Keep,
+        (Phase::Idle, true) => SyncAction::Start,
+        (Phase::Active | Phase::Interrupted, false) => SyncAction::Stop,
+        (Phase::Interrupted, true) if synced == Some(next) => SyncAction::Keep,
+        (Phase::Interrupted, true) => SyncAction::Restart,
+        (Phase::Active, true) => match synced {
+            Some(previous)
+                if capture_pipeline_changed(&previous.pipeline_start, &next.pipeline_start)
+                    || microphone_reset_to_default(&previous.configure, &next.configure) =>
+            {
+                SyncAction::Restart
+            }
+            Some(previous) if previous.configure == next.configure => SyncAction::Keep,
+            _ => SyncAction::Configure,
+        },
     }
 }
 
@@ -74,15 +143,16 @@ struct InstantReplayWatcher {
 impl gpui::Global for InstantReplayWatcher {}
 
 pub fn is_active() -> bool {
-    ACTIVE.load(Ordering::SeqCst)
+    STATE.lock().phase == Phase::Active
 }
 
 pub fn is_saving() -> bool {
-    SAVING.load(Ordering::SeqCst)
+    STATE.lock().saving
 }
 
-pub fn is_paused_for_recording() -> bool {
-    PAUSED_FOR_RECORDING.load(Ordering::SeqCst)
+pub fn is_paused() -> bool {
+    let state = STATE.lock();
+    state.held_for_recording || state.phase == Phase::Interrupted
 }
 
 pub fn last_status() -> InstantReplayStatus {
@@ -119,7 +189,9 @@ pub(crate) fn build_start_request(
             Some((width, height)) => (Some(width), Some(height)),
             None => (None, None),
         };
-    let bitrate_kbps = recording.effective_bitrate_mbps().saturating_mul(1_000);
+    let bitrate_kbps = recording
+        .effective_bitrate_mbps(crate::system::work_area::primary_pixel_size())
+        .saturating_mul(1_000);
     let container =
         crate::video::recorder::resolved_direct_container(&recording.container, supports_mkv);
     InstantReplayStartRequest {
@@ -197,57 +269,6 @@ fn microphone_reset_to_default(
     selects_device(previous) && !selects_device(next)
 }
 
-fn start_daemon_replay(
-    daemon: &DaemonHandle,
-    request: &InstantReplayStartRequest,
-    transition: u64,
-) -> Option<anyhow::Result<InstantReplayStatus>> {
-    TRANSITIONS.run_if_latest(transition, || {
-        let _ = daemon.instant_replay().stop();
-        daemon.instant_replay().start(request)
-    })
-}
-
-fn stop_daemon_replay(daemon: &DaemonHandle, transition: u64) {
-    let outcome = TRANSITIONS.run_if_latest(transition, || daemon.instant_replay().stop());
-    if let Some(Err(error)) = outcome {
-        eprintln!("[instant-replay] stop failed: {error}");
-    }
-}
-
-pub(crate) fn replay_output_path(
-    directory: &Path,
-    naming_pattern: &str,
-    container: &str,
-    at: chrono::DateTime<chrono::Local>,
-) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(directory)?;
-    let extension = match container {
-        "mkv" => "mkv",
-        "mov" => "mov",
-        _ => "mp4",
-    };
-    let pattern = if naming_pattern.trim().is_empty() {
-        "%type %Y-%m-%d at %H.%M.%S"
-    } else {
-        naming_pattern
-    };
-    let generated = crate::editor::filename::generate_filename(pattern, "Replay", extension, at);
-    let ext_suffix = format!(".{extension}");
-    let stem = generated
-        .strip_suffix(&ext_suffix)
-        .unwrap_or(&generated)
-        .to_string();
-
-    let mut path = directory.join(&generated);
-    let mut suffix = 2_u32;
-    while path.exists() {
-        path = directory.join(format!("{stem} {suffix}.{extension}"));
-        suffix += 1;
-    }
-    Ok(path)
-}
-
 fn current_theme_params(cx: &App) -> (bool, String) {
     let dark = matches!(active_mode(cx), ThemeMode::Dark);
     let accent = color_hex(active_theme(cx).accent);
@@ -255,10 +276,10 @@ fn current_theme_params(cx: &App) -> (bool, String) {
 }
 
 fn current_snapshot(cx: &App) -> (SettingsConfig, SyncedReplaySnapshot) {
-    let config = crate::state::state(cx).config.get();
-    let supports_mkv = crate::windows::recording_control::video_settings::supports_mkv_container(
-        crate::state::cached_recorder_capabilities(cx).as_ref(),
-    );
+    let mut config = crate::state::state(cx).config.get();
+    let capabilities = crate::state::cached_recorder_capabilities(cx);
+    let supports_mkv = supports_mkv_container(capabilities.as_ref());
+    config.recording.codec = effective_codec(&config.recording.codec, capabilities.as_ref());
     let (dark, accent) = current_theme_params(cx);
     let pipeline_start = build_start_request(&config, supports_mkv, dark, accent.clone());
     let configure = build_configure_request(&config, dark, accent);
@@ -276,15 +297,34 @@ fn refresh_ui(cx: &mut App) {
     crate::windows::recording_control::video_settings::notify_recording_views_only(cx);
 }
 
-fn apply_status(mut status: InstantReplayStatus, target_duration_fallback: Option<u32>) {
+fn with_target_duration(mut status: InstantReplayStatus, fallback: u32) -> InstantReplayStatus {
     if status.target_duration_seconds == 0 {
-        if let Some(duration) = target_duration_fallback {
-            status.target_duration_seconds = duration;
-        }
+        status.target_duration_seconds = fallback;
     }
-    ACTIVE.store(status.active, Ordering::SeqCst);
-    SAVING.store(status.saving, Ordering::SeqCst);
-    STATE.lock().status = status;
+    status
+}
+
+fn replay_enabled(cx: &App) -> bool {
+    crate::state::state(cx)
+        .config
+        .get()
+        .recording
+        .instant_replay
+        .enabled
+}
+
+fn set_replay_enabled(enabled: bool, cx: &App) {
+    crate::state::state(cx)
+        .config
+        .update(|config| config.recording.instant_replay.enabled = enabled);
+}
+
+fn disable_after_error(title: &'static str, message: String, cx: &mut App) {
+    if !replay_enabled(cx) {
+        return;
+    }
+    set_replay_enabled(false, cx);
+    crate::windows::toast::Toast::show(cx, title, message);
 }
 
 pub fn install_event_watcher(cx: &mut App) {
@@ -294,16 +334,15 @@ pub fn install_event_watcher(cx: &mut App) {
     let daemon = crate::state::state(cx).daemon;
     let (event_tx, event_rx) = smol::channel::unbounded::<(String, serde_json::Value)>();
     let (signal_tx, signal_rx) = smol::channel::unbounded::<CoordinatorSignal>();
-    {
-        let mut state = STATE.lock();
-        state.last_daemon = Some(daemon.clone());
-        state.signal_tx = Some(signal_tx);
-    }
+    STATE.lock().signal_tx = Some(signal_tx);
 
     let subscription = daemon.subscribe(Arc::new(move |event, data| {
         if matches!(
             event,
-            INSTANT_REPLAY_STATE_EVENT | INSTANT_REPLAY_ERROR_EVENT | SYSTEM_EXIT_EVENT
+            INSTANT_REPLAY_STATE_EVENT
+                | INSTANT_REPLAY_ERROR_EVENT
+                | SYSTEM_EXIT_EVENT
+                | SYSTEM_READY_EVENT
         ) {
             let _ = event_tx.try_send((event.to_string(), data.clone()));
         }
@@ -319,7 +358,7 @@ pub fn install_event_watcher(cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Ok(signal) = signal_rx.recv().await {
             cx.update(|cx| match signal {
-                CoordinatorSignal::ResumeAfterRecording => resume_after_recording(cx),
+                CoordinatorSignal::ResumeAfterRecording => sync_config(cx),
                 CoordinatorSignal::RefreshUi => refresh_ui(cx),
             });
         }
@@ -362,7 +401,7 @@ fn handle_daemon_event(event: &str, data: &serde_json::Value, cx: &mut App) {
     match event {
         INSTANT_REPLAY_STATE_EVENT => {
             if let Ok(status) = serde_json::from_value::<InstantReplayStatus>(data.clone()) {
-                apply_status(status, None);
+                STATE.lock().apply_daemon_status(status);
                 refresh_ui(cx);
             }
         }
@@ -373,24 +412,29 @@ fn handle_daemon_event(event: &str, data: &serde_json::Value, cx: &mut App) {
                 refresh_ui(cx);
             }
             ReplayErrorDisposition::Fatal(message) => {
-                crate::state::state(cx)
-                    .config
-                    .update(|config| config.recording.instant_replay.enabled = false);
-                stop(cx);
-                crate::windows::toast::Toast::show(cx, "Instant Replay error", message);
+                disable_after_error("Instant Replay error", message, cx);
+                sync_config(cx);
+                refresh_ui(cx);
             }
         },
         SYSTEM_EXIT_EVENT => {
-            let was_active = ACTIVE.swap(false, Ordering::SeqCst);
-            STARTING.store(false, Ordering::SeqCst);
-            SAVING.store(false, Ordering::SeqCst);
-            if was_active {
-                let mut state = STATE.lock();
-                state.status = InstantReplayStatus::default();
-                state.last_synced = None;
-                refresh_ui(cx);
+            let mut state = STATE.lock();
+            if !matches!(state.phase, Phase::Active | Phase::Interrupted) {
+                return;
             }
+            let give_up = state.record_unexpected_exit();
+            drop(state);
+            if give_up {
+                disable_after_error(
+                    "Instant Replay turned off",
+                    "The capture service stopped several times while Instant Replay was running."
+                        .into(),
+                    cx,
+                );
+            }
+            refresh_ui(cx);
         }
+        SYSTEM_READY_EVENT => sync_config(cx),
         _ => {}
     }
 }
@@ -399,111 +443,99 @@ pub fn toggle(cx: &mut App) {
     if !is_supported(Feature::InstantReplay) {
         return;
     }
-    let store = crate::state::state(cx).config;
-    if is_active() || STARTING.load(Ordering::SeqCst) || is_paused_for_recording() {
-        store.update(|config| config.recording.instant_replay.enabled = false);
-        stop(cx);
-        return;
-    }
-    store.update(|config| config.recording.instant_replay.enabled = true);
-    start(cx);
-}
-
-pub fn start(cx: &mut App) {
-    if !is_supported(Feature::InstantReplay) {
-        return;
-    }
-    if crate::video::recorder::is_recording() {
-        PAUSED_FOR_RECORDING.store(true, Ordering::SeqCst);
-        refresh_ui(cx);
-        return;
-    }
-    if is_active() || STARTING.load(Ordering::SeqCst) {
-        return;
-    }
-    let (config, snapshot) = current_snapshot(cx);
-    launch(
-        snapshot,
-        config.recording.instant_replay.duration_seconds,
-        cx,
-    );
-}
-
-fn launch(snapshot: SyncedReplaySnapshot, target_duration: u32, cx: &mut App) {
-    STARTING.store(true, Ordering::SeqCst);
-    let transition = TRANSITIONS.begin();
-    let service = crate::state::state(cx);
-    let request = snapshot.pipeline_start.clone();
-    {
+    let armed = {
         let mut state = STATE.lock();
-        state.last_daemon = Some(service.daemon.clone());
-        state.last_start_request = Some(request.clone());
-    }
-    if cfg!(test) && !service.daemon.is_running() {
-        STARTING.store(false, Ordering::SeqCst);
+        state.unexpected_exits = 0;
+        state.phase != Phase::Idle || state.held_for_recording
+    };
+    set_replay_enabled(!(replay_enabled(cx) && armed), cx);
+    sync_config(cx);
+    refresh_ui(cx);
+}
+
+fn daemon_unavailable_in_tests(daemon: &DaemonHandle) -> bool {
+    cfg!(test) && !daemon.is_running()
+}
+
+fn start(snapshot: SyncedReplaySnapshot, restart: bool, cx: &mut App) {
+    let daemon = crate::state::state(cx).daemon;
+    if daemon_unavailable_in_tests(&daemon) {
         return;
     }
-    let daemon = service.daemon.clone();
+    STATE.lock().phase = Phase::Starting;
+    refresh_ui(cx);
+    let request = snapshot.pipeline_start.clone();
+    let target_duration = request.buffer_duration_seconds.unwrap_or_default();
     cx.spawn(async move |cx| {
-        let outcome = cx
+        let result = cx
             .background_executor()
-            .spawn(async move { start_daemon_replay(&daemon, &request, transition) })
+            .spawn(async move {
+                if restart {
+                    daemon.instant_replay().stop()?;
+                }
+                daemon.instant_replay().start(&request)
+            })
             .await;
         cx.update(|cx| {
-            let Some(result) = outcome.filter(|_| TRANSITIONS.is_latest(transition)) else {
-                return;
-            };
-            STARTING.store(false, Ordering::SeqCst);
-            match result {
-                Ok(status) => {
-                    PAUSED_FOR_RECORDING.store(false, Ordering::SeqCst);
-                    apply_status(status, Some(target_duration));
-                    STATE.lock().last_synced = Some(snapshot);
-                    refresh_ui(cx);
-                    sync_config(cx);
-                }
-                Err(error) => {
-                    ACTIVE.store(false, Ordering::SeqCst);
-                    STATE.lock().last_synced = None;
-                    service
-                        .config
-                        .update(|config| config.recording.instant_replay.enabled = false);
-                    crate::windows::toast::Toast::show(
-                        cx,
-                        "Instant Replay failed",
-                        error.to_string(),
-                    );
-                    refresh_ui(cx);
-                }
-            }
+            finish_start(result, snapshot, target_duration, cx);
+            sync_config(cx);
+            refresh_ui(cx);
         });
     })
     .detach();
 }
 
-pub fn stop(cx: &mut App) {
-    let transition = TRANSITIONS.begin();
-    PAUSED_FOR_RECORDING.store(false, Ordering::SeqCst);
-    STARTING.store(false, Ordering::SeqCst);
-    let was_active = ACTIVE.swap(false, Ordering::SeqCst);
-    SAVING.store(false, Ordering::SeqCst);
+fn finish_start(
+    result: anyhow::Result<InstantReplayStatus>,
+    snapshot: SyncedReplaySnapshot,
+    target_duration: u32,
+    cx: &mut App,
+) {
+    let mut state = STATE.lock();
+    let error = match result {
+        Ok(status) => {
+            state.phase = Phase::Active;
+            state.status = with_target_duration(status, target_duration);
+            state.last_synced = Some(snapshot);
+            return;
+        }
+        Err(error) => error,
+    };
+    state.enter_idle();
+    let interrupted_by_recording = state.held_for_recording;
+    drop(state);
+    if !interrupted_by_recording {
+        disable_after_error("Instant Replay failed", error.to_string(), cx);
+    }
+}
+
+fn stop(cx: &mut App) {
+    let daemon = crate::state::state(cx).daemon;
+    if daemon_unavailable_in_tests(&daemon) {
+        STATE.lock().enter_idle();
+        return;
+    }
     {
         let mut state = STATE.lock();
-        state.status = InstantReplayStatus::default();
-        state.last_synced = None;
+        state.enter_idle();
+        state.phase = Phase::Stopping;
     }
     refresh_ui(cx);
-
-    let daemon = crate::state::state(cx).daemon;
-    if !was_active && !daemon.is_running() {
-        return;
-    }
-    if cfg!(test) && !daemon.is_running() {
-        return;
-    }
-    cx.background_executor()
-        .spawn(async move { stop_daemon_replay(&daemon, transition) })
-        .detach();
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move { daemon.instant_replay().stop() })
+            .await;
+        if let Err(error) = result {
+            eprintln!("[instant-replay] stop failed: {error}");
+        }
+        cx.update(|cx| {
+            STATE.lock().enter_idle();
+            sync_config(cx);
+            refresh_ui(cx);
+        });
+    })
+    .detach();
 }
 
 pub fn save_clip(cx: &mut App) {
@@ -518,10 +550,9 @@ pub fn save_clip(cx: &mut App) {
         );
         return;
     }
-    if SAVING.swap(true, Ordering::SeqCst) {
+    if std::mem::replace(&mut STATE.lock().saving, true) {
         return;
     }
-    STATE.lock().status.saving = true;
     crate::windows::recording_control::video_settings::notify_recording_views_only(cx);
 
     let service = crate::state::state(cx);
@@ -529,9 +560,8 @@ pub fn save_clip(cx: &mut App) {
     let mut recording = config.recording.clone();
     recording.normalize();
     let replay = recording.instant_replay.clone();
-    let supports_mkv = crate::windows::recording_control::video_settings::supports_mkv_container(
-        crate::state::cached_recorder_capabilities(cx).as_ref(),
-    );
+    let supports_mkv =
+        supports_mkv_container(crate::state::cached_recorder_capabilities(cx).as_ref());
     let container =
         crate::video::recorder::resolved_direct_container(&recording.container, supports_mkv);
     let directory = crate::video::recorder::recordings_dir(&service.config);
@@ -541,9 +571,8 @@ pub fn save_clip(cx: &mut App) {
     let (dark, accent_hex) = current_theme_params(cx);
     let daemon = service.daemon.clone();
 
-    if cfg!(test) && !daemon.is_running() {
-        SAVING.store(false, Ordering::SeqCst);
-        STATE.lock().status.saving = false;
+    if daemon_unavailable_in_tests(&daemon) {
+        STATE.lock().saving = false;
         return;
     }
 
@@ -555,9 +584,10 @@ pub fn save_clip(cx: &mut App) {
         let outcome = cx
             .background_executor()
             .spawn(async move {
-                let output_path = replay_output_path(
+                let output_path = crate::video::project::unique_media_path(
                     &directory,
                     &naming_pattern,
+                    "Replay",
                     &container,
                     chrono::Local::now(),
                 )
@@ -592,8 +622,7 @@ pub fn save_clip(cx: &mut App) {
         let (saved_path, duration_ms) = match outcome {
             Ok(result) => result,
             Err(error) => {
-                SAVING.store(false, Ordering::SeqCst);
-                STATE.lock().status.saving = false;
+                STATE.lock().saving = false;
                 cx.update(|cx| {
                     crate::windows::toast::Toast::show(
                         cx,
@@ -606,8 +635,7 @@ pub fn save_clip(cx: &mut App) {
             }
         };
 
-        SAVING.store(false, Ordering::SeqCst);
-        STATE.lock().status.saving = false;
+        STATE.lock().saving = false;
 
         if replay.play_save_sound && replay.hud_mode != "off" && is_supported(Feature::CaptureSound)
         {
@@ -731,72 +759,47 @@ pub fn sync_config(cx: &mut App) {
         return;
     }
     let (config, snapshot) = current_snapshot(cx);
-    let enabled = config.recording.instant_replay.enabled;
-    let active = is_active();
-    let starting = STARTING.load(Ordering::SeqCst);
-    let paused = is_paused_for_recording();
-
-    if enabled && !active && !starting && !paused {
-        start(cx);
-        return;
-    }
-    if !enabled && (active || starting || paused) {
-        stop(cx);
-        return;
-    }
-    if starting {
-        return;
-    }
-    if !active {
-        STATE.lock().last_start_request = Some(snapshot.pipeline_start);
-        return;
-    }
-
-    let needs_restart = {
+    let action = {
         let mut state = STATE.lock();
-        state.last_start_request = Some(snapshot.pipeline_start.clone());
-        let needs_restart = state.last_synced.as_ref().is_some_and(|prev| {
-            capture_pipeline_changed(&prev.pipeline_start, &snapshot.pipeline_start)
-                || microphone_reset_to_default(&prev.configure, &snapshot.configure)
-        });
-        let configure_changed = state
-            .last_synced
-            .as_ref()
-            .is_none_or(|prev| prev.configure != snapshot.configure);
-        if !needs_restart && !configure_changed {
-            return;
-        }
-        match state.last_synced.as_mut() {
-            Some(existing) => existing.configure = snapshot.configure.clone(),
-            None => state.last_synced = Some(snapshot.clone()),
-        }
-        needs_restart
+        state.held_for_recording |= crate::video::recorder::is_recording();
+        let wanted = config.recording.instant_replay.enabled && !state.held_for_recording;
+        next_action(state.phase, wanted, state.last_synced.as_ref(), &snapshot)
     };
+    match action {
+        SyncAction::Keep => {}
+        SyncAction::Start => start(snapshot, false, cx),
+        SyncAction::Restart => start(snapshot, true, cx),
+        SyncAction::Stop => stop(cx),
+        SyncAction::Configure => configure(snapshot, cx),
+    }
+}
 
+fn configure(snapshot: SyncedReplaySnapshot, cx: &mut App) {
     let daemon = crate::state::state(cx).daemon;
-    if cfg!(test) && !daemon.is_running() {
+    let request = snapshot.configure.clone();
+    let target_duration = request.buffer_duration_seconds.unwrap_or_default();
+    STATE.lock().last_synced = Some(snapshot);
+    if daemon_unavailable_in_tests(&daemon) {
         return;
     }
-
-    let target_duration = config.recording.instant_replay.duration_seconds;
-    if needs_restart {
-        launch(snapshot, target_duration, cx);
-        return;
-    }
-
-    let configure_request = snapshot.configure;
     cx.spawn(async move |cx| {
         let result = cx
             .background_executor()
-            .spawn(async move { daemon.instant_replay().configure(&configure_request) })
+            .spawn(async move { daemon.instant_replay().configure(&request) })
             .await;
         cx.update(|cx| match result {
             Ok(status) => {
-                apply_status(status, Some(target_duration));
-                crate::windows::recording_control::video_settings::notify_recording_views_only(cx);
+                let status = with_target_duration(status, target_duration);
+                STATE.lock().apply_daemon_status(status);
+                refresh_ui(cx);
             }
             Err(error) => {
                 eprintln!("[instant-replay] configure failed: {error}");
+                crate::windows::toast::Toast::show(
+                    cx,
+                    "Instant Replay settings not applied",
+                    error.to_string(),
+                );
             }
         });
     })
@@ -808,7 +811,7 @@ pub fn refresh_status(cx: &mut App) {
         return;
     }
     let daemon = crate::state::state(cx).daemon;
-    if cfg!(test) && !daemon.is_running() {
+    if daemon_unavailable_in_tests(&daemon) {
         return;
     }
     cx.spawn(async move |cx| {
@@ -818,7 +821,7 @@ pub fn refresh_status(cx: &mut App) {
             .await;
         if let Ok(status) = result {
             cx.update(|cx| {
-                apply_status(status, None);
+                STATE.lock().apply_daemon_status(status);
                 crate::windows::recording_control::video_settings::notify_recording_views_only(cx);
             });
         }
@@ -826,129 +829,53 @@ pub fn refresh_status(cx: &mut App) {
     .detach();
 }
 
-pub fn pause_for_recording(daemon: &DaemonHandle) -> bool {
-    let was_active = ACTIVE.swap(false, Ordering::SeqCst);
-    let was_starting = STARTING.swap(false, Ordering::SeqCst);
-    if !was_active && !was_starting {
-        return false;
-    }
-    let transition = TRANSITIONS.begin();
-    SAVING.store(false, Ordering::SeqCst);
-    PAUSED_FOR_RECORDING.store(true, Ordering::SeqCst);
-    let signal = {
+pub fn pause_for_recording(daemon: &DaemonHandle) {
+    let (was_running, signal) = {
         let mut state = STATE.lock();
-        state.status.active = false;
-        state.status.saving = false;
-        state.last_synced = None;
-        state.signal_tx.clone()
+        state.held_for_recording = true;
+        let was_running = state.phase != Phase::Idle;
+        if matches!(state.phase, Phase::Active | Phase::Interrupted) {
+            state.enter_idle();
+        }
+        (was_running, state.signal_tx.clone())
     };
+    if !was_running {
+        return;
+    }
     if daemon.is_running() {
-        stop_daemon_replay(daemon, transition);
+        if let Err(error) = daemon.instant_replay().stop() {
+            eprintln!("[instant-replay] pause for recording stop failed: {error}");
+        }
     }
     if let Some(signal) = signal {
         let _ = signal.try_send(CoordinatorSignal::RefreshUi);
     }
-    true
 }
 
-pub fn resume_after_recording(cx: &mut App) {
-    if !PAUSED_FOR_RECORDING.swap(false, Ordering::SeqCst) {
-        return;
-    }
-    if crate::state::state(cx)
-        .config
-        .get()
-        .recording
-        .instant_replay
-        .enabled
-    {
-        start(cx);
-        return;
-    }
-    refresh_ui(cx);
-}
-
-pub(crate) fn resume_after_recording_with_daemon(daemon: &DaemonHandle) {
-    if !PAUSED_FOR_RECORDING.load(Ordering::SeqCst) {
-        return;
-    }
-    let (signal, start_request) = {
-        let state = STATE.lock();
-        (state.signal_tx.clone(), state.last_start_request.clone())
-    };
-    if let Some(signal) = signal {
-        if signal
-            .try_send(CoordinatorSignal::ResumeAfterRecording)
-            .is_ok()
-        {
+pub fn resume_after_recording() {
+    let signal = {
+        let mut state = STATE.lock();
+        if !std::mem::take(&mut state.held_for_recording) {
             return;
         }
-    }
-    if !PAUSED_FOR_RECORDING.swap(false, Ordering::SeqCst) {
-        return;
-    }
-    let Some(request) = start_request else {
-        return;
+        state.signal_tx.clone()
     };
-    if cfg!(test) && !daemon.is_running() {
-        return;
-    }
-    let daemon = daemon.clone();
-    let transition = TRANSITIONS.begin();
-    let _ = std::thread::Builder::new()
-        .name("instant-replay-resume".into())
-        .spawn(
-            move || match start_daemon_replay(&daemon, &request, transition) {
-                Some(Ok(status)) => apply_status(status, request.buffer_duration_seconds),
-                Some(Err(error)) => {
-                    eprintln!("[instant-replay] resume after recording failed: {error}");
-                }
-                None => {}
-            },
-        );
-}
-
-pub(crate) fn resume_after_recording_idle() {
-    let daemon = STATE.lock().last_daemon.clone();
-    if let Some(daemon) = daemon {
-        resume_after_recording_with_daemon(&daemon);
-        return;
-    }
-    let signal = STATE.lock().signal_tx.clone();
     if let Some(signal) = signal {
         let _ = signal.try_send(CoordinatorSignal::ResumeAfterRecording);
     }
 }
 
-pub fn auto_start_if_enabled(cx: &mut App) {
-    if !is_supported(Feature::InstantReplay) {
-        return;
-    }
-    if crate::state::state(cx)
-        .config
-        .get()
-        .recording
-        .instant_replay
-        .enabled
-    {
-        start(cx);
-    }
-}
-
 pub fn shutdown(daemon: &DaemonHandle) {
-    let transition = TRANSITIONS.begin();
-    PAUSED_FOR_RECORDING.store(false, Ordering::SeqCst);
-    SAVING.store(false, Ordering::SeqCst);
-    let was_starting = STARTING.swap(false, Ordering::SeqCst);
-    let was_active = ACTIVE.swap(false, Ordering::SeqCst);
-    {
+    let was_running = {
         let mut state = STATE.lock();
-        state.status = InstantReplayStatus::default();
-        state.last_synced = None;
+        let was_running = state.phase != Phase::Idle;
+        state.enter_idle();
+        state.held_for_recording = false;
         state.signal_tx = None;
-    }
-    if (was_active || was_starting) && daemon.is_running() {
-        stop_daemon_replay(daemon, transition);
+        was_running
+    };
+    if was_running && daemon.is_running() {
+        let _ = daemon.instant_replay().stop();
     }
     #[cfg(windows)]
     crate::system::raw_input_hotkeys::stop();
@@ -957,7 +884,6 @@ pub fn shutdown(daemon: &DaemonHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone as _;
 
     #[test]
     fn build_start_request_maps_settings_and_coerces_prores_codec() {
@@ -1021,32 +947,6 @@ mod tests {
     }
 
     #[test]
-    fn replay_output_path_uses_replay_type_and_avoids_collisions() {
-        let dir = tempfile::tempdir().unwrap();
-        let at = chrono::Local
-            .with_ymd_and_hms(2026, 12, 19, 14, 30, 5)
-            .unwrap();
-        let first = replay_output_path(dir.path(), "", "mp4", at).unwrap();
-        assert_eq!(
-            first.file_name().and_then(|name| name.to_str()),
-            Some("Replay 2026-12-19 at 14.30.05.mp4")
-        );
-        std::fs::write(&first, b"clip").unwrap();
-
-        let second = replay_output_path(dir.path(), "", "mp4", at).unwrap();
-        assert_eq!(
-            second.file_name().and_then(|name| name.to_str()),
-            Some("Replay 2026-12-19 at 14.30.05 2.mp4")
-        );
-
-        let custom = replay_output_path(dir.path(), "%type-%Y", "mkv", at).unwrap();
-        assert_eq!(
-            custom.file_name().and_then(|name| name.to_str()),
-            Some("Replay-2026.mkv")
-        );
-    }
-
-    #[test]
     fn color_hex_formats_six_digit_hex_strings() {
         assert_eq!(color_hex(Srgba::parse("#3b82f6").to_hsla()), "#3b82f6");
         assert_eq!(color_hex(Srgba::parse("#0a0a12").to_hsla()), "#0a0a12");
@@ -1084,19 +984,6 @@ mod tests {
     }
 
     #[test]
-    fn returning_to_the_default_microphone_is_not_a_live_change() {
-        let mut config = SettingsConfig::default();
-        let default_mic = build_configure_request(&config, true, "#3b82f6".into());
-        config.recording.selected_mic_id = Some("mic-1".into());
-        config.recording.selected_mic_name = Some("Studio Mic".into());
-        let studio_mic = build_configure_request(&config, true, "#3b82f6".into());
-
-        assert!(microphone_reset_to_default(&studio_mic, &default_mic));
-        assert!(!microphone_reset_to_default(&default_mic, &studio_mic));
-        assert!(!microphone_reset_to_default(&studio_mic, &studio_mic));
-    }
-
-    #[test]
     fn classify_replay_error_treats_save_failed_as_non_fatal_without_duplicate_toast() {
         assert_eq!(
             classify_replay_error(&serde_json::json!({
@@ -1124,5 +1011,120 @@ mod tests {
             classify_replay_error(&serde_json::json!({})),
             ReplayErrorDisposition::Fatal("Instant Replay encountered an error".into())
         );
+    }
+
+    fn snapshot(config: &SettingsConfig) -> SyncedReplaySnapshot {
+        SyncedReplaySnapshot {
+            pipeline_start: build_start_request(config, false, true, "#3b82f6".into()),
+            configure: build_configure_request(config, true, "#3b82f6".into()),
+        }
+    }
+
+    #[test]
+    fn sync_waits_for_the_transition_in_flight_and_follows_the_wanted_state() {
+        let config = SettingsConfig::default();
+        let current = snapshot(&config);
+        for phase in [Phase::Starting, Phase::Stopping] {
+            for wanted in [true, false] {
+                assert_eq!(next_action(phase, wanted, None, &current), SyncAction::Keep);
+            }
+        }
+        let action = |phase, wanted| next_action(phase, wanted, Some(&current), &current);
+        assert_eq!(action(Phase::Idle, true), SyncAction::Start);
+        assert_eq!(action(Phase::Idle, false), SyncAction::Keep);
+        assert_eq!(action(Phase::Active, false), SyncAction::Stop);
+        assert_eq!(action(Phase::Active, true), SyncAction::Keep);
+    }
+
+    #[test]
+    fn sync_configures_device_changes_and_restarts_for_pipeline_changes() {
+        let config = SettingsConfig::default();
+        let current = snapshot(&config);
+
+        let mut device_change = config.clone();
+        device_change.recording.selected_mic_id = Some("mic-2".into());
+        assert_eq!(
+            next_action(
+                Phase::Active,
+                true,
+                Some(&current),
+                &snapshot(&device_change)
+            ),
+            SyncAction::Configure
+        );
+
+        assert_eq!(
+            next_action(
+                Phase::Active,
+                true,
+                Some(&snapshot(&device_change)),
+                &current
+            ),
+            SyncAction::Restart
+        );
+
+        let mut pipeline_change = config;
+        pipeline_change.recording.frame_rate = 120;
+        assert_eq!(
+            next_action(
+                Phase::Active,
+                true,
+                Some(&current),
+                &snapshot(&pipeline_change)
+            ),
+            SyncAction::Restart
+        );
+    }
+
+    #[test]
+    fn repeated_daemon_exits_stop_rearming_until_a_full_buffer_is_reached() {
+        let mut state = ReplayCoordinatorState::new();
+        for _ in 0..MAX_UNEXPECTED_EXITS {
+            assert!(!state.record_unexpected_exit());
+        }
+        assert!(state.record_unexpected_exit());
+
+        state.phase = Phase::Active;
+        state.apply_daemon_status(InstantReplayStatus {
+            active: true,
+            buffered_seconds: 30.0,
+            target_duration_seconds: 30,
+            ..InstantReplayStatus::default()
+        });
+        assert!(!state.record_unexpected_exit());
+    }
+
+    #[test]
+    fn late_daemon_status_cannot_rearm_a_stopped_replay() {
+        let phase_after = |phase, active| {
+            let mut state = ReplayCoordinatorState::new();
+            state.phase = phase;
+            state.apply_daemon_status(InstantReplayStatus {
+                active,
+                ..InstantReplayStatus::default()
+            });
+            state.phase
+        };
+        for phase in [Phase::Idle, Phase::Starting, Phase::Stopping] {
+            assert_eq!(phase_after(phase, true), phase);
+            assert_eq!(phase_after(phase, false), phase);
+        }
+        assert_eq!(phase_after(Phase::Active, false), Phase::Interrupted);
+        assert_eq!(phase_after(Phase::Interrupted, true), Phase::Active);
+    }
+
+    #[test]
+    fn an_interrupted_replay_waits_for_the_daemon_but_can_still_be_stopped() {
+        let config = SettingsConfig::default();
+        let current = snapshot(&config);
+        let action = |wanted, next: &SyncedReplaySnapshot| {
+            next_action(Phase::Interrupted, wanted, Some(&current), next)
+        };
+        assert_eq!(action(true, &current), SyncAction::Keep);
+        assert_eq!(action(false, &current), SyncAction::Stop);
+
+        let mut changed = config;
+        changed.recording.selected_mic_id = Some("mic-2".into());
+        assert_eq!(action(true, &snapshot(&changed)), SyncAction::Restart);
     }
 }

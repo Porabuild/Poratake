@@ -189,7 +189,7 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
     private let saveQueue = DispatchQueue(label: "com.porabuild.poratake.instant-replay.save", qos: .utility)
 
     var onStateChanged: (@MainActor (InstantReplayStatusPayload) -> Void)?
-    var onError: (@MainActor (String, String) -> Void)?
+    var onError: (@MainActor (String, String, Bool) -> Void)?
 
     private func withStateLock<T>(_ body: () throws -> T) rethrows -> T {
         stateLock.lock()
@@ -222,9 +222,44 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
     }
 
     @MainActor private var activeStartTask: Task<InstantReplayStatusPayload, Error>?
+    @MainActor private var recoveryTask: Task<Void, Never>?
+    @MainActor private var recovery = InstantReplayRecovery()
+    @MainActor private var startupFailure: Error?
+    @MainActor private lazy var systemChanges = SystemChangeObserver()
 
     @MainActor
     func start(_ requestedConfig: InstantReplayConfig) async throws -> InstantReplayStatusPayload {
+        guard activeStartTask == nil else {
+            throw RecorderError.invalidState("Instant replay is already starting")
+        }
+        cancelRecovery()
+        let pendingRecovery = recoveryTask
+        let startTask: Task<InstantReplayStatusPayload, Error> = Task { @MainActor in
+            await pendingRecovery?.value
+            return try await self.beginSession(requestedConfig)
+        }
+        activeStartTask = startTask
+        defer {
+            activeStartTask = nil
+        }
+        return try await startTask.value
+    }
+
+    @MainActor
+    func stop() async -> InstantReplayStatusPayload {
+        cancelRecovery()
+        let pendingStart = activeStartTask
+        await recoveryTask?.value
+        _ = try? await pendingStart?.value
+        return await endSession()
+    }
+
+    func discardBuffer() {
+        withStateLock { shared.ringBuffer }?.reset()
+    }
+
+    @MainActor
+    private func beginSession(_ requestedConfig: InstantReplayConfig) async throws -> InstantReplayStatusPayload {
         let canStart = withStateLock { () -> Bool in
             guard !shared.active, !shared.starting, !shared.stopping else { return false }
             shared.starting = true
@@ -236,41 +271,36 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
             throw RecorderError.invalidState("Instant replay is already starting, active, or stopping")
         }
 
-        let startTask: Task<InstantReplayStatusPayload, Error> = Task { @MainActor in
-            self.config = requestedConfig
-            do {
-                try await self.startCapture(requestedConfig)
-                let currentStatus = self.getStatus()
-                self.onStateChanged?(currentStatus)
-                return currentStatus
-            } catch {
-                await self.rollbackFailedStart()
-                throw error
-            }
+        config = requestedConfig
+        startupFailure = nil
+        do {
+            try await startCapture(requestedConfig)
+        } catch {
+            await rollbackFailedStart()
+            throw error
         }
-        activeStartTask = startTask
-        defer {
-            activeStartTask = nil
-        }
-        return try await startTask.value
+        let currentStatus = getStatus()
+        onStateChanged?(currentStatus)
+        return currentStatus
     }
 
     @MainActor
-    func stop() async -> InstantReplayStatusPayload {
-        if let pendingStart = activeStartTask {
-            _ = try? await pendingStart.value
-        }
+    private func endSession() async -> InstantReplayStatusPayload {
+        guard claimSessionEnd() else { return getStatus() }
+        return await finishSession()
+    }
 
-        let shouldStop = withStateLock { () -> Bool in
+    private func claimSessionEnd() -> Bool {
+        withStateLock {
             guard shared.active, !shared.stopping else { return false }
             shared.stopping = true
             shared.active = false
             return true
         }
-        guard shouldStop else {
-            return getStatus()
-        }
+    }
 
+    @MainActor
+    private func finishSession() async -> InstantReplayStatusPayload {
         streamFailures.markStopping()
         await teardownActiveCapture()
         hudPanel.hide()
@@ -278,6 +308,45 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
         let finalStatus = getStatus()
         onStateChanged?(finalStatus)
         return finalStatus
+    }
+
+    @MainActor
+    private func cancelRecovery() {
+        recovery.cancel()
+        systemChanges.stop()
+    }
+
+    @MainActor
+    private func handleSystemChange() {
+        guard recovery.systemChanged() else { return }
+        recoveryTask = Task { @MainActor in
+            await self.runRecovery()
+        }
+    }
+
+    @MainActor
+    private func runRecovery() async {
+        while recovery.takeAttempt() {
+            await attemptRecovery()
+        }
+        recoveryTask = nil
+    }
+
+    @MainActor
+    private func attemptRecovery() async {
+        do {
+            _ = try await beginSession(config)
+            guard recovery.succeeded(at: ProcessInfo.processInfo.systemUptime) else {
+                _ = await endSession()
+                return
+            }
+            systemChanges.stop()
+        } catch {
+            guard recovery.isPending,
+                  InstantReplayFailureDisposition(error: error, source: .stream) == .fatal else { return }
+            cancelRecovery()
+            onError?("CAPTURE_ERROR", error.localizedDescription, true)
+        }
     }
 
     @MainActor
@@ -489,9 +558,16 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
 
     @MainActor
     private func startCapture(_ config: InstantReplayConfig) async throws {
+        #if RECORDING_TIMELINE_TEST
+        if let testCapture {
+            try await testCapture(config)
+            return try activateSession()
+        }
+        #endif
+        let hudWindowID = hudPanel.prepare()
         let content = try await SCShareableContent.excludingDesktopWindows(
             false,
-            onScreenWindowsOnly: true
+            onScreenWindowsOnly: false
         )
         let displayID = try recordingDisplayID(
             available: content.displays.map(\.displayID),
@@ -535,16 +611,8 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
             updateDisplayID: true
         )
 
-        var excludedWindowIDs = Set(RecordingCaptureWindowRegistry.shared.currentWindowIDs())
-        var shareableWindows = content.windows
-        if let hudWindowID = hudPanel.windowID {
-            excludedWindowIDs.insert(hudWindowID)
-            if !shareableWindows.contains(where: { $0.windowID == hudWindowID }),
-               let refreshed = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) {
-                shareableWindows = refreshed.windows
-            }
-        }
-        let excludedWindows = shareableWindows.filter { excludedWindowIDs.contains($0.windowID) }
+        let excludedWindowIDs = Set(RecordingCaptureWindowRegistry.shared.currentWindowIDs() + [hudWindowID].compactMap { $0 })
+        let excludedWindows = content.windows.filter { excludedWindowIDs.contains($0.windowID) }
         let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
 
         let needsAudio = config.includeAudio || config.micEnabled
@@ -711,6 +779,12 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
             defer { group.cancelAll() }
             try await group.next()
         }
+        try activateSession()
+    }
+
+    @MainActor
+    private func activateSession() throws {
+        if let startupFailure { throw startupFailure }
         withStateLock {
             shared.starting = false
             shared.active = true
@@ -797,7 +871,6 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
         mixerToCancel?.cancel()
         audioQueueToCancel?.cancel()
 
-        assetWriter?.delegate = nil
         if assetWriter?.status == .writing {
             assetWriter?.cancelWriting()
         }
@@ -878,31 +951,43 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
         guard streamFailures.enqueue(error, from: streamID) else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            for failure in self.streamFailures.drain(from: streamID) {
-                self.handleStreamFailure(failure.error, receivedDuringStop: failure.duringStop)
+            for failure in self.streamFailures.drain(from: streamID) where !failure.duringStop {
+                self.handleFailure(failure.error, source: .stream)
             }
         }
     }
 
+    private func reportPipelineFailure(_ error: Error, sessionID: UInt64) {
+        Task { @MainActor [weak self] in
+            guard let self, self.withStateLock({ self.shared.sessionID }) == sessionID else { return }
+            self.handleFailure(error, source: .pipeline)
+        }
+    }
+
     @MainActor
-    private func handleStreamFailure(_ error: Error, receivedDuringStop: Bool) {
-        let (isActive, isStarting, isStopping) = withStateLock {
-            (shared.active, shared.starting, shared.stopping)
-        }
-        if isStopping || receivedDuringStop {
-            return
-        }
-        guard isActive || isStarting else { return }
-        if isStarting {
+    private func handleFailure(_ error: Error, source: InstantReplayFailureSource) {
+        if withStateLock({ shared.starting }) {
+            startupFailure = startupFailure ?? error
             videoQueue.sync {
                 startupFrame?.finish(throwing: error)
                 startupFrame = nil
             }
             return
         }
-        onError?("CAPTURE_ERROR", error.localizedDescription)
-        Task { @MainActor in
-            _ = await self.stop()
+        guard claimSessionEnd() else { return }
+
+        let disposition = InstantReplayFailureDisposition(error: error, source: source)
+        switch disposition {
+        case .fatal:
+            cancelRecovery()
+        case .interrupted:
+            recovery.interrupted(at: ProcessInfo.processInfo.systemUptime)
+            systemChanges.start { [weak self] in self?.handleSystemChange() }
+        }
+        onError?("CAPTURE_ERROR", error.localizedDescription, disposition == .fatal)
+        recoveryTask = Task { @MainActor in
+            _ = await self.finishSession()
+            await self.runRecovery()
         }
     }
 
@@ -998,6 +1083,16 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
                 pendingVideoFrame = (frame, presentationTime)
             }
         }
+        reportFailedVideoWriter()
+    }
+
+    private func reportFailedVideoWriter() {
+        guard let writer = assetWriter, writer.status == .failed else { return }
+        let sessionID = withStateLock { shared.sessionID }
+        reportPipelineFailure(
+            writer.error ?? RecorderError.capture("Instant replay video writer stopped unexpectedly"),
+            sessionID: sessionID
+        )
     }
 
     private func appendVideoFrame(
@@ -1040,12 +1135,7 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
             adjust: { [weak self] buffer, time in self?.createAdjustedSampleBuffer(buffer, newTime: time) },
             onWrite: { _ in },
             onFailure: { [weak self] error in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let currentSession = self.withStateLock { self.shared.sessionID }
-                    guard currentSession == sessionID else { return }
-                    self.onError?("CAPTURE_ERROR", error.localizedDescription)
-                }
+                self?.reportPipelineFailure(error, sessionID: sessionID)
             }
         )
         guard let mixer = DirectAudioMixer(
@@ -1687,4 +1777,46 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
         }
         return timing
     }
+
+    #if RECORDING_TIMELINE_TEST
+    @MainActor var testCapture: (@MainActor (InstantReplayConfig) async throws -> Void)?
+
+    @MainActor var testIsRecoveryPending: Bool { recovery.isPending }
+
+    var testMicrophone: [String?] { [config.micDeviceId, config.micDeviceName] }
+
+    @MainActor
+    func testSettleRecovery() async { await recoveryTask?.value }
+
+    @MainActor
+    func testFail(_ error: Error, source: InstantReplayFailureSource) {
+        handleFailure(error, source: source)
+    }
+
+    @MainActor
+    func testInstallWriter(
+        _ writer: AVAssetWriter,
+        videoInput: AVAssetWriterInput,
+        adaptor: AVAssetWriterInputPixelBufferAdaptor,
+        audioInput: AVAssetWriterInput?
+    ) {
+        assetWriter = writer
+        self.videoInput = videoInput
+        pixelBufferAdaptor = adaptor
+        withStateLock {
+            shared.sessionStarted = true
+            shared.audioInput = audioInput
+            shared.audioEnabled = audioInput != nil
+        }
+        startAudioMixerIfReady()
+    }
+
+    func testFailAudio(_ error: Error) {
+        withStateLock { shared.audioBufferQueue }?.reportFailure(error)
+    }
+
+    func testAppendFrame(_ frame: CVPixelBuffer, at time: CMTime) {
+        videoQueue.sync { appendPixelBufferToWriter(frame, at: time) }
+    }
+    #endif
 }

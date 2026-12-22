@@ -1,3 +1,6 @@
+use gpui::{point, px, Pixels, Point};
+use herogpui::gpui;
+
 pub const ROOT_RADIUS: f32 = 2.0;
 /// `rounded-sm` — `calc(var(--radius) * 0.5)`.
 pub const RADIUS_SM: f32 = ROOT_RADIUS * 0.5;
@@ -24,6 +27,12 @@ pub const EYEBROW_TEXT_SIZE: f32 = 11.0;
 pub const TITLE_BAR_HEIGHT: f32 = 40.0;
 pub const EDITOR_TITLE_BAR_HEIGHT: f32 = 48.0;
 pub const TITLE_BAR_GAP: f32 = 4.0;
+pub const TITLE_BAR_PILL_HEIGHT: f32 = 36.0;
+pub const TRAFFIC_LIGHT_SIZE: f32 = 14.0;
+pub const EDITOR_TRAFFIC_LIGHTS: Point<Pixels> = point(
+    px(14.0),
+    px(PANEL_INSET + (TITLE_BAR_PILL_HEIGHT - TRAFFIC_LIGHT_SIZE) / 2.0),
+);
 pub const TOOL_BUTTON_ICON: f32 = 16.0;
 pub const TOOL_OPTION_HEIGHT: f32 = 28.0;
 pub const TOOL_OPTION_RADIUS: f32 = RADIUS_3XL;
@@ -429,8 +438,6 @@ pub fn preview_origin(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::px;
-    use herogpui::gpui;
 
     use crate::windows::video_editor::timeline::TRACK_HEIGHT;
     use herogpui::components::Size;

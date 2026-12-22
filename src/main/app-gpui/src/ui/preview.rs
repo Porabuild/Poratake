@@ -155,6 +155,9 @@ pub fn pill(
 }
 
 fn readable_on(fill: gpui::Hsla, theme: &ThemeVars) -> gpui::Hsla {
+    if fill == theme.primary {
+        return theme.primary_foreground;
+    }
     let fill = Srgba::from_hsla(fill);
     let contrast = |color| contrast_ratio(Srgba::from_hsla(color), fill);
     if contrast(theme.background) > contrast(theme.foreground) {
@@ -173,12 +176,17 @@ struct HoverTint {
 
 impl RenderOnce for HoverTint {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (hover, hovered) = crate::ui::primitives::hover_flag(&self.id, window, cx);
-        let tint = self.hover_foreground.filter(|_| hovered);
+        let hover = window.use_keyed_state(self.id.clone(), cx, |_, _| false);
+        let tint = self.hover_foreground.filter(|_| *hover.read(cx));
         div()
             .id(self.id)
             .flex()
-            .on_hover(move |over, _, cx| crate::ui::primitives::track_hover(&hover, *over, cx))
+            .on_hover(move |over, _, cx| {
+                hover.update(cx, |hovered, cx| {
+                    *hovered = *over;
+                    cx.notify();
+                })
+            })
             .child(
                 self.button.child(
                     div()
@@ -278,7 +286,7 @@ mod tests {
     fn hovered_preview_controls_stay_readable_in_every_theme() {
         for preset in APP_THEME_PRESETS {
             for mode in [ThemeMode::Light, ThemeMode::Dark] {
-                let theme = ThemeVars::for_preset(preset, mode);
+                let theme = ThemeVars::for_preset(preset, mode, false);
                 for fill in [theme.primary, theme.destructive] {
                     let ratio = contrast_ratio(
                         Srgba::from_hsla(readable_on(fill, &theme)),

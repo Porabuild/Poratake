@@ -1073,10 +1073,12 @@ impl RecordingControl {
         let supports_mkv = video_settings::supports_mkv_container(
             crate::state::cached_recorder_capabilities(cx).as_ref(),
         );
+        let needs_project = self.camera || self.selected_ios_id.is_some();
         #[cfg(not(target_os = "macos"))]
-        match recorder::create_recording_output_for_store(
+        match recorder::create_recording_output(
             &crate::state::state(cx).config,
             supports_mkv,
+            needs_project,
         ) {
             Ok(project) => self.start_after_handoff(project, excluded_window_ids, window, cx),
             Err(error) => self.project_creation_failed(error, cx),
@@ -1110,7 +1112,12 @@ impl RecordingControl {
                 }
                 let mut prepared = Some(match protection {
                     Ok(_) => Ok(smol::unblock(move || {
-                        recorder::create_recording_output_for_store(&service.config, supports_mkv)
+                        crate::video::instant_replay::pause_for_recording(&service.daemon);
+                        recorder::create_recording_output(
+                            &service.config,
+                            supports_mkv,
+                            needs_project,
+                        )
                     })
                     .await),
                     Err(error) => Err(error),
@@ -1129,7 +1136,11 @@ impl RecordingControl {
                     }
                     cx.notify();
                 });
-                if let Some(Ok(Ok(project))) = prepared {
+                let Some(abandoned) = prepared else {
+                    return;
+                };
+                crate::video::instant_replay::resume_after_recording();
+                if let Ok(Ok(project)) = abandoned {
                     smol::unblock(move || {
                         remove_recording_output_if_empty(&project);
                     })
@@ -1171,6 +1182,7 @@ impl RecordingControl {
 
     fn project_creation_failed(&self, error: std::io::Error, cx: &mut Context<Self>) {
         eprintln!("[recorder] {error}");
+        crate::video::instant_replay::resume_after_recording();
         #[cfg(target_os = "macos")]
         {
             recorder::release_camera_protection(&crate::state::state(cx).daemon);
@@ -1182,6 +1194,26 @@ impl RecordingControl {
         }
         set_pre_recording_escape(true, cx);
         crate::windows::toast::Toast::show(cx, "Recording failed", error.to_string());
+    }
+
+    fn capture_pixel_size(&self, cx: &mut App) -> (u32, u32) {
+        if self.selected_ios_id.is_some() {
+            return crate::system::work_area::FALLBACK_PIXEL_SIZE;
+        }
+        #[cfg(target_os = "macos")]
+        let scale = display_for_rect(cx, self.rect)
+            .map(|display| crate::system::work_area::capture_scale_factor(display.as_ref(), cx))
+            .unwrap_or(1.0);
+        #[cfg(not(target_os = "macos"))]
+        let scale = {
+            let _ = cx;
+            1.0
+        };
+        crate::system::work_area::scaled_pixel_size(
+            self.rect.width as f32,
+            self.rect.height as f32,
+            scale,
+        )
     }
 
     fn start_after_handoff(
@@ -1207,6 +1239,10 @@ impl RecordingControl {
             recording.container =
                 recorder::resolved_direct_container(&recording.container, supports_mkv);
         }
+        recording.codec = video_settings::effective_codec(
+            &recording.codec,
+            crate::state::cached_recorder_capabilities(cx).as_ref(),
+        );
         let config = RecordingConfig {
             x: self.rect.x,
             y: self.rect.y,
@@ -1226,6 +1262,7 @@ impl RecordingControl {
             track_cursor: !is_direct,
             frame_rate: recording.frame_rate,
             output_path: project.clone(),
+            pixel_size: self.capture_pixel_size(cx),
             settings: recording,
         };
 

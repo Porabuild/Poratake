@@ -17,6 +17,8 @@ const PLACEHOLDER_FLOOR: f32 = 5.0;
 const FIELD_TINT_DARK: f32 = 0.065;
 const FIELD_TINT_LIGHT: f32 = 0.075;
 const CONTENT_SURFACE_CONTRAST_FLOOR: f32 = 9.0;
+#[cfg(test)]
+const ACCENT_FOREGROUND_FLOOR: f32 = 4.5;
 
 #[derive(Clone, Debug)]
 pub struct ThemeVars {
@@ -68,12 +70,16 @@ pub struct ThemeVars {
 
 impl Default for ThemeVars {
     fn default() -> Self {
-        Self::resolve(&get_theme_preset(DEFAULT_THEME_ID).dark, ThemeMode::Dark)
+        Self::resolve(
+            &get_theme_preset(DEFAULT_THEME_ID).dark,
+            ThemeMode::Dark,
+            false,
+        )
     }
 }
 
 impl ThemeVars {
-    pub fn resolve(variant: &ThemeVariant, mode: ThemeMode) -> Self {
+    pub fn resolve(variant: &ThemeVariant, mode: ThemeMode, reduced_transparency: bool) -> Self {
         let dark = matches!(mode, ThemeMode::Dark);
         let bg_srgb = Srgba::parse(variant.bg);
         let surface_srgb = Srgba::parse(variant.surface);
@@ -194,7 +200,11 @@ impl ThemeVars {
         let hairline_soft = foreground.opacity(0.03);
         let hairline = foreground.opacity(0.09);
         let hairline_strong = foreground.opacity(0.15);
-        let popover_surface = overlay.opacity(if dark { 0.94 } else { 0.96 });
+        let popover_surface = match (reduced_transparency, dark) {
+            (true, _) => overlay,
+            (false, true) => overlay.opacity(0.94),
+            (false, false) => overlay.opacity(0.96),
+        };
         let sidebar_row_hover = foreground.opacity(if dark { 0.035 } else { 0.06 });
         let sidebar_row_active = if dark {
             content_surface_fill
@@ -255,12 +265,16 @@ impl ThemeVars {
         }
     }
 
-    pub fn for_preset(preset: &AppThemePreset, mode: ThemeMode) -> Self {
+    pub fn for_preset(
+        preset: &AppThemePreset,
+        mode: ThemeMode,
+        reduced_transparency: bool,
+    ) -> Self {
         let variant = match mode {
             ThemeMode::Light => &preset.light,
             _ => &preset.dark,
         };
-        Self::resolve(variant, mode)
+        Self::resolve(variant, mode, reduced_transparency)
     }
 }
 
@@ -284,17 +298,43 @@ struct ActiveMode(ThemeMode);
 
 impl gpui::Global for ActiveMode {}
 
+struct ActiveReducedTransparency(bool);
+
+impl gpui::Global for ActiveReducedTransparency {}
+
 pub fn init_theme(cx: &mut App, appearance_mode: ThemeMode, theme_id: &str) {
+    let reduced_transparency = crate::system::reduced_transparency::enabled();
+    install_theme(cx, appearance_mode, theme_id, reduced_transparency);
+}
+
+fn install_theme(
+    cx: &mut App,
+    appearance_mode: ThemeMode,
+    theme_id: &str,
+    reduced_transparency: bool,
+) {
     let preset = get_theme_preset(theme_id);
-    let vars = ThemeVars::for_preset(preset, appearance_mode);
+    let vars = ThemeVars::for_preset(preset, appearance_mode, reduced_transparency);
     cx.set_global(ActiveTheme(vars.clone()));
     cx.set_global(ActiveMode(appearance_mode));
+    cx.set_global(ActiveReducedTransparency(reduced_transparency));
     let dark = matches!(appearance_mode, ThemeMode::Dark);
     herogpui::theme::set_theme(super::bridge::to_herogpui(&vars, dark), cx);
 }
 
 pub fn update_theme(cx: &mut App, appearance_mode: ThemeMode, theme_id: &str) {
     init_theme(cx, appearance_mode, theme_id);
+    cx.refresh_windows();
+}
+
+pub fn sync_reduced_transparency(cx: &mut App, theme_id: &str, reduced_transparency: bool) {
+    let applied = cx
+        .try_global::<ActiveReducedTransparency>()
+        .is_some_and(|active| active.0);
+    if applied == reduced_transparency {
+        return;
+    }
+    install_theme(cx, active_mode(cx), theme_id, reduced_transparency);
     cx.refresh_windows();
 }
 
@@ -321,7 +361,7 @@ mod tests {
     };
 
     fn assert_apply_variant(preset_id: &str, variant: &ThemeVariant, mode: ThemeMode) {
-        let vars = ThemeVars::resolve(variant, mode);
+        let vars = ThemeVars::resolve(variant, mode, false);
         let dark = matches!(mode, ThemeMode::Dark);
         let bg_srgb = Srgba::parse(variant.bg);
         let surface_srgb = Srgba::parse(variant.surface);
@@ -358,6 +398,11 @@ mod tests {
             vars.popover_surface,
             expected_overlay.opacity(if dark { 0.94 } else { 0.96 }),
             "{preset_id} popover-surface"
+        );
+        assert_eq!(
+            ThemeVars::resolve(variant, mode, true).popover_surface,
+            expected_overlay,
+            "{preset_id} reduced-transparency popover-surface"
         );
         assert_eq!(
             vars.default,
@@ -471,6 +516,14 @@ mod tests {
             "{preset_id} {mode:?} fg/muted visual hierarchy gap"
         );
 
+        assert!(
+            contrast_ratio(
+                Srgba::parse(variant.accent),
+                Srgba::parse(variant.accent_fg)
+            ) >= ACCENT_FOREGROUND_FLOOR,
+            "{preset_id} {mode:?} accent/accent-foreground contrast"
+        );
+
         let field_on_content = mix_srgb(fg_srgb, content_srgb, field_tint);
         let field_on_panel = mix_srgb(fg_srgb, content_surface_srgb, field_tint);
         let field_on_surface = mix_srgb(fg_srgb, surface_srgb, field_tint);
@@ -508,11 +561,11 @@ mod tests {
             assert_apply_variant(preset.id, &preset.light, ThemeMode::Light);
             assert_apply_variant(preset.id, &preset.dark, ThemeMode::Dark);
             assert_eq!(
-                ThemeVars::for_preset(preset, ThemeMode::Light).background,
+                ThemeVars::for_preset(preset, ThemeMode::Light, false).background,
                 Srgba::parse(preset.light.bg).to_hsla()
             );
             assert_eq!(
-                ThemeVars::for_preset(preset, ThemeMode::Dark).accent,
+                ThemeVars::for_preset(preset, ThemeMode::Dark, false).accent,
                 Srgba::parse(preset.dark.accent).to_hsla()
             );
         }
@@ -521,15 +574,40 @@ mod tests {
         assert_eq!(get_theme_preset("missing").id, DEFAULT_THEME_ID);
     }
 
+    #[herogpui::test]
+    fn changing_reduced_transparency_rebuilds_the_active_theme(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            herogpui::init(cx);
+            install_theme(cx, ThemeMode::Light, "nord", false);
+            let translucent = active_theme(cx);
+            assert_eq!(
+                translucent.popover_surface,
+                translucent.overlay.opacity(0.96)
+            );
+
+            sync_reduced_transparency(cx, "nord", true);
+            let opaque = active_theme(cx);
+            assert_eq!(opaque.popover_surface, translucent.overlay);
+            assert_eq!(opaque.accent, translucent.accent);
+            assert_eq!(active_mode(cx), ThemeMode::Light);
+
+            sync_reduced_transparency(cx, "nord", false);
+            assert_eq!(
+                active_theme(cx).popover_surface,
+                translucent.popover_surface
+            );
+        });
+    }
+
     #[test]
     fn default_poracode_content_surface_fill_matches_poracode_reference() {
         let preset = get_theme_preset(DEFAULT_THEME_ID);
-        let dark = ThemeVars::resolve(&preset.dark, ThemeMode::Dark);
+        let dark = ThemeVars::resolve(&preset.dark, ThemeMode::Dark, false);
         assert_eq!(
             dark.content_surface_fill,
             Srgba::from_hex("#1b1b20").to_hsla()
         );
-        let light = ThemeVars::resolve(&preset.light, ThemeMode::Light);
+        let light = ThemeVars::resolve(&preset.light, ThemeMode::Light, false);
         let light_panel = Srgba::from_hsla(light.content_surface_fill);
         let reference_light = Srgba::from_hex("#e7e7e9");
         assert!((light_panel.r - reference_light.r).abs() <= 1.0 / 255.0 + 1e-4);
@@ -540,7 +618,7 @@ mod tests {
     #[test]
     fn muted_derivation_matches_direct_color_math() {
         let preset = get_theme_preset(DEFAULT_THEME_ID);
-        let dark = ThemeVars::resolve(&preset.dark, ThemeMode::Dark);
+        let dark = ThemeVars::resolve(&preset.dark, ThemeMode::Dark, false);
         let expected = derive_muted_color(
             Srgba::parse(preset.dark.fg),
             &[
@@ -578,7 +656,7 @@ mod tests {
         assert_eq!(default.dark.content, Some("#0b0b11"));
         assert_eq!(
             get_theme_preset("poracode-legacy").light.accent_fg,
-            "#ffffff"
+            "#000000"
         );
         let ids: Vec<&str> = APP_THEME_PRESETS.iter().map(|preset| preset.id).collect();
         assert_eq!(

@@ -27,7 +27,27 @@ impl AudioSink for MixerDeviceSink {
 
 enum WorkerCommand {
     Acquire(mpsc::Sender<anyhow::Result<(u64, Mixer, bool)>>),
+    Release(u64),
     Invalidate(u64),
+}
+
+struct SinkLease {
+    generation: u64,
+    mixer: Mixer,
+    reused: bool,
+    tx: mpsc::Sender<WorkerCommand>,
+}
+
+impl Drop for SinkLease {
+    fn drop(&mut self) {
+        let _ = self.tx.send(WorkerCommand::Release(self.generation));
+    }
+}
+
+struct SharedSink<T> {
+    generation: u64,
+    sink: T,
+    leases: usize,
 }
 
 struct SoundPlayer {
@@ -48,14 +68,20 @@ impl SoundPlayer {
         Ok(Self { tx })
     }
 
-    fn acquire(&self) -> anyhow::Result<(u64, Mixer, bool)> {
+    fn acquire(&self) -> anyhow::Result<SinkLease> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
             .send(WorkerCommand::Acquire(reply_tx))
             .map_err(|_| anyhow::anyhow!("audio output worker unavailable"))?;
-        reply_rx
+        let (generation, mixer, reused) = reply_rx
             .recv()
-            .map_err(|_| anyhow::anyhow!("audio output worker disconnected"))?
+            .map_err(|_| anyhow::anyhow!("audio output worker disconnected"))??;
+        Ok(SinkLease {
+            generation,
+            mixer,
+            reused,
+            tx: self.tx.clone(),
+        })
     }
 
     fn invalidate(&self, generation: u64) {
@@ -72,23 +98,18 @@ impl SoundPlayer {
         S: Source + Send + 'static,
         F: FnMut() -> anyhow::Result<(S, Duration)>,
     {
-        let (generation, mixer, reused) = self.acquire()?;
-        let Err(error) = play_on_mixer(&mixer, first_source, first_timeout) else {
+        let lease = self.acquire()?;
+        let Err(error) = play_on_mixer(&lease.mixer, first_source, first_timeout) else {
             return Ok(());
         };
-        self.invalidate(generation);
-        if !reused {
+        self.invalidate(lease.generation);
+        if !lease.reused {
             return Err(error);
         }
         let (source, timeout) = retry_source()?;
-        let (retry_generation, retry_mixer, _) = self.acquire()?;
-        match play_on_mixer(&retry_mixer, source, timeout) {
-            Ok(()) => Ok(()),
-            Err(retry_error) => {
-                self.invalidate(retry_generation);
-                Err(retry_error)
-            }
-        }
+        let retry = self.acquire()?;
+        play_on_mixer(&retry.mixer, source, timeout)
+            .inspect_err(|_| self.invalidate(retry.generation))
     }
 }
 
@@ -97,13 +118,14 @@ where
     T: AudioSink,
     O: FnMut() -> anyhow::Result<T>,
 {
-    let mut cached: Option<(u64, T)> = None;
+    let mut shared: Option<SharedSink<T>> = None;
     let mut next_generation = 1_u64;
     while let Ok(command) = rx.recv() {
         match command {
             WorkerCommand::Acquire(reply) => {
-                if let Some((generation, sink)) = &cached {
-                    let _ = reply.send(Ok((*generation, sink.mixer().clone(), true)));
+                if let Some(shared) = &mut shared {
+                    shared.leases += 1;
+                    let _ = reply.send(Ok((shared.generation, shared.sink.mixer().clone(), true)));
                     continue;
                 }
                 match open_sink() {
@@ -111,7 +133,11 @@ where
                         let generation = next_generation;
                         next_generation = next_generation.wrapping_add(1);
                         let mixer = sink.mixer().clone();
-                        cached = Some((generation, sink));
+                        shared = Some(SharedSink {
+                            generation,
+                            sink,
+                            leases: 1,
+                        });
                         let _ = reply.send(Ok((generation, mixer, false)));
                     }
                     Err(error) => {
@@ -119,13 +145,20 @@ where
                     }
                 }
             }
-            WorkerCommand::Invalidate(generation) => {
-                if cached
-                    .as_ref()
-                    .is_some_and(|(current, _)| *current == generation)
-                {
-                    cached = None;
+            WorkerCommand::Release(generation) => {
+                let Some(current) = shared
+                    .as_mut()
+                    .filter(|current| current.generation == generation)
+                else {
+                    continue;
+                };
+                current.leases -= 1;
+                if current.leases == 0 {
+                    shared = None;
                 }
+            }
+            WorkerCommand::Invalidate(generation) => {
+                shared = shared.filter(|current| current.generation != generation);
             }
         }
     }
@@ -389,8 +422,41 @@ mod tests {
         );
     }
 
+    fn play_short(player: &SoundPlayer) -> anyhow::Result<()> {
+        player.play_with(
+            test_source(vec![0.1_f32; 8]),
+            Duration::from_secs(2),
+            || Ok((test_source(vec![0.1_f32; 8]), Duration::from_secs(2))),
+        )
+    }
+
     #[test]
-    fn cached_sink_reuses_device_and_recovers_once_after_disconnect() {
+    fn overlapping_plays_share_the_device_and_the_last_one_releases_it() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(parking_lot::Mutex::new(Vec::<Arc<AtomicBool>>::new()));
+        let opens_for_worker = opens.clone();
+        let stops_for_worker = stops.clone();
+        let player = SoundPlayer::spawn(move || {
+            opens_for_worker.fetch_add(1, Ordering::SeqCst);
+            let (sink, stop) = DrainingTestSink::new(false);
+            stops_for_worker.lock().push(stop);
+            Ok(sink)
+        })
+        .expect("sound worker");
+
+        let lease = player.acquire().expect("held lease");
+        play_short(&player).expect("overlapping play");
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert!(!stops.lock()[0].load(Ordering::Acquire));
+
+        drop(lease);
+        play_short(&player).expect("play after release");
+        assert!(stops.lock()[0].load(Ordering::Acquire));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_shared_sink_that_disconnects_is_reopened_once() {
         let opens = Arc::new(AtomicUsize::new(0));
         let first_stop = Arc::new(parking_lot::Mutex::new(None::<Arc<AtomicBool>>));
         let opens_for_worker = opens.clone();
@@ -405,28 +471,14 @@ mod tests {
         })
         .expect("sound worker");
 
-        let play_once = |player: &SoundPlayer| {
-            player.play_with(
-                test_source(vec![0.1_f32; 8]),
-                Duration::from_secs(2),
-                || Ok((test_source(vec![0.1_f32; 8]), Duration::from_secs(2))),
-            )
-        };
-
-        play_once(&player).expect("first play");
-        play_once(&player).expect("second play reuses cached sink");
-        assert_eq!(opens.load(Ordering::SeqCst), 1);
-
+        let _lease = player.acquire().expect("held lease");
         first_stop
             .lock()
             .as_ref()
             .expect("first sink stop flag")
             .store(true, Ordering::Release);
 
-        play_once(&player).expect("third play recovers by reopening sink once");
-        assert_eq!(opens.load(Ordering::SeqCst), 2);
-
-        play_once(&player).expect("fourth play reuses recovered sink");
+        play_short(&player).expect("play recovers by reopening the sink");
         assert_eq!(opens.load(Ordering::SeqCst), 2);
     }
 

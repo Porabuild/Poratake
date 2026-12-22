@@ -14,7 +14,6 @@ pub mod preview_audio;
 pub mod preview_budget;
 pub mod project;
 pub mod recorder;
-mod replay_transitions;
 pub mod sidecars;
 pub mod transcription;
 

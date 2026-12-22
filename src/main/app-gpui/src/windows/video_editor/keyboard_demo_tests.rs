@@ -3041,6 +3041,10 @@ fn title_reserves_native_window_controls(cx: &mut gpui::TestAppContext) {
     };
     assert_eq!(title.left(), px(expected));
     assert!(title.bottom() <= px(chrome::EDITOR_TITLE_BAR_HEIGHT));
+    assert_eq!(
+        title.center().y,
+        chrome::EDITOR_TRAFFIC_LIGHTS.y + px(chrome::TRAFFIC_LIGHT_SIZE / 2.0)
+    );
 }
 
 #[herogpui::test]

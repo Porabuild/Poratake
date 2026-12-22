@@ -238,18 +238,18 @@ impl VideoEditorWindow {
         let Some(data) = self
             .subtitles
             .as_ref()
+            .map(|data| {
+                subtitle_editor::timeline_cues(
+                    data,
+                    &self.state,
+                    first_frame_duration(&self.state),
+                    format,
+                )
+            })
             .filter(|data| !data.segments.is_empty())
         else {
             return Err("No subtitles to export".to_string());
         };
-        let data = subtitle_editor::subtitles_on_timeline(
-            data,
-            &self.state.segments,
-            first_frame_duration(&self.state),
-        );
-        if data.segments.is_empty() {
-            return Err("No subtitles are left in the edited video".to_string());
-        }
         if let Some(transcription_format) = format.transcription_format() {
             return crate::video::transcription::export_subtitles_file(
                 &data.segments,

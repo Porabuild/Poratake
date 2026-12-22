@@ -6,7 +6,7 @@ impl RecordingControl {
     pub(super) fn persist_pre_recording_preference(
         &self,
         preference: RecordingPreference,
-        cx: &App,
+        cx: &mut App,
     ) {
         if self.mode != Mode::PreRecording {
             return;
@@ -37,6 +37,7 @@ impl RecordingControl {
                 config.all_in_one.recording.camera_enabled = enabled;
             }
         });
+        cx.defer(crate::video::instant_replay::sync_config);
     }
 
     /// AGENTS documents that the microphone, system-sound and camera toggles
@@ -181,9 +182,25 @@ impl RecordingControl {
         true
     }
 
+    pub(super) fn is_direct_recording(&self) -> bool {
+        self.mode == Mode::Recording
+            && self
+                .project
+                .as_deref()
+                .is_some_and(|output| !crate::video::project::is_project(output))
+    }
+
     pub(crate) fn set_camera(&mut self, enabled: bool, cx: &mut Context<Self>) -> bool {
         #[cfg(target_os = "macos")]
         if self.camera_pending || self.camera_protection_pending {
+            return false;
+        }
+        if enabled && self.is_direct_recording() {
+            crate::windows::toast::Toast::show(
+                cx,
+                "Camera unavailable",
+                "This recording is a single video file. Turn the camera on before you start to record it as a Studio project.",
+            );
             return false;
         }
         if enabled

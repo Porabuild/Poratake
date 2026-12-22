@@ -12,6 +12,7 @@ use crate::ui::menu::MenuHandle;
 use crate::ui::toolbar;
 use crate::windows::video_editor::data_editor;
 use crate::windows::video_editor::drawing_overlay;
+use crate::windows::video_editor::focus_picker;
 use crate::windows::video_editor::looks::{self, VisualLook};
 use crate::windows::video_editor::model::{self, FocusPoint, MusicTrack, VideoEditorState};
 use crate::windows::video_editor::panel_kit as kit;
@@ -432,7 +433,7 @@ fn zoom_panel(
 
             if segment.target_mode.as_deref() == Some("manual") {
                 let focus = segment.focus_point.unwrap_or(FocusPoint { x: 0.5, y: 0.5 });
-                children.push(focus_picker(view, focus, theme, cx));
+                children.push(focus_picker::render(view, focus, theme, cx));
             } else {
                 children.push(kit::hint(
                     "Zoom follows cursor position and movement",
@@ -554,109 +555,6 @@ fn zoom_speed_label(value: f64) -> &'static str {
 }
 
 const ZOOM_TARGET_MODES: [(&str, &str); 2] = [("cursor", "Cursor"), ("manual", "Manual")];
-
-fn focus_picker(
-    view: &VideoEditorWindow,
-    focus: FocusPoint,
-    theme: &ThemeVars,
-    cx: &mut Context<VideoEditorWindow>,
-) -> AnyElement {
-    let frame = view.preview_image();
-    let bounds: std::rc::Rc<std::cell::RefCell<Option<gpui::Bounds<gpui::Pixels>>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(None));
-
-    let mut surface = crate::ui::primitives::content_surface(theme)
-        .id("zoom-focus-picker")
-        .relative()
-        .w_full()
-        .h(px(120.0))
-        .overflow_hidden()
-        .cursor_crosshair();
-
-    if let Some(image) = frame {
-        surface = surface.child(
-            gpui::img(image)
-                .absolute()
-                .inset_0()
-                .size_full()
-                .object_fit(gpui::ObjectFit::Contain),
-        );
-    } else {
-        surface = surface.child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(11.0))
-                .text_color(theme.muted_foreground)
-                .child("No frame yet"),
-        );
-    }
-
-    let recorder = bounds.clone();
-    surface = surface.child(
-        gpui::canvas(
-            move |laid_out, _window, _cx| {
-                *recorder.borrow_mut() = Some(laid_out);
-            },
-            |_, (), _, _| {},
-        )
-        .absolute()
-        .inset_0(),
-    );
-
-    surface = surface.child(
-        div()
-            .absolute()
-            .left(gpui::relative(focus.x as f32))
-            .top(gpui::relative(focus.y as f32))
-            .child(
-                div()
-                    .size(px(14.0))
-                    .ml(px(-7.0))
-                    .mt(px(-7.0))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(crate::ui::colors::white(0.9))
-                    .bg(theme.accent.opacity(0.6)),
-            ),
-    );
-
-    let pick = {
-        let bounds = bounds.clone();
-        move |this: &mut VideoEditorWindow,
-              position: gpui::Point<gpui::Pixels>,
-              cx: &mut Context<VideoEditorWindow>| {
-            let Some(area) = *bounds.borrow() else {
-                return;
-            };
-            if area.size.width <= px(0.0) || area.size.height <= px(0.0) {
-                return;
-            }
-            let x = f32::from(position.x - area.left()) / f32::from(area.size.width);
-            let y = f32::from(position.y - area.top()) / f32::from(area.size.height);
-            this.set_zoom_focus_point(x as f64, y as f64, cx);
-        }
-    };
-
-    surface
-        .on_mouse_down(gpui::MouseButton::Left, {
-            let pick = pick.clone();
-            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
-                pick(this, event.position, cx);
-            })
-        })
-        .on_mouse_move(
-            cx.listener(move |this, event: &gpui::MouseMoveEvent, _window, cx| {
-                if event.dragging() {
-                    pick(this, event.position, cx);
-                }
-            }),
-        )
-        .into_any_element()
-}
 
 fn drawing_panel(
     view: &VideoEditorWindow,

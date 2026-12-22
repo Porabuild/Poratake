@@ -1681,7 +1681,7 @@ impl DaemonInner {
         };
 
         if let Some(event) = message.get("event").and_then(Value::as_str) {
-            if event == "system:ready" {
+            if event == poratake_daemon_common::contract::SYSTEM_READY_EVENT {
                 if self.shutting_down.load(Ordering::SeqCst) {
                     return;
                 }

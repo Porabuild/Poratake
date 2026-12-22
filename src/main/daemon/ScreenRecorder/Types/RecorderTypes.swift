@@ -510,6 +510,14 @@ struct RecordingConfig {
         return CGRect(x: x, y: y, width: width, height: height)
     }
     
+    var isDirect: Bool {
+        mode == "direct"
+    }
+
+    var recordsCamera: Bool {
+        cameraEnabled && !isDirect
+    }
+
     var isAreaRecording: Bool {
         captureRect != nil
     }

@@ -424,6 +424,7 @@ impl RecordingControl {
                         config.recording.selected_mic_id = id;
                         config.recording.selected_mic_name = name;
                     });
+                    cx.defer(crate::video::instant_replay::sync_config);
                 }
             }
             crate::system::devices::DeviceKind::Camera => {
