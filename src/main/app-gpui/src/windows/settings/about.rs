@@ -376,7 +376,7 @@ pub fn render(
                 .text_size(px(13.0))
                 .text_color(theme.muted_foreground)
                 .child(
-                    "Capture, annotate, record, edit, and share from one focused workspace on macOS and Windows.",
+                    "Capture, annotate, record, edit, and share from one focused workspace on macOS, Windows, and Linux.",
                 ),
         )
         .child(section_spacing())

@@ -299,10 +299,7 @@ const RECORDING_FRAME_RATES: Options = &[
     ("240", "240 FPS"),
 ];
 
-const CLOUD_PROVIDERS: Options = &[
-    ("rest", "Self-hosted cloud"),
-    ("s3", "S3-compatible storage"),
-];
+const CLOUD_PROVIDERS: Options = &[("rest", "Self-hosted cloud"), ("s3", "S3-compatible")];
 
 const S3_ACLS: Options = &[("private", "Private"), ("public-read", "Public read")];
 

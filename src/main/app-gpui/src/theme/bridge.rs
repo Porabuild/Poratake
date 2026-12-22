@@ -382,6 +382,7 @@ pub fn to_herogpui(vars: &ThemeVars, dark: bool) -> herogpui::theme::Theme {
     theme.colors.scrollbar = vars.scrollbar;
     theme.layout.surface_shadow = vec![app_shadow(SURFACE_SHADOW_ALPHA)];
     theme.layout.overlay_shadow = vec![app_shadow(OVERLAY_SHADOW_ALPHA)];
+    theme.layout.field_shadow = Vec::new();
     theme.layout.overlay_hairline = None;
     theme.appearance = if dark {
         herogpui::theme::Appearance::Dark
@@ -504,6 +505,10 @@ mod tests {
             let theme = to_herogpui(&vars, dark);
             let surface = &theme.layout.surface_shadow;
             let overlay = &theme.layout.overlay_shadow;
+            assert!(
+                theme.layout.field_shadow.is_empty(),
+                "translucent fields must not show a shadow through their fill"
+            );
 
             assert_eq!(surface.len(), 1, "one drop, not HeroUI's stack");
             assert_eq!(surface[0].offset.y, px(20.0));
