@@ -673,7 +673,8 @@ fn capture_history(
         history.update(cx, |history, cx| history.focus_for_parity(window, cx));
     })
     .unwrap();
-    click(cx, handle, 5., 140.);
+    let padding = cx.update(|cx| history.read(cx).list_origin_for_parity()) + point(px(2.), px(2.));
+    click(cx, handle, f32::from(padding.x), f32::from(padding.y));
     capture(
         cx,
         handle,

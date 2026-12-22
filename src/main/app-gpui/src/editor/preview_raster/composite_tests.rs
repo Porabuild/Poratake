@@ -325,7 +325,7 @@ fn composite_layer_appends_incrementally_and_matches_export() {
         &p1,
         &surface,
         clip,
-        false,
+        LayerBacking::Effects,
     )
     .unwrap();
     let layer1_hit = composite_layer(
@@ -334,7 +334,7 @@ fn composite_layer_appends_incrementally_and_matches_export() {
         &p1,
         &surface,
         clip,
-        false,
+        LayerBacking::Effects,
     )
     .unwrap();
     assert!(Arc::ptr_eq(&layer1.image, &layer1_hit.image));
@@ -346,7 +346,7 @@ fn composite_layer_appends_incrementally_and_matches_export() {
         &p2,
         &surface,
         clip,
-        false,
+        LayerBacking::Effects,
     )
     .unwrap();
     assert!(!Arc::ptr_eq(&layer1.image, &layer2.image));
@@ -358,7 +358,7 @@ fn composite_layer_appends_incrementally_and_matches_export() {
         &p3,
         &surface,
         clip,
-        false,
+        LayerBacking::Effects,
     )
     .unwrap();
     assert!(layer3.width > layer2.width || layer3.height > layer2.height);
@@ -443,7 +443,7 @@ fn composite_layer_skips_rebuild_when_wallpaper_changes_for_strokes() {
         &paints,
         &surface_a,
         clip,
-        false,
+        LayerBacking::Effects,
     )
     .unwrap();
     let b = composite_layer(
@@ -452,7 +452,7 @@ fn composite_layer_skips_rebuild_when_wallpaper_changes_for_strokes() {
         &paints,
         &surface_b,
         clip,
-        false,
+        LayerBacking::Effects,
     )
     .unwrap();
     assert!(Arc::ptr_eq(&a.image, &b.image));
@@ -467,7 +467,7 @@ fn composite_layer_skips_rebuild_when_wallpaper_changes_for_strokes() {
                 ..surface_b
             },
             clip,
-            false,
+            LayerBacking::Effects,
         )
         .unwrap()
     };
@@ -524,7 +524,7 @@ fn effect_over_layer_samples_flattened_below_strokes() {
         &below,
         &surface,
         (0., 0., 200., 160.),
-        false,
+        LayerBacking::Effects,
     )
     .unwrap();
     let over_below = effect_over_layer(
@@ -539,4 +539,77 @@ fn effect_over_layer_samples_flattened_below_strokes() {
     let pixels = over_below.image.as_bytes(0).unwrap().as_chunks::<4>().0;
     let center = pixels[pixels.len() / 2];
     assert!(center[2] > 200 && center[1] < 20 && center[0] < 20);
+}
+
+#[test]
+fn image_backed_layers_match_the_export_and_stay_transparent_past_the_image() {
+    let base = base_pixmap(120, 90);
+    let source = render_image(&base);
+    let surface = Surface {
+        image_id: Some(source.id),
+        width: 120,
+        height: 90,
+        offset_x: 0.,
+        offset_y: 0.,
+        source_is_composed: false,
+        align_to_composition_grid: false,
+        native_scale: 1.,
+        rounded_clip: None,
+        pixels: source.as_bytes(0),
+        matte: None,
+        matte_image: None,
+        composite_backdrop: false,
+    };
+    let rectangle = |x: f64| Annotation::Rectangle {
+        id: "edge".into(),
+        x,
+        y: 21.,
+        width: 40.,
+        height: 30.,
+        stroke: "#ff0000".into(),
+        stroke_width: 3.,
+        fill: None,
+    };
+    let layer = |annotation: &Annotation, clip| {
+        let _ = begin_frame(&[]);
+        composite_layer(
+            Some(source.id),
+            LayerSlot::Committed,
+            &renderer::screenshot_paints([annotation].into_iter()),
+            &surface,
+            clip,
+            LayerBacking::Image,
+        )
+        .unwrap()
+    };
+
+    let inside = rectangle(20.);
+    let patch = layer(&inside, (0., 0., 120., 90.));
+    let mut expected = Canvas::from_pixmap(base.clone());
+    renderer::draw_all_screenshot(&mut expected, std::slice::from_ref(&inside), 1.0);
+    let expected = crate::editor::export::to_rgba(expected.pixmap());
+    let width = patch.width as usize;
+    for (index, pixel) in patch
+        .image
+        .as_bytes(0)
+        .unwrap()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        let x = patch.x as u32 + (index % width) as u32;
+        let y = patch.y as u32 + (index / width) as u32;
+        let actual = [pixel[2], pixel[1], pixel[0], pixel[3]];
+        let expected = expected.get_pixel(x, y).0;
+        assert_eq!(actual[3], 255);
+        assert!(
+            actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) <= 1),
+            "{x},{y}: {actual:?} vs {expected:?}"
+        );
+    }
+
+    let outside = layer(&rectangle(-30.), (-60., -20., 140., 110.));
+    let corner = &outside.image.as_bytes(0).unwrap()[..4];
+    assert_eq!(corner[3], 0);
 }

@@ -5817,7 +5817,7 @@ impl Window {
                 content_mask,
                 tile,
                 opacity,
-                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                #[cfg(any(target_os = "macos", target_os = "ios", windows))]
                 source_bounds: tile.bounds.map(ScaledPixels::from),
             });
         }
@@ -5978,7 +5978,7 @@ impl Window {
 
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", windows))]
         let source_bounds = {
             let left = ((visible_bounds.origin.x - image_bounds.origin.x)
                 / image_bounds.size.width)
@@ -6006,9 +6006,9 @@ impl Window {
             }
         };
 
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", windows))]
         let sub_tile = tile;
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
         let sub_tile = if visible_bounds == image_bounds {
             tile
         } else {
@@ -6080,7 +6080,7 @@ impl Window {
             corner_radii,
             tile: sub_tile,
             opacity,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", windows))]
             source_bounds,
         });
         Ok(())

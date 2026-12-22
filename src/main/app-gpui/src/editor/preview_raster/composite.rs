@@ -14,7 +14,7 @@ use crate::render::canvas::Canvas;
 
 #[cfg(test)]
 use super::bounds::patch;
-use super::bounds::{draw_backdrop, fit_scale, raster_bounds};
+use super::bounds::{draw_backdrop, fit_scale, padded, raster_bounds};
 #[cfg(test)]
 use super::cache::FrameKeys;
 use super::cache::{
@@ -25,7 +25,8 @@ use super::hash::fingerprint;
 use super::hash::hash_of;
 use super::sprites::draw_sprite_annotation;
 use super::{
-    LayerSlot, PatchImage, RoundedClip, Surface, MAX_INTERACTIVE_BLUR_PIXELS, MAX_PATCH_DIMENSION,
+    LayerBacking, LayerSlot, PatchImage, RoundedClip, Surface, MAX_INTERACTIVE_BLUR_PIXELS,
+    MAX_PATCH_DIMENSION,
 };
 
 fn reads_background(paint: ScreenshotPaint<'_>) -> bool {
@@ -422,13 +423,116 @@ fn union_bounds(
     }
 }
 
+fn over_opaque(top: u8, alpha: u8, below: u8) -> u8 {
+    let below = u32::from(below) * (255 - u32::from(alpha)) + 127;
+    top.saturating_add((below / 255) as u8)
+}
+
+fn opaque_under(source: [u8; 4], matte: Option<[u8; 3]>) -> Option<[u8; 3]> {
+    let [blue, green, red, alpha] = source;
+    if alpha == 255 {
+        return Some([red, green, blue]);
+    }
+    let matte = matte?;
+    let premultiply = |value: u8| ((u32::from(value) * u32::from(alpha) + 127) / 255) as u8;
+    Some([
+        over_opaque(premultiply(red), alpha, matte[0]),
+        over_opaque(premultiply(green), alpha, matte[1]),
+        over_opaque(premultiply(blue), alpha, matte[2]),
+    ])
+}
+
+fn resolve_row(
+    layer: &[[u8; 4]],
+    source: &[[u8; 4]],
+    output: &mut [[u8; 4]],
+    matte: Option<[u8; 3]>,
+) -> bool {
+    for ((&[red, green, blue, alpha], &source), output) in layer.iter().zip(source).zip(output) {
+        if alpha == 0 && source[3] == 255 {
+            *output = source;
+            continue;
+        }
+        let Some(under) = opaque_under(source, matte) else {
+            return false;
+        };
+        *output = [
+            over_opaque(blue, alpha, under[2]),
+            over_opaque(green, alpha, under[1]),
+            over_opaque(red, alpha, under[0]),
+            255,
+        ];
+    }
+    true
+}
+
+fn resolve_over_image(
+    pixmap: &Pixmap,
+    surface: &Surface,
+    device_x: f64,
+    device_y: f64,
+) -> Option<Arc<RenderImage>> {
+    if surface.rounded_clip.is_some() || surface.matte_image.is_some() {
+        return None;
+    }
+    let pixel_offset = |device: f64, offset: f64| {
+        let position = device + offset;
+        let whole = position.round();
+        ((position - whole).abs() < 1e-3 && whole >= 0.).then_some(whole as usize)
+    };
+    let left = pixel_offset(device_x, surface.offset_x)?;
+    let top = pixel_offset(device_y, surface.offset_y)?;
+    let (width, height) = (pixmap.width() as usize, pixmap.height() as usize);
+    let stride = surface.width as usize;
+    if left + width > stride || top + height > surface.height as usize {
+        return None;
+    }
+    let source = surface.pixels?.as_chunks::<4>().0;
+    if source.len() < stride * surface.height as usize {
+        return None;
+    }
+    let mut output = image::RgbaImage::new(pixmap.width(), pixmap.height());
+    let workers = crate::render::canvas::strip_workers(pixmap.width(), pixmap.height()).max(1);
+    let strip = height.div_ceil(workers);
+    let resolved = std::thread::scope(|scope| {
+        let strips: Vec<_> = pixmap
+            .data()
+            .as_chunks::<4>()
+            .0
+            .chunks(strip * width)
+            .zip(output.as_chunks_mut::<4>().0.chunks_mut(strip * width))
+            .zip(source[top * stride..].chunks(strip * stride))
+            .map(|((layer, output), source)| {
+                scope.spawn(move || {
+                    layer
+                        .chunks_exact(width)
+                        .zip(output.chunks_exact_mut(width))
+                        .zip(source.chunks_exact(stride))
+                        .all(|((layer, output), source)| {
+                            resolve_row(layer, &source[left..left + width], output, surface.matte)
+                        })
+                })
+            })
+            .collect();
+        strips
+            .into_iter()
+            .all(|strip| strip.join().unwrap_or(false))
+    });
+    if !resolved {
+        return None;
+    }
+    Some(Arc::new(RenderImage::new(smallvec::smallvec![
+        image::Frame::new(output)
+    ])))
+}
+
 pub fn composite_layer(
     editor_id: Option<gpui::ImageId>,
     slot: LayerSlot,
     paints: &[ScreenshotPaint<'_>],
     surface: &Surface,
     clip_bounds: (f64, f64, f64, f64),
-    transparent_only: bool,
+    backing: LayerBacking,
 ) -> Option<PatchImage> {
     if paints.is_empty() {
         return None;
@@ -440,7 +544,7 @@ pub fn composite_layer(
         let Some(bounds) = raster_bounds(paint.annotation(), surface, 1.0) else {
             continue;
         };
-        let Some(bounds) = clamp_bounds(bounds, limits) else {
+        let Some(bounds) = clamp_bounds(padded(bounds, 1.), limits) else {
             continue;
         };
         union = Some(union_bounds(union, bounds));
@@ -448,7 +552,9 @@ pub fn composite_layer(
     let union = union?;
     let (composite_scale, device_x, device_y, width, height) =
         composite_rect_geometry(surface, union)?;
-    let reads_surface = !transparent_only && paints.iter().any(|paint| reads_background(*paint));
+    let transparent_only = backing == LayerBacking::Transparent;
+    let reads_surface = backing == LayerBacking::Image
+        || !transparent_only && paints.iter().any(|paint| reads_background(*paint));
     let surface_key = composite_surface_key(surface, reads_surface, transparent_only);
     let cache_key = (editor_id, slot);
     let frame = FRAME.with(|frame| frame.get());
@@ -554,7 +660,12 @@ pub fn composite_layer(
         RETIRED_IMAGES.with(|retired| retired.borrow_mut().push(old_image));
     }
 
-    let image = composite_render_image(&pixmap, surface, device_x, device_y, composite_scale);
+    let image = (backing == LayerBacking::Image && composite_scale == 1.)
+        .then(|| resolve_over_image(&pixmap, surface, device_x, device_y))
+        .flatten()
+        .unwrap_or_else(|| {
+            composite_render_image(&pixmap, surface, device_x, device_y, composite_scale)
+        });
     let x = device_x / composite_scale;
     let y = device_y / composite_scale;
     let patch_width = f64::from(width) / composite_scale;

@@ -197,6 +197,11 @@ impl HistoryWindow {
     }
 
     #[cfg(feature = "parity")]
+    pub(crate) fn list_origin_for_parity(&self) -> gpui::Point<Pixels> {
+        self.base_scroll_handle().bounds().origin
+    }
+
+    #[cfg(feature = "parity")]
     pub(crate) fn focus_for_parity(&self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
     }

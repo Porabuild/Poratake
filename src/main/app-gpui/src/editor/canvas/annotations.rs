@@ -47,7 +47,14 @@ pub(super) fn paint_selection_handles(
 pub(super) fn paint_annotations(
     window: &mut gpui::Window,
     bounds: gpui::Bounds<Pixels>,
-    _stage_bounds: Option<gpui::Bounds<Pixels>>,
+    #[cfg_attr(
+        target_os = "linux",
+        expect(
+            unused_variables,
+            reason = "the Linux renderer rounds source rectangles"
+        )
+    )]
+    stage_bounds: Option<gpui::Bounds<Pixels>>,
     snapshot: &CanvasSnapshot,
     halo: Hsla,
     stage_background: [u8; 3],
@@ -306,6 +313,15 @@ pub(super) fn paint_annotations(
         &stable_surface
     };
 
+    let layer_backing = if cfg!(any(target_os = "macos", windows))
+        && (!framed_active || snapshot.backdrop.is_some())
+        && (snapshot.backdrop_composite || snapshot.balance_crop.is_none())
+    {
+        preview_raster::LayerBacking::Image
+    } else {
+        preview_raster::LayerBacking::Effects
+    };
+
     let paint_effect = |window: &mut gpui::Window, patch: preview_raster::PatchImage| {
         paint_patch(
             window,
@@ -320,9 +336,9 @@ pub(super) fn paint_annotations(
         );
     };
     let paint_layer = |window: &mut gpui::Window, patch: preview_raster::PatchImage| {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some((visible, image)) =
-            stage_patch_bounds(window, _stage_bounds.unwrap_or(bounds), stage_clip, &patch)
+            stage_patch_bounds(window, stage_bounds.unwrap_or(bounds), stage_clip, &patch)
         {
             let _ = window.paint_image(
                 visible,
@@ -335,6 +351,25 @@ pub(super) fn paint_annotations(
             return;
         }
         paint_effect(window, patch);
+    };
+
+    let settled_layer = |slot: preview_raster::LayerSlot, annotation: &Annotation| {
+        if matches!(
+            annotation,
+            Annotation::Highlight { .. } | Annotation::Redact { .. }
+        ) {
+            return None;
+        }
+        preview_raster::composite_layer(
+            editor_id,
+            slot,
+            &[crate::render::annotations::ScreenshotPaint::Annotation(
+                annotation,
+            )],
+            composite_surface,
+            stage_clip,
+            preview_raster::LayerBacking::Transparent,
+        )
     };
 
     let selected_single = match snapshot.selected.as_slice() {
@@ -375,14 +410,18 @@ pub(super) fn paint_annotations(
                     | Annotation::Circle { .. }
             )
         });
-        if !interactive_transform && above_has_effect_redact {
+        let above_blends_with_selection = above_has_effect_redact
+            || above_paints
+                .iter()
+                .any(|paint| matches!(paint.annotation(), Annotation::Highlight { .. }));
+        if !interactive_transform && above_blends_with_selection {
             if let Some(patch) = preview_raster::composite_layer(
                 editor_id,
                 preview_raster::LayerSlot::Committed,
                 &committed_paints,
                 composite_surface,
                 stage_clip,
-                false,
+                layer_backing,
             ) {
                 paint_layer(window, patch);
             }
@@ -397,7 +436,7 @@ pub(super) fn paint_annotations(
                 &below_paints,
                 composite_surface,
                 stage_clip,
-                false,
+                layer_backing,
             ) {
                 paint_layer(window, patch);
             }
@@ -413,17 +452,21 @@ pub(super) fn paint_annotations(
                         snapshot.moving,
                     );
                 }
-                paint_active_annotation(
-                    window,
-                    origin,
-                    editor_id,
-                    has_below.then_some(preview_raster::LayerSlot::Below),
-                    annotation,
-                    composite_surface,
-                    zoom,
-                    scale,
-                    interactive_transform,
-                );
+                let settled_layer = settled_layer(preview_raster::LayerSlot::Selected, annotation);
+                match settled_layer {
+                    Some(patch) => paint_layer(window, patch),
+                    None => paint_active_annotation(
+                        window,
+                        origin,
+                        editor_id,
+                        has_below.then_some(preview_raster::LayerSlot::Below),
+                        annotation,
+                        composite_surface,
+                        zoom,
+                        scale,
+                        interactive_transform,
+                    ),
+                }
             }
             if let Some(patch) = preview_raster::composite_layer(
                 editor_id,
@@ -431,7 +474,7 @@ pub(super) fn paint_annotations(
                 &above_paints,
                 composite_surface,
                 stage_clip,
-                true,
+                preview_raster::LayerBacking::Transparent,
             ) {
                 paint_layer(window, patch);
             }
@@ -496,7 +539,7 @@ pub(super) fn paint_annotations(
             &stationary_paints,
             composite_surface,
             stage_clip,
-            false,
+            layer_backing,
         ) {
             paint_layer(window, patch);
         }
@@ -519,7 +562,7 @@ pub(super) fn paint_annotations(
         &committed_paints,
         composite_surface,
         stage_clip,
-        false,
+        layer_backing,
     ) {
         paint_layer(window, patch);
     }
@@ -527,17 +570,20 @@ pub(super) fn paint_annotations(
     if let Some(draft) = draft {
         let base_slot = (!committed_paints.is_empty() && selected_single.is_none())
             .then_some(preview_raster::LayerSlot::Committed);
-        paint_draft_annotation(
-            window,
-            origin,
-            editor_id,
-            base_slot,
-            draft,
-            composite_surface,
-            zoom,
-            scale,
-            halo,
-        );
+        match settled_layer(preview_raster::LayerSlot::Draft, draft) {
+            Some(patch) => paint_layer(window, patch),
+            None => paint_draft_annotation(
+                window,
+                origin,
+                editor_id,
+                base_slot,
+                draft,
+                composite_surface,
+                zoom,
+                scale,
+                halo,
+            ),
+        }
     }
 
     if !snapshot.extra_annotations.is_empty() || snapshot.draft_extra.is_some() {
@@ -881,7 +927,7 @@ pub(super) fn paint_overlay_selection_halo(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) fn stage_patch_bounds(
     window: &gpui::Window,
     stage: gpui::Bounds<Pixels>,
@@ -897,8 +943,11 @@ pub(super) fn stage_patch_bounds(
         let step = (window.pixel_snap(end) - start) / length as f32;
         let first = start + step * offset as f32;
         let last = first + step * extent as f32;
-        let inner_start = px((f32::from(first) * scale).ceil() / scale);
-        let inner_end = px((f32::from(last) * scale).floor() / scale);
+        let filter_inset = |inside: bool| if inside { step / 2. } else { Pixels::ZERO };
+        let sampled_start = first + filter_inset(offset > 0.);
+        let sampled_end = last - filter_inset(offset + extent < length);
+        let inner_start = px((f32::from(sampled_start) * scale).ceil() / scale);
+        let inner_end = px((f32::from(sampled_end) * scale).floor() / scale);
         (first, last, inner_start, inner_end)
     };
     let (left, right, x1, x2) = axis(

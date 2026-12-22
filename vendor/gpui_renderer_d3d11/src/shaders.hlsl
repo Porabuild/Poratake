@@ -1377,6 +1377,7 @@ struct PolychromeSprite {
     Bounds bounds;
     Bounds content_mask;
     Corners corner_radii;
+    Bounds source_bounds;
 };
 
 struct PolychromeSpriteFragmentInput {
@@ -1394,7 +1395,9 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
     PolychromeSprite sprite = poly_sprites[sprite_id];
     ClippedVertex vertex = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
     float4 device_position = to_device_position_impl(vertex.position);
-    float2 tile_position = to_tile_position(vertex.unit_vertex, sprite.tile);
+    float2 atlas_size;
+    t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
+    float2 tile_position = (sprite.source_bounds.origin + vertex.unit_vertex * sprite.source_bounds.size) / atlas_size;
 
     PolychromeSpriteFragmentInput output;
     output.position = device_position;

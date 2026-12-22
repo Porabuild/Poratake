@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED,
@@ -789,10 +789,7 @@ fn run_audio_worker(
         };
 
         let wait = unsafe { WaitForSingleObject(active.event.handle, CAPTURE_WAIT_MS) };
-        if wait == WAIT_TIMEOUT {
-            continue;
-        }
-        if wait != WAIT_OBJECT_0 {
+        if !should_drain(wait) {
             capture = None;
             processor.abort();
             fatal = true;
@@ -863,6 +860,10 @@ fn should_reopen(device: &AudioDevice, is_capturing: bool, watcher: &AudioDevice
         return device.follows_default() && watcher.take_default_change();
     }
     watcher.take_change()
+}
+
+fn should_drain(wait: WAIT_EVENT) -> bool {
+    matches!(wait, WAIT_OBJECT_0 | WAIT_TIMEOUT)
 }
 
 fn reconfigure_capture(
@@ -2192,6 +2193,7 @@ fn seconds_to_hns(seconds: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::WAIT_FAILED;
 
     #[test]
     fn microphone_selection_prefers_endpoint_id_before_friendly_name() {
@@ -2219,6 +2221,64 @@ mod tests {
             }
             .follows_default()
         );
+    }
+
+    #[test]
+    fn a_quiet_endpoint_is_still_checked_for_a_lost_device() {
+        assert!(should_drain(WAIT_OBJECT_0));
+        assert!(should_drain(WAIT_TIMEOUT));
+        assert!(!should_drain(WAIT_FAILED));
+    }
+
+    #[test]
+    #[ignore = "requires an active Windows audio output device"]
+    fn system_audio_reopens_the_live_endpoint() {
+        let _apartment = ComApartment::initialize().expect("initialize audio MTA");
+        let clock = Arc::new(Mutex::new(AudioClockState::default()));
+        clock.lock().expect("lock audio clock").sync(0);
+        let mixer = Arc::new(Mutex::new(MuxedAudioMixer::new()));
+        let open = || {
+            let mut capture =
+                WasapiCapture::new(AudioKind::System, None, None).expect("open system audio");
+            capture.start().expect("start system audio");
+            capture
+        };
+        let capture = open();
+        let sink = AudioSink::Muxed {
+            kind: AudioKind::System,
+            mixer: mixer.clone(),
+        };
+        let mut processor = AudioProcessor::new(sink, capture.format, clock.clone());
+        processor.set_active(true);
+        let mut capture = Some(capture);
+        for _ in 0..3 {
+            let active = capture.as_ref().expect("capture is open");
+            let wait = unsafe { WaitForSingleObject(active.event.handle, CAPTURE_WAIT_MS) };
+            assert!(should_drain(wait));
+            assert!(active.drain(&mut processor).is_ok());
+            reconfigure_capture(
+                AudioKind::System,
+                Some(AudioDevice::default()),
+                &mut capture,
+                &mut processor,
+            )
+            .expect("reopen system audio");
+            assert!(capture.is_some());
+            assert!(mixer.lock().expect("lock mixer").tracks[AudioKind::System.index()].active);
+        }
+
+        let track = AudioTrack::start(
+            AudioKind::System,
+            AudioTrackTarget::Muxed(mixer),
+            AudioDevice::default(),
+            clock,
+        )
+        .expect("start system audio worker");
+        assert!(track.reconfigure(None).is_ok());
+        assert!(track.reconfigure(Some(AudioDevice::default())).is_ok());
+        assert!(track.try_error().is_none());
+        track.request_stop(0.);
+        assert!(track.wait_for_finish().is_ok());
     }
 
     fn stereo_48k_f32_format(channel_mask: Option<u32>) -> AudioFormat {
