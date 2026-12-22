@@ -211,11 +211,8 @@ impl ThemeVars {
         } else {
             foreground.opacity(0.11)
         };
-        let segment = if dark {
-            mix_parsed(surface_srgb, 84.0, fg_srgb).to_hsla()
-        } else {
-            surface
-        };
+        let row_active = foreground.opacity(if dark { 0.18 } else { 0.11 });
+        let segment = if dark { row_active } else { gpui::white() };
 
         Self {
             background,
@@ -247,7 +244,7 @@ impl ThemeVars {
             sidebar_row_active,
             content_background: content_srgb.to_hsla(),
             row_hover: foreground.opacity(0.06),
-            row_active: foreground.opacity(if dark { 0.18 } else { 0.11 }),
+            row_active,
             popover: overlay,
             popover_foreground: foreground,
             primary: accent,
@@ -353,6 +350,8 @@ pub fn active_mode(cx: &App) -> ThemeMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SELECTED_TAB_FLOOR: f32 = 1.1;
     use crate::theme::color::{
         contrast_ratio, derive_muted_color, mix_parsed, mix_srgb, relative_luminance, Srgba,
     };
@@ -475,11 +474,7 @@ mod tests {
             vars.muted.opacity(0.60),
             "{preset_id} scrollbar"
         );
-        let expected_segment = if dark {
-            mix_parsed(surface_srgb, 84.0, fg_srgb).to_hsla()
-        } else {
-            vars.surface
-        };
+        let expected_segment = if dark { vars.row_active } else { gpui::white() };
         assert_eq!(vars.segment, expected_segment, "{preset_id} segment");
 
         for (role, color) in [("danger", vars.danger_text), ("success", vars.success_text)] {
@@ -677,6 +672,33 @@ mod tests {
                 "monokai",
             ]
         );
+    }
+
+    #[test]
+    fn selected_tab_stands_out_from_its_tray_on_every_surface() {
+        let over = |top: Hsla, below: Srgba| mix_srgb(Srgba::from_hsla(top), below, top.a);
+        for preset in APP_THEME_PRESETS {
+            for (variant, mode) in [
+                (&preset.dark, ThemeMode::Dark),
+                (&preset.light, ThemeMode::Light),
+            ] {
+                let vars = ThemeVars::resolve(variant, mode, false);
+                for surface in [
+                    vars.overlay,
+                    vars.content_background,
+                    vars.muted_background,
+                    vars.background,
+                ] {
+                    let tray = over(vars.field_background, Srgba::from_hsla(surface));
+                    let ratio = contrast_ratio(over(vars.segment, tray), tray);
+                    assert!(
+                        ratio >= SELECTED_TAB_FLOOR,
+                        "{} {mode:?} over {surface:?}: {ratio}",
+                        preset.id
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -3044,3 +3044,46 @@ fn auto_redact_skips_matching_existing_redact_bounds() {
         &existing, &distinct
     ));
 }
+
+#[herogpui::test]
+fn every_tool_fits_the_toolbar_and_a_drag_area_at_the_minimum_width(cx: &mut gpui::TestAppContext) {
+    use crate::ui::chrome::{EDITOR_MIN_HEIGHT, EDITOR_MIN_WIDTH};
+    let button = herogpui::components::Size::Sm.icon_control_size();
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("capture.png");
+    image::RgbaImage::from_pixel(200, 140, image::Rgba([220, 40, 60, 255]))
+        .save(&source)
+        .unwrap();
+    let store = Arc::new(
+        crate::config::store::ConfigStore::load_at(directory.path().join("config.json")).unwrap(),
+    );
+    cx.update(|cx| crate::state::set_test_state(cx, store));
+    let source_path = source.to_string_lossy().into_owned();
+    let (editor, cx) = herogpui::test::open_window(cx, |window, cx| {
+        EditorWindow::from_file(&source_path, window, cx)
+    });
+    cx.simulate_resize(gpui::size(px(EDITOR_MIN_WIDTH), px(EDITOR_MIN_HEIGHT)));
+    for tool in [
+        Tool::Pen,
+        Tool::Highlight,
+        Tool::Rectangle,
+        Tool::Arrow,
+        Tool::Text,
+        Tool::Number,
+        Tool::Redact,
+    ] {
+        cx.update(|_, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.tool = tool;
+                cx.notify();
+            })
+        });
+        cx.settle();
+        let spare = cx.expect("editor-title-drag").size.width;
+        assert!(
+            spare >= button,
+            "{tool:?} leaves {spare:?} to drag the window"
+        );
+    }
+}

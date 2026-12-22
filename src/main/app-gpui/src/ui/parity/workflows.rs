@@ -112,11 +112,11 @@ pub(super) fn editor_sizes(cx: &mut HeadlessAppContext, scratch: &Path) {
         expected = Some(actual);
         if index == 1 {
             cx.update_window(editor, |_, window, _| {
-                window.resize(size(px(1200.), px(800.)))
+                window.resize(size(px(1300.), px(820.)))
             })
             .unwrap();
             settle(cx, editor);
-            expected = Some((1200., 800.));
+            expected = Some((1300., 820.));
         }
         cx.update_window(editor, |_, window, _| window.remove_window())
             .unwrap();
