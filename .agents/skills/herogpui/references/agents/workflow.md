@@ -66,10 +66,11 @@ Use the narrowest source that actually owns the contract:
 3. HeroUI's exact pinned dependencies for inherited interaction semantics:
    React Aria 3.53.1, React Stately 3.51.0, and React Aria Components 1.22.1.
 4. The `gpui` 0.3.0 sources pinned in `Cargo.lock` for framework
-   behavior and available APIs. Cargo unpacks them to
-   `~/.cargo/registry/src/index.crates.io-*/gpui-0.3.0/`; read that tree,
-   not a Zed git checkout, not the retired `gpui-pre` / `gpui-unofficial`
-   republishes, and not the unrelated crates.io `gpui` 0.2.2 crate.
+   behavior and available APIs. `bash .shots/gpui-src.sh` prints their
+   directory (fetching them if needed; the path depends on `CARGO_HOME`);
+   read that tree, not a Zed git checkout, not the retired `gpui-pre` /
+   `gpui-unofficial` republishes, and not the unrelated crates.io `gpui` 0.2.2
+   crate.
 5. Other Zed revisions, GPUI republish versions, or GPUI projects only as
    precedent, never as proof that the pinned version supports an API.
 
@@ -83,13 +84,12 @@ actually reads.
 - HeroUI v3 only. Do not reintroduce v2 tokens, components, or props.
 - Keep upstream OKLCH values and component metrics exact; do not aesthetically
   "improve" a parity value.
-- Builder names follow v3 prop names in Rust spelling. This is why the workspace
-  allows Clippy's `wrong_self_convention` lint.
+- Builder names follow v3 prop names in Rust spelling, so the workspace allows
+  `wrong_self_convention`.
 - Callback fields cloned into GPUI closures use `Arc<dyn Fn ...>` rather than
   `Box<dyn Fn ...>`.
-- Interactive elements need unique ids per page and per component instance.
-- Every workspace crate must inherit `[workspace.lints]` with
-  `[lints] workspace = true`; `bash .shots/lint.sh` enforces this.
+- Every agent or contributor miss gets a mechanical guard recorded in
+  [misses.json](misses.json), which `.shots/agent_docs_audit.py` verifies.
 - Do not copy totals from audit output into instructions. Route, prop, example,
   and coverage counts change; let the scripts print the current values.
 
@@ -101,7 +101,7 @@ actually reads.
 | Public builder/API                    | Focused tests plus `api_audit.py`, `extra_audit.py`, `write_only.py`                                                                                | All audits and package checks when release-facing                            |
 | Tokens or component metrics           | `token_audit.py`, `design_audit.py`, focused screenshots                                                                                            | Format, lint, affected behavior tests, visual check                          |
 | Interaction, focus, overlay, or state | Focused behavior binary                                                                                                                             | Gallery drive for the real path, the interaction sweep, then component suite |
-| Gallery demo or reference metadata    | Gallery tests and relevant demo/reference audit                                                                                                     | Rebuild, route smoke, focused capture                                        |
+| Gallery demo or reference metadata    | Gallery tests and relevant demo/reference audit                                                                                                     | Rebuild, route smoke, focused capture, `bash .shots/regen.sh`                |
 | Audit parser or mapping               | Run the changed audit against known-positive and known-negative input                                                                               | Run every `*audit.py` as CI does                                             |
 | Documentation only                    | Check links, commands, and current file names                                                                                                       | No Rust build unless the documentation changes code generation               |
 
@@ -115,8 +115,9 @@ on a plain checkout with no setup step; locally the same holds, so the first
 command in a fresh clone is just `cargo`. On pull requests, `changes` skips
 unaffected Rust, website, SemVer, or WASM jobs. Its jobs cover:
 
-- Formatting, generated gallery/WASM freshness, and website typecheck, lint
-  and production build.
+- Formatting, generated gallery/WASM freshness (`bash .shots/regen.sh --check`,
+  the one entry point for every generated artifact), and website typecheck,
+  lint and production build.
 - Strict parity reports, inventory freshness, reader regressions and web font
   subset checks. The aggregate runs every `*audit.py` plus `write_only.py` and
   checks reported gaps as well as exit codes; see [parity](parity.md).
@@ -141,8 +142,7 @@ unaffected Rust, website, SemVer, or WASM jobs. Its jobs cover:
   wasm-bindgen pass and headless Chrome smoke (`wasm-smoke`).
 
 Do not claim the full gate passed after running only a focused test or one audit.
-For documentation-only changes, verify the documentation directly rather than
-spending minutes compiling unrelated Rust.
+For documentation-only changes, verify the documentation, not unrelated Rust.
 
 ## Finish with evidence
 

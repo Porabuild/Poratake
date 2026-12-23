@@ -40,7 +40,7 @@ pub fn render(
         }
         items.push(
             TabItem::new(mode.id(), mode.label())
-                .trigger(mode_trigger(mode, choices.mode == mode, theme))
+                .trigger(mode_trigger(mode))
                 .width(px(chrome::OVERLAY_BUTTON_SIZE))
                 .height(px(chrome::OVERLAY_BUTTON_SIZE))
                 .padding_x(px(0.0)),
@@ -167,22 +167,12 @@ fn mode_group_width(count: usize) -> f32 {
     count as f32 * chrome::OVERLAY_BUTTON_SIZE
 }
 
-fn mode_trigger(mode: Mode, active: bool, theme: &ThemeVars) -> AnyElement {
-    let resting = if active {
-        theme.foreground
-    } else {
-        theme.muted_foreground
-    };
-    let hovered = theme.foreground;
+fn mode_trigger(mode: Mode) -> AnyElement {
     div()
         .size(px(chrome::OVERLAY_BUTTON_SIZE))
         .flex()
         .items_center()
         .justify_center()
-        .text_color(resting)
-        .when(!active, |el| {
-            el.hover(move |style| style.text_color(hovered))
-        })
         .child(icon_element(mode.icon(), px(chrome::TOOL_BUTTON_ICON)))
         .into_any_element()
 }

@@ -3,9 +3,9 @@ name: herogpui
 description: 'HeroGPUI — native Rust/GPUI port of HeroUI v3.2.7. Use when building GPUI UIs with HeroGPUI: ThemeProvider, ThemeBuilder::components, named recipes, Buttons, forms, overlays, or reading crate docs. Keywords: HeroGPUI, herogpui, GPUI, HeroUI, ThemeBuilder, recipe.'
 metadata:
   author: herogpui
-  source: https://github.com/Porabuild/HeroGPUI/blob/f6b2333774db23c1e8189a99245fb537d39641ce/skills/herogpui/SKILL.md
-  version: '0.16.3'
-  source_commit: f6b2333774db23c1e8189a99245fb537d39641ce
+  source: https://github.com/Porabuild/HeroGPUI/blob/f1ddb2e130b6bf3d39e4535aac8d420903690e61/skills/herogpui/SKILL.md
+  version: '0.17.0'
+  source_commit: f1ddb2e130b6bf3d39e4535aac8d420903690e61
 ---
 
 # HeroGPUI Development Guide
@@ -18,13 +18,13 @@ This skill is for HeroGPUI only. Do not apply HeroUI v2 APIs, do not invent a CS
 
 ## Poratake's pinned references
 
-Use the exact published HeroGPUI 0.16.3 release with GPUI 0.3.0 and Rust 1.100.1. [upstream.json](upstream.json) records the tag, revision, and reference checksums.
+Use the exact published HeroGPUI 0.17.0 release with GPUI 0.3.0 and Rust 1.100.1. [upstream.json](upstream.json) records the tag, revision, and reference checksums.
 
 - Start with [the local LLM component reference](references/llms.txt). Search for the relevant component or API instead of reading the whole reference.
 - When modifying HeroGPUI itself, use its [workflow](references/agents/workflow.md), [component implementation](references/agents/components.md), [parity audits](references/agents/parity.md), and [gallery verification](references/agents/gallery.md) guides. Their paths and commands refer to the HeroGPUI checkout; Poratake's own repository instructions govern work here.
 - Resolve implementation paths from the pinned dependency's `manifest_path` in `cargo metadata --locked --manifest-path src/main/Cargo.toml --format-version 1` when source inspection is needed.
 - Poratake patches GPUI core, Apple, macOS, Windows and Direct3D 11 under `vendor/`. Consult [the patch inventory](../../../docs/gpui-vendoring.md) before changing any pin.
-- All four HeroGPUI crates resolve to the published 0.16.3 registry release with locked checksums.
+- All four HeroGPUI crates resolve to the published 0.17.0 registry release with locked checksums.
 - Use `Select::fit_panel_width(true)` for intrinsic panel sizing. Compact owner windows use Poratake’s `Tooltip::presenter` integration so HeroGPUI owns the lifecycle. Windows uses a capture-excluded native surface. macOS preserves AppKit hover help and in-window keyboard tooltips; its native capture behavior still needs verification. The built-in separate-window presenter does not enforce capture exclusion.
 
 ## CRITICAL: Theme-first appearance
@@ -53,7 +53,7 @@ Do not invent Poratake-specific or app-specific field names in the library. App 
 ## Installation
 
 ```toml
-herogpui = "=0.16.3"
+herogpui = "=0.17.0"
 ```
 
 ```rust
@@ -83,7 +83,7 @@ use herogpui::theme::snow;
 herogpui::theme::set_theme(
     Theme::builder("brand", Theme::dark())
         .accent(oklch(0.55, 0.23, 295.0))
-        .role("success", oklch(0.73, 0.19, 150.0), snow())
+        .role(Color::Success, oklch(0.73, 0.19, 150.0), snow())
         .radius(px(6.)) // field_radius follows at 1.5×
         .components(/* see below */)
         .build(),
@@ -96,7 +96,7 @@ herogpui::theme::toggle_light_dark(cx);
 
 Read tokens with `ActiveTheme`: `cx.colors()`, `cx.role(Color::Accent)`, `cx.layout()`, `cx.components()`, `cx.theme()`.
 
-Sparse JSON overrides exist behind the `serde` feature (`ThemeDocument`). `components` is **not** a JSON key — it is a typed Rust subtree.
+Sparse JSON overrides exist behind the `serde` feature (`ThemeDocument`), including `ThemeDocument::components` for all 19 `ComponentThemes` families and `ThemeDocument::from_theme` export. Combine JSON recipes with Rust overrides via `ThemeBuilder::refine_components`.
 
 ---
 
@@ -194,6 +194,12 @@ These APIs are included in HeroGPUI 0.15.1. Existing 0.15.0 code remains compati
 
 HeroGPUI 0.15.2 adds `Select::fit_panel_width` / `intrinsic_panel_width`, external tooltip presenters (`TooltipPresenter`, `TooltipPresentationRequest`, `TooltipPresenterMode`), and typed `TooltipStyle`, `PopoverStyle`, `TextAreaStyle`, and `TabsStyle` recipes. Read the bundled LLM reference for their contracts. These additions are included in the published 0.15.2 release.
 
+### Changes in 0.17.0
+
+- **Breaking (`herogpui-components`):** `anim::hover_fade` now takes 6 parameters with `HoverFadeSpec::new((idle, hovered))` instead of 8 positional parameters.
+- Serializable `ThemeDocument::components` recipes across all 19 `ComponentThemes` style documents (`serde`), `ThemeDocument::from_theme`, and `ThemeBuilder::refine_components`.
+- `TabItem::trigger_fn` (`TabTriggerState`) for stateful custom/icon-only tab triggers, `herogpui_core::composite_over` for Porter-Duff source-over compositing, and optional foreground tokens on `TabsStyle` (`tab_foreground`, `tab_hover_foreground`, `selected_foreground`), `SelectStyle` (`row_foreground`, `row_hover_foreground`), and `TableStyle` (`row_foreground`, `row_hover_foreground`, `selected_row_foreground`).
+
 ### Changes in 0.16.1–0.16.3
 
 - `Button::is_pressed(bool)`, `SearchField::aria_label`, `Modal::header_child`, and `Disclosure::trigger_child` join the additive component APIs.
@@ -218,18 +224,18 @@ HeroGPUI 0.15.3 increases `SliderSize::Sm` to an 8px rail with a 14px knob cente
 
 ### Public types and methods
 
-- `ThemeBuilder::components(ComponentThemes { … })` and fluent `ComponentThemes::{slider,switch,select,menu,button,text_field}(ComponentTheme<T>)`
-- `ComponentTheme<T>::new(defaults).defaults(T).recipe("name", style).resolve(&[SharedString])`
-- `ComponentTheme<SliderStyle | SwitchStyle | SelectStyle | MenuStyle | ButtonStyle | TextFieldStyle>`
-- `ComponentColor`: `Literal(Hsla)`, `Background`, `Foreground`, `Muted`, `Surface`, `SurfaceForeground`, `SurfaceSecondary`, `SurfaceTertiary`, `Border`, `FieldBackground`, `FieldForeground`, `FieldPlaceholder`, `Role(Color)`, `RoleForeground(Color)`, `RoleHover(Color)`, `RoleSoft(Color)`, plus `From<Hsla>`
-- `ButtonStyle::style(|el| …)` captures sparse GPUI metrics (height / padding / text / gap). Instance `sx` refines over it.
+- `ThemeBuilder::components(ComponentThemes)` and `ThemeBuilder::refine_components(ComponentThemes)`, plus fluent `ComponentThemes::{slider,switch,select,menu,button,text_field,tooltip,popover,textarea,tabs,toggle_button,badge,chip,checkbox,radio,modal,sheet,toast,table}(ComponentTheme<T>)`
+- `ComponentTheme<T>::new(defaults).defaults(T).recipe("name", style).resolve(&[SharedString])` across all 19 `*Style` types
+- `ComponentColor`: `Literal(Hsla)`, `Background`, `Foreground`, `Muted`, `Surface`, `SurfaceForeground`, `SurfaceSecondary`, `SurfaceTertiary`, `Border`, `Separator`, `Focus`, `Overlay`, `OverlayForeground`, `FieldBackground`, `FieldForeground`, `FieldPlaceholder`, `FieldBorder`, `Role(Color)`, `RoleForeground(Color)`, `RoleHover(Color)`, `RoleSoft(Color)`, `RoleSoftHover(Color)`, `Alpha(ComponentColorToken, f32)` / `.with_alpha(a)`, `ComponentColorToken`, plus `From<Hsla>`
+- `ButtonStyle` promotes pure-data box/text metrics (`height`, `min_width`, `width`, `padding_x`, `text_size`, `line_height`, `gap`, `opacity`) for JSON round-trips alongside `.style(|el| …)` for Rust-only GPUI styles (`ThemeSerializeError::NonSerializableClosureStyle` on export). Instance `sx` refines over both.
+- Under `serde`, `ThemeDocument::components` (`ComponentThemesDocument`), `ComponentColorValue` (`"token"`, `"#hex"` / `"oklch(...)"`, or `{ "token": "...", "alpha": 0.15 }`), and `ThemeDocument::from_theme` round-trip pure-data themes and recipes.
 - Style fields are all `Option`. Unset keeps stock.
   - `SliderStyle` / `SwitchStyle`: `radius`
-  - `SelectStyle`: `variant`, `height`, `padding_x`, `trigger_text_size`, `row_height`, `row_padding_x`, `row_padding_y`, `row_text_size`, `panel_padding`, `radius`, `row_hover_bg`, `is_bare`
+  - `SelectStyle`: `variant`, `height`, `padding_x`, `trigger_text_size`, `row_height`, `row_padding_x`, `row_padding_y`, `row_text_size`, `panel_padding`, `radius`, `row_hover_bg`, `row_foreground`, `row_hover_foreground`, `is_bare`
   - `MenuStyle`: `panel_min_width`, `panel_max_width`, `panel_max_height`, `panel_padding`, `panel_gap`, `row_height`, `row_padding_x`, `row_padding_y`, `row_text_size`, `row_gap`, `row_hover_bg`, `row_hover_foreground`, `radius`, `animate_entry`
   - `TextFieldStyle`: `variant`, `height`, `padding_x`, `text_size`, `radius`, `is_bare`, `background`, `foreground`, `placeholder`
   - `ButtonStyle`: `variant`, `size`, `radius`, `background`, `foreground`, `hover_bg`, `hover_foreground`, `pressed_bg`, `pressed_foreground`, `disabled_foreground`, `style`
-- `.recipe("name")` is on `Slider`, `Switch`, `Select`, `Menu`, `Dropdown`, `Button`, `Input`, `TextField`, `SearchField`. Recipes stack.
+- `.recipe("name")` is on `Slider`, `Switch`, `Select`, `Autocomplete`, `ComboBox`, `Menu`, `Dropdown`, `ContextMenu`, `MenuBar`, `Button`, `ToggleButton`, `ToggleButtonGroup`, `Input`, `TextField`, `SearchField`, `NumberField`, `InputGroup`, `TextArea`, `Tooltip`, `Popover`, `Tabs`, `Badge`, `Chip`, `Checkbox`, `RadioGroup`, `Modal`, `Sheet`, `Toast`, `ToastViewport`, and `Table`. Recipes stack.
 - `SliderStyle.radius` reaches the track, thumb layers, and caps using the seam-safe per-corner join: an `sx` corner still wins where it is named.
 - `ActiveTheme::components()` / `cx.components()` reads the live table.
 

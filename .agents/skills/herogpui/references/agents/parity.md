@@ -9,7 +9,8 @@ This repository ports HeroUI v3.2.7. Use tagged HeroUI source for component
 anatomy and styles, and the exact dependency versions HeroUI pins for inherited
 behavior: React Aria 3.53.1, React Stately 3.51.0, and React Aria Components
 1.22.1. GPUI framework claims must be valid for the `gpui` version in
-`Cargo.lock`, read from its unpacked registry sources.
+`Cargo.lock`, read from the sources `bash .shots/gpui-src.sh` prints (not a
+Zed git checkout, `gpui-pre`, or the crates.io `gpui` 0.2.2 crate).
 
 Do not reintroduce v2 concepts:
 
@@ -35,26 +36,27 @@ Do not reintroduce v2 concepts:
 
 ## Choose the audit that owns the claim
 
-| Command                              | What it proves                                                                                                                   |
-| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| `python .shots/api_audit.py`         | Every documented v3 prop/part row maps to the correct Rust owner and builder/constructor                                         |
-| `python .shots/extra_audit.py`       | Exported builders are documented by v3 or have a narrow allowed repository reason                                                |
-| `python .shots/reason_audit.py`      | Recorded omissions still match real documented rows and their reasons remain honest                                              |
-| `python .shots/write_only.py`        | Builder fields are read rather than stored as no-ops; shared field names still need manual review                                |
-| `python .shots/design_audit.py`      | Resting metrics match tagged v3 CSS and token scales                                                                             |
-| `python .shots/token_audit.py`       | Theme variables, light/dark values, layout tokens, delays, and shadows are exposed accurately                                    |
-| `python .shots/state_audit.py`       | CSS and prose interactive states map to rendering code                                                                           |
-| `python .shots/anim_audit.py`        | Motion symbols exist and per-overlay enter/exit timing, easing, and scale match                                                  |
-| `python .shots/behaviour_audit.py`   | Documented keyboard/pointer behavior claims map to implementation evidence                                                       |
-| `python .shots/anatomy_audit.py`     | Foreign component slots and documented composition parts exist in the right component                                            |
-| `python .shots/part_audit.py`        | Every component stylesheet part is implemented, translated, or narrowly excluded                                                 |
-| `python .shots/example_audit.py`     | Gallery section names cover v3's documented examples                                                                             |
-| `python .shots/demo_audit.py`        | Gallery code exercises the props used by v3's examples                                                                           |
-| `python .shots/inert_audit.py`       | Gallery controlled examples are driven and keyed state is instance-scoped                                                        |
-| `python .shots/reference_audit.py`   | Checked-in reference metadata resolves to real routes, owners, methods, and pinned source links                                  |
-| `python .shots/package_audit.py`     | Crate packaging and gallery CLI metadata are coherent                                                                            |
-| `python .shots/a11y_audit.py`        | Every component whose React Aria hook reports a role states one, with the components a later wave will reach recorded as pending |
-| `python .shots/theme_serde_audit.py` | `ThemeDocument` JSON keys match `ThemeBuilder` methods, and `serde` stays a non-default feature                                  |
+| Command                              | What it proves                                                                                                                                                           |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `python .shots/api_audit.py`         | Every documented v3 prop/part row maps to the correct Rust owner and builder/constructor                                                                                 |
+| `python .shots/extra_audit.py`       | Exported builders are documented by v3 or have a narrow allowed repository reason                                                                                        |
+| `python .shots/reason_audit.py`      | Recorded omissions still match real documented rows and their reasons remain honest; denied lints (`too_many_arguments`) are never suppressed                            |
+| `python .shots/write_only.py`        | Builder fields are read rather than stored as no-ops; shared field names still need manual review                                                                        |
+| `python .shots/design_audit.py`      | Resting metrics match tagged v3 CSS and token scales                                                                                                                     |
+| `python .shots/token_audit.py`       | Theme variables, light/dark values, layout tokens, delays, and shadows are exposed accurately                                                                            |
+| `python .shots/state_audit.py`       | CSS and prose interactive states map to rendering code                                                                                                                   |
+| `python .shots/anim_audit.py`        | Motion symbols exist and per-overlay enter/exit timing, easing, and scale match                                                                                          |
+| `python .shots/behaviour_audit.py`   | Documented keyboard/pointer behavior claims map to implementation evidence                                                                                               |
+| `python .shots/anatomy_audit.py`     | Foreign component slots and documented composition parts exist in the right component                                                                                    |
+| `python .shots/part_audit.py`        | Every component stylesheet part is implemented, translated, or narrowly excluded                                                                                         |
+| `python .shots/example_audit.py`     | Gallery section names cover v3's documented examples                                                                                                                     |
+| `python .shots/demo_audit.py`        | Gallery code exercises the props used by v3's examples                                                                                                                   |
+| `python .shots/inert_audit.py`       | Gallery controlled examples are driven and keyed state is instance-scoped                                                                                                |
+| `python .shots/reference_audit.py`   | Checked-in reference metadata resolves to real routes, owners, methods, and pinned source links                                                                          |
+| `python .shots/package_audit.py`     | Crate packaging and gallery CLI metadata are coherent                                                                                                                    |
+| `python .shots/a11y_audit.py`        | Every component whose React Aria hook reports a role states one, with the components a later wave will reach recorded as pending                                         |
+| `python .shots/source_pin_audit.py`  | No file gains a test that matches Rust source text; counts may only fall below `docs/parity/source-pins.json` (`--write-baseline` accepts a reduction or a reviewed pin) |
+| `python .shots/theme_serde_audit.py` | `ThemeDocument` JSON keys match `ThemeBuilder` methods, and `serde` stays a non-default feature                                                                          |
 
 ### Runtime accessibility tree (macOS)
 
@@ -139,14 +141,14 @@ failed job even though there is no report artifact to upload.
 
 ### Inventory freshness and reader regressions
 
-After synchronizing source, generated data and the WASM artifact, refresh and
-check the existing work queue:
+The inventory hashes behavior inputs only: crates, gallery, fonts/assets, web
+host, pins, upstream archives. Audit/driver scripts and files `regen.sh` writes
+under `web/` are excluded, so editing them never rewrites it; evidence tools are
+attested by their `tests` items. Chain and check it (`--list`, `--only a,b`):
 
 ```sh
-python .shots/interaction_inventory.py --refresh
-python .shots/interaction_inventory.py --check
-python .shots/coverage_report.py --refresh
-python .shots/coverage_report.py --check
+bash .shots/regen.sh
+bash .shots/regen.sh --check
 python .shots/test_interaction_inventory.py
 python .shots/test_parity_report.py
 python .shots/test_coverage_report.py
@@ -159,8 +161,30 @@ recorded target and baseline commits. This command does not change the release
 pin or fetch a moving branch.
 
 The inventory preserves unchanged reviews and retired rows, invalidates stale
-specimen verdicts, and writes atomically. A `verified` specimen needs existing,
-hashed upstream/native/WASM/test evidence tied to the current input fingerprint.
+specimen verdicts, and writes atomically. Each reviewed specimen carries its own
+`inputs` fingerprint: its component's module, the modules that module names with
+`crate::`, the tests named after them, its gallery section, its reference and
+upstream demo/change rows, the web host for `platform-harness` specimens, and a
+small global set (workspace pins, theme/core/facade crates, `util`, `anim`,
+`a11y`, `traits`, `lib.rs`, source fonts, pinned upstream). The mapping lives in
+`interaction_inventory.py` (`COMPONENT_MODULES`, `is_global_input`); a new
+component must be added there or the refresh fails. Only a specimen whose own
+inputs changed loses its review, and its `invalidation.changed_inputs` says
+which; a specimen whose `port.module` maps to no component hashes every
+component module. The whole-tree `verification_sha256` is only a freshness
+stamp. An invalidated review returns when its inputs return to the recorded
+value, and `review_history` collapses consecutive duplicates. A `verified`
+specimen needs existing, hashed upstream/native/WASM/test evidence and a
+`verified_snapshot` equal to its `inputs.sha256`. Never hand-edit a review:
+`python .shots/interaction_inventory.py --record-review SPECIMEN_ID --status
+verified [--note TEXT]` re-hashes the listed evidence, refuses stale, missing or
+one-sided evidence, pins the current fingerprint and appends `review_history`;
+run it only after reading the evidence (`--check --fingerprint SPECIMEN_ID`
+prints the value). A `tests` item whose tool can be re-run here carries a
+`command` (seeded from `interaction_inventory.py`). `--refresh-evidence ID` (or
+`--all-stale`) re-runs it and re-hashes only on exit 0 with a test run. It never
+re-hashes captures or command-less tools, and it demotes a `verified`
+specimen: restate it with `--record-review`.
 An empty specimen list or a current gallery-section inventory is not completed
 state coverage. See [the implementation plan](../parity/ui-design-plan.md) for
 the required expansion and [execution progress](../parity/ui-design-progress.md)
@@ -294,7 +318,7 @@ When editing an audit:
 - A composition part with only `children`/`className` still matters even if it
   contributes no prop row.
 - Recorded platform limitation: AvatarGroup's default `overlap="clip"` is a
-  CSS radial-gradient `mask-image` crescent. Pinned `gpui-pre` has only
+  CSS radial-gradient `mask-image` crescent. Pinned `gpui` has only
   rectangular `ContentMask` clipping and no alpha masks, so the port paints the
   2px seam in `--background` instead of cutting it. It matches on a solid
   background and is a solid seam over images or gradients; do not claim
