@@ -26,6 +26,22 @@ fn assert_recording_action_contrast(
     println!("{action} glyph contrast: {contrast:.2}:1");
 }
 
+fn capture_recording(
+    cx: &mut HeadlessAppContext,
+    window: gpui::AnyWindowHandle,
+    output: &Path,
+    name: &str,
+) {
+    use crate::windows::recording_control::RecordingControl;
+
+    window
+        .downcast::<RecordingControl>()
+        .unwrap()
+        .update(cx, |control, _, cx| control.parity_restart_elapsed(cx))
+        .unwrap();
+    capture(cx, window, output, name);
+}
+
 fn capture_video_settings(
     cx: &mut HeadlessAppContext,
     window: gpui::AnyWindowHandle,
@@ -453,7 +469,7 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path, sc
         }
         super::workflows::wait_for_recording_start(cx);
         assert_eq!(recorder::state(), RecorderState::Recording);
-        capture(cx, window, output, "record-control-active");
+        capture_recording(cx, window, output, "record-control-active");
         #[cfg(target_os = "macos")]
         assert_recording_action_contrast(cx, window, 3, "Stop recording");
         #[cfg(not(target_os = "macos"))]
@@ -463,7 +479,7 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path, sc
             click_measured(cx, window, "recording-controls", 2);
         });
         assert_eq!(recorder::state(), RecorderState::Paused);
-        capture(cx, window, output, "record-control-paused");
+        capture_recording(cx, window, output, "record-control-paused");
         #[cfg(target_os = "macos")]
         assert_recording_action_contrast(cx, window, 3, "Stop paused recording");
         escape(cx, window);
@@ -519,7 +535,7 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path, sc
         for (index, name) in [(7, "microphone"), (6, "camera-locked")] {
             click_measured(cx, window, "recording-controls", index);
             assert!(menu_painted(cx, window));
-            capture(
+            capture_recording(
                 cx,
                 window,
                 output,
@@ -571,7 +587,7 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path, sc
                 "live toggles must keep the saved recording preferences"
             )
         });
-        capture(cx, window, output, "record-control-muted");
+        capture_recording(cx, window, output, "record-control-muted");
         let projects: Vec<_> = std::fs::read_dir(&recordings)
             .unwrap()
             .map(|entry| entry.unwrap().path().canonicalize().unwrap())
