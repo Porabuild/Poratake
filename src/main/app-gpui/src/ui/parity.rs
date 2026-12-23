@@ -916,6 +916,7 @@ fn capture_macos_shell_windows(cx: &mut HeadlessAppContext, output: &Path, scale
         (Category::Appearance, "settings-appearance"),
         (Category::Screenshot, "settings-screenshot"),
         (Category::Recording, "settings-recording"),
+        (Category::InstantReplay, "settings-instant-replay"),
         (Category::Devices, "settings-devices"),
         (Category::Storage, "settings-storage"),
         (Category::Shortcuts, "settings-shortcuts"),

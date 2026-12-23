@@ -2483,7 +2483,8 @@ impl MediaFoundationEncoder {
             config.bitrate_kbps,
         );
         let capabilities = probe_encoders_in_mf();
-        let candidates = resolve_codec_candidates(&config.codec, &capabilities);
+        let candidates =
+            resolve_codec_candidates(&config.codec, &capabilities, (config.width, config.height));
 
         let mut manager = None;
         let mut reset_token = 0;

@@ -50,7 +50,7 @@ installed app's profile and lock, so the installed app receives it.
 - `quit`
 
 `--intent open-settings <category>` opens one settings category:
-`general`, `appearance`, `screenshot`, `recording`, `devices`, `storage`, `shortcuts`, `cloud`, `about`.
+`general`, `appearance`, `screenshot`, `recording`, `instant-replay`, `devices`, `storage`, `shortcuts`, `cloud`, `about`.
 
 ## `--preview-window <target>`
 

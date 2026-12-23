@@ -6,23 +6,26 @@ use gpui::{point, px, size, Bounds, Pixels, Window};
 use herogpui::components::{position_tooltip_popup, TooltipPlacement, TooltipPresentationRequest};
 use herogpui::gpui;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, TOOLTIPS_CLASSW, TTF_ABSOLUTE,
-    TTF_TRACK, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_POP, TTM_TRACKACTIVATE, TTM_UPDATETIPTEXTW,
-    TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+    TTF_TRACK, TTM_ADDTOOLW, TTM_DELTOOLW, TTM_POP, TTM_TRACKACTIVATE, TTM_TRACKPOSITION,
+    TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOANIMATE, TTS_NOFADE, TTS_NOPREFIX, TTTOOLINFOW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetWindowRect, IsWindow, SendMessageW,
-    SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, HWND_TOPMOST, LWA_ALPHA,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
-    WINDOW_DISPLAY_AFFINITY, WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DestroyWindow, IsWindow, SendMessageW, SetLayeredWindowAttributes,
+    SetWindowDisplayAffinity, SetWindowPos, HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WINDOW_DISPLAY_AFFINITY,
+    WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
+
+use super::tooltip_style::{self, TooltipColors, TooltipFont};
+use crate::theme::vars::ThemeVars;
 
 const TOOL_ID: usize = 1;
 const MONITOR_GAP: i32 = 8;
@@ -62,6 +65,7 @@ pub struct WindowsTooltip {
     owner: HWND,
     text: Box<[u16]>,
     active: bool,
+    font: Option<TooltipFont>,
 }
 
 impl WindowsTooltip {
@@ -85,7 +89,7 @@ impl WindowsTooltip {
                 PCWSTR::null(),
                 WS_POPUP
                     | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
-                        TTS_ALWAYSTIP | TTS_NOPREFIX,
+                        TTS_ALWAYSTIP | TTS_NOPREFIX | TTS_NOANIMATE | TTS_NOFADE,
                     ),
                 0,
                 0,
@@ -130,7 +134,9 @@ impl WindowsTooltip {
             owner,
             text: vec![0].into_boxed_slice(),
             active: false,
+            font: None,
         };
+        tooltip_style::prepare(result.window);
         let mut info = result.tool_info();
         let added = unsafe {
             SendMessageW(
@@ -149,7 +155,12 @@ impl WindowsTooltip {
         Some(result)
     }
 
-    pub fn show(&mut self, window: &Window, request: &TooltipPresentationRequest) {
+    pub fn show(
+        &mut self,
+        window: &Window,
+        request: &TooltipPresentationRequest,
+        theme: &ThemeVars,
+    ) {
         if request.content.is_empty() || window_hwnd(window) != Some(self.owner) {
             self.hide();
             return;
@@ -164,6 +175,7 @@ impl WindowsTooltip {
             request.placement,
             request.offset,
             request.scale_factor,
+            TooltipColors::from_theme(theme),
         );
     }
 
@@ -174,12 +186,14 @@ impl WindowsTooltip {
         placement: TooltipPlacement,
         offset: Pixels,
         scale: f32,
+        colors: TooltipColors,
     ) {
         if text.is_empty() || !unsafe { IsWindow(Some(self.owner)) }.as_bool() {
             self.hide();
             return;
         }
         self.hide();
+        tooltip_style::apply(self.window, colors, &mut self.font, scale);
         self.text = text
             .encode_utf16()
             .chain([0])
@@ -214,36 +228,12 @@ impl WindowsTooltip {
         if dpi == 0 {
             return;
         }
-        unsafe {
-            SendMessageW(
-                self.window,
-                windows::Win32::UI::Controls::TTM_SETMAXTIPWIDTH,
-                Some(WPARAM(0)),
-                Some(LPARAM(
-                    (monitor_info.rcWork.right
-                        - monitor_info.rcWork.left
-                        - scale_for_dpi(MONITOR_GAP, dpi) * 2)
-                        .max(1) as isize,
-                )),
-            );
-            SendMessageW(
-                self.window,
-                TTM_TRACKACTIVATE,
-                Some(WPARAM(1)),
-                Some(LPARAM(
-                    (&mut info as *mut TTTOOLINFOW).cast::<c_void>() as isize
-                )),
-            );
-        }
-        self.active = true;
-        let mut bounds = RECT::default();
-        if unsafe { GetWindowRect(self.window, &mut bounds) }.is_err() {
-            self.hide();
-            return;
-        }
-        let width = bounds.right - bounds.left;
-        let height = bounds.bottom - bounds.top;
         let work = monitor_info.rcWork;
+        let max_width = (work.right - work.left - scale_for_dpi(MONITOR_GAP, dpi) * 2).max(1);
+        let Some((width, height)) = tooltip_style::measure(self.window, &mut self.text, max_width)
+        else {
+            return;
+        };
         let origin = position_tooltip_popup(
             trigger,
             size(px(width as f32 / scale), px(height as f32 / scale)),
@@ -258,15 +248,40 @@ impl WindowsTooltip {
             offset,
             scale,
         );
+        let info_pointer = LPARAM((&mut info as *mut TTTOOLINFOW).cast::<c_void>() as isize);
+        unsafe {
+            SendMessageW(
+                self.window,
+                windows::Win32::UI::Controls::TTM_SETMAXTIPWIDTH,
+                Some(WPARAM(0)),
+                Some(LPARAM(max_width as isize)),
+            );
+            SendMessageW(
+                self.window,
+                TTM_TRACKPOSITION,
+                None,
+                Some(pack_point(
+                    (origin.x.as_f32() * scale).round() as i32,
+                    (origin.y.as_f32() * scale).round() as i32,
+                )),
+            );
+            SendMessageW(
+                self.window,
+                TTM_TRACKACTIVATE,
+                Some(WPARAM(1)),
+                Some(info_pointer),
+            );
+        }
+        self.active = true;
         if unsafe {
             SetWindowPos(
                 self.window,
                 Some(HWND_TOPMOST),
-                (origin.x.as_f32() * scale).round() as i32,
-                (origin.y.as_f32() * scale).round() as i32,
-                width,
-                height,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             )
         }
         .is_err()
@@ -282,13 +297,14 @@ impl WindowsTooltip {
     #[cfg(feature = "parity")]
     fn write_parity_paint_proof(&self) {
         use std::path::PathBuf;
+        use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Gdi::{
             BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC,
             DeleteObject, GetDC, GetPixel, ReleaseDC, SelectObject, UpdateWindow, BLACKNESS,
             HGDIOBJ,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetClientRect, GetWindowDisplayAffinity, PRF_CLIENT, WM_PRINTCLIENT,
+            GetClientRect, GetWindowDisplayAffinity, GetWindowRect, PRF_CLIENT, WM_PRINTCLIENT,
         };
 
         let Some(path) = std::env::var_os("PORATAKE_NATIVE_TOOLTIP_PARITY_PROOF") else {
@@ -504,6 +520,10 @@ fn window_hwnd(window: &Window) -> Option<HWND> {
     crate::windows::window_hwnd(window)
 }
 
+fn pack_point(x: i32, y: i32) -> LPARAM {
+    LPARAM((i32::from(x as i16 as u16) | i32::from(y as i16) << 16) as isize)
+}
+
 fn scale_for_dpi(value: i32, dpi: u32) -> i32 {
     ((i64::from(value) * i64::from(dpi) + 48) / 96) as i32
 }
@@ -520,6 +540,8 @@ fn capture_affinity_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
     struct HeadlessView;
 
@@ -558,6 +580,13 @@ mod tests {
     #[test]
     fn tooltip_offsets_follow_window_dpi() {
         assert_eq!(scale_for_dpi(MONITOR_GAP, 144), 12);
+    }
+
+    #[test]
+    fn tracking_positions_pack_negative_screen_coordinates() {
+        let packed = pack_point(-1920, 40).0;
+        assert_eq!((packed & 0xFFFF) as u16 as i16, -1920);
+        assert_eq!((packed >> 16 & 0xFFFF) as u16 as i16, 40);
     }
 
     #[test]
@@ -617,6 +646,32 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(owner);
         }
+    }
+
+    thread_local! {
+        static VISIBLE_ORIGINS: RefCell<Vec<(i32, i32)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "system" fn record_visible_origins(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> windows::Win32::Foundation::LRESULT {
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, WM_WINDOWPOSCHANGED};
+
+        let result =
+            unsafe { windows::Win32::UI::Shell::DefSubclassProc(window, message, wparam, lparam) };
+        let mut bounds = RECT::default();
+        if message == WM_WINDOWPOSCHANGED
+            && unsafe { IsWindowVisible(window) }.as_bool()
+            && unsafe { GetWindowRect(window, &mut bounds) }.is_ok()
+        {
+            VISIBLE_ORIGINS.with_borrow_mut(|origins| origins.push((bounds.left, bounds.top)));
+        }
+        result
     }
 
     #[test]
@@ -703,31 +758,65 @@ mod tests {
             let mut tooltip = WindowsTooltip::new_for_owner(owner).unwrap();
             let foreground = unsafe { GetForegroundWindow() };
             let scale = unsafe { GetDpiForWindow(owner) } as f32 / 96.;
-            tooltip.show_at(
-                "Camera settings",
-                Bounds {
-                    origin: point(
-                        px(owner_bounds.left as f32 / scale),
-                        px(owner_bounds.top as f32 / scale),
-                    ),
-                    size: size(
-                        px((owner_bounds.right - owner_bounds.left) as f32 / scale),
-                        px((owner_bounds.bottom - owner_bounds.top) as f32 / scale),
-                    ),
-                },
-                TooltipPlacement::Bottom,
-                px(8.),
-                scale,
+            let theme = ThemeVars::resolve(
+                &crate::theme::presets::get_theme_preset(crate::theme::presets::DEFAULT_THEME_ID)
+                    .dark,
+                crate::theme::presets::ThemeMode::Dark,
+                false,
             );
+            assert!(unsafe {
+                windows::Win32::UI::Shell::SetWindowSubclass(
+                    tooltip.window,
+                    Some(record_visible_origins),
+                    1,
+                    0,
+                )
+            }
+            .as_bool());
+            for _ in 0..2 {
+                tooltip.show_at(
+                    "Camera settings",
+                    Bounds {
+                        origin: point(
+                            px(owner_bounds.left as f32 / scale),
+                            px(owner_bounds.top as f32 / scale),
+                        ),
+                        size: size(
+                            px((owner_bounds.right - owner_bounds.left) as f32 / scale),
+                            px((owner_bounds.bottom - owner_bounds.top) as f32 / scale),
+                        ),
+                    },
+                    TooltipPlacement::Bottom,
+                    px(8.),
+                    scale,
+                    TooltipColors::from_theme(&theme),
+                );
+            }
             assert!(tooltip.active);
             assert!(unsafe { IsWindowVisible(tooltip.window) }.as_bool());
             assert_eq!(unsafe { GetForegroundWindow() }, foreground);
             let mut tooltip_bounds = RECT::default();
             assert!(unsafe { GetWindowRect(tooltip.window, &mut tooltip_bounds) }.is_ok());
+            VISIBLE_ORIGINS.with_borrow(|origins| {
+                assert!(!origins.is_empty());
+                assert!(origins
+                    .iter()
+                    .all(|origin| *origin == (tooltip_bounds.left, tooltip_bounds.top)));
+            });
             assert!(tooltip_bounds.left >= monitor_info.rcMonitor.left);
             assert!(tooltip_bounds.top >= monitor_info.rcMonitor.top);
             assert!(tooltip_bounds.right <= monitor_info.rcMonitor.right);
             assert!(tooltip_bounds.bottom <= monitor_info.rcMonitor.bottom);
+            assert_eq!(
+                tooltip_bounds.top,
+                owner_bounds.bottom + (8. * scale).round() as i32
+            );
+            assert!(
+                ((tooltip_bounds.left + tooltip_bounds.right)
+                    - (owner_bounds.left + owner_bounds.right))
+                    .abs()
+                    <= 2
+            );
             assert!(
                 tooltip_bounds.bottom <= owner_bounds.top
                     || tooltip_bounds.top >= owner_bounds.bottom
@@ -784,6 +873,46 @@ mod tests {
                 let _ = DeleteObject(HGDIOBJ(bitmap.0));
                 let _ = DeleteDC(memory);
                 ReleaseDC(None, screen);
+            }
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                for text in [
+                    "Copy",
+                    "Camera settings",
+                    "A long wrapped tip ".repeat(60).trim_end(),
+                ] {
+                    tooltip.show_at(
+                        text,
+                        Bounds {
+                            origin: point(px(200.), px(100.)),
+                            size: size(px(40.), px(20.)),
+                        },
+                        TooltipPlacement::Bottom,
+                        px(8.),
+                        scale,
+                        TooltipColors::from_theme(&theme),
+                    );
+                    let work = monitor_info.rcWork;
+                    let measured = tooltip_style::measure(
+                        tooltip.window,
+                        &mut tooltip.text.clone(),
+                        work.right
+                            - work.left
+                            - scale_for_dpi(MONITOR_GAP, unsafe { GetDpiForWindow(owner) }) * 2,
+                    )
+                    .unwrap();
+                    let mut shown = RECT::default();
+                    unsafe { GetWindowRect(tooltip.window, &mut shown) }.unwrap();
+                    let wrap_slack = if text.len() > 100 {
+                        (4. * scale) as i32
+                    } else {
+                        0
+                    };
+                    assert_eq!(measured.1, shown.bottom - shown.top, "{scale} {text}");
+                    assert!(
+                        (0..=wrap_slack).contains(&(measured.0 - (shown.right - shown.left))),
+                        "{scale} {text}"
+                    );
+                }
             }
             tooltip.hide();
             assert!(!unsafe { IsWindowVisible(tooltip.window) }.as_bool());

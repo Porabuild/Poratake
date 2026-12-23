@@ -75,13 +75,6 @@ pub(crate) const REPLAY_RAM_CAPS: &[(&str, &str)] = &[
     ("4096", "4 GB"),
 ];
 
-pub(crate) const REPLAY_HUD_MODES: &[(&str, &str)] = &[
-    ("pill-and-toast", "Pill + Toast"),
-    ("toast-only", "Toast only"),
-    ("sound-only", "Sound only"),
-    ("off", "Off"),
-];
-
 pub(crate) const REPLAY_HUD_CORNERS: &[(&str, &str)] = &[
     ("top-right", "Top right"),
     ("top-left", "Top left"),
@@ -90,7 +83,6 @@ pub(crate) const REPLAY_HUD_CORNERS: &[(&str, &str)] = &[
 ];
 
 pub(crate) const REPLAY_POST_SAVE_ACTIONS: &[(&str, &str)] = &[
-    ("toast", "Show toast"),
     ("preview", "Show preview"),
     ("copy", "Copy to clipboard"),
     ("editor", "Open in editor"),
@@ -174,24 +166,6 @@ pub(crate) fn replay_storage_summary(settings: &RecordingSettings) -> String {
     format!("~{} RAM", format_bytes_short(estimate.ram_bytes))
 }
 
-pub(crate) fn replay_status_badge(
-    active: bool,
-    saving: bool,
-    paused: bool,
-    duration_seconds: u32,
-) -> String {
-    if saving {
-        return "Saving...".into();
-    }
-    if paused {
-        return "Paused".into();
-    }
-    if active {
-        return format!("Armed · {}", format_replay_duration(duration_seconds));
-    }
-    "Idle".into()
-}
-
 pub(crate) fn replay_shortcuts_summary(toggle: &str, save: &str) -> String {
     let format_key = |value: &str| {
         let display = crate::system::accelerator::display(value);
@@ -206,11 +180,6 @@ pub(crate) fn replay_shortcuts_summary(toggle: &str, save: &str) -> String {
         format_key(toggle),
         format_key(save)
     )
-}
-
-pub(crate) fn replay_uipi_note(is_windows: bool) -> Option<&'static str> {
-    is_windows
-        .then_some("Elevated/admin games require running Poratake as administrator for hotkeys.")
 }
 
 pub(crate) fn estimated_mb_per_min(bitrate_mbps: u32) -> u32 {
@@ -621,7 +590,9 @@ fn render_video_tab<V: 'static>(
     }))
     .into_any_element();
 
-    let container_items = rows::picker_items(container_options(capabilities));
+    let container_choices = container_options(capabilities);
+    let offers_container_choice = is_direct && container_choices.len() > 1;
+    let container_items = rows::picker_items(container_choices);
     let container_value = rows::selected_value(&container_items, &effective_container);
     let container_select = Select::new(
         SharedString::from(format!("{id_prefix}-container")),
@@ -776,7 +747,7 @@ fn render_video_tab<V: 'static>(
                     .flex_row()
                     .gap(px(10.0))
                     .child(field_column("Codec", codec_select, theme))
-                    .when(is_direct, |el| {
+                    .when(offers_container_choice, |el| {
                         el.child(field_column("Container", container_select, theme))
                     }),
             )
@@ -827,12 +798,6 @@ fn render_replay_tab<V: 'static>(
     let is_active = crate::video::instant_replay::is_active();
     let is_saving = crate::video::instant_replay::is_saving();
     let is_paused = replay.enabled && crate::video::instant_replay::is_paused();
-    let badge_duration = if is_active && live_status.target_duration_seconds > 0 {
-        live_status.target_duration_seconds
-    } else {
-        replay.duration_seconds
-    };
-    let status_text = replay_status_badge(is_active, is_saving, is_paused, badge_duration);
     let storage_text = if is_active && (live_status.ram_bytes > 0 || live_status.disk_bytes > 0) {
         if live_status.disk_bytes > 0 {
             format!(
@@ -846,34 +811,6 @@ fn render_replay_tab<V: 'static>(
     } else {
         replay_storage_summary(settings)
     };
-    let hud_uses_corner = !matches!(replay.hud_mode.as_str(), "sound-only" | "off");
-
-    let status_pill = div()
-        .debug_selector(|| "video-settings-replay-status".into())
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .rounded_full()
-        .px(px(8.0))
-        .py(px(2.0))
-        .bg(if is_active || is_saving {
-            theme.ring
-        } else {
-            theme.surface_tertiary
-        })
-        .text_size(px(11.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(if is_active || is_saving {
-            theme.foreground
-        } else {
-            theme.muted_foreground
-        })
-        .when(is_active && !is_saving, |el| {
-            el.child(div().size(px(6.0)).rounded_full().bg(theme.accent))
-        })
-        .child(status_text);
-
     let header_card = crate::ui::primitives::content_surface(theme)
         .debug_selector(|| "video-settings-replay-panel".into())
         .flex()
@@ -905,7 +842,15 @@ fn render_replay_tab<V: 'static>(
                     .aria_label("Instant Replay"),
                 )
                 .child(rows::label("Instant Replay", theme))
-                .child(status_pill),
+                .when(is_paused, |el| {
+                    el.child(
+                        div()
+                            .debug_selector(|| "video-settings-replay-paused".into())
+                            .text_size(px(chrome::TEXT_XS))
+                            .text_color(theme.muted_foreground)
+                            .child("Paused while recording"),
+                    )
+                }),
         )
         .child(
             Button::new(SharedString::from(format!("{id_prefix}-replay-save")))
@@ -976,7 +921,7 @@ fn render_replay_tab<V: 'static>(
     .recipe("compact")
     .fit_panel_width(true)
     .w(px(140.0))
-    .aria_label("RAM Cap")
+    .aria_label("Memory limit")
     .value(ram_value)
     .on_selection_change(cx.listener(|_, value: &Option<SharedString>, _, cx| {
         let Some(mb) = value.as_ref().and_then(|v| v.parse::<u32>().ok()) else {
@@ -988,28 +933,19 @@ fn render_replay_tab<V: 'static>(
         cx.notify();
     }));
 
-    let hud_mode_items = rows::picker_items(REPLAY_HUD_MODES.iter().copied());
-    let hud_mode_value = rows::selected_value(&hud_mode_items, &replay.hud_mode);
-    let hud_mode_select = Select::new(
-        SharedString::from(format!("{id_prefix}-replay-hud-mode")),
-        hud_mode_items,
+    let indicator_switch = rows::switch(
+        SharedString::from(format!("{id_prefix}-replay-indicator")),
+        replay.shows_indicator(),
+        cx,
+        |_, checked, cx| {
+            update_recording_settings(cx, move |recording| {
+                recording.instant_replay.set_shows_indicator(checked);
+            });
+            cx.notify();
+        },
     )
-    .recipe("compact")
-    .fit_panel_width(true)
-    .full_width(true)
-    .aria_label("Indicator")
-    .value(hud_mode_value)
-    .on_selection_change(cx.listener(|_, value: &Option<SharedString>, _, cx| {
-        let Some(value) = value else {
-            return;
-        };
-        let mode = value.to_string();
-        update_recording_settings(cx, move |recording| {
-            recording.instant_replay.hud_mode = mode;
-        });
-        cx.notify();
-    }))
-    .into_any_element();
+    .size(Size::Sm)
+    .aria_label("Show indicator");
 
     let hud_corner_items = rows::picker_items(REPLAY_HUD_CORNERS.iter().copied());
     let hud_corner_value = rows::selected_value(&hud_corner_items, &replay.hud_corner);
@@ -1019,9 +955,9 @@ fn render_replay_tab<V: 'static>(
     )
     .recipe("compact")
     .fit_panel_width(true)
-    .full_width(true)
-    .is_disabled(!hud_uses_corner)
-    .aria_label("Corner")
+    .w(px(140.0))
+    .is_disabled(!replay.shows_indicator())
+    .aria_label("Indicator position")
     .value(hud_corner_value)
     .on_selection_change(cx.listener(|_, value: &Option<SharedString>, _, cx| {
         let Some(value) = value else {
@@ -1032,8 +968,7 @@ fn render_replay_tab<V: 'static>(
             recording.instant_replay.hud_corner = corner;
         });
         cx.notify();
-    }))
-    .into_any_element();
+    }));
 
     let post_save_items = rows::picker_items(REPLAY_POST_SAVE_ACTIONS.iter().copied());
     let post_save_value = rows::selected_value(&post_save_items, &replay.post_save_action);
@@ -1061,7 +996,6 @@ fn render_replay_tab<V: 'static>(
         &config.shortcuts.recording.toggle_instant_replay,
         &config.shortcuts.recording.save_instant_replay,
     );
-    let uipi_note = replay_uipi_note(cfg!(windows));
 
     vec![
         header_card.into_any_element(),
@@ -1100,6 +1034,53 @@ fn render_replay_tab<V: 'static>(
             .flex_col()
             .gap(px(10.0))
             .pt(px(2.0))
+            .child(crate::ui::primitives::section_eyebrow(
+                "On-screen indicator",
+                theme,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(rows::label("Show indicator", theme))
+                    .child(indicator_switch),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(rows::label("Position", theme))
+                    .child(hud_corner_select),
+            )
+            .into_any_element(),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .pt(px(2.0))
+            .child(crate::ui::primitives::section_eyebrow("Saving", theme))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(rows::label("After saving clip", theme))
+                    .child(post_save_select),
+            )
+            .into_any_element(),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .pt(px(2.0))
             .child(crate::ui::primitives::section_eyebrow("Buffer", theme))
             .child(
                 div()
@@ -1108,7 +1089,7 @@ fn render_replay_tab<V: 'static>(
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
-                    .child(rows::label("RAM Cap", theme))
+                    .child(rows::label("Memory limit", theme))
                     .child(ram_select),
             )
             .child(
@@ -1120,7 +1101,7 @@ fn render_replay_tab<V: 'static>(
                     .gap(px(12.0))
                     .child(rows::title_desc_stack(
                         "Spill overflow to disk",
-                        "Store older chunks temporarily on disk when RAM cap is reached",
+                        "Store older chunks temporarily on disk when the memory limit is reached",
                         FontWeight::MEDIUM,
                         theme,
                     ))
@@ -1144,58 +1125,6 @@ fn render_replay_tab<V: 'static>(
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .pt(px(2.0))
-            .child(crate::ui::primitives::section_eyebrow(
-                "Overlay & Save",
-                theme,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(10.0))
-                    .child(field_column("Indicator", hud_mode_select, theme))
-                    .child(field_column("Corner", hud_corner_select, theme)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(rows::label("Save sound", theme))
-                    .child(
-                        rows::switch(
-                            SharedString::from(format!("{id_prefix}-replay-save-sound")),
-                            replay.play_save_sound,
-                            cx,
-                            |_, checked, cx| {
-                                update_recording_settings(cx, move |recording| {
-                                    recording.instant_replay.play_save_sound = checked;
-                                });
-                                cx.notify();
-                            },
-                        )
-                        .size(Size::Sm)
-                        .aria_label("Save sound"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(rows::label("After saving clip", theme))
-                    .child(post_save_select),
-            )
-            .into_any_element(),
-        div()
-            .flex()
-            .flex_col()
             .gap(px(4.0))
             .pt(px(2.0))
             .child(
@@ -1207,7 +1136,6 @@ fn render_replay_tab<V: 'static>(
                     .text_color(theme.muted_foreground)
                     .child(shortcuts_text),
             )
-            .when_some(uipi_note, |el, note| el.child(rows::hint(note, theme)))
             .into_any_element(),
     ]
 }
@@ -1491,11 +1419,6 @@ mod tests {
         assert_eq!(format_replay_duration(90), "1m 30s");
         assert_eq!(format_replay_duration(1200), "20m");
 
-        assert_eq!(replay_status_badge(false, false, false, 30), "Idle");
-        assert_eq!(replay_status_badge(true, false, false, 30), "Armed · 30s");
-        assert_eq!(replay_status_badge(true, true, false, 30), "Saving...");
-        assert_eq!(replay_status_badge(false, false, true, 30), "Paused");
-
         let mut settings = RecordingSettings::default();
         settings.instant_replay.duration_seconds = 30;
         settings.instant_replay.max_ram_mb = 1024;
@@ -1522,7 +1445,5 @@ mod tests {
 
         let shortcuts = replay_shortcuts_summary("Alt+Shift+R", "");
         assert!(shortcuts.contains("Unassigned"), "{shortcuts}");
-        assert!(replay_uipi_note(true).is_some());
-        assert!(replay_uipi_note(false).is_none());
     }
 }

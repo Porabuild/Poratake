@@ -722,11 +722,35 @@ mod backend {
         let output = MFCreateMediaType().ok()?;
         output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok()?;
         output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).ok()?;
+        let native = reader
+            .GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0)
+            .ok()?;
+        if let Some(size) = visible_frame_size(&native) {
+            output.SetUINT64(&MF_MT_FRAME_SIZE, size).ok()?;
+        }
         reader
             .SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &output)
             .ok()?;
 
         Some(reader)
+    }
+
+    unsafe fn visible_frame_size(media_type: &IMFMediaType) -> Option<u64> {
+        let mut area = MFVideoArea::default();
+        let bytes = std::slice::from_raw_parts_mut(
+            std::ptr::from_mut(&mut area).cast::<u8>(),
+            std::mem::size_of::<MFVideoArea>(),
+        );
+        media_type
+            .GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, bytes, None)
+            .ok()?;
+        let width = u32::try_from(area.Area.cx)
+            .ok()
+            .filter(|&width| width > 0)?;
+        let height = u32::try_from(area.Area.cy)
+            .ok()
+            .filter(|&height| height > 0)?;
+        Some(u64::from(width) << 32 | u64::from(height))
     }
 
     unsafe fn probe_initial_frame(
@@ -1079,6 +1103,32 @@ mod backend {
             };
             assert!(cursor.needs_seek(9_000_000));
             assert!(cursor.needs_seek(16_000_000));
+        }
+
+        #[test]
+        fn padded_streams_report_their_visible_picture_size() {
+            unsafe {
+                CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+                MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+                {
+                    let media_type = MFCreateMediaType().unwrap();
+                    assert_eq!(visible_frame_size(&media_type), None);
+
+                    let mut area = MFVideoArea::default();
+                    area.Area.cx = 1920;
+                    area.Area.cy = 1080;
+                    let bytes = std::slice::from_raw_parts(
+                        std::ptr::from_ref(&area).cast::<u8>(),
+                        std::mem::size_of::<MFVideoArea>(),
+                    );
+                    media_type
+                        .SetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, bytes)
+                        .unwrap();
+                    assert_eq!(visible_frame_size(&media_type), Some(1920 << 32 | 1080));
+                }
+                MFShutdown().unwrap();
+                CoUninitialize();
+            }
         }
 
         #[test]
