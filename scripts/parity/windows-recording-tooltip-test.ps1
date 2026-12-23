@@ -362,8 +362,7 @@ $previousTooltipVideoProof = $env:PORATAKE_NATIVE_TOOLTIP_VIDEO_PROOF
 $previousSystemAudioFixture = $env:PORATAKE_SYSTEM_AUDIO_FIXTURE
 $previousSystemAudioProof = $env:PORATAKE_SYSTEM_AUDIO_PROOF
 $previousReplaceFileSaclProof = $env:PORATAKE_REPLACEFILE_SACL_PROOF
-$ownedDaemons = [System.Collections.Generic.List[object]]::new()
-$safeToDeleteProfile = $true
+. (Join-Path $PSScriptRoot 'windows-owned-daemons.ps1')
 $overlapWindow = [IntPtr]::Zero
 $backdropWindow = [IntPtr]::Zero
 $markerBackdropWindow = [IntPtr]::Zero
@@ -398,39 +397,6 @@ $replaceFileSaclProofPath = Join-Path $evidenceRoot 'replacefile-audit-sacl-proo
 if (-not $evidenceRoot.StartsWith($runnerTempRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Refusing evidence outside the runner temporary directory: $evidenceRoot"
 }
-function Capture-OwnedDaemonChildren([System.Diagnostics.Process]$parentApplication) {
-    if (-not $parentApplication) { $parentApplication = $script:application }
-    if (-not $parentApplication) { return }
-    try {
-        $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($parentApplication.Id)" -ErrorAction Stop)
-    } catch {
-        $script:safeToDeleteProfile = $false
-        return
-    }
-    foreach ($child in $children) {
-        if ($child.Name -ne 'poratake-daemon.exe') { continue }
-        if ($script:ownedDaemons.ProcessId -contains [int]$child.ProcessId) { continue }
-        try {
-            $process = Get-Process -Id $child.ProcessId -ErrorAction Stop
-            $imagePath = [System.IO.Path]::GetFullPath($process.MainModule.FileName)
-            $created = [datetime]$child.CreationDate
-            if ($imagePath -notin $script:daemonCandidates -or [Math]::Abs(($process.StartTime - $created).TotalSeconds) -gt 1) {
-                $script:safeToDeleteProfile = $false
-                continue
-            }
-            $script:ownedDaemons.Add(@{
-                Process = $process
-                ProcessId = [int]$child.ProcessId
-                StartTime = $process.StartTime
-                ImagePath = $imagePath
-                ParentProcessId = [int]$child.ParentProcessId
-            })
-        } catch {
-            $script:safeToDeleteProfile = $false
-        }
-    }
-}
-
 Add-Type @'
 using System;
 using System.Collections.Generic;
@@ -885,9 +851,9 @@ function Get-VideoEditorButtonReadiness([IntPtr]$editorHandle, [PoratakeTooltipP
         if (-not $helper.HasExited) {
             try {
                 $helper.Kill()
-                if (-not $helper.WaitForExit(3000)) { $script:safeToDeleteProfile = $false }
+                if (-not $helper.WaitForExit(3000)) { Deny-ProfileCleanup 'A UI Automation helper did not exit.' }
             } catch {
-                if (-not $helper.HasExited) { $script:safeToDeleteProfile = $false }
+                if (-not $helper.HasExited) { Deny-ProfileCleanup 'A UI Automation helper did not exit.' }
             }
         }
         $helper.Dispose()
@@ -977,9 +943,9 @@ function Select-OpenDialogItem([IntPtr]$dialog, [string]$fixtureBaseName, [strin
         if (-not $helper.HasExited) {
             try {
                 $helper.Kill()
-                if (-not $helper.WaitForExit(3000)) { $script:safeToDeleteProfile = $false }
+                if (-not $helper.WaitForExit(3000)) { Deny-ProfileCleanup 'A UI Automation helper did not exit.' }
             } catch {
-                if (-not $helper.HasExited) { $script:safeToDeleteProfile = $false }
+                if (-not $helper.HasExited) { Deny-ProfileCleanup 'A UI Automation helper did not exit.' }
             }
         }
         $helper.Dispose()
@@ -1164,11 +1130,11 @@ function Release-BlackMarker {
         try {
             $detachedBitmap = [PoratakeTooltipFixture]::DetachBlackMarkerBitmap($script:markerWindow, [uint32]$PID)
             if ($detachedBitmap -ne [IntPtr]::Zero) { $script:markerAttachedBitmapHandle = $detachedBitmap }
-        } catch { $script:safeToDeleteProfile = $false }
+        } catch { Deny-ProfileCleanup "$_" }
         try {
             [PoratakeTooltipProbe]::DestroyOwnedWindow($script:markerWindow, [uint32]$PID)
             $script:markerWindow = [IntPtr]::Zero
-        } catch { $script:safeToDeleteProfile = $false }
+        } catch { Deny-ProfileCleanup "$_" }
     }
     if ($script:markerWindow -ne [IntPtr]::Zero) { return }
     $releasedHandles = [System.Collections.Generic.HashSet[long]]::new()
@@ -1179,7 +1145,7 @@ function Release-BlackMarker {
             if ($script:markerBitmapHandle -eq $bitmap) { $script:markerBitmapHandle = [IntPtr]::Zero }
             if ($script:markerPreviousBitmapHandle -eq $bitmap) { $script:markerPreviousBitmapHandle = [IntPtr]::Zero }
             if ($script:markerAttachedBitmapHandle -eq $bitmap) { $script:markerAttachedBitmapHandle = [IntPtr]::Zero }
-        } catch { $script:safeToDeleteProfile = $false }
+        } catch { Deny-ProfileCleanup "$_" }
     }
 }
 
@@ -1188,11 +1154,11 @@ function Release-Fiducial {
         try {
             $detachedBitmap = [PoratakeTooltipFixture]::DetachScreenshotBitmap($script:fiducialWindow, [uint32]$PID)
             if ($detachedBitmap -ne [IntPtr]::Zero) { $script:fiducialAttachedBitmapHandle = $detachedBitmap }
-        } catch { $script:safeToDeleteProfile = $false }
+        } catch { Deny-ProfileCleanup "$_" }
         try {
             [PoratakeTooltipProbe]::DestroyOwnedWindow($script:fiducialWindow, [uint32]$PID)
             $script:fiducialWindow = [IntPtr]::Zero
-        } catch { $script:safeToDeleteProfile = $false }
+        } catch { Deny-ProfileCleanup "$_" }
     }
     if ($script:fiducialWindow -ne [IntPtr]::Zero) { return }
     $releasedHandles = [System.Collections.Generic.HashSet[long]]::new()
@@ -1203,7 +1169,7 @@ function Release-Fiducial {
             if ($script:fiducialBitmapHandle -eq $bitmap) { $script:fiducialBitmapHandle = [IntPtr]::Zero }
             if ($script:fiducialPreviousBitmapHandle -eq $bitmap) { $script:fiducialPreviousBitmapHandle = [IntPtr]::Zero }
             if ($script:fiducialAttachedBitmapHandle -eq $bitmap) { $script:fiducialAttachedBitmapHandle = [IntPtr]::Zero }
-        } catch { $script:safeToDeleteProfile = $false }
+        } catch { Deny-ProfileCleanup "$_" }
     }
 }
 
@@ -1212,11 +1178,11 @@ function Release-ScreenshotFixture {
         try {
             $detachedBitmap = [PoratakeTooltipFixture]::DetachScreenshotBitmap($script:workflowFixtureWindow, [uint32]$PID)
             if ($detachedBitmap -ne [IntPtr]::Zero) { $script:workflowFixtureAttachedBitmapHandle = $detachedBitmap }
-        } catch { $script:safeToDeleteProfile = $false }
+        } catch { Deny-ProfileCleanup "$_" }
         try {
             [PoratakeTooltipProbe]::DestroyOwnedWindow($script:workflowFixtureWindow, [uint32]$PID)
             $script:workflowFixtureWindow = [IntPtr]::Zero
-        } catch { $script:safeToDeleteProfile = $false }
+        } catch { Deny-ProfileCleanup "$_" }
     }
     if ($script:workflowFixtureWindow -ne [IntPtr]::Zero) { return }
     $releasedHandles = [System.Collections.Generic.HashSet[long]]::new()
@@ -1227,7 +1193,7 @@ function Release-ScreenshotFixture {
             if ($script:workflowFixtureBitmapHandle -eq $bitmap) { $script:workflowFixtureBitmapHandle = [IntPtr]::Zero }
             if ($script:workflowFixturePreviousBitmapHandle -eq $bitmap) { $script:workflowFixturePreviousBitmapHandle = [IntPtr]::Zero }
             if ($script:workflowFixtureAttachedBitmapHandle -eq $bitmap) { $script:workflowFixtureAttachedBitmapHandle = [IntPtr]::Zero }
-        } catch { $script:safeToDeleteProfile = $false }
+        } catch { Deny-ProfileCleanup "$_" }
     }
 }
 
@@ -1367,7 +1333,7 @@ function Start-CaptureDaemon {
     if (-not $script:captureDaemon.Start()) { throw 'Could not start screenshot daemon.' }
     $script:captureDaemonIdentity = @{ ProcessId = $script:captureDaemon.Id; ParentProcessId = $PID; StartTime = $script:captureDaemon.StartTime; ImagePath = [System.IO.Path]::GetFullPath($daemonExecutable) }
     $identity = Get-CimInstance Win32_Process -Filter "ProcessId = $($script:captureDaemon.Id)" -ErrorAction Stop
-    $imagePath = [System.IO.Path]::GetFullPath($script:captureDaemon.MainModule.FileName)
+    $imagePath = Get-ProcessImagePath $script:captureDaemon
     $created = [datetime]$identity.CreationDate
     if ($identity.Name -ne 'poratake-daemon.exe' -or [int]$identity.ParentProcessId -ne $PID -or $imagePath -ine $script:captureDaemonIdentity.ImagePath -or [Math]::Abs(($script:captureDaemon.StartTime - $created).TotalSeconds) -gt 1) {
         throw 'Screenshot daemon identity did not match its owned launch.'
@@ -2253,15 +2219,7 @@ function Stop-CaptureDaemon {
                 if ($script:captureDaemon.WaitForExit(5000)) { $script:captureDaemon.Dispose(); $script:captureDaemon = $null; return }
             } catch { }
         }
-        try {
-            $identity = Get-CimInstance Win32_Process -Filter "ProcessId = $($script:captureDaemon.Id)" -ErrorAction Stop
-        } catch { $identity = $null }
-        $owned = $script:captureDaemonIdentity -and $script:captureDaemon.Id -eq $script:captureDaemonIdentity.ProcessId -and $script:captureDaemon.StartTime -eq $script:captureDaemonIdentity.StartTime
-        if ($identity) { $owned = $owned -and [int]$identity.ParentProcessId -eq $PID -and $identity.Name -eq 'poratake-daemon.exe' }
-        try { $owned = $owned -and [System.IO.Path]::GetFullPath($script:captureDaemon.MainModule.FileName) -ieq $script:captureDaemonIdentity.ImagePath } catch { $owned = $false }
-        if (-not $owned) { $script:safeToDeleteProfile = $false; return }
-        $script:captureDaemon.Kill()
-        if (-not $script:captureDaemon.WaitForExit(5000)) { $script:safeToDeleteProfile = $false }
+        if (-not (Stop-OwnedDaemon ($script:captureDaemonIdentity + @{ Process = $script:captureDaemon }))) { return }
     }
     $script:captureDaemon.Dispose()
     $script:captureDaemon = $null
@@ -3891,16 +3849,7 @@ try {
         $handoffFreezeControlApplication.Kill()
         if (-not $handoffFreezeControlApplication.WaitForExit(5000)) { throw 'The Freeze Screen positive-control app did not exit.' }
     }
-    $handoffFreezeDaemon = $handoffFreezeControlState.Daemon.Process
-    if (-not $handoffFreezeDaemon.WaitForExit(5000)) {
-        $identity = Get-CimInstance Win32_Process -Filter "ProcessId = $($handoffFreezeControlState.Daemon.ProcessId)" -ErrorAction Stop
-        $imagePath = [System.IO.Path]::GetFullPath($handoffFreezeDaemon.MainModule.FileName)
-        $created = [datetime]$identity.CreationDate
-        $sameIdentity = $identity.Name -eq 'poratake-daemon.exe' -and [int]$identity.ParentProcessId -eq $handoffFreezeControlParentId -and $imagePath -ieq $handoffFreezeControlState.Daemon.ImagePath -and $imagePath -in $daemonCandidates -and $handoffFreezeDaemon.StartTime -eq $handoffFreezeControlState.Daemon.StartTime -and [Math]::Abs(($handoffFreezeDaemon.StartTime - $created).TotalSeconds) -le 1
-        if (-not $sameIdentity) { $safeToDeleteProfile = $false; throw 'The positive-control daemon identity changed before cleanup.' }
-        $handoffFreezeDaemon.Kill()
-        if (-not $handoffFreezeDaemon.WaitForExit(5000)) { throw 'The Freeze Screen positive-control daemon did not exit after release.' }
-    }
+    if (-not (Stop-OwnedDaemon $handoffFreezeControlState.Daemon)) { throw 'The Freeze Screen positive-control daemon did not exit after release.' }
     $handoffPreviousProfile = $env:PORATAKE_CONFIG_DIR
     $handoffPreviousDaemonPath = $env:PORATAKE_DAEMON_PATH
     $handoffPreviousTracePath = $env:PORATAKE_TRACE_FILE
@@ -4125,26 +4074,12 @@ try {
     if (-not $handoffApplication.HasExited) {
         $handoffApplication.Kill()
         if (-not $handoffApplication.WaitForExit(5000)) {
-            $safeToDeleteProfile = $false
+            Deny-ProfileCleanup 'The recording handoff app did not exit.'
             throw 'The test-owned recording handoff app did not exit before the video export workflow.'
         }
     }
     foreach ($owned in $ownedDaemons | Where-Object { $_.ParentProcessId -eq $handoffProcessId }) {
-        $process = $owned.Process
-        if ($process.WaitForExit(5000)) { continue }
-        $identity = Get-CimInstance Win32_Process -Filter "ProcessId = $($owned.ProcessId)" -ErrorAction Stop
-        $imagePath = [System.IO.Path]::GetFullPath($process.MainModule.FileName)
-        $created = [datetime]$identity.CreationDate
-        $sameIdentity = $identity.Name -eq 'poratake-daemon.exe' -and [int]$identity.ParentProcessId -eq $handoffProcessId -and $imagePath -ieq $owned.ImagePath -and $imagePath -in $daemonCandidates -and $process.StartTime -eq $owned.StartTime -and [Math]::Abs(($process.StartTime - $created).TotalSeconds) -le 1
-        if (-not $sameIdentity) {
-            $safeToDeleteProfile = $false
-            throw 'The recording handoff daemon identity changed; refusing to stop it.'
-        }
-        $process.Kill()
-        if (-not $process.WaitForExit(5000)) {
-            $safeToDeleteProfile = $false
-            throw 'The test-owned recording handoff daemon did not exit before the video export workflow.'
-        }
+        if (-not (Stop-OwnedDaemon $owned)) { throw 'The test-owned recording handoff daemon did not exit before the video export workflow.' }
     }
 
     $previousSystemAudioFixture = $env:PORATAKE_SYSTEM_AUDIO_FIXTURE
@@ -4559,22 +4494,22 @@ try {
             $null = Invoke-CaptureDaemonRequest @{ id = 'tooltip-video-cleanup-stop'; module = 'screen-recorder'; method = 'stop' }
             $recordingActive = $false
         } catch {
-            $safeToDeleteProfile = $false
+            Deny-ProfileCleanup "$_"
             Write-Host "Video recording cleanup failed; retained evidence at $evidenceRoot. $_"
         }
     }
-    try { Stop-CaptureDaemon } catch { $safeToDeleteProfile = $false; Write-Host "Screenshot daemon cleanup failed; retained evidence at $evidenceRoot. $_" }
+    try { Stop-CaptureDaemon } catch { Deny-ProfileCleanup "$_"; Write-Host "Screenshot daemon cleanup failed; retained evidence at $evidenceRoot. $_" }
     if ($backdropWindow -ne [IntPtr]::Zero) {
-        try { [PoratakeTooltipProbe]::DestroyOwnedWindow($backdropWindow, [uint32]$PID) } catch { $safeToDeleteProfile = $false }
+        try { [PoratakeTooltipProbe]::DestroyOwnedWindow($backdropWindow, [uint32]$PID) } catch { Deny-ProfileCleanup "$_" }
     }
     if ($overlapWindow -ne [IntPtr]::Zero) {
-        try { [PoratakeTooltipProbe]::DestroyOwnedWindow($overlapWindow, [uint32]$PID) } catch { $safeToDeleteProfile = $false }
+        try { [PoratakeTooltipProbe]::DestroyOwnedWindow($overlapWindow, [uint32]$PID) } catch { Deny-ProfileCleanup "$_" }
     }
     Release-Fiducial
-    if ($fiducialWindow -ne [IntPtr]::Zero -or $fiducialBitmapHandle -ne [IntPtr]::Zero -or $fiducialPreviousBitmapHandle -ne [IntPtr]::Zero -or $fiducialAttachedBitmapHandle -ne [IntPtr]::Zero) { $safeToDeleteProfile = $false }
+    if ($fiducialWindow -ne [IntPtr]::Zero -or $fiducialBitmapHandle -ne [IntPtr]::Zero -or $fiducialPreviousBitmapHandle -ne [IntPtr]::Zero -or $fiducialAttachedBitmapHandle -ne [IntPtr]::Zero) { Deny-ProfileCleanup 'The video fiducial was not released.' }
     Release-BlackMarker
     if ($markerBackdropWindow -ne [IntPtr]::Zero) {
-        try { [PoratakeTooltipProbe]::DestroyOwnedWindow($markerBackdropWindow, [uint32]$PID) } catch { $safeToDeleteProfile = $false }
+        try { [PoratakeTooltipProbe]::DestroyOwnedWindow($markerBackdropWindow, [uint32]$PID) } catch { Deny-ProfileCleanup "$_" }
     }
     Release-ScreenshotFixture
     Capture-OwnedDaemonChildren
@@ -4588,32 +4523,13 @@ try {
         if ($ownedApplication -and -not $ownedApplication.HasExited) {
             try {
                 $ownedApplication.Kill()
-                if (-not $ownedApplication.WaitForExit(5000)) { $safeToDeleteProfile = $false }
+                if (-not $ownedApplication.WaitForExit(5000)) { Deny-ProfileCleanup "App $($ownedApplication.Id) did not exit after it was stopped." }
             } catch {
-                if (-not $ownedApplication.HasExited) { $safeToDeleteProfile = $false }
+                if (-not $ownedApplication.HasExited) { Deny-ProfileCleanup "Could not stop app $($ownedApplication.Id): $_" }
             }
         }
     }
-    $ownedApplicationIds = @($application, $previewApplication, $workflowApplication, $reopenApplication, $videoApplication, $handoffFreezeControlApplication, $handoffApplication) | Where-Object { $_ } | ForEach-Object { $_.Id }
-    foreach ($owned in $ownedDaemons) {
-        $process = $owned.Process
-        if (-not $process.HasExited) {
-            try {
-                $identity = Get-CimInstance Win32_Process -Filter "ProcessId = $($owned.ProcessId)" -ErrorAction Stop
-                $imagePath = [System.IO.Path]::GetFullPath($process.MainModule.FileName)
-                $created = [datetime]$identity.CreationDate
-                $sameIdentity = $identity.Name -eq 'poratake-daemon.exe' -and [int]$identity.ParentProcessId -eq $owned.ParentProcessId -and $owned.ParentProcessId -in $ownedApplicationIds -and $imagePath -ieq $owned.ImagePath -and $imagePath -in $daemonCandidates -and $process.StartTime -eq $owned.StartTime -and [Math]::Abs(($process.StartTime - $created).TotalSeconds) -le 1
-                if (-not $sameIdentity) {
-                    $safeToDeleteProfile = $false
-                    continue
-                }
-                $process.Kill()
-                if (-not $process.WaitForExit(5000)) { $safeToDeleteProfile = $false }
-            } catch {
-                if (-not $process.WaitForExit(5000)) { $safeToDeleteProfile = $false }
-            }
-        }
-    }
+    foreach ($owned in $ownedDaemons) { [void](Stop-OwnedDaemon $owned) }
     if ($null -eq $previousProfile) { Remove-Item Env:PORATAKE_CONFIG_DIR -ErrorAction SilentlyContinue } else { $env:PORATAKE_CONFIG_DIR = $previousProfile }
     if ($null -eq $previousDaemonPath) { Remove-Item Env:PORATAKE_DAEMON_PATH -ErrorAction SilentlyContinue } else { $env:PORATAKE_DAEMON_PATH = $previousDaemonPath }
     if ($null -eq $previousTooltipProof) { Remove-Item Env:PORATAKE_NATIVE_TOOLTIP_PARITY_PROOF -ErrorAction SilentlyContinue } else { $env:PORATAKE_NATIVE_TOOLTIP_PARITY_PROOF = $previousTooltipProof }
@@ -4626,9 +4542,9 @@ try {
     $resolvedWorkflowProfile = [System.IO.Path]::GetFullPath($workflowProfileRoot)
     $resolvedVideoProfile = [System.IO.Path]::GetFullPath($videoProfileRoot)
     $resolvedHandoffProfile = [System.IO.Path]::GetFullPath($handoffProfileRoot)
-    if (@($application, $previewApplication, $workflowApplication, $reopenApplication, $videoApplication, $handoffFreezeControlApplication, $handoffApplication) | Where-Object { $_ -and -not $_.HasExited }) { $safeToDeleteProfile = $false }
+    if (@($application, $previewApplication, $workflowApplication, $reopenApplication, $videoApplication, $handoffFreezeControlApplication, $handoffApplication) | Where-Object { $_ -and -not $_.HasExited }) { Deny-ProfileCleanup 'A test-owned app is still running.' }
     foreach ($owned in $ownedDaemons) {
-        if (-not $owned.Process.HasExited) { $safeToDeleteProfile = $false }
+        if (-not $owned.Process.HasExited) { Deny-ProfileCleanup "Daemon $($owned.ProcessId) is still running." }
         $owned.Process.Dispose()
     }
     if ($previousDpiAwarenessContext -ne [IntPtr]::Zero) {
@@ -4657,7 +4573,8 @@ try {
         Remove-Item -LiteralPath $resolvedHandoffProfile -Recurse -Force
     }
     if (-not $safeToDeleteProfile) {
-        if ($testFailure) { Write-Host 'Owned GPUI or daemon process did not exit; retained its temporary profile for safe recovery.' }
-        else { throw 'Owned GPUI or daemon process did not exit; retained its temporary profile for safe recovery.' }
+        $retainedProfileMessage = "Test cleanup was incomplete; retained the temporary profiles for safe recovery. $($unsafeProfileReasons -join ' ')"
+        if ($testFailure) { Write-Host $retainedProfileMessage }
+        else { throw $retainedProfileMessage }
     }
 }

@@ -10,7 +10,7 @@ To record a profile, run `bun run test:visual --update-baselines` with the desir
 
 ## Windows desktop tests
 
-The Checks workflow also runs `windows-scroll-capture-test.ps1` and `windows-recording-tooltip-test.ps1` on a real Windows desktop. The first checks scroll capture stitching and the second checks recording tooltips, capture exclusions, and recording control behavior. Both scripts build the required native targets and write evidence under the runner's temporary directory.
+The Checks workflow also runs `windows-scroll-capture-test.ps1` and `windows-recording-tooltip-test.ps1` on a real Windows desktop. `windows-owned-daemons-test.ps1` checks how the desktop tests identify and stop their own daemons, and runs on any Windows machine. The first checks scroll capture stitching and the second checks recording tooltips, capture exclusions, and recording control behavior. Both scripts build the required native targets and write evidence under the runner's temporary directory.
 
 ## macOS native capture smoke
 
