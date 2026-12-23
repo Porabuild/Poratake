@@ -1,11 +1,21 @@
 use crate::modules::recorder_types::RecorderError;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::OnceLock;
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaType, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MFCreateAttributes, MFCreateMediaType, MFMediaType_Video, MFVideoInterlace_Progressive,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_VERSION,
+    MFCreateAttributes, MFCreateMediaType, MFMediaType_Video, MFSTARTUP_FULL, MFStartup,
+    MFVideoInterlace_Progressive,
 };
+
+static MEDIA_FOUNDATION: OnceLock<windows::core::Result<()>> = OnceLock::new();
+
+pub fn retain_media_foundation() -> windows::core::Result<()> {
+    MEDIA_FOUNDATION
+        .get_or_init(|| unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) })
+        .clone()
+}
 
 pub fn create_attributes(capacity: u32) -> Result<IMFAttributes, RecorderError> {
     let mut attributes = None;

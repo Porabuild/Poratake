@@ -16,12 +16,12 @@ use poratake_daemon_common::contract::ScreenshotLinuxMethod;
 use poratake_daemon_common::contract::{
     CameraPreviewMethod, CameraPreviewRequest, ContentProtectionRequest, DesktopHelperMethod,
     DesktopWallpaperMethod, DesktopWallpaperResult, FreezeScreenMethod,
-    InstantReplayConfigureRequest, InstantReplayHudRequest, InstantReplayMethod,
-    InstantReplaySaveRequest, InstantReplaySaveResult, InstantReplayStartRequest,
-    InstantReplayStatus, IosDeviceList, MediaDevice, MediaDeviceKind, MediaDeviceListRequest,
-    MediaDeviceLists, MediaDevicesMethod, MicrophoneTestRequest, OcrMethod, OcrRecognizeRequest,
-    OcrRecognizeResult, PrintImageRequest, PrintMethod, QrCodeMethod, RecordingControlMethod,
-    RecordingOverlayMethod, RecordingOverlayShowWindowRequest, RecordingOverlayVisibilityResult,
+    InstantReplayConfigureRequest, InstantReplayMethod, InstantReplaySaveRequest,
+    InstantReplaySaveResult, InstantReplayStartRequest, InstantReplayStatus, IosDeviceList,
+    MediaDevice, MediaDeviceKind, MediaDeviceListRequest, MediaDeviceLists, MediaDevicesMethod,
+    MicrophoneTestRequest, OcrMethod, OcrRecognizeRequest, OcrRecognizeResult, PrintImageRequest,
+    PrintMethod, QrCodeMethod, RecordingControlMethod, RecordingOverlayMethod,
+    RecordingOverlayShowWindowRequest, RecordingOverlayVisibilityResult,
     ScreenRecorderCapabilities, ScreenRecorderMethod, ScreenRecorderMicrophoneRequest,
     ScreenRecorderStartRequest, ScreenRecorderToggleRequest, ScreenshotMethod,
     ScrollCaptureFinishRequest, ScrollCaptureFinishResult, ScrollCaptureMethod,
@@ -1293,20 +1293,6 @@ impl InstantReplayClient<'_> {
             Some(serde_json::to_value(request)?),
         )?;
         serde_json::from_value(response).map_err(Into::into)
-    }
-
-    pub fn set_hud(&self, request: &InstantReplayHudRequest) -> Result<()> {
-        request.validate().map_err(anyhow::Error::msg)?;
-        if !self.daemon.is_running() {
-            return Ok(());
-        }
-        self.daemon
-            .call(
-                INSTANT_REPLAY_MODULE,
-                InstantReplayMethod::SetHud.id(),
-                Some(serde_json::to_value(request)?),
-            )
-            .map(|_| ())
     }
 }
 

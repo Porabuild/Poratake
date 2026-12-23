@@ -3,7 +3,7 @@ use super::recording_audio::{AudioCaptureSet, AudioDevice, write_pcm16_audio_sam
 use super::recording_codecs::{
     WindowsVideoCodec, probe_encoders_in_mf, quality_level_to_mf_quality, resolve_codec_candidates,
 };
-use super::replay_hud::{self, FlashAction, HudCorner, HudMode, HudUpdate, format_armed_label};
+use super::replay_hud::{self, HudCorner, HudUpdate, indicator_visible};
 use super::screen_capture::{
     BoundedViewCache, CaptureTarget, ENCODER_BACKPRESSURE_TIMEOUT, ENCODER_TEXTURE_COUNT,
     FIRST_FRAME_TIMEOUT, FRAME_WAIT, FrameMessage, LatestFrameReceiver, MAX_SOURCE_VIEWS,
@@ -12,7 +12,7 @@ use super::screen_capture::{
     enumerate_monitors, frame_time, h264_level_override, mf_attribute_error,
 };
 use crate::display_color::DisplayTransfer;
-use crate::mf::{create_attributes, create_video_type};
+use crate::mf::{create_attributes, create_video_type, retain_media_foundation};
 use crate::protocol::{
     Request, params as parse_params, respond_error, respond_success, send_event,
 };
@@ -54,12 +54,13 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_FIXED_SIZE_SAMPLES, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_LEVEL,
     MF_MT_MPEG2_PROFILE, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SINK_WRITER_D3D_MANAGER, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
-    MFBYTESTREAM_IS_WRITABLE, MFBYTESTREAM_SEEK_ORIGIN, MFCreateAsyncResult,
-    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateFMPEG4MediaSink,
-    MFCreateMediaType, MFCreateSinkWriterFromMediaSink, MFCreateTrackedSample, MFGetSystemTime,
-    MFInvokeCallback, MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup,
-    MFVideoFormat_ARGB32, eAVEncCommonRateControlMode_Quality, msoBegin, msoCurrent,
+    MF_SINK_WRITER_D3D_MANAGER, MFAudioFormat_AAC, MFAudioFormat_PCM, MFBYTESTREAM_IS_WRITABLE,
+    MFBYTESTREAM_SEEK_ORIGIN, MFCreateAsyncResult, MFCreateDXGIDeviceManager,
+    MFCreateDXGISurfaceBuffer, MFCreateFMPEG4MediaSink, MFCreateMediaType,
+    MFCreateSinkWriterFromMediaSink, MFCreateTrackedSample, MFGetSystemTime, MFInvokeCallback,
+    MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_ARGB32,
+    eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR, msoBegin,
+    msoCurrent,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
@@ -88,52 +89,28 @@ enum ControllerPhase {
 
 #[derive(Clone, Debug)]
 struct HudSettings {
-    mode: HudMode,
+    visible: bool,
     corner: HudCorner,
     buffer_duration_seconds: u32,
-    dark: bool,
-    accent_color: Option<String>,
     monitor_point: POINT,
 }
 
 impl Default for HudSettings {
     fn default() -> Self {
         Self {
-            mode: HudMode::PillAndToast,
+            visible: true,
             corner: HudCorner::TopRight,
             buffer_duration_seconds: INSTANT_REPLAY_DEFAULT_DURATION_SECS,
-            dark: true,
-            accent_color: None,
             monitor_point: POINT { x: 0, y: 0 },
         }
     }
 }
 
 impl HudSettings {
-    fn armed_update(&self, flash: FlashAction) -> HudUpdate {
+    fn update(&self) -> HudUpdate {
         HudUpdate {
-            visible: true,
-            mode: self.mode,
+            visible: self.visible,
             corner: self.corner,
-            armed_label: format_armed_label(self.buffer_duration_seconds),
-            toast_label: None,
-            flash,
-            dark: self.dark,
-            accent_color: self.accent_color.clone(),
-            monitor_point: self.monitor_point,
-        }
-    }
-
-    fn flash_update(&self) -> HudUpdate {
-        HudUpdate {
-            visible: true,
-            mode: self.mode,
-            corner: self.corner,
-            armed_label: format_armed_label(self.buffer_duration_seconds),
-            toast_label: None,
-            flash: FlashAction::Start,
-            dark: self.dark,
-            accent_color: self.accent_color.clone(),
             monitor_point: self.monitor_point,
         }
     }
@@ -145,56 +122,24 @@ impl HudSettings {
     ) {
         self.buffer_duration_seconds = buffer_duration_seconds;
         if let Some(mode) = request.hud_mode.as_deref() {
-            self.mode = HudMode::parse(mode);
+            self.visible = indicator_visible(mode);
         }
         if let Some(corner) = request.hud_corner.as_deref() {
             self.corner = HudCorner::parse(corner);
         }
-        if let Some(dark) = request.dark {
-            self.dark = dark;
-        }
-        if let Some(accent) = request.accent_color.clone() {
-            self.accent_color = Some(accent);
-        }
     }
 
     fn merge_hud_request(&self, request: &InstantReplayHudRequest) -> HudUpdate {
-        let mode = request
-            .hud_mode
-            .as_deref()
-            .map_or(self.mode, HudMode::parse);
-        let corner = request
-            .hud_corner
-            .as_deref()
-            .map_or(self.corner, HudCorner::parse);
-        let dark = request.dark.unwrap_or(self.dark);
-        let accent_color = request
-            .accent_color
-            .clone()
-            .or_else(|| self.accent_color.clone());
-        let saved_flash = request.saved_flash.unwrap_or(false);
-        let (armed_label, toast_label, flash) = match (saved_flash, request.label.clone()) {
-            (true, custom) => (
-                format_armed_label(self.buffer_duration_seconds),
-                custom,
-                FlashAction::Start,
-            ),
-            (false, Some(custom)) => (custom, None, FlashAction::Clear),
-            (false, None) => (
-                format_armed_label(self.buffer_duration_seconds),
-                None,
-                FlashAction::Clear,
-            ),
-        };
         HudUpdate {
-            visible: request.visible,
-            mode,
-            corner,
-            armed_label,
-            toast_label,
-            flash,
-            dark,
-            accent_color,
+            visible: request.visible
+                && request
+                    .hud_mode
+                    .as_deref()
+                    .map_or(self.visible, indicator_visible),
+            corner: request
+                .hud_corner
+                .as_deref()
+                .map_or(self.corner, HudCorner::parse),
             monitor_point: self.monitor_point,
         }
     }
@@ -262,7 +207,6 @@ impl Drop for SavingGuard {
 struct SaveContext {
     ring: Arc<Mutex<Fmp4ReplayRing>>,
     codec: Option<String>,
-    hud: HudSettings,
     saving_guard: SavingGuard,
 }
 
@@ -300,11 +244,9 @@ impl ReplayConfig {
         let max_ram_mb = wire.resolved_max_ram_mb();
         let frame_rate = wire.resolved_frame_rate();
         let hud = HudSettings {
-            mode: HudMode::parse(wire.resolved_hud_mode()),
+            visible: indicator_visible(wire.resolved_hud_mode()),
             corner: HudCorner::parse(wire.resolved_hud_corner()),
             buffer_duration_seconds,
-            dark: wire.dark.unwrap_or(true),
-            accent_color: wire.accent_color,
             monitor_point: POINT { x: 0, y: 0 },
         };
         Ok(Self {
@@ -490,12 +432,10 @@ impl ReplayController {
             .clone()
             .ok_or_else(|| RecorderError::capture("Instant replay buffer is unavailable"))?;
         let codec = state.codec.clone();
-        let hud = state.hud.clone();
         let saving_guard = SavingGuard::acquire(state.saving_count.clone());
         Ok(SaveContext {
             ring,
             codec,
-            hud,
             saving_guard,
         })
     }
@@ -650,7 +590,6 @@ impl InstantReplayModule {
         std::thread::spawn(move || {
             let SaveContext {
                 codec,
-                hud,
                 saving_guard,
                 ..
             } = context;
@@ -664,9 +603,6 @@ impl InstantReplayModule {
                         bytes_written: saved.bytes_written,
                         codec,
                     };
-                    if hud.mode.shows_toast() {
-                        replay_hud::apply(hud.flash_update());
-                    }
                     respond_success(&request_id, json!(&result));
                     send_event(INSTANT_REPLAY_SAVED_EVENT, Some(json!(&result)));
                 }
@@ -1038,7 +974,7 @@ fn run_replay_worker(
                             runtime.sync_with_first_frame(source_time);
                             let (codec, hardware) = runtime.encoder_info();
                             set_running(&shared, generation, codec, hardware, runtime.hud.clone());
-                            replay_hud::apply(runtime.hud.armed_update(FlashAction::Clear));
+                            replay_hud::apply(runtime.hud.update());
                             if sender.send(Ok(snapshot_status(&shared))).is_ok() {
                                 started.store(true, Ordering::Release);
                             }
@@ -1237,6 +1173,7 @@ impl ReplayRuntime {
             config.output_width,
             config.output_height,
             config.capture_cursor,
+            frame_rate,
         )?;
         let mux_audio = config.include_audio || config.mic_enabled;
         let encoder_config = ReplayEncoderConfig {
@@ -1451,7 +1388,7 @@ impl ReplayRuntime {
 
         self.hud
             .apply_configure(request, self.buffer_duration_seconds);
-        replay_hud::apply(self.hud.armed_update(FlashAction::Preserve));
+        replay_hud::apply(self.hud.update());
         Ok(())
     }
 
@@ -1683,7 +1620,6 @@ struct ReplayEncoder {
     texture_releases: Receiver<usize>,
     release_callbacks: Vec<IMFAsyncCallback>,
     crop: D3D11_BOX,
-    mf_started: bool,
 }
 
 impl ReplayEncoder {
@@ -1696,18 +1632,10 @@ impl ReplayEncoder {
         transfer: Option<Arc<DisplayTransfer>>,
         scaled_crop: bool,
     ) -> Result<Self, RecorderError> {
-        unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|error| {
-                RecorderError::capture(format!("Failed to start Media Foundation: {error}"))
-            })?;
-        }
-        let result = Self::create(ring, config, device, context, crop, transfer, scaled_crop);
-        if result.is_err() {
-            unsafe {
-                let _ = MFShutdown();
-            }
-        }
-        result
+        retain_media_foundation().map_err(|error| {
+            RecorderError::capture(format!("Failed to start Media Foundation: {error}"))
+        })?;
+        Self::create(ring, config, device, context, crop, transfer, scaled_crop)
     }
 
     fn create(
@@ -1726,7 +1654,8 @@ impl ReplayEncoder {
             config.bitrate_kbps,
         );
         let capabilities = probe_encoders_in_mf();
-        let candidates = resolve_codec_candidates(&config.codec, &capabilities);
+        let candidates =
+            resolve_codec_candidates(&config.codec, &capabilities, (config.width, config.height));
 
         let mut manager = None;
         let mut reset_token = 0;
@@ -1865,7 +1794,6 @@ impl ReplayEncoder {
             texture_releases,
             release_callbacks,
             crop,
-            mf_started: true,
         })
     }
 
@@ -2137,17 +2065,14 @@ impl ReplayEncoder {
             }
             drop(writer);
         }
-        self.shutdown_media_foundation();
+        self.release_media_resources();
     }
 
     fn abort(mut self) {
-        self.shutdown_media_foundation();
+        self.release_media_resources();
     }
 
-    fn shutdown_media_foundation(&mut self) {
-        if !self.mf_started {
-            return;
-        }
+    fn release_media_resources(&mut self) {
         self.pending_sample.take();
         self.codec_api.take();
         self.writer.take();
@@ -2163,16 +2088,12 @@ impl ReplayEncoder {
         self.textures.clear();
         self.fit.take();
         self.tone_map.take();
-        unsafe {
-            let _ = MFShutdown();
-        }
-        self.mf_started = false;
     }
 }
 
 impl Drop for ReplayEncoder {
     fn drop(&mut self) {
-        self.shutdown_media_foundation();
+        self.release_media_resources();
     }
 }
 
@@ -2395,9 +2316,14 @@ fn build_replay_encoding_parameters(
             attributes
                 .SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0)
                 .map_err(mf_attribute_error)?;
-            if bitrate_kbps.is_none()
-                && let Some(level) = quality_level
-            {
+            if bitrate_kbps.is_some() {
+                attributes
+                    .SetUINT32(
+                        &CODECAPI_AVEncCommonRateControlMode,
+                        eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
+                    )
+                    .map_err(mf_attribute_error)?;
+            } else if let Some(level) = quality_level {
                 attributes
                     .SetUINT32(
                         &CODECAPI_AVEncCommonRateControlMode,
@@ -2501,6 +2427,26 @@ mod tests {
             idle_frame_source(last, due),
             Some(due - LATE_FRAME_ALLOWANCE_HNS)
         );
+    }
+
+    #[test]
+    fn replay_encoding_uses_the_same_variable_bitrate_mode_as_recordings() {
+        retain_media_foundation().expect("Media Foundation");
+        let rate_control = |bitrate_kbps, quality_level| {
+            let parameters =
+                build_replay_encoding_parameters(240, bitrate_kbps, quality_level, true)
+                    .expect("encoding parameters");
+            unsafe { parameters.GetUINT32(&CODECAPI_AVEncCommonRateControlMode) }.ok()
+        };
+        assert_eq!(
+            rate_control(Some(40_000), Some(20)),
+            Some(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32)
+        );
+        assert_eq!(
+            rate_control(None, Some(20)),
+            Some(eAVEncCommonRateControlMode_Quality.0 as u32)
+        );
+        assert_eq!(rate_control(None, None), None);
     }
 
     fn make_request(method: &str, params: Option<HashMap<String, serde_json::Value>>) -> Request {
@@ -2668,7 +2614,7 @@ mod tests {
     #[test]
     fn replay_ring_byte_stream_supports_sync_and_async_writes() {
         let apartment = RecordingApartment::initialize().expect("MTA apartment");
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.expect("Media Foundation");
+        retain_media_foundation().expect("Media Foundation");
 
         let ring = Arc::new(Mutex::new(Fmp4ReplayRing::new(ReplayRingConfig::default())));
         let stream: IMFByteStream = ReplayRingByteStream::new(ring.clone()).into();
@@ -2723,40 +2669,36 @@ mod tests {
 
         drop(callback);
         drop(stream);
-        unsafe {
-            let _ = MFShutdown();
-        }
         drop(apartment);
     }
 
     #[test]
     fn hud_settings_apply_configure_and_merge_hud_requests() {
         let mut settings = HudSettings::default();
-        let configure = InstantReplayConfigureRequest {
-            buffer_duration_seconds: Some(90),
-            hud_mode: Some("toast-only".to_string()),
-            hud_corner: Some("bottom-left".to_string()),
-            dark: Some(false),
-            accent_color: Some("#22aa88".to_string()),
-            ..Default::default()
-        };
-        settings.apply_configure(&configure, 90);
-        assert_eq!(settings.mode, HudMode::ToastOnly);
-        assert_eq!(settings.corner, HudCorner::BottomLeft);
-        assert!(!settings.dark);
-        assert_eq!(settings.accent_color.as_deref(), Some("#22aa88"));
+        assert!(settings.update().visible);
+        settings.apply_configure(
+            &InstantReplayConfigureRequest {
+                hud_mode: Some("off".to_string()),
+                hud_corner: Some("bottom-left".to_string()),
+                ..Default::default()
+            },
+            90,
+        );
+        assert!(!settings.update().visible);
+        assert_eq!(settings.update().corner, HudCorner::BottomLeft);
         assert_eq!(settings.buffer_duration_seconds, 90);
 
-        let flash = settings.merge_hud_request(&InstantReplayHudRequest {
+        let merged = settings.merge_hud_request(&InstantReplayHudRequest {
             visible: true,
-            saved_flash: Some(true),
-            label: Some("Saved 90s".to_string()),
+            hud_mode: Some("pill-and-toast".to_string()),
             ..Default::default()
         });
-        assert!(flash.visible);
-        assert_eq!(flash.mode, HudMode::ToastOnly);
-        assert_eq!(flash.corner, HudCorner::BottomLeft);
-        assert_eq!(flash.flash, FlashAction::Start);
-        assert_eq!(flash.toast_label.as_deref(), Some("Saved 90s"));
+        assert!(merged.visible);
+        assert_eq!(merged.corner, HudCorner::BottomLeft);
+        assert!(
+            !settings
+                .merge_hud_request(&InstantReplayHudRequest::default())
+                .visible
+        );
     }
 }

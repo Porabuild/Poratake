@@ -25,6 +25,8 @@ pub mod sound;
 pub mod startup;
 #[cfg(all(target_os = "macos", not(test)))]
 pub mod tooltip_macos;
+#[cfg(windows)]
+mod tooltip_style;
 pub mod tray;
 #[cfg(windows)]
 pub mod velopack_hooks;

@@ -5,9 +5,9 @@ use gpui::{App, Hsla};
 use herogpui::gpui;
 use parking_lot::Mutex;
 use poratake_daemon_common::contract::{
-    InstantReplayConfigureRequest, InstantReplayHudRequest, InstantReplaySaveRequest,
-    InstantReplayStartRequest, InstantReplayStatus, INSTANT_REPLAY_ERROR_EVENT,
-    INSTANT_REPLAY_STATE_EVENT, SYSTEM_EXIT_EVENT, SYSTEM_READY_EVENT,
+    InstantReplayConfigureRequest, InstantReplaySaveRequest, InstantReplayStartRequest,
+    InstantReplayStatus, INSTANT_REPLAY_ERROR_EVENT, INSTANT_REPLAY_STATE_EVENT, SYSTEM_EXIT_EVENT,
+    SYSTEM_READY_EVENT,
 };
 
 use crate::config::schema::SettingsConfig;
@@ -568,7 +568,6 @@ pub fn save_clip(cx: &mut App) {
     let naming_pattern = config.storage.naming_pattern.clone();
     let history_enabled = config.history.enabled;
     let max_items = config.history.max_items as usize;
-    let (dark, accent_hex) = current_theme_params(cx);
     let daemon = service.daemon.clone();
 
     if daemon_unavailable_in_tests(&daemon) {
@@ -578,9 +577,6 @@ pub fn save_clip(cx: &mut App) {
 
     cx.spawn(async move |cx| {
         let duration_seconds = replay.duration_seconds;
-        let hud_mode = replay.hud_mode.clone();
-        let hud_corner = replay.hud_corner.clone();
-        let save_daemon = daemon.clone();
         let outcome = cx
             .background_executor()
             .spawn(async move {
@@ -596,25 +592,12 @@ pub fn save_clip(cx: &mut App) {
                     output_path: output_path.to_string_lossy().into_owned(),
                     duration_seconds: Some(duration_seconds),
                 };
-                let saved = save_daemon.instant_replay().save(&request)?;
+                let saved = daemon.instant_replay().save(&request)?;
                 let final_path = if saved.output_path.trim().is_empty() {
                     output_path
                 } else {
                     PathBuf::from(&saved.output_path)
                 };
-                if matches!(hud_mode.as_str(), "pill-and-toast" | "toast-only") {
-                    let _ = save_daemon
-                        .instant_replay()
-                        .set_hud(&InstantReplayHudRequest {
-                            visible: true,
-                            hud_mode: Some(hud_mode),
-                            hud_corner: Some(hud_corner),
-                            label: Some("Saved clip".into()),
-                            saved_flash: Some(true),
-                            dark: Some(dark),
-                            accent_color: Some(accent_hex),
-                        });
-                }
                 Ok::<(PathBuf, u64), anyhow::Error>((final_path, saved.duration_ms))
             })
             .await;
@@ -636,19 +619,6 @@ pub fn save_clip(cx: &mut App) {
         };
 
         STATE.lock().saving = false;
-
-        if replay.play_save_sound && replay.hud_mode != "off" && is_supported(Feature::CaptureSound)
-        {
-            cx.background_executor()
-                .spawn(async move {
-                    if let Err(error) =
-                        crate::system::sound::play_asset(crate::system::sound::CAPTURE_SOUND)
-                    {
-                        eprintln!("[instant-replay] save sound failed: {error}");
-                    }
-                })
-                .detach();
-        }
 
         let duration_secs = if duration_ms > 0 {
             duration_ms as f64 / 1_000.0
@@ -694,7 +664,7 @@ pub fn save_clip(cx: &mut App) {
         }
 
         cx.update(|cx| {
-            execute_post_save_action(&replay.post_save_action, &replay.hud_mode, &saved_path, cx);
+            execute_post_save_action(&replay.post_save_action, &saved_path, cx);
             refresh_ui(cx);
         });
     })
@@ -708,14 +678,8 @@ fn saved_clip_label(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn execute_post_save_action(action: &str, hud_mode: &str, output_path: &Path, cx: &mut App) {
-    let label = saved_clip_label(output_path);
+fn execute_post_save_action(action: &str, output_path: &Path, cx: &mut App) {
     match action {
-        "toast" => {
-            if !matches!(hud_mode, "sound-only" | "off") {
-                crate::windows::toast::Toast::show(cx, "Instant Replay saved", label);
-            }
-        }
         "preview" => {
             crate::windows::capture_preview::CapturePreviewWindow::open_video(
                 cx,
@@ -724,6 +688,7 @@ fn execute_post_save_action(action: &str, hud_mode: &str, output_path: &Path, cx
             );
         }
         "copy" => {
+            let label = saved_clip_label(output_path);
             if crate::system::clipboard::ClipboardService::write_file(output_path) {
                 crate::windows::toast::Toast::show_transient(
                     cx,
@@ -745,11 +710,7 @@ fn execute_post_save_action(action: &str, hud_mode: &str, output_path: &Path, cx
         }
         "reveal" => {
             crate::system::desktop::show_capture_in_folder(cx, output_path);
-            if !matches!(hud_mode, "sound-only" | "off") {
-                crate::windows::toast::Toast::show_transient(cx, "Instant Replay saved", label);
-            }
         }
-        "none" => {}
         _ => {}
     }
 }
@@ -902,7 +863,7 @@ mod tests {
         config.recording.instant_replay.duration_seconds = 90;
         config.recording.instant_replay.max_ram_mb = 2048;
         config.recording.instant_replay.disk_spill_enabled = false;
-        config.recording.instant_replay.hud_mode = "toast-only".into();
+        config.recording.instant_replay.set_shows_indicator(true);
         config.recording.instant_replay.hud_corner = "bottom-right".into();
 
         let request = build_start_request(&config, false, true, "#3b82f6".into());
@@ -921,7 +882,7 @@ mod tests {
         assert_eq!(request.buffer_duration_seconds, Some(90));
         assert_eq!(request.max_ram_mb, Some(2048));
         assert_eq!(request.disk_spill_enabled, Some(false));
-        assert_eq!(request.hud_mode.as_deref(), Some("toast-only"));
+        assert_eq!(request.hud_mode.as_deref(), Some("pill-and-toast"));
         assert_eq!(request.hud_corner.as_deref(), Some("bottom-right"));
         assert_eq!(request.dark, Some(true));
         assert_eq!(request.accent_color.as_deref(), Some("#3b82f6"));
@@ -935,7 +896,7 @@ mod tests {
         let mut config = SettingsConfig::default();
         config.recording.instant_replay.duration_seconds = 300;
         config.recording.instant_replay.max_ram_mb = 512;
-        config.recording.instant_replay.hud_mode = "off".into();
+        config.recording.instant_replay.set_shows_indicator(false);
         config.recording.instant_replay.hud_corner = "top-left".into();
 
         let request = build_configure_request(&config, true, "#abcdef".into());

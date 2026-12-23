@@ -196,8 +196,16 @@ impl HotkeyRegistry {
     }
 
     pub fn apply(&mut self, bindings: &[(Intent, String)]) {
+        self.register_bindings(bindings);
         #[cfg(windows)]
-        crate::system::raw_input_hotkeys::update_bindings(bindings);
+        crate::system::raw_input_hotkeys::update_bindings(bindings, |intent| {
+            self.intents
+                .values()
+                .any(|registered| *registered == intent)
+        });
+    }
+
+    fn register_bindings(&mut self, bindings: &[(Intent, String)]) {
         #[cfg(target_os = "linux")]
         if let Some(wayland) = &self.wayland {
             wayland.apply(bindings);

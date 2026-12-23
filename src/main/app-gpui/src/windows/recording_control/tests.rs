@@ -2145,8 +2145,8 @@ fn video_settings_modal_switches_between_video_and_instant_replay_tabs(
     );
     if supported {
         assert!(visual
-            .debug_bounds("video-settings-replay-status")
-            .is_some());
+            .debug_bounds("video-settings-replay-paused")
+            .is_none());
         assert!(visual
             .debug_bounds("video-settings-replay-storage")
             .is_some());

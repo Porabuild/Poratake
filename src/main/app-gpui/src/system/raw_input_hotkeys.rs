@@ -60,10 +60,14 @@ pub struct ReplayBinding {
     pub intent: Intent,
     pub modifiers: Modifiers,
     pub code: Code,
+    pub registered: bool,
 }
 
 #[cfg(any(windows, test))]
-pub fn extract_replay_bindings(bindings: &[(Intent, String)]) -> Vec<ReplayBinding> {
+pub fn extract_replay_bindings(
+    bindings: &[(Intent, String)],
+    is_registered: impl Fn(Intent) -> bool,
+) -> Vec<ReplayBinding> {
     bindings
         .iter()
         .filter(|(intent, _)| is_replay_intent(*intent))
@@ -73,6 +77,7 @@ pub fn extract_replay_bindings(bindings: &[(Intent, String)]) -> Vec<ReplayBindi
                 intent: *intent,
                 modifiers: parsed.modifiers,
                 code: parsed.code,
+                registered: is_registered(*intent),
             })
         })
         .collect()
@@ -171,6 +176,7 @@ pub struct RawInputMatcher {
     ralt: bool,
     lwin: bool,
     rwin: bool,
+    chord: Modifiers,
     pressed: Vec<Code>,
     bindings: Vec<ReplayBinding>,
 }
@@ -198,6 +204,26 @@ impl RawInputMatcher {
         modifiers
     }
 
+    fn modifier_state(&mut self, vkey: u16, make_code: u16, is_e0: bool) -> Option<&mut bool> {
+        match vkey {
+            0x10 if make_code == 0x36 => Some(&mut self.rshift),
+            0x10 => Some(&mut self.lshift),
+            0xA0 => Some(&mut self.lshift),
+            0xA1 => Some(&mut self.rshift),
+            0x11 if is_e0 => Some(&mut self.rctrl),
+            0x11 => Some(&mut self.lctrl),
+            0xA2 => Some(&mut self.lctrl),
+            0xA3 => Some(&mut self.rctrl),
+            0x12 if is_e0 => Some(&mut self.ralt),
+            0x12 => Some(&mut self.lalt),
+            0xA4 => Some(&mut self.lalt),
+            0xA5 => Some(&mut self.ralt),
+            0x5B => Some(&mut self.lwin),
+            0x5C => Some(&mut self.rwin),
+            _ => None,
+        }
+    }
+
     pub fn process_key(
         &mut self,
         vkey: u16,
@@ -208,82 +234,39 @@ impl RawInputMatcher {
         if vkey == 0 || vkey == 0xFF {
             return None;
         }
-        let down = !is_break;
-        match vkey {
-            0x10 => {
-                if make_code == 0x36 {
-                    self.rshift = down;
-                } else {
-                    self.lshift = down;
-                }
-                return None;
+        if let Some(held) = self.modifier_state(vkey, make_code, is_e0) {
+            *held = !is_break;
+            if !is_break {
+                self.chord = self.current_modifiers();
             }
-            0xA0 => {
-                self.lshift = down;
-                return None;
-            }
-            0xA1 => {
-                self.rshift = down;
-                return None;
-            }
-            0x11 => {
-                if is_e0 {
-                    self.rctrl = down;
-                } else {
-                    self.lctrl = down;
-                }
-                return None;
-            }
-            0xA2 => {
-                self.lctrl = down;
-                return None;
-            }
-            0xA3 => {
-                self.rctrl = down;
-                return None;
-            }
-            0x12 => {
-                if is_e0 {
-                    self.ralt = down;
-                } else {
-                    self.lalt = down;
-                }
-                return None;
-            }
-            0xA4 => {
-                self.lalt = down;
-                return None;
-            }
-            0xA5 => {
-                self.ralt = down;
-                return None;
-            }
-            0x5B => {
-                self.lwin = down;
-                return None;
-            }
-            0x5C => {
-                self.rwin = down;
-                return None;
-            }
-            _ => {}
+            return None;
         }
 
         let code = vkey_to_code(vkey)?;
-        if is_break {
-            self.pressed.retain(|held| *held != code);
-            return None;
+        let was_pressed = self.pressed.contains(&code);
+        let held = self.current_modifiers();
+        let chord = std::mem::replace(&mut self.chord, held);
+        match (is_break, was_pressed) {
+            (false, true) => None,
+            (false, false) => {
+                self.pressed.push(code);
+                self.find_binding(code, held).map(|binding| binding.intent)
+            }
+            (true, true) => {
+                self.pressed.retain(|held| *held != code);
+                None
+            }
+            (true, false) => self
+                .find_binding(code, chord)
+                .filter(|binding| !binding.registered)
+                .map(|binding| binding.intent),
         }
-        if self.pressed.contains(&code) {
-            return None;
-        }
-        self.pressed.push(code);
+    }
 
-        let modifiers = self.current_modifiers();
+    fn find_binding(&self, code: Code, modifiers: Modifiers) -> Option<&ReplayBinding> {
         self.bindings
             .iter()
             .find(|binding| binding.code == code && binding.modifiers == modifiers)
-            .map(|binding| binding.intent)
     }
 }
 
@@ -343,7 +326,7 @@ mod platform {
 
     pub fn start(bindings: &[(Intent, String)]) -> smol::channel::Receiver<Intent> {
         let (tx, rx) = smol::channel::unbounded();
-        let parsed = extract_replay_bindings(bindings);
+        let parsed = extract_replay_bindings(bindings, |_| false);
         let mut state = observer().lock();
         state.matcher.set_bindings(parsed);
         state.sender = Some(tx);
@@ -357,8 +340,8 @@ mod platform {
         rx
     }
 
-    pub fn update_bindings(bindings: &[(Intent, String)]) {
-        let parsed = extract_replay_bindings(bindings);
+    pub fn update_bindings(bindings: &[(Intent, String)], is_registered: impl Fn(Intent) -> bool) {
+        let parsed = extract_replay_bindings(bindings, is_registered);
         observer().lock().matcher.set_bindings(parsed);
     }
 
@@ -567,11 +550,14 @@ mod tests {
     #[test]
     fn matcher_observes_modifiers_suppresses_repeat_and_matches_replay_bindings() {
         let mut matcher = RawInputMatcher::default();
-        matcher.set_bindings(extract_replay_bindings(&[
-            (Intent::CaptureArea, "Alt+Shift+4".into()),
-            (Intent::ToggleInstantReplay, "Alt+Shift+R".into()),
-            (Intent::SaveInstantReplay, "Alt+F10".into()),
-        ]));
+        matcher.set_bindings(extract_replay_bindings(
+            &[
+                (Intent::CaptureArea, "Alt+Shift+4".into()),
+                (Intent::ToggleInstantReplay, "Alt+Shift+R".into()),
+                (Intent::SaveInstantReplay, "Alt+F10".into()),
+            ],
+            |_| false,
+        ));
 
         assert_eq!(matcher.process_key(0x12, 0x38, false, false), None);
         assert_eq!(
@@ -602,10 +588,10 @@ mod tests {
     #[test]
     fn matcher_tracks_left_and_right_modifiers_independently() {
         let mut matcher = RawInputMatcher::default();
-        matcher.set_bindings(extract_replay_bindings(&[(
-            Intent::ToggleInstantReplay,
-            "Control+Shift+R".into(),
-        )]));
+        matcher.set_bindings(extract_replay_bindings(
+            &[(Intent::ToggleInstantReplay, "Control+Shift+R".into())],
+            |_| false,
+        ));
 
         assert_eq!(matcher.process_key(0x11, 0x1D, false, false), None);
         assert_eq!(matcher.process_key(0x11, 0x1D, false, true), None);
@@ -621,6 +607,48 @@ mod tests {
         assert_eq!(matcher.process_key(0x11, 0x1D, true, true), None);
         assert_eq!(matcher.process_key(0x10, 0x36, true, false), None);
         assert_eq!(matcher.current_modifiers(), Modifiers::empty());
+    }
+
+    fn swallowed_toggle(registered: bool, modifiers_released_first: bool) -> Option<Intent> {
+        let mut matcher = RawInputMatcher::default();
+        matcher.set_bindings(extract_replay_bindings(
+            &[(Intent::ToggleInstantReplay, "Alt+Shift+R".into())],
+            |_| registered,
+        ));
+        matcher.process_key(0x12, 0x38, false, false);
+        matcher.process_key(0x10, 0x2A, false, false);
+        if modifiers_released_first {
+            matcher.process_key(0x10, 0x2A, true, false);
+            matcher.process_key(0x12, 0x38, true, false);
+        }
+        matcher.process_key(0x52, 0x13, true, false)
+    }
+
+    #[test]
+    fn a_shortcut_taken_by_another_program_fires_when_its_key_is_released() {
+        for modifiers_released_first in [false, true] {
+            assert_eq!(
+                swallowed_toggle(false, modifiers_released_first),
+                Some(Intent::ToggleInstantReplay)
+            );
+            assert_eq!(swallowed_toggle(true, modifiers_released_first), None);
+        }
+    }
+
+    #[test]
+    fn a_swallowed_key_only_matches_the_modifiers_of_its_own_press() {
+        let mut matcher = RawInputMatcher::default();
+        matcher.set_bindings(extract_replay_bindings(
+            &[(Intent::ToggleInstantReplay, "Alt+Shift+R".into())],
+            |_| false,
+        ));
+        matcher.process_key(0x12, 0x38, false, false);
+        assert_eq!(matcher.process_key(0x52, 0x13, true, false), None);
+        matcher.process_key(0x10, 0x2A, false, false);
+        matcher.process_key(0x10, 0x2A, true, false);
+        matcher.process_key(0x12, 0x38, true, false);
+        matcher.process_key(0x5B, 0x5B, false, true);
+        assert_eq!(matcher.process_key(0x52, 0x13, true, false), None);
     }
 
     #[test]

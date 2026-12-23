@@ -29,6 +29,7 @@ pub enum Category {
     Appearance,
     Screenshot,
     Recording,
+    InstantReplay,
     Devices,
     Storage,
     Shortcuts,
@@ -37,11 +38,12 @@ pub enum Category {
 }
 
 impl Category {
-    const ALL: [Category; 9] = [
+    const ALL: [Category; 10] = [
         Self::General,
         Self::Appearance,
         Self::Screenshot,
         Self::Recording,
+        Self::InstantReplay,
         Self::Devices,
         Self::Storage,
         Self::Shortcuts,
@@ -55,6 +57,7 @@ impl Category {
             Self::Appearance => "appearance",
             Self::Screenshot => "screenshot",
             Self::Recording => "recording",
+            Self::InstantReplay => "instant-replay",
             Self::Devices => "devices",
             Self::Storage => "storage",
             Self::Shortcuts => "shortcuts",
@@ -76,6 +79,7 @@ impl Category {
             Self::Appearance => "Appearance",
             Self::Screenshot => "Screenshot",
             Self::Recording => "Recording",
+            Self::InstantReplay => "Instant Replay",
             Self::Devices => "Devices",
             Self::Storage => "Storage",
             Self::Shortcuts => "Shortcuts",
@@ -90,6 +94,7 @@ impl Category {
             Self::Appearance => "palette",
             Self::Screenshot => "camera",
             Self::Recording => "video",
+            Self::InstantReplay => "history",
             Self::Devices => "webcam",
             Self::Storage => "hard-drive",
             Self::Shortcuts => "keyboard",
@@ -101,7 +106,9 @@ impl Category {
     pub fn group(self) -> Option<CategoryGroup> {
         match self {
             Self::General | Self::Appearance => Some(CategoryGroup::Personal),
-            Self::Screenshot | Self::Recording | Self::Devices => Some(CategoryGroup::Capture),
+            Self::Screenshot | Self::Recording | Self::InstantReplay | Self::Devices => {
+                Some(CategoryGroup::Capture)
+            }
             Self::Storage | Self::Shortcuts | Self::Cloud => Some(CategoryGroup::Workspace),
             Self::About => None,
         }
@@ -114,6 +121,7 @@ impl Category {
     fn feature(self) -> Option<Feature> {
         match self {
             Self::Recording | Self::Devices => Some(Feature::Recording),
+            Self::InstantReplay => Some(Feature::InstantReplay),
             _ => None,
         }
     }
@@ -381,6 +389,7 @@ pub fn items() -> Vec<Item> {
     items.extend(appearance_items());
     items.extend(screenshot_items());
     items.extend(recording_items());
+    items.extend(instant_replay_items());
     items.extend(devices_items());
     items.extend(storage_items());
     items.extend(crate::windows::settings::shortcut_items::items());
@@ -640,11 +649,12 @@ fn is_studio_recording(config: &SettingsConfig) -> bool {
     config.recording.mode == "studio"
 }
 
-fn is_replay_hud_corner_visible(config: &SettingsConfig) -> bool {
-    !matches!(
-        config.recording.instant_replay.hud_mode.as_str(),
-        "sound-only" | "off"
-    )
+fn offers_container_choice(config: &SettingsConfig) -> bool {
+    is_direct_recording(config) && video_settings::supports_mkv_container(None)
+}
+
+fn is_replay_indicator_shown(config: &SettingsConfig) -> bool {
+    config.recording.instant_replay.shows_indicator()
 }
 
 fn recording_items() -> Vec<Item> {
@@ -680,12 +690,12 @@ fn recording_items() -> Vec<Item> {
                 config.recording.container = value.to_string();
                 config.recording.normalize();
             },
-            visible = is_direct_recording
+            visible = offers_container_choice
         ),
         select!(
             "recording.qualityPreset",
             Category::Recording,
-            "Quality",
+            "Video",
             "Quality",
             "Choose a bitrate preset or tune bitrate manually with Custom",
             "quality preset low medium high custom bitrate",
@@ -700,7 +710,7 @@ fn recording_items() -> Vec<Item> {
         select!(
             "recording.resolution",
             Category::Recording,
-            "Quality",
+            "Video",
             "Resolution",
             "Scale output video up to a maximum resolution or keep native pixels",
             "resolution scale 4k 2160p 1440p 1080p 720p native",
@@ -715,7 +725,7 @@ fn recording_items() -> Vec<Item> {
         select!(
             "recording.frameRate",
             Category::Recording,
-            "Quality",
+            "Video",
             "Frame rate",
             "Record up to the selected display refresh rate",
             "fps frame rate refresh smooth recording",
@@ -731,7 +741,7 @@ fn recording_items() -> Vec<Item> {
         select!(
             "recording.codec",
             Category::Recording,
-            "Quality",
+            "Video",
             "Codec",
             "Choose the hardware video encoder used for recordings",
             "codec encoder auto av1 hevc h265 h264 prores hardware",
@@ -746,7 +756,7 @@ fn recording_items() -> Vec<Item> {
         Item {
             id: "recording.bitrateMbps",
             category: Category::Recording,
-            section: "Quality",
+            section: "Video",
             label: "Bitrate (Mbps)",
             description: "Target video bitrate in Mbps; adjusting switches quality to Custom",
             keywords: "bitrate mbps quality size custom bandwidth",
@@ -770,6 +780,26 @@ fn recording_items() -> Vec<Item> {
                 },
             },
         },
+        switch!(
+            "recording.systemAudio",
+            Category::Recording,
+            "Audio",
+            "Record system audio",
+            "Include the sound playing on this computer in recordings and replays",
+            "audio system sound desktop speaker record",
+            |config| config.recording.system_audio,
+            |config, value| config.recording.system_audio = value
+        ),
+        switch!(
+            "recording.micEnabled",
+            Category::Recording,
+            "Audio",
+            "Record microphone",
+            "Include the microphone chosen in Devices in recordings and replays",
+            "audio microphone mic voice record",
+            |config| config.recording.mic_enabled,
+            |config, value| config.recording.mic_enabled = value
+        ),
         switch!(
             "recording.captureCursor",
             Category::Recording,
@@ -825,24 +855,26 @@ fn recording_items() -> Vec<Item> {
             |config, value| config.recording.auto_zoom = value,
             visible = is_studio_recording
         ),
+    ]
+}
+
+fn instant_replay_items() -> Vec<Item> {
+    vec![
         switch!(
             "recording.instantReplay.enabled",
-            Category::Recording,
-            "Instant Replay",
+            Category::InstantReplay,
+            "Replay",
             "Enable Instant Replay",
-            "Continuously buffer the last moments of your screen so you can save clips anytime",
+            "Keep the last moments of your screen ready to save, using the Recording video and audio settings",
             "instant replay buffer shadowplay clip highlight background record",
             |config| config.recording.instant_replay.enabled,
-            |config, value| {
-                config.recording.instant_replay.enabled = value;
-                config.recording.normalize();
-            },
+            |config, value| config.recording.instant_replay.enabled = value,
             feature = Feature::InstantReplay
         ),
         Item {
             id: "recording.instantReplay.durationSeconds",
-            category: Category::Recording,
-            section: "Instant Replay",
+            category: Category::InstantReplay,
+            section: "Replay",
             label: "Replay length (seconds)",
             description: "Duration of recent video kept ready in the Instant Replay buffer",
             keywords: "instant replay length duration seconds buffer clip",
@@ -860,11 +892,53 @@ fn recording_items() -> Vec<Item> {
                 },
             },
         },
+        switch!(
+            "recording.instantReplay.hudMode",
+            Category::InstantReplay,
+            "On-screen indicator",
+            "Show indicator",
+            "Show a small mark on screen while Instant Replay is running; it never appears in clips",
+            "instant replay hud indicator dot overlay blink recording hide",
+            |config| config.recording.instant_replay.shows_indicator(),
+            |config, value| config.recording.instant_replay.set_shows_indicator(value),
+            feature = Feature::InstantReplay
+        ),
+        select!(
+            "recording.instantReplay.hudCorner",
+            Category::InstantReplay,
+            "On-screen indicator",
+            "Position",
+            "Screen corner where the indicator appears",
+            "instant replay hud corner position top bottom left right",
+            OptionSource::Static(video_settings::REPLAY_HUD_CORNERS),
+            |config| config.recording.instant_replay.hud_corner.clone(),
+            |config, value| {
+                config.recording.instant_replay.hud_corner = value.to_string();
+                config.recording.normalize();
+            },
+            visible = is_replay_indicator_shown,
+            feature = Feature::InstantReplay
+        ),
+        select!(
+            "recording.instantReplay.postSaveAction",
+            Category::InstantReplay,
+            "Saving",
+            "After saving clip",
+            "What to do as soon as a clip is saved",
+            "instant replay after save preview copy clipboard editor reveal quiet",
+            OptionSource::Static(video_settings::REPLAY_POST_SAVE_ACTIONS),
+            |config| config.recording.instant_replay.post_save_action.clone(),
+            |config, value| {
+                config.recording.instant_replay.post_save_action = value.to_string();
+                config.recording.normalize();
+            },
+            feature = Feature::InstantReplay
+        ),
         select!(
             "recording.instantReplay.maxRamMb",
-            Category::Recording,
-            "Instant Replay",
-            "RAM cap",
+            Category::InstantReplay,
+            "Buffer",
+            "Memory limit",
             "Maximum memory used by the replay buffer before spilling to disk or trimming",
             "instant replay ram memory cap budget buffer",
             OptionSource::Static(video_settings::REPLAY_RAM_CAPS),
@@ -879,74 +953,14 @@ fn recording_items() -> Vec<Item> {
         ),
         switch!(
             "recording.instantReplay.diskSpillEnabled",
-            Category::Recording,
-            "Instant Replay",
+            Category::InstantReplay,
+            "Buffer",
             "Spill overflow to disk",
-            "Write older replay chunks to temporary disk storage when the RAM cap is reached",
+            "Write older replay chunks to temporary disk storage when the memory limit is reached",
             "instant replay disk spill overflow temporary storage memory",
             |config| config.recording.instant_replay.disk_spill_enabled,
             |config, value| {
                 config.recording.instant_replay.disk_spill_enabled = value;
-                config.recording.normalize();
-            },
-            feature = Feature::InstantReplay
-        ),
-        select!(
-            "recording.instantReplay.hudMode",
-            Category::Recording,
-            "Instant Replay",
-            "In-game indicator",
-            "Choose how Instant Replay status and save confirmations appear on screen",
-            "instant replay hud indicator pill toast sound overlay",
-            OptionSource::Static(video_settings::REPLAY_HUD_MODES),
-            |config| config.recording.instant_replay.hud_mode.clone(),
-            |config, value| {
-                config.recording.instant_replay.hud_mode = value.to_string();
-                config.recording.normalize();
-            },
-            feature = Feature::InstantReplay
-        ),
-        select!(
-            "recording.instantReplay.hudCorner",
-            Category::Recording,
-            "Instant Replay",
-            "Indicator corner",
-            "Screen corner where the Instant Replay indicator appears",
-            "instant replay hud corner position top bottom left right",
-            OptionSource::Static(video_settings::REPLAY_HUD_CORNERS),
-            |config| config.recording.instant_replay.hud_corner.clone(),
-            |config, value| {
-                config.recording.instant_replay.hud_corner = value.to_string();
-                config.recording.normalize();
-            },
-            visible = is_replay_hud_corner_visible,
-            feature = Feature::InstantReplay
-        ),
-        switch!(
-            "recording.instantReplay.playSaveSound",
-            Category::Recording,
-            "Instant Replay",
-            "Play save sound",
-            "Play a sound effect when an Instant Replay clip is saved",
-            "instant replay sound chime audio save notification",
-            |config| config.recording.instant_replay.play_save_sound,
-            |config, value| {
-                config.recording.instant_replay.play_save_sound = value;
-                config.recording.normalize();
-            },
-            feature = Feature::InstantReplay
-        ),
-        select!(
-            "recording.instantReplay.postSaveAction",
-            Category::Recording,
-            "Instant Replay",
-            "After saving clip",
-            "What to do immediately after an Instant Replay clip is saved",
-            "instant replay after save toast preview copy clipboard editor reveal quiet",
-            OptionSource::Static(video_settings::REPLAY_POST_SAVE_ACTIONS),
-            |config| config.recording.instant_replay.post_save_action.clone(),
-            |config, value| {
-                config.recording.instant_replay.post_save_action = value.to_string();
                 config.recording.normalize();
             },
             feature = Feature::InstantReplay
@@ -1339,7 +1353,10 @@ mod tests {
         let all = recording_items();
         let find = |id: &str| all.iter().find(|item| item.id == id).expect(id);
 
-        assert!(find("recording.container").is_visible(&config));
+        assert_eq!(
+            find("recording.container").is_visible(&config),
+            video_settings::supports_mkv_container(None)
+        );
         assert!(find("recording.captureCursor").is_visible(&config));
         assert!(!find("recording.autoZoom").is_visible(&config));
 
@@ -1366,25 +1383,26 @@ mod tests {
     }
 
     #[test]
-    fn instant_replay_settings_items_sync_and_gate_hud_corner() {
+    fn instant_replay_page_groups_its_settings_and_gates_the_indicator_position() {
         let mut config = SettingsConfig::default();
-        let all = recording_items();
+        let all = instant_replay_items();
         let find = |id: &str| all.iter().find(|item| item.id == id).expect(id);
 
-        for id in [
-            "recording.instantReplay.enabled",
-            "recording.instantReplay.durationSeconds",
-            "recording.instantReplay.maxRamMb",
-            "recording.instantReplay.diskSpillEnabled",
-            "recording.instantReplay.hudMode",
-            "recording.instantReplay.hudCorner",
-            "recording.instantReplay.playSaveSound",
-            "recording.instantReplay.postSaveAction",
+        for (id, section) in [
+            ("recording.instantReplay.enabled", "Replay"),
+            ("recording.instantReplay.durationSeconds", "Replay"),
+            ("recording.instantReplay.hudMode", "On-screen indicator"),
+            ("recording.instantReplay.hudCorner", "On-screen indicator"),
+            ("recording.instantReplay.postSaveAction", "Saving"),
+            ("recording.instantReplay.maxRamMb", "Buffer"),
+            ("recording.instantReplay.diskSpillEnabled", "Buffer"),
         ] {
             let item = find(id);
-            assert_eq!(item.section, "Instant Replay");
+            assert_eq!(item.category, Category::InstantReplay);
+            assert_eq!(item.section, section);
             assert_eq!(item.feature, Some(Feature::InstantReplay));
         }
+        assert_eq!(all.len(), 7);
 
         let Control::Slider { set: set_len, .. } =
             &find("recording.instantReplay.durationSeconds").control
@@ -1402,17 +1420,23 @@ mod tests {
         set_ram(&mut config, "2048");
         assert_eq!(config.recording.instant_replay.max_ram_mb, 2048);
 
-        let Control::Select { set: set_hud, .. } = &find("recording.instantReplay.hudMode").control
+        let Control::Switch { set: set_shown, .. } =
+            &find("recording.instantReplay.hudMode").control
         else {
-            panic!("expected select for hudMode");
+            panic!("expected switch for hudMode");
         };
-        assert!(is_replay_hud_corner_visible(&config));
-        set_hud(&mut config, "off");
-        assert!(!is_replay_hud_corner_visible(&config));
-        set_hud(&mut config, "sound-only");
-        assert!(!is_replay_hud_corner_visible(&config));
-        set_hud(&mut config, "toast-only");
-        assert!(is_replay_hud_corner_visible(&config));
+        assert!(is_replay_indicator_shown(&config));
+        set_shown(&mut config, false);
+        assert!(!is_replay_indicator_shown(&config));
+        assert_eq!(config.recording.instant_replay.hud_mode, "off");
+        set_shown(&mut config, true);
+        assert!(is_replay_indicator_shown(&config));
+    }
+
+    #[test]
+    fn the_container_is_only_offered_where_there_is_a_choice() {
+        let config = SettingsConfig::default();
+        assert_eq!(offers_container_choice(&config), cfg!(target_os = "linux"));
     }
 
     #[test]
@@ -1432,6 +1456,10 @@ mod tests {
         assert_eq!(Category::Appearance.group(), Some(CategoryGroup::Personal));
         assert_eq!(Category::Screenshot.group(), Some(CategoryGroup::Capture));
         assert_eq!(Category::Recording.group(), Some(CategoryGroup::Capture));
+        assert_eq!(
+            Category::InstantReplay.group(),
+            Some(CategoryGroup::Capture)
+        );
         assert_eq!(Category::Devices.group(), Some(CategoryGroup::Capture));
         assert_eq!(Category::Storage.group(), Some(CategoryGroup::Workspace));
         assert_eq!(Category::Shortcuts.group(), Some(CategoryGroup::Workspace));

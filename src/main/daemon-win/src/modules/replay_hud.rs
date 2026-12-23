@@ -1,67 +1,34 @@
 use crate::overlay::{
-    apply_round_region, create_popup_window, create_ui_font, default_wndproc,
-    disable_window_transitions, ensure_window_class, rect_height, rect_width, scale_for_dpi,
-};
-use crate::panel::{
-    BUTTON_TEXT, BUTTON_TEXT_ON_FILL, PANEL_ALPHA, PANEL_BACKGROUND, PANEL_FONT_SIZE,
-    PANEL_FONT_WEIGHT, PRIMARY_BUTTON, draw_label, draw_pill, paint_buffered, parse_color,
+    bitmap_info, create_popup_window, default_wndproc, disable_window_transitions,
+    ensure_window_class, scale_for_dpi, show_window_topmost,
 };
 use crate::ui::run_on_ui;
 use poratake_daemon_common::contract::{normalize_replay_hud_corner, normalize_replay_hud_mode};
 use std::cell::RefCell;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use std::ffi::c_void;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    DeleteObject, GetMonitorInfoW, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint,
+    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, GetMonitorInfoW, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, SelectObject,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, HTTRANSPARENT, HWND_TOPMOST, KillTimer, LWA_ALPHA, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
-    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_NCHITTEST, WM_PAINT, WM_TIMER, WS_EX_LAYERED,
+    DestroyWindow, HTTRANSPARENT, SetTimer, SetWindowDisplayAffinity, ULW_ALPHA,
+    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_NCHITTEST, WM_TIMER, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 const HUD_CLASS_NAME: &str = "PoratakeInstantReplayHud";
-const FLASH_TIMER_ID: usize = 1;
-const FLASH_DURATION_MS: u32 = 2_500;
-const HUD_MARGIN: i32 = 16;
-const HUD_HEIGHT: i32 = 32;
-const HUD_RADIUS: i32 = 16;
-const HUD_MIN_WIDTH: i32 = 128;
-const HUD_MAX_WIDTH: i32 = 248;
-const HUD_CHAR_WIDTH: i32 = 7;
-const HUD_HORIZONTAL_PADDING: i32 = 36;
+const PULSE_TIMER_ID: usize = 1;
+const PULSE_INTERVAL_MS: u32 = 80;
+const PULSE_STEPS: u32 = 30;
+const MIN_OPACITY: f32 = 0.2;
+const MAX_OPACITY: f32 = 0.8;
+const DOT_SIZE: i32 = 10;
+const DOT_MARGIN: i32 = 14;
+const DOT_COLOR: [f32; 3] = [239.0, 68.0, 68.0];
 const DEFAULT_DPI: u32 = 96;
-const LIGHT_BACKGROUND: COLORREF = COLORREF(0x00F5_F5F5);
-const LIGHT_TEXT: COLORREF = COLORREF(0x001E_1E1E);
-const DARK_BORDER: COLORREF = COLORREF(0x0038_3838);
-const LIGHT_BORDER: COLORREF = COLORREF(0x00D8_D8D8);
-const ACCENT_FALLBACK: COLORREF = PRIMARY_BUTTON[0];
-const SAVED_LABEL: &str = "\u{2713} Clip saved";
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HudMode {
-    PillAndToast,
-    ToastOnly,
-    SoundOnly,
-    Off,
-}
-
-impl HudMode {
-    pub fn parse(value: &str) -> Self {
-        match normalize_replay_hud_mode(value) {
-            "toast-only" => Self::ToastOnly,
-            "sound-only" => Self::SoundOnly,
-            "off" => Self::Off,
-            _ => Self::PillAndToast,
-        }
-    }
-
-    pub fn shows_toast(self) -> bool {
-        matches!(self, Self::PillAndToast | Self::ToastOnly)
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HudCorner {
@@ -82,84 +49,69 @@ impl HudCorner {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FlashAction {
-    Preserve,
-    Start,
-    Clear,
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HudUpdate {
     pub visible: bool,
-    pub mode: HudMode,
     pub corner: HudCorner,
-    pub armed_label: String,
-    pub toast_label: Option<String>,
-    pub flash: FlashAction,
-    pub dark: bool,
-    pub accent_color: Option<String>,
     pub monitor_point: POINT,
 }
 
-struct HudUiState {
-    window: Option<HWND>,
-    font: Option<HFONT>,
-    dpi: u32,
-    visible: bool,
-    mode: HudMode,
+struct Indicator {
+    window: HWND,
     corner: HudCorner,
-    armed_label: String,
-    toast_label: Option<String>,
-    saved_flash: bool,
-    dark: bool,
-    accent: COLORREF,
     monitor_point: POINT,
-}
-
-impl HudUiState {
-    const fn empty() -> Self {
-        Self {
-            window: None,
-            font: None,
-            dpi: DEFAULT_DPI,
-            visible: false,
-            mode: HudMode::PillAndToast,
-            corner: HudCorner::TopRight,
-            armed_label: String::new(),
-            toast_label: None,
-            saved_flash: false,
-            dark: true,
-            accent: ACCENT_FALLBACK,
-            monitor_point: POINT { x: 0, y: 0 },
-        }
-    }
-
-    fn active_label(&self) -> &str {
-        if self.saved_flash {
-            return self.toast_label.as_deref().unwrap_or(SAVED_LABEL);
-        }
-        if self.armed_label.is_empty() {
-            return "\u{25CF} Replay 30s";
-        }
-        &self.armed_label
-    }
+    step: u32,
 }
 
 thread_local! {
-    static HUD_STATE: RefCell<HudUiState> = const { RefCell::new(HudUiState::empty()) };
+    static INDICATOR: RefCell<Option<Indicator>> = const { RefCell::new(None) };
 }
 
-pub fn format_armed_label(buffer_duration_seconds: u32) -> String {
-    if buffer_duration_seconds < 60 {
-        return format!("\u{25CF} Replay {buffer_duration_seconds}s");
+struct DotBitmap {
+    context: HDC,
+    bitmap: HBITMAP,
+}
+
+impl DotBitmap {
+    fn new(size: i32) -> Result<Self, String> {
+        let context = unsafe { CreateCompatibleDC(None) };
+        if context.is_invalid() {
+            return Err("Failed to create the replay indicator device context".to_string());
+        }
+        let pixels = dot_pixels(size as usize);
+        let info = bitmap_info(size, size, pixels.len() as u32);
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let bitmap =
+            unsafe { CreateDIBSection(Some(context), &info, DIB_RGB_COLORS, &mut bits, None, 0) };
+        match bitmap {
+            Ok(bitmap) if !bits.is_null() => {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast(), pixels.len());
+                    SelectObject(context, bitmap.into());
+                }
+                Ok(Self { context, bitmap })
+            }
+            _ => {
+                unsafe {
+                    let _ = DeleteDC(context);
+                }
+                Err("Failed to create the replay indicator bitmap".to_string())
+            }
+        }
     }
-    let minutes = buffer_duration_seconds / 60;
-    if buffer_duration_seconds.is_multiple_of(60) {
-        return format!("\u{25CF} Replay {minutes}m");
+}
+
+impl Drop for DotBitmap {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteDC(self.context);
+            let _ = DeleteObject(self.bitmap.into());
+        }
     }
-    let seconds = buffer_duration_seconds % 60;
-    format!("\u{25CF} Replay {minutes}m {seconds}s")
+}
+
+pub fn indicator_visible(mode: &str) -> bool {
+    normalize_replay_hud_mode(mode) == "pill-and-toast"
 }
 
 pub fn apply(update: HudUpdate) {
@@ -181,88 +133,50 @@ pub fn hide() {
     run_on_ui(teardown_on_ui);
 }
 
-fn should_display(visible: bool, mode: HudMode, saved_flash: bool) -> bool {
-    if !visible {
-        return false;
+fn dot_pixels(size: usize) -> Vec<u8> {
+    let radius = size as f32 / 2.0;
+    let mut pixels = Vec::with_capacity(size * size * 4);
+    for y in 0..size {
+        for x in 0..size {
+            let distance = (x as f32 + 0.5 - radius).hypot(y as f32 + 0.5 - radius);
+            let coverage = (radius - distance + 0.5).clamp(0.0, 1.0);
+            let [red, green, blue] = DOT_COLOR.map(|channel| (channel * coverage).round() as u8);
+            pixels.extend_from_slice(&[blue, green, red, (255.0 * coverage).round() as u8]);
+        }
     }
-    match mode {
-        HudMode::PillAndToast => true,
-        HudMode::ToastOnly => saved_flash,
-        HudMode::SoundOnly | HudMode::Off => false,
-    }
+    pixels
 }
 
-fn pill_logical_width(label: &str) -> i32 {
-    let estimated = label.chars().count() as i32 * HUD_CHAR_WIDTH + HUD_HORIZONTAL_PADDING;
-    estimated.clamp(HUD_MIN_WIDTH, HUD_MAX_WIDTH)
+fn pulse_opacity(step: u32) -> u8 {
+    let phase = step as f32 / PULSE_STEPS as f32 * std::f32::consts::TAU;
+    let level = (1.0 + phase.cos()) / 2.0;
+    ((MIN_OPACITY + (MAX_OPACITY - MIN_OPACITY) * level) * 255.0).round() as u8
 }
 
-fn hud_rect_for_corner(
-    work_area: RECT,
-    corner: HudCorner,
-    width: i32,
-    height: i32,
-    margin: i32,
-) -> RECT {
-    let left = match corner {
+fn dot_origin(work_area: RECT, corner: HudCorner, size: i32, margin: i32) -> POINT {
+    let x = match corner {
         HudCorner::TopLeft | HudCorner::BottomLeft => work_area.left + margin,
-        HudCorner::TopRight | HudCorner::BottomRight => work_area.right - margin - width,
+        HudCorner::TopRight | HudCorner::BottomRight => work_area.right - margin - size,
     };
-    let top = match corner {
+    let y = match corner {
         HudCorner::TopLeft | HudCorner::TopRight => work_area.top + margin,
-        HudCorner::BottomLeft | HudCorner::BottomRight => work_area.bottom - margin - height,
+        HudCorner::BottomLeft | HudCorner::BottomRight => work_area.bottom - margin - size,
     };
-    RECT {
-        left,
-        top,
-        right: left + width,
-        bottom: top + height,
-    }
+    POINT { x, y }
 }
 
-fn contrasting_text_color(background: COLORREF) -> COLORREF {
-    let red = background.0 & 0xFF;
-    let green = (background.0 >> 8) & 0xFF;
-    let blue = (background.0 >> 16) & 0xFF;
-    let luminance = red * 299 + green * 587 + blue * 114;
-    if luminance >= 165_000 {
-        LIGHT_TEXT
-    } else {
-        BUTTON_TEXT_ON_FILL
-    }
-}
-
-fn monitor_dpi(monitor: windows::Win32::Graphics::Gdi::HMONITOR, window: Option<HWND>) -> u32 {
-    let mut dpi_x = 0_u32;
-    let mut dpi_y = 0_u32;
-    if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
-        && dpi_x >= DEFAULT_DPI
-    {
-        return dpi_x;
-    }
-    if let Some(window) = window {
-        return unsafe { GetDpiForWindow(window) }.max(DEFAULT_DPI);
-    }
-    DEFAULT_DPI
-}
-
-fn monitor_work_area_and_dpi(anchor_point: POINT, window: Option<HWND>) -> (RECT, u32) {
-    let monitor = unsafe { MonitorFromPoint(anchor_point, MONITOR_DEFAULTTONEAREST) };
+fn work_area_and_dpi(point: POINT) -> Option<(RECT, u32)> {
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    let work_area = if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-        info.rcWork
-    } else {
-        RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        }
-    };
-    (work_area, monitor_dpi(monitor, window))
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return None;
+    }
+    let (mut dpi_x, mut dpi_y) = (DEFAULT_DPI, DEFAULT_DPI);
+    let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    Some((info.rcWork, dpi_x.max(DEFAULT_DPI)))
 }
 
 unsafe extern "system" fn hud_wndproc(
@@ -273,252 +187,120 @@ unsafe extern "system" fn hud_wndproc(
 ) -> LRESULT {
     match message {
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-        WM_PAINT => {
-            paint_hud(window);
-            LRESULT(0)
-        }
-        WM_TIMER if wparam.0 == FLASH_TIMER_ID => {
-            handle_flash_expired();
+        WM_TIMER if wparam.0 == PULSE_TIMER_ID => {
+            let _ = draw_next_step();
             LRESULT(0)
         }
         _ => default_wndproc(window, message, wparam, lparam),
     }
 }
 
-fn paint_hud(window: HWND) {
-    let (font, dpi, label, saved_flash, dark, accent) = HUD_STATE.with(|state| {
-        let state = state.borrow();
-        (
-            state.font,
-            state.dpi,
-            state.active_label().to_string(),
-            state.saved_flash,
-            state.dark,
-            state.accent,
-        )
+fn draw_next_step() -> Result<(), String> {
+    let next = INDICATOR.with(|indicator| {
+        let mut indicator = indicator.borrow_mut();
+        let indicator = indicator.as_mut()?;
+        let step = indicator.step;
+        indicator.step = (step + 1) % PULSE_STEPS;
+        Some((
+            indicator.window,
+            indicator.corner,
+            indicator.monitor_point,
+            step,
+        ))
     });
-
-    let (fill_color, border_color, text_color) = match (saved_flash, dark) {
-        (true, _) => (accent, accent, contrasting_text_color(accent)),
-        (false, true) => (PANEL_BACKGROUND, DARK_BORDER, BUTTON_TEXT),
-        (false, false) => (LIGHT_BACKGROUND, LIGHT_BORDER, LIGHT_TEXT),
+    let Some((window, corner, monitor_point, step)) = next else {
+        return Ok(());
     };
-
-    paint_buffered(window, font, |dc, client| {
-        let radius = scale_for_dpi(HUD_RADIUS, dpi);
-        if saved_flash {
-            draw_pill(dc, client, radius, fill_color);
-        } else {
-            draw_pill(dc, client, radius, border_color);
-            let inset = scale_for_dpi(1, dpi).max(1);
-            let inner = RECT {
-                left: client.left + inset,
-                top: client.top + inset,
-                right: client.right - inset,
-                bottom: client.bottom - inset,
-            };
-            draw_pill(dc, inner, (radius - inset).max(1), fill_color);
-        }
-        draw_label(dc, &label, client, text_color);
-    });
+    let (work_area, dpi) = work_area_and_dpi(monitor_point)
+        .ok_or_else(|| "Failed to locate the replay indicator display".to_string())?;
+    let size = scale_for_dpi(DOT_SIZE, dpi);
+    let origin = dot_origin(work_area, corner, size, scale_for_dpi(DOT_MARGIN, dpi));
+    draw(window, origin, size, pulse_opacity(step))
 }
 
-fn handle_flash_expired() {
-    let (window, keep_visible) = HUD_STATE.with(|state| {
-        let mut state = state.borrow_mut();
-        state.saved_flash = false;
-        state.toast_label = None;
-        let keep_visible = should_display(state.visible, state.mode, false);
-        (state.window, keep_visible)
-    });
-
-    let Some(window) = window else {
-        return;
+fn draw(window: HWND, origin: POINT, size: i32, opacity: u8) -> Result<(), String> {
+    let dot = DotBitmap::new(size)?;
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: opacity,
+        AlphaFormat: AC_SRC_ALPHA as u8,
     };
     unsafe {
-        let _ = KillTimer(Some(window), FLASH_TIMER_ID);
+        UpdateLayeredWindow(
+            window,
+            None,
+            Some(&origin),
+            Some(&SIZE { cx: size, cy: size }),
+            Some(dot.context),
+            Some(&POINT::default()),
+            Default::default(),
+            Some(&blend),
+            ULW_ALPHA,
+        )
     }
-    if !keep_visible {
-        unsafe {
-            let _ = ShowWindow(window, SW_HIDE);
-        }
-        return;
-    }
-    position_and_repaint(window);
+    .map_err(|error| format!("Failed to draw the replay indicator: {error}"))
 }
 
-fn ensure_hud_window(initial_rect: &RECT) -> Result<HWND, String> {
-    if let Some(existing) = HUD_STATE.with(|state| state.borrow().window) {
-        return Ok(existing);
-    }
-
+fn create_indicator_window() -> Result<HWND, String> {
     ensure_window_class(HUD_CLASS_NAME, Some(hud_wndproc), None);
     let ex_style =
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
-    let window = create_popup_window(HUD_CLASS_NAME, ex_style, initial_rect)
-        .ok_or_else(|| "Failed to create instant replay HUD window".to_string())?;
+    let window = create_popup_window(HUD_CLASS_NAME, ex_style, &RECT::default())
+        .ok_or_else(|| "Failed to create the replay indicator window".to_string())?;
     let _ = disable_window_transitions(window);
-    unsafe {
-        let _ = SetLayeredWindowAttributes(window, COLORREF(0), PANEL_ALPHA, LWA_ALPHA);
-        if SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE).is_err() {
+    if unsafe { SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) }.is_err() {
+        unsafe {
             let _ = DestroyWindow(window);
-            return Err("Failed to exclude instant replay HUD from capture".to_string());
         }
+        return Err("Failed to exclude the replay indicator from capture".to_string());
     }
-
-    HUD_STATE.with(|state| {
-        state.borrow_mut().window = Some(window);
-    });
     Ok(window)
 }
 
-fn ensure_font_for_dpi(dpi: u32) {
-    HUD_STATE.with(|state| {
-        let mut state = state.borrow_mut();
-        if state.font.is_some() && state.dpi == dpi {
-            return;
-        }
-        if let Some(previous) = state.font.take() {
-            unsafe {
-                let _ = DeleteObject(previous.into());
-            }
-        }
-        state.font = Some(create_ui_font(dpi, PANEL_FONT_SIZE, PANEL_FONT_WEIGHT));
-        state.dpi = dpi;
-    });
-}
-
-fn position_and_repaint(window: HWND) {
-    let (anchor_point, corner, label) = HUD_STATE.with(|state| {
-        let state = state.borrow();
-        (
-            state.monitor_point,
-            state.corner,
-            state.active_label().to_string(),
-        )
-    });
-
-    let (work_area, dpi) = monitor_work_area_and_dpi(anchor_point, Some(window));
-    ensure_font_for_dpi(dpi);
-
-    let width = scale_for_dpi(pill_logical_width(&label), dpi);
-    let height = scale_for_dpi(HUD_HEIGHT, dpi);
-    let margin = scale_for_dpi(HUD_MARGIN, dpi);
-    let radius = scale_for_dpi(HUD_RADIUS, dpi);
-    let rect = hud_rect_for_corner(work_area, corner, width, height, margin);
-
-    unsafe {
-        let _ = SetWindowPos(
-            window,
-            Some(HWND_TOPMOST),
-            rect.left,
-            rect.top,
-            rect_width(&rect),
-            rect_height(&rect),
-            SWP_NOACTIVATE,
-        );
-    }
-    apply_round_region(window, radius);
-    unsafe {
-        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
-        let _ = InvalidateRect(Some(window), None, false);
-    }
-}
-
 fn apply_on_ui(update: HudUpdate) -> Result<bool, String> {
-    if !update.visible || matches!(update.mode, HudMode::SoundOnly | HudMode::Off) {
+    if !update.visible {
         teardown_on_ui();
         return Ok(false);
     }
+    let existing = INDICATOR.with(|indicator| {
+        let mut indicator = indicator.borrow_mut();
+        let indicator = indicator.as_mut()?;
+        indicator.corner = update.corner;
+        indicator.monitor_point = update.monitor_point;
+        Some(indicator.window)
+    });
+    if existing.is_some() {
+        draw_next_step()?;
+        return Ok(true);
+    }
 
-    let accent = parse_color(update.accent_color.as_deref()).unwrap_or(ACCENT_FALLBACK);
-    let (show_now, start_timer, clear_timer, label, monitor_point, corner) =
-        HUD_STATE.with(|state| {
-            let mut state = state.borrow_mut();
-            state.visible = update.visible;
-            state.mode = update.mode;
-            state.corner = update.corner;
-            state.armed_label = update.armed_label;
-            state.dark = update.dark;
-            state.accent = accent;
-            state.monitor_point = update.monitor_point;
-            let (start_timer, clear_timer) = match update.flash {
-                FlashAction::Start if update.mode.shows_toast() => {
-                    state.saved_flash = true;
-                    state.toast_label = update.toast_label;
-                    (true, false)
-                }
-                FlashAction::Start | FlashAction::Clear => {
-                    state.saved_flash = false;
-                    state.toast_label = None;
-                    (false, true)
-                }
-                FlashAction::Preserve => (false, false),
-            };
-            let show_now = should_display(state.visible, state.mode, state.saved_flash);
-            (
-                show_now,
-                start_timer,
-                clear_timer,
-                state.active_label().to_string(),
-                state.monitor_point,
-                state.corner,
-            )
+    let window = create_indicator_window()?;
+    INDICATOR.with(|indicator| {
+        *indicator.borrow_mut() = Some(Indicator {
+            window,
+            corner: update.corner,
+            monitor_point: update.monitor_point,
+            step: 0,
         });
-
-    if !show_now {
-        if let Some(window) = HUD_STATE.with(|state| state.borrow().window) {
-            unsafe {
-                let _ = KillTimer(Some(window), FLASH_TIMER_ID);
-                let _ = ShowWindow(window, SW_HIDE);
-            }
-        }
-        return Ok(false);
+    });
+    if let Err(error) = draw_next_step() {
+        teardown_on_ui();
+        return Err(error);
     }
-
-    let (work_area, dpi) = monitor_work_area_and_dpi(monitor_point, None);
-    let initial_rect = hud_rect_for_corner(
-        work_area,
-        corner,
-        scale_for_dpi(pill_logical_width(&label), dpi),
-        scale_for_dpi(HUD_HEIGHT, dpi),
-        scale_for_dpi(HUD_MARGIN, dpi),
-    );
-    let window = ensure_hud_window(&initial_rect)?;
-    if clear_timer {
-        unsafe {
-            let _ = KillTimer(Some(window), FLASH_TIMER_ID);
-        }
+    show_window_topmost(window);
+    unsafe {
+        SetTimer(Some(window), PULSE_TIMER_ID, PULSE_INTERVAL_MS, None);
     }
-    if start_timer {
-        unsafe {
-            let _ = SetTimer(Some(window), FLASH_TIMER_ID, FLASH_DURATION_MS, None);
-        }
-    }
-    position_and_repaint(window);
     Ok(true)
 }
 
 fn teardown_on_ui() {
-    let (window, font) = HUD_STATE.with(|state| {
-        let mut state = state.borrow_mut();
-        state.visible = false;
-        state.saved_flash = false;
-        state.toast_label = None;
-        state.dpi = DEFAULT_DPI;
-        (state.window.take(), state.font.take())
-    });
-
-    if let Some(window) = window {
-        unsafe {
-            let _ = KillTimer(Some(window), FLASH_TIMER_ID);
-            let _ = DestroyWindow(window);
-        }
-    }
-    if let Some(font) = font {
-        unsafe {
-            let _ = DeleteObject(font.into());
-        }
+    let Some(indicator) = INDICATOR.with(|indicator| indicator.borrow_mut().take()) else {
+        return;
+    };
+    unsafe {
+        let _ = DestroyWindow(indicator.window);
     }
 }
 
@@ -527,61 +309,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn places_hud_pill_in_all_four_corners_with_margin() {
+    fn places_the_dot_in_all_four_corners() {
         let work_area = RECT {
             left: 100,
             top: 50,
             right: 2020,
             bottom: 1090,
         };
-        let top_left = hud_rect_for_corner(work_area, HudCorner::TopLeft, 140, 32, 16);
-        assert_eq!(top_left.left, 116);
-        assert_eq!(top_left.top, 66);
-        assert_eq!(top_left.right, 256);
-        assert_eq!(top_left.bottom, 98);
-
-        let top_right = hud_rect_for_corner(work_area, HudCorner::TopRight, 140, 32, 16);
-        assert_eq!(top_right.left, 1864);
-        assert_eq!(top_right.top, 66);
-        assert_eq!(top_right.right, 2004);
-        assert_eq!(top_right.bottom, 98);
-
-        let bottom_left = hud_rect_for_corner(work_area, HudCorner::BottomLeft, 140, 32, 16);
-        assert_eq!(bottom_left.left, 116);
-        assert_eq!(bottom_left.top, 1042);
-        assert_eq!(bottom_left.right, 256);
-        assert_eq!(bottom_left.bottom, 1074);
-
-        let bottom_right = hud_rect_for_corner(work_area, HudCorner::BottomRight, 140, 32, 16);
-        assert_eq!(bottom_right.left, 1864);
-        assert_eq!(bottom_right.top, 1042);
-        assert_eq!(bottom_right.right, 2004);
-        assert_eq!(bottom_right.bottom, 1074);
+        for (corner, x, y) in [
+            (HudCorner::TopLeft, 114, 64),
+            (HudCorner::TopRight, 1996, 64),
+            (HudCorner::BottomLeft, 114, 1066),
+            (HudCorner::BottomRight, 1996, 1066),
+        ] {
+            assert_eq!(dot_origin(work_area, corner, 10, 14), POINT { x, y });
+        }
     }
 
     #[test]
-    fn formats_armed_labels_for_seconds_and_minutes() {
-        assert_eq!(format_armed_label(30), "\u{25CF} Replay 30s");
-        assert_eq!(format_armed_label(60), "\u{25CF} Replay 1m");
-        assert_eq!(format_armed_label(90), "\u{25CF} Replay 1m 30s");
-        assert_eq!(format_armed_label(300), "\u{25CF} Replay 5m");
+    fn the_dot_is_red_with_transparent_corners_and_premultiplied_edges() {
+        let pixels = dot_pixels(10);
+        assert_eq!(pixels[..4], [0, 0, 0, 0]);
+        let center = (5 * 10 + 5) * 4;
+        assert_eq!(pixels[center..center + 4], [68, 68, 239, 255]);
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[..3].iter().all(|&channel| channel <= pixel[3]))
+        );
     }
 
     #[test]
-    fn computes_visibility_across_all_four_hud_modes() {
-        assert!(should_display(true, HudMode::PillAndToast, false));
-        assert!(should_display(true, HudMode::PillAndToast, true));
-        assert!(!should_display(true, HudMode::ToastOnly, false));
-        assert!(should_display(true, HudMode::ToastOnly, true));
-        assert!(!should_display(true, HudMode::SoundOnly, false));
-        assert!(!should_display(true, HudMode::SoundOnly, true));
-        assert!(!should_display(true, HudMode::Off, false));
-        assert!(!should_display(true, HudMode::Off, true));
-        assert!(!should_display(false, HudMode::PillAndToast, true));
+    fn the_pulse_is_slow_translucent_and_continuous() {
+        let levels: Vec<u8> = (0..=PULSE_STEPS).map(pulse_opacity).collect();
+        assert_eq!(levels.iter().max(), Some(&204));
+        assert_eq!(levels.iter().min(), Some(&51));
+        assert_eq!(levels.first(), levels.last());
+        assert!(
+            levels
+                .windows(2)
+                .all(|pair| pair[0].abs_diff(pair[1]) <= 17)
+        );
+        assert!((2_000..=4_000).contains(&(PULSE_STEPS * PULSE_INTERVAL_MS)));
     }
 
     #[test]
-    fn hud_never_owns_pointer_input() {
+    fn only_the_default_mode_shows_the_indicator() {
+        assert!(indicator_visible("pill-and-toast"));
+        for mode in ["toast-only", "sound-only", "off"] {
+            assert!(!indicator_visible(mode));
+        }
+    }
+
+    #[test]
+    fn indicator_never_owns_pointer_input() {
         let result = unsafe {
             hud_wndproc(
                 HWND::default(),
@@ -591,13 +374,5 @@ mod tests {
             )
         };
         assert_eq!(result, LRESULT(HTTRANSPARENT as isize));
-    }
-
-    #[test]
-    fn chooses_contrasting_text_color_for_accent_backgrounds() {
-        let bright = COLORREF(0x00FF_FFFF);
-        let dark = COLORREF(0x0020_2020);
-        assert_eq!(contrasting_text_color(bright), LIGHT_TEXT);
-        assert_eq!(contrasting_text_color(dark), BUTTON_TEXT_ON_FILL);
     }
 }

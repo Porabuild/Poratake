@@ -13,6 +13,8 @@ use windows::Win32::System::Com::{
 };
 use windows::core::GUID;
 
+const NVENC_AV1_MIN_EXACT_SIZE: (u32, u32) = (1920, 1088);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WindowsVideoCodec {
     Av1,
@@ -142,7 +144,30 @@ pub fn probe_encoders_in_mf() -> Vec<EncoderCapability> {
     encoders
 }
 
+fn encodes_exact_size(
+    codec: WindowsVideoCodec,
+    capabilities: &[EncoderCapability],
+    (width, height): (u32, u32),
+) -> bool {
+    let (min_width, min_height) = NVENC_AV1_MIN_EXACT_SIZE;
+    codec != WindowsVideoCodec::Av1
+        || (width >= min_width && height >= min_height)
+        || !capabilities
+            .iter()
+            .any(|cap| cap.codec == codec.as_str() && cap.backend == "nvenc")
+}
+
 pub fn resolve_codec_candidates(
+    requested: &str,
+    capabilities: &[EncoderCapability],
+    size: (u32, u32),
+) -> Vec<WindowsVideoCodec> {
+    let mut candidates = requested_codec_candidates(requested, capabilities);
+    candidates.retain(|&codec| encodes_exact_size(codec, capabilities, size));
+    candidates
+}
+
+fn requested_codec_candidates(
     requested: &str,
     capabilities: &[EncoderCapability],
 ) -> Vec<WindowsVideoCodec> {
@@ -327,7 +352,7 @@ mod tests {
             capability("h264", true, true),
         ];
         assert_eq!(
-            resolve_codec_candidates("auto", &all_supported),
+            resolve_codec_candidates("auto", &all_supported, (2560, 1440)),
             vec![
                 WindowsVideoCodec::Av1,
                 WindowsVideoCodec::Hevc,
@@ -341,7 +366,7 @@ mod tests {
             capability("h264", true, true),
         ];
         assert_eq!(
-            resolve_codec_candidates("auto", &av1_not_decodable),
+            resolve_codec_candidates("auto", &av1_not_decodable, (2560, 1440)),
             vec![WindowsVideoCodec::Hevc, WindowsVideoCodec::H264]
         );
 
@@ -351,7 +376,7 @@ mod tests {
             capability("h264", true, true),
         ];
         assert_eq!(
-            resolve_codec_candidates("auto", &none_decodable_except_h264),
+            resolve_codec_candidates("auto", &none_decodable_except_h264, (2560, 1440)),
             vec![WindowsVideoCodec::H264]
         );
     }
@@ -364,7 +389,7 @@ mod tests {
             capability("h264", false, true),
         ];
         assert_eq!(
-            resolve_codec_candidates("auto", &software_only),
+            resolve_codec_candidates("auto", &software_only, (2560, 1440)),
             vec![WindowsVideoCodec::H264]
         );
     }
@@ -373,19 +398,19 @@ mod tests {
     fn explicit_codec_requests_include_h264_fallback() {
         let capabilities = vec![capability("h264", true, true)];
         assert_eq!(
-            resolve_codec_candidates("av1", &capabilities),
+            resolve_codec_candidates("av1", &capabilities, (2560, 1440)),
             vec![WindowsVideoCodec::Av1, WindowsVideoCodec::H264]
         );
         assert_eq!(
-            resolve_codec_candidates("hevc", &capabilities),
+            resolve_codec_candidates("hevc", &capabilities, (2560, 1440)),
             vec![WindowsVideoCodec::Hevc, WindowsVideoCodec::H264]
         );
         assert_eq!(
-            resolve_codec_candidates("h264", &capabilities),
+            resolve_codec_candidates("h264", &capabilities, (2560, 1440)),
             vec![WindowsVideoCodec::H264]
         );
         assert_eq!(
-            resolve_codec_candidates("prores", &capabilities),
+            resolve_codec_candidates("prores", &capabilities, (2560, 1440)),
             vec![WindowsVideoCodec::H264]
         );
     }
@@ -439,5 +464,33 @@ mod tests {
         assert_eq!(quality_level_to_mf_quality(23), 54);
         assert_eq!(quality_level_to_mf_quality(51), 1);
         assert_eq!(quality_level_to_mf_quality(99), 1);
+    }
+
+    #[test]
+    fn nvidia_av1_is_skipped_for_sizes_its_stream_header_cannot_describe() {
+        use WindowsVideoCodec::{Av1, H264, Hevc};
+        let nvidia = [
+            capability("av1", true, true),
+            capability("hevc", true, true),
+            capability("h264", true, true),
+        ];
+        for size in [(464, 270), (1920, 1080), (1600, 1200), (1080, 1920)] {
+            assert_eq!(
+                resolve_codec_candidates("auto", &nvidia, size),
+                [Hevc, H264]
+            );
+            assert_eq!(resolve_codec_candidates("av1", &nvidia, size), [H264]);
+        }
+        assert_eq!(
+            resolve_codec_candidates("auto", &nvidia, (1920, 1088)),
+            [Av1, Hevc, H264]
+        );
+
+        let mut intel = nvidia;
+        intel[0].backend = "qsv".to_string();
+        assert_eq!(
+            resolve_codec_candidates("auto", &intel, (1920, 1080)),
+            [Av1, Hevc, H264]
+        );
     }
 }

@@ -22,6 +22,11 @@ pub fn register(cx: &mut App) {
     }
 }
 
+#[cfg(windows)]
+pub fn regular_face() -> &'static [u8] {
+    FACES[0]
+}
+
 pub fn root() -> Div {
     div().font_family(UI_FONT)
 }

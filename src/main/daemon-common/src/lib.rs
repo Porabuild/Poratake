@@ -3,6 +3,7 @@ pub mod executable;
 pub mod ffmpeg;
 pub mod file_url;
 mod fmp4_boxes;
+mod fmp4_duration;
 mod fmp4_fragment;
 pub mod geometry;
 pub mod platform;

@@ -280,15 +280,16 @@ pub struct IosDeviceSettings {
 
 pub fn normalize_replay_post_save_action(action: &str) -> &'static str {
     match action {
-        "toast" => "toast",
-        "preview" => "preview",
         "copy" => "copy",
         "editor" => "editor",
         "reveal" => "reveal",
         "none" => "none",
-        _ => "toast",
+        _ => "preview",
     }
 }
+
+const REPLAY_INDICATOR_SHOWN: &str = "pill-and-toast";
+const REPLAY_INDICATOR_HIDDEN: &str = "off";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
@@ -299,7 +300,6 @@ pub struct InstantReplaySettings {
     pub disk_spill_enabled: bool,
     pub hud_mode: String,
     pub hud_corner: String,
-    pub play_save_sound: bool,
     pub post_save_action: String,
 }
 
@@ -313,21 +313,35 @@ impl Default for InstantReplaySettings {
             disk_spill_enabled: true,
             hud_mode: "pill-and-toast".into(),
             hud_corner: "top-right".into(),
-            play_save_sound: true,
-            post_save_action: "toast".into(),
+            post_save_action: "preview".into(),
         }
     }
 }
 
 impl InstantReplaySettings {
+    pub fn shows_indicator(&self) -> bool {
+        self.hud_mode == REPLAY_INDICATOR_SHOWN
+    }
+
+    pub fn set_shows_indicator(&mut self, shown: bool) {
+        self.hud_mode = if shown {
+            REPLAY_INDICATOR_SHOWN
+        } else {
+            REPLAY_INDICATOR_HIDDEN
+        }
+        .into();
+    }
+
     pub fn normalize(&mut self) {
         self.duration_seconds = poratake_daemon_common::contract::normalize_replay_duration_seconds(
             self.duration_seconds,
         );
         self.max_ram_mb =
             poratake_daemon_common::contract::normalize_replay_max_ram_mb(self.max_ram_mb);
-        self.hud_mode =
-            poratake_daemon_common::contract::normalize_replay_hud_mode(&self.hud_mode).into();
+        self.set_shows_indicator(
+            poratake_daemon_common::contract::normalize_replay_hud_mode(&self.hud_mode)
+                == REPLAY_INDICATOR_SHOWN,
+        );
         self.hud_corner =
             poratake_daemon_common::contract::normalize_replay_hud_corner(&self.hud_corner).into();
         self.post_save_action = normalize_replay_post_save_action(&self.post_save_action).into();
@@ -893,7 +907,6 @@ mod tests {
                 disk_spill_enabled: false,
                 hud_mode: "invalid".into(),
                 hud_corner: "center".into(),
-                play_save_sound: false,
                 post_save_action: "email".into(),
             },
             ..RecordingSettings::default()
@@ -905,8 +918,7 @@ mod tests {
         assert!(!settings.instant_replay.disk_spill_enabled);
         assert_eq!(settings.instant_replay.hud_mode, "pill-and-toast");
         assert_eq!(settings.instant_replay.hud_corner, "top-right");
-        assert!(!settings.instant_replay.play_save_sound);
-        assert_eq!(settings.instant_replay.post_save_action, "toast");
+        assert_eq!(settings.instant_replay.post_save_action, "preview");
 
         settings.instant_replay.duration_seconds = 9999;
         settings.instant_replay.max_ram_mb = 99999;
@@ -916,7 +928,7 @@ mod tests {
         settings.normalize();
         assert_eq!(settings.instant_replay.duration_seconds, 1200);
         assert_eq!(settings.instant_replay.max_ram_mb, 8192);
-        assert_eq!(settings.instant_replay.hud_mode, "sound-only");
+        assert!(!settings.instant_replay.shows_indicator());
         assert_eq!(settings.instant_replay.hud_corner, "bottom-left");
         assert_eq!(settings.instant_replay.post_save_action, "editor");
 
@@ -930,10 +942,24 @@ mod tests {
             "pill-and-toast"
         );
         assert_eq!(json["recording"]["instantReplay"]["hudCorner"], "top-right");
-        assert_eq!(json["recording"]["instantReplay"]["playSaveSound"], true);
         assert_eq!(
             json["recording"]["instantReplay"]["postSaveAction"],
-            "toast"
+            "preview"
         );
+    }
+
+    #[test]
+    fn instant_replay_settings_saved_by_older_versions_adopt_the_preview() {
+        let mut settings: InstantReplaySettings = serde_json::from_value(serde_json::json!({
+            "hudMode": "pill-and-toast",
+            "hudCorner": "bottom-left",
+            "playSaveSound": true,
+            "postSaveAction": "toast"
+        }))
+        .expect("older settings");
+        settings.normalize();
+        assert!(settings.shows_indicator());
+        assert_eq!(settings.hud_corner, "bottom-left");
+        assert_eq!(settings.post_save_action, "preview");
     }
 }

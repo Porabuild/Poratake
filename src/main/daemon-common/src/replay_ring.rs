@@ -9,6 +9,7 @@ use crate::fmp4_boxes::{
     BoxHeaderStatus, find_next_known_top_level_box, next_child_box, parse_box_header, parse_tfdt,
     read_u24_be, read_u32_be,
 };
+use crate::fmp4_duration::with_duration;
 use crate::fmp4_fragment::{FragmentSamples, Keyframe, SampleDefaults, rescale};
 
 const DEFAULT_FRAGMENT_DURATION_MS: u64 = 2_000;
@@ -227,10 +228,11 @@ impl ReplaySaveSnapshot {
         let file = File::create(temp_path)
             .map_err(|error| format!("failed to create temporary replay file: {error}"))?;
         let mut writer = BufWriter::new(file);
+        let init_segment = with_duration(&self.init_segment, self.total_duration_ms);
         writer
-            .write_all(&self.init_segment)
+            .write_all(&init_segment)
             .map_err(|error| format!("failed to write replay init segment: {error}"))?;
-        let mut bytes_written = self.init_segment.len() as u64;
+        let mut bytes_written = init_segment.len() as u64;
 
         let mut leading = self.trimmed_leading_fragment()?;
         let mut base_tfdt = self.metadata.shared_origin(

@@ -168,6 +168,9 @@ impl TooltipPresenter for NativeTooltipPresenter {
                 *surface = TooltipSurface::new(_window);
             }
             if let Some(surface) = surface.as_mut() {
+                #[cfg(windows)]
+                surface.show(_window, request, &crate::theme::vars::active_theme(_cx));
+                #[cfg(not(windows))]
                 surface.show(_window, request);
             }
         }
