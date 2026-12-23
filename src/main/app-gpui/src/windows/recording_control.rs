@@ -187,6 +187,13 @@ impl RecordingControl {
         self.rect
     }
 
+    #[cfg(feature = "parity")]
+    pub(crate) fn parity_restart_elapsed(&mut self, cx: &mut Context<Self>) {
+        self.started_at = Some(cx.background_executor().now());
+        self.elapsed = 0;
+        cx.notify();
+    }
+
     #[cfg(all(feature = "parity", target_os = "macos"))]
     pub(crate) fn parity_system_audio(&self) -> bool {
         self.system_audio
