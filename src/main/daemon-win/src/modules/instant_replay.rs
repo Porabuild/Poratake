@@ -3,6 +3,7 @@ use super::recording_audio::{AudioCaptureSet, AudioDevice, write_pcm16_audio_sam
 use super::recording_codecs::{
     WindowsVideoCodec, probe_encoders_in_mf, quality_level_to_mf_quality, resolve_codec_candidates,
 };
+use super::replay_hevc::{HevcMuxer, create_frame_sink};
 use super::replay_hud::{self, HudCorner, HudUpdate, indicator_visible};
 use super::screen_capture::{
     BoundedViewCache, CaptureTarget, ENCODER_BACKPRESSURE_TIMEOUT, ENCODER_TEXTURE_COUNT,
@@ -1557,16 +1558,16 @@ impl IMFByteStream_Impl for ReplayRingByteStream_Impl {
     }
 }
 
-struct MediaSinkGuard {
+pub(super) struct MediaSinkGuard {
     sink: Option<IMFMediaSink>,
 }
 
 impl MediaSinkGuard {
-    fn new(sink: IMFMediaSink) -> Self {
+    pub(super) fn new(sink: IMFMediaSink) -> Self {
         Self { sink: Some(sink) }
     }
 
-    fn as_ref(&self) -> &IMFMediaSink {
+    pub(super) fn as_ref(&self) -> &IMFMediaSink {
         self.sink.as_ref().expect("media sink guard is populated")
     }
 
@@ -1595,8 +1596,17 @@ struct ReplayEncoderConfig {
     mux_audio: bool,
 }
 
+struct OpenedWriter {
+    writer: IMFSinkWriter,
+    sink: MediaSinkGuard,
+    muxer: Option<HevcMuxer>,
+    video_stream_index: u32,
+    audio_stream_index: Option<u32>,
+}
+
 struct ReplayEncoder {
     writer: Option<IMFSinkWriter>,
+    muxer: Option<HevcMuxer>,
     media_sink: Option<IMFMediaSink>,
     byte_stream: Option<IMFByteStream>,
     codec_api: Option<ICodecAPI>,
@@ -1683,15 +1693,8 @@ impl ReplayEncoder {
             }
             let byte_stream: IMFByteStream = ReplayRingByteStream::new(ring.clone()).into();
             match open_fmp4_sink_writer(&byte_stream, &manager, candidate, config, bitrate) {
-                Ok((writer, sink_guard, video_stream_index, audio_stream_index)) => {
-                    opened = Some((
-                        byte_stream,
-                        sink_guard,
-                        writer,
-                        video_stream_index,
-                        audio_stream_index,
-                        candidate,
-                    ));
+                Ok(writer) => {
+                    opened = Some((byte_stream, writer, candidate));
                     break;
                 }
                 Err(error) => {
@@ -1699,12 +1702,11 @@ impl ReplayEncoder {
                 }
             }
         }
-        let (byte_stream, sink_guard, writer, video_stream_index, audio_stream_index, active_codec) =
-            opened.ok_or_else(|| {
-                last_error.unwrap_or_else(|| {
-                    RecorderError::capture("No fMP4 video encoder could be initialized")
-                })
-            })?;
+        let (byte_stream, opened, active_codec) = opened.ok_or_else(|| {
+            last_error.unwrap_or_else(|| {
+                RecorderError::capture("No fMP4 video encoder could be initialized")
+            })
+        })?;
         let hardware = capabilities
             .iter()
             .any(|cap| cap.codec == active_codec.as_str() && cap.hardware);
@@ -1768,17 +1770,18 @@ impl ReplayEncoder {
             }
         }
 
-        let codec_api = codec_api_for_stream(&writer, video_stream_index);
+        let codec_api = codec_api_for_stream(&opened.writer, opened.video_stream_index);
         Ok(Self {
-            writer: Some(writer),
-            media_sink: Some(sink_guard.disarm()),
+            writer: Some(opened.writer),
+            muxer: opened.muxer,
+            media_sink: Some(opened.sink.disarm()),
             byte_stream: Some(byte_stream),
             codec_api,
             pending_sample: None,
             last_slot: None,
             next_keyframe: KEYFRAME_INTERVAL_HNS,
-            video_stream_index,
-            audio_stream_index,
+            video_stream_index: opened.video_stream_index,
+            audio_stream_index: opened.audio_stream_index,
             active_codec,
             hardware,
             device,
@@ -1814,8 +1817,10 @@ impl ReplayEncoder {
             return Ok(());
         };
         let writer = self
-            .writer
+            .muxer
             .as_ref()
+            .map(HevcMuxer::writer)
+            .or(self.writer.as_ref())
             .ok_or_else(|| RecorderError::capture("Replay sink writer is unavailable"))?;
         write_pcm16_audio_sample(writer, stream_index, data, frames, timestamp)
     }
@@ -2034,7 +2039,9 @@ impl ReplayEncoder {
                     RecorderError::capture(format!("Failed to encode replay video frame: {error}"))
                 })?;
         }
-        Ok(())
+        self.muxer
+            .as_ref()
+            .map_or(Ok(()), HevcMuxer::write_encoded_frames)
     }
 
     fn acquire_texture(&mut self) -> Result<usize, RecorderError> {
@@ -2065,6 +2072,9 @@ impl ReplayEncoder {
             }
             drop(writer);
         }
+        if let Some(muxer) = self.muxer.take() {
+            muxer.finish();
+        }
         self.release_media_resources();
     }
 
@@ -2076,6 +2086,7 @@ impl ReplayEncoder {
         self.pending_sample.take();
         self.codec_api.take();
         self.writer.take();
+        self.muxer.take();
         if let Some(sink) = self.media_sink.take() {
             unsafe {
                 let _ = sink.Shutdown();
@@ -2119,7 +2130,7 @@ fn open_fmp4_sink_writer(
     codec: WindowsVideoCodec,
     config: &ReplayEncoderConfig,
     bitrate: u32,
-) -> Result<(IMFSinkWriter, MediaSinkGuard, u32, Option<u32>), RecorderError> {
+) -> Result<OpenedWriter, RecorderError> {
     let gop_frames = config.frame_rate.saturating_mul(REPLAY_GOP_SECONDS).max(1);
     let video_output_type = create_video_type(
         codec.subtype(),
@@ -2154,29 +2165,17 @@ fn open_fmp4_sink_writer(
         None
     };
 
-    let media_sink = unsafe {
-        MFCreateFMPEG4MediaSink(
-            byte_stream,
-            Some(&video_output_type),
-            audio_output_type.as_ref(),
-        )
-    }
-    .map_err(|error| {
-        RecorderError::capture(format!(
-            "Failed to create {} fMP4 media sink: {error}",
-            codec.display_name()
-        ))
-    })?;
-    let sink_guard = MediaSinkGuard::new(media_sink);
-
-    if let Ok(sink_attributes) = sink_guard.as_ref().cast::<IMFAttributes>() {
-        unsafe {
-            let _ = sink_attributes.SetUINT64(&MF_MPEG4SINK_MIN_FRAGMENT_DURATION, 0);
+    let (sink, video_stream_index, muxed_audio_index, hevc_frames) = match codec {
+        WindowsVideoCodec::Hevc => {
+            let (sink, frames) = create_frame_sink(&video_output_type)?;
+            (sink, 0, None, Some(frames))
         }
-    }
-
-    let (video_stream_index, audio_stream_index) =
-        resolve_sink_stream_indices(sink_guard.as_ref())?;
+        _ => {
+            let (sink, video, audio) =
+                create_fmp4_sink(byte_stream, &video_output_type, audio_output_type.as_ref())?;
+            (sink, video, audio, None)
+        }
+    };
 
     let attributes = create_attributes(2)?;
     unsafe {
@@ -2188,7 +2187,7 @@ fn open_fmp4_sink_writer(
             .map_err(mf_attribute_error)?;
     }
 
-    let writer = unsafe { MFCreateSinkWriterFromMediaSink(sink_guard.as_ref(), Some(&attributes)) }
+    let writer = unsafe { MFCreateSinkWriterFromMediaSink(sink.as_ref(), Some(&attributes)) }
         .map_err(|error| {
             RecorderError::capture(format!(
                 "Failed to create {} fMP4 sink writer: {error}",
@@ -2247,17 +2246,8 @@ fn open_fmp4_sink_writer(
         ))
     })?;
 
-    if let Some(audio_index) = audio_stream_index {
-        let pcm_input_type = create_pcm_input_type()?;
-        unsafe {
-            writer
-                .SetInputMediaType(audio_index, &pcm_input_type, None::<&IMFAttributes>)
-                .map_err(|error| {
-                    RecorderError::capture(format!(
-                        "Failed to configure replay AAC input conversion: {error}"
-                    ))
-                })?;
-        }
+    if let Some(audio_index) = muxed_audio_index {
+        set_pcm_input(&writer, audio_index)?;
     }
 
     unsafe {
@@ -2269,7 +2259,62 @@ fn open_fmp4_sink_writer(
         })?;
     }
 
-    Ok((writer, sink_guard, video_stream_index, audio_stream_index))
+    let muxer = hevc_frames
+        .map(|frames| {
+            HevcMuxer::open(
+                byte_stream,
+                &writer,
+                frames,
+                (config.width, config.height),
+                config.frame_rate,
+                audio_output_type.as_ref(),
+            )
+        })
+        .transpose()?;
+    let audio_stream_index = muxer
+        .as_ref()
+        .map_or(muxed_audio_index, HevcMuxer::audio_stream_index);
+
+    Ok(OpenedWriter {
+        writer,
+        sink,
+        muxer,
+        video_stream_index,
+        audio_stream_index,
+    })
+}
+
+pub(super) fn create_fmp4_sink(
+    byte_stream: &IMFByteStream,
+    video_type: &IMFMediaType,
+    audio_type: Option<&IMFMediaType>,
+) -> Result<(MediaSinkGuard, u32, Option<u32>), RecorderError> {
+    let sink = unsafe { MFCreateFMPEG4MediaSink(byte_stream, Some(video_type), audio_type) }
+        .map_err(|error| {
+            RecorderError::capture(format!("Failed to create fMP4 media sink: {error}"))
+        })?;
+    let sink = MediaSinkGuard::new(sink);
+    if let Ok(attributes) = sink.as_ref().cast::<IMFAttributes>() {
+        unsafe {
+            let _ = attributes.SetUINT64(&MF_MPEG4SINK_MIN_FRAGMENT_DURATION, 0);
+        }
+    }
+    let (video_index, audio_index) = resolve_sink_stream_indices(sink.as_ref())?;
+    Ok((sink, video_index, audio_index))
+}
+
+pub(super) fn set_pcm_input(
+    writer: &IMFSinkWriter,
+    stream_index: u32,
+) -> Result<(), RecorderError> {
+    let input_type = create_pcm_input_type()?;
+    unsafe { writer.SetInputMediaType(stream_index, &input_type, None::<&IMFAttributes>) }.map_err(
+        |error| {
+            RecorderError::capture(format!(
+                "Failed to configure replay AAC input conversion: {error}"
+            ))
+        },
+    )
 }
 
 fn resolve_sink_stream_indices(
