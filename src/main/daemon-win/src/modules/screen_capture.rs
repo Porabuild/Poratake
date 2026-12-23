@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -78,6 +78,7 @@ pub(super) const ENCODER_TEXTURE_COUNT: usize = 6;
 pub(super) const MAX_SOURCE_VIEWS: usize = 8;
 const HNS_PER_SECOND: f64 = 10_000_000.0;
 const HNS_PER_SECOND_I64: i64 = 10_000_000;
+const CAPTURE_UPDATES_PER_FRAME: i64 = 4;
 const MIN_VIDEO_BITRATE: u64 = 4_000_000;
 const MAX_VIDEO_BITRATE: u64 = 50_000_000;
 
@@ -1008,6 +1009,7 @@ impl RecordingRuntime {
             config.output_width,
             config.output_height,
             config.capture_cursor,
+            frame_rate,
         )?;
         let follows_target = layout.follows_target;
         let mux_audio_stream = config.mux_audio && (config.include_audio || config.mic_enabled);
@@ -1946,6 +1948,12 @@ pub(super) fn effective_frame_rate(requested: u32, refresh_rate: u32) -> u32 {
     requested.min(refresh_rate.max(1))
 }
 
+fn capture_update_interval(frame_rate: u32) -> TimeSpan {
+    TimeSpan {
+        Duration: HNS_PER_SECOND_I64 / (i64::from(frame_rate.max(1)) * CAPTURE_UPDATES_PER_FRAME),
+    }
+}
+
 pub(super) struct WindowsCapture {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
@@ -1967,6 +1975,7 @@ impl WindowsCapture {
         output_width: Option<u32>,
         output_height: Option<u32>,
         capture_cursor: bool,
+        frame_rate: u32,
     ) -> Result<
         (
             Self,
@@ -2022,6 +2031,7 @@ impl WindowsCapture {
                 ))
             })?;
         let _ = session.SetIsBorderRequired(false);
+        let _ = session.SetMinUpdateInterval(capture_update_interval(frame_rate));
 
         let (frame_sender, frame_receiver) = latest_frame_channel();
         let (control_sender, control_receiver) = std::sync::mpsc::channel();
@@ -3303,6 +3313,14 @@ mod tests {
             temporary.file_name().and_then(|name| name.to_str()),
             Some(".Recording.mp4.poratake-partial.mp4")
         );
+    }
+
+    #[test]
+    fn capture_updates_outpace_the_recorded_frame_rate() {
+        assert_eq!(capture_update_interval(30).Duration, 83_333);
+        assert_eq!(capture_update_interval(60).Duration, 41_666);
+        assert_eq!(capture_update_interval(120).Duration, 20_833);
+        assert_eq!(capture_update_interval(0).Duration, 2_500_000);
     }
 
     #[test]

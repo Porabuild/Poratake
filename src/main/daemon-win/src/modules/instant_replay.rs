@@ -1172,6 +1172,7 @@ impl ReplayRuntime {
             config.output_width,
             config.output_height,
             config.capture_cursor,
+            frame_rate,
         )?;
         let mux_audio = config.include_audio || config.mic_enabled;
         let encoder_config = ReplayEncoderConfig {
