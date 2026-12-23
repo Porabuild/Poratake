@@ -598,6 +598,9 @@ jobs:
           if ($unexpectedErrors.Count) { throw $unexpectedErrors[0] }
           Write-Host "Present, healthy audio render endpoints: $($renderEndpoints.Count). Default endpoint and capture remain unverified."
 
+      - name: Test owned daemon cleanup
+        run: pwsh -NoProfile -File scripts/parity/windows-owned-daemons-test.ps1
+
       - name: Test native GPUI recording tooltips
         run: pwsh -NoProfile -File scripts/parity/windows-recording-tooltip-test.ps1
 
