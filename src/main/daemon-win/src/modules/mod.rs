@@ -16,6 +16,7 @@ pub mod recording_codecs;
 pub mod recording_control;
 pub mod recording_input;
 pub mod recording_overlay;
+pub mod replay_hevc;
 pub mod replay_hud;
 pub mod screen_capture;
 pub mod screen_recorder;

@@ -3892,8 +3892,7 @@ try {
         if (-not $handoffFreezeControlApplication.WaitForExit(5000)) { throw 'The Freeze Screen positive-control app did not exit.' }
     }
     $handoffFreezeDaemon = $handoffFreezeControlState.Daemon.Process
-    $handoffFreezeDaemon.Refresh()
-    if (-not $handoffFreezeDaemon.HasExited) {
+    if (-not $handoffFreezeDaemon.WaitForExit(5000)) {
         $identity = Get-CimInstance Win32_Process -Filter "ProcessId = $($handoffFreezeControlState.Daemon.ProcessId)" -ErrorAction Stop
         $imagePath = [System.IO.Path]::GetFullPath($handoffFreezeDaemon.MainModule.FileName)
         $created = [datetime]$identity.CreationDate
@@ -4132,7 +4131,7 @@ try {
     }
     foreach ($owned in $ownedDaemons | Where-Object { $_.ParentProcessId -eq $handoffProcessId }) {
         $process = $owned.Process
-        if ($process.HasExited) { continue }
+        if ($process.WaitForExit(5000)) { continue }
         $identity = Get-CimInstance Win32_Process -Filter "ProcessId = $($owned.ProcessId)" -ErrorAction Stop
         $imagePath = [System.IO.Path]::GetFullPath($process.MainModule.FileName)
         $created = [datetime]$identity.CreationDate
