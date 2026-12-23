@@ -13,7 +13,7 @@ use super::recording_input::{InputTracker, TrackerBounds, TrackerSource};
 use crate::com::retain_process_mta;
 use crate::display_calibration::transfer_for_blocking;
 use crate::display_color::{DisplayTransfer, capture_pixel_format};
-use crate::mf::{create_attributes, create_video_type};
+use crate::mf::{create_attributes, create_video_type, retain_media_foundation};
 use crate::tone_map::{FitStage, ToneMapStage, source_view, target_view};
 use poratake_daemon_common::contract::resolve_scaled_dimensions;
 use std::ffi::c_void;
@@ -55,9 +55,8 @@ use windows::Win32::Media::MediaFoundation::{
     IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes, IMFByteStream,
     IMFDXGIDeviceManager, IMFSample, IMFSinkWriter, MF_MT_ALL_SAMPLES_INDEPENDENT,
     MF_MT_FIXED_SIZE_SAMPLES, MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_SAMPLE_SIZE,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER, MF_VERSION,
-    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateSinkWriterFromURL,
-    MFCreateTrackedSample, MFGetSystemTime, MFSTARTUP_FULL, MFShutdown, MFStartup,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER, MFCreateDXGIDeviceManager,
+    MFCreateDXGISurfaceBuffer, MFCreateSinkWriterFromURL, MFCreateTrackedSample, MFGetSystemTime,
     MFVideoFormat_ARGB32, eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality,
     eAVEncCommonRateControlMode_UnconstrainedVBR,
 };
@@ -78,7 +77,7 @@ pub(super) const ENCODER_TEXTURE_COUNT: usize = 6;
 pub(super) const MAX_SOURCE_VIEWS: usize = 8;
 const HNS_PER_SECOND: f64 = 10_000_000.0;
 const HNS_PER_SECOND_I64: i64 = 10_000_000;
-const CAPTURE_UPDATES_PER_FRAME: i64 = 4;
+const UNPACED_UPDATES_PER_FRAME: i64 = 4;
 const MIN_VIDEO_BITRATE: u64 = 4_000_000;
 const MAX_VIDEO_BITRATE: u64 = 50_000_000;
 
@@ -1948,10 +1947,17 @@ pub(super) fn effective_frame_rate(requested: u32, refresh_rate: u32) -> u32 {
     requested.min(refresh_rate.max(1))
 }
 
-fn capture_update_interval(frame_rate: u32) -> TimeSpan {
-    TimeSpan {
-        Duration: HNS_PER_SECOND_I64 / (i64::from(frame_rate.max(1)) * CAPTURE_UPDATES_PER_FRAME),
-    }
+fn capture_update_interval(frame_rate: u32, refresh_rate: u32) -> TimeSpan {
+    let frame_rate = frame_rate.max(1);
+    let frame_duration = HNS_PER_SECOND_I64 / i64::from(frame_rate);
+    let skips_whole_refreshes =
+        refresh_rate > frame_rate && refresh_rate.is_multiple_of(frame_rate);
+    let duration = if skips_whole_refreshes {
+        frame_duration - frame_duration / 16
+    } else {
+        frame_duration / UNPACED_UPDATES_PER_FRAME
+    };
+    TimeSpan { Duration: duration }
 }
 
 pub(super) struct WindowsCapture {
@@ -1963,6 +1969,7 @@ pub(super) struct WindowsCapture {
     pool_size: SizeInt32,
     target_window: Option<isize>,
     monitor_handle: isize,
+    frame_rate: u32,
     transfer: Option<Arc<DisplayTransfer>>,
     frame_token: i64,
     closed_token: i64,
@@ -2031,7 +2038,10 @@ impl WindowsCapture {
                 ))
             })?;
         let _ = session.SetIsBorderRequired(false);
-        let _ = session.SetMinUpdateInterval(capture_update_interval(frame_rate));
+        let _ = session.SetMinUpdateInterval(capture_update_interval(
+            frame_rate,
+            target.monitor.refresh_rate,
+        ));
 
         let (frame_sender, frame_receiver) = latest_frame_channel();
         let (control_sender, control_receiver) = std::sync::mpsc::channel();
@@ -2077,6 +2087,7 @@ impl WindowsCapture {
                 pool_size: content_size,
                 target_window,
                 monitor_handle,
+                frame_rate,
                 transfer,
                 frame_token,
                 closed_token,
@@ -2116,6 +2127,10 @@ impl WindowsCapture {
                 .ok_or_else(|| {
                     RecorderError::capture("Failed to resolve the window's current display")
                 })?;
+            let _ = self.session.SetMinUpdateInterval(capture_update_interval(
+                self.frame_rate,
+                target.refresh_rate,
+            ));
             transfer_for_blocking(&target.device)
         } else {
             self.transfer.clone()
@@ -2363,7 +2378,6 @@ struct MediaFoundationEncoder {
     crop: D3D11_BOX,
     temporary_path: PathBuf,
     output_path: PathBuf,
-    mf_started: bool,
     committed: bool,
 }
 
@@ -2429,27 +2443,14 @@ impl MediaFoundationEncoder {
         follows_target: bool,
         scaled_crop: bool,
     ) -> Result<Self, RecorderError> {
-        unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|error| {
-                RecorderError::capture(format!("Failed to start Media Foundation: {error}"))
-            })?;
-        }
+        retain_media_foundation().map_err(|error| {
+            RecorderError::capture(format!("Failed to start Media Foundation: {error}"))
+        })?;
 
-        let temporary_path = match temporary_video_path(output_path) {
-            Ok(path) => path,
-            Err(error) => {
-                unsafe {
-                    let _ = MFShutdown();
-                }
-                return Err(error);
-            }
-        };
+        let temporary_path = temporary_video_path(output_path)?;
         if temporary_path.exists()
             && let Err(error) = std::fs::remove_file(&temporary_path)
         {
-            unsafe {
-                let _ = MFShutdown();
-            }
             return Err(RecorderError::capture(format!(
                 "Failed to replace temporary video: {error}"
             )));
@@ -2467,9 +2468,6 @@ impl MediaFoundationEncoder {
             scaled_crop,
         );
         if result.is_err() {
-            unsafe {
-                let _ = MFShutdown();
-            }
             let _ = std::fs::remove_file(temporary_path);
         }
         result
@@ -2620,7 +2618,6 @@ impl MediaFoundationEncoder {
             crop,
             temporary_path,
             output_path: output_path.to_path_buf(),
-            mf_started: true,
             committed: false,
         })
     }
@@ -2929,7 +2926,7 @@ impl MediaFoundationEncoder {
         drop(writer);
 
         self.committed = true;
-        self.shutdown_media_foundation();
+        self.release_media_resources();
         Ok(StagedAsset {
             temporary_path: self.temporary_path.clone(),
             output_path: self.output_path.clone(),
@@ -2938,30 +2935,23 @@ impl MediaFoundationEncoder {
 
     fn abort(mut self) {
         self.writer.take();
-        self.shutdown_media_foundation();
+        self.release_media_resources();
         let _ = std::fs::remove_file(&self.temporary_path);
     }
 
-    fn shutdown_media_foundation(&mut self) {
-        if !self.mf_started {
-            return;
-        }
+    fn release_media_resources(&mut self) {
         self.pending_sample.take();
         self.release_callbacks.clear();
         self.source_views.clear();
         self.target_views.clear();
         self.textures.clear();
-        unsafe {
-            let _ = MFShutdown();
-        }
-        self.mf_started = false;
     }
 }
 
 impl Drop for MediaFoundationEncoder {
     fn drop(&mut self) {
         self.writer.take();
-        self.shutdown_media_foundation();
+        self.release_media_resources();
         if !self.committed {
             let _ = std::fs::remove_file(&self.temporary_path);
         }
@@ -3316,11 +3306,12 @@ mod tests {
     }
 
     #[test]
-    fn capture_updates_outpace_the_recorded_frame_rate() {
-        assert_eq!(capture_update_interval(30).Duration, 83_333);
-        assert_eq!(capture_update_interval(60).Duration, 41_666);
-        assert_eq!(capture_update_interval(120).Duration, 20_833);
-        assert_eq!(capture_update_interval(0).Duration, 2_500_000);
+    fn capture_updates_are_paced_only_when_whole_refreshes_are_skipped() {
+        assert_eq!(capture_update_interval(120, 360).Duration, 78_125);
+        assert_eq!(capture_update_interval(60, 120).Duration, 156_250);
+        assert_eq!(capture_update_interval(60, 60).Duration, 41_666);
+        assert_eq!(capture_update_interval(60, 144).Duration, 41_666);
+        assert_eq!(capture_update_interval(0, 60).Duration, 9_375_000);
     }
 
     #[test]

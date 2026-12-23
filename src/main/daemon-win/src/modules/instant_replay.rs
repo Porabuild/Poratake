@@ -12,7 +12,7 @@ use super::screen_capture::{
     enumerate_monitors, frame_time, h264_level_override, mf_attribute_error,
 };
 use crate::display_color::DisplayTransfer;
-use crate::mf::{create_attributes, create_video_type};
+use crate::mf::{create_attributes, create_video_type, retain_media_foundation};
 use crate::protocol::{
     Request, params as parse_params, respond_error, respond_success, send_event,
 };
@@ -54,12 +54,13 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_FIXED_SIZE_SAMPLES, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_LEVEL,
     MF_MT_MPEG2_PROFILE, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SINK_WRITER_D3D_MANAGER, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
-    MFBYTESTREAM_IS_WRITABLE, MFBYTESTREAM_SEEK_ORIGIN, MFCreateAsyncResult,
-    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateFMPEG4MediaSink,
-    MFCreateMediaType, MFCreateSinkWriterFromMediaSink, MFCreateTrackedSample, MFGetSystemTime,
-    MFInvokeCallback, MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup,
-    MFVideoFormat_ARGB32, eAVEncCommonRateControlMode_Quality, msoBegin, msoCurrent,
+    MF_SINK_WRITER_D3D_MANAGER, MFAudioFormat_AAC, MFAudioFormat_PCM, MFBYTESTREAM_IS_WRITABLE,
+    MFBYTESTREAM_SEEK_ORIGIN, MFCreateAsyncResult, MFCreateDXGIDeviceManager,
+    MFCreateDXGISurfaceBuffer, MFCreateFMPEG4MediaSink, MFCreateMediaType,
+    MFCreateSinkWriterFromMediaSink, MFCreateTrackedSample, MFGetSystemTime, MFInvokeCallback,
+    MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_ARGB32,
+    eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR, msoBegin,
+    msoCurrent,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
@@ -1619,7 +1620,6 @@ struct ReplayEncoder {
     texture_releases: Receiver<usize>,
     release_callbacks: Vec<IMFAsyncCallback>,
     crop: D3D11_BOX,
-    mf_started: bool,
 }
 
 impl ReplayEncoder {
@@ -1632,18 +1632,10 @@ impl ReplayEncoder {
         transfer: Option<Arc<DisplayTransfer>>,
         scaled_crop: bool,
     ) -> Result<Self, RecorderError> {
-        unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|error| {
-                RecorderError::capture(format!("Failed to start Media Foundation: {error}"))
-            })?;
-        }
-        let result = Self::create(ring, config, device, context, crop, transfer, scaled_crop);
-        if result.is_err() {
-            unsafe {
-                let _ = MFShutdown();
-            }
-        }
-        result
+        retain_media_foundation().map_err(|error| {
+            RecorderError::capture(format!("Failed to start Media Foundation: {error}"))
+        })?;
+        Self::create(ring, config, device, context, crop, transfer, scaled_crop)
     }
 
     fn create(
@@ -1802,7 +1794,6 @@ impl ReplayEncoder {
             texture_releases,
             release_callbacks,
             crop,
-            mf_started: true,
         })
     }
 
@@ -2074,17 +2065,14 @@ impl ReplayEncoder {
             }
             drop(writer);
         }
-        self.shutdown_media_foundation();
+        self.release_media_resources();
     }
 
     fn abort(mut self) {
-        self.shutdown_media_foundation();
+        self.release_media_resources();
     }
 
-    fn shutdown_media_foundation(&mut self) {
-        if !self.mf_started {
-            return;
-        }
+    fn release_media_resources(&mut self) {
         self.pending_sample.take();
         self.codec_api.take();
         self.writer.take();
@@ -2100,16 +2088,12 @@ impl ReplayEncoder {
         self.textures.clear();
         self.fit.take();
         self.tone_map.take();
-        unsafe {
-            let _ = MFShutdown();
-        }
-        self.mf_started = false;
     }
 }
 
 impl Drop for ReplayEncoder {
     fn drop(&mut self) {
-        self.shutdown_media_foundation();
+        self.release_media_resources();
     }
 }
 
@@ -2332,9 +2316,14 @@ fn build_replay_encoding_parameters(
             attributes
                 .SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0)
                 .map_err(mf_attribute_error)?;
-            if bitrate_kbps.is_none()
-                && let Some(level) = quality_level
-            {
+            if bitrate_kbps.is_some() {
+                attributes
+                    .SetUINT32(
+                        &CODECAPI_AVEncCommonRateControlMode,
+                        eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
+                    )
+                    .map_err(mf_attribute_error)?;
+            } else if let Some(level) = quality_level {
                 attributes
                     .SetUINT32(
                         &CODECAPI_AVEncCommonRateControlMode,
@@ -2438,6 +2427,26 @@ mod tests {
             idle_frame_source(last, due),
             Some(due - LATE_FRAME_ALLOWANCE_HNS)
         );
+    }
+
+    #[test]
+    fn replay_encoding_uses_the_same_variable_bitrate_mode_as_recordings() {
+        retain_media_foundation().expect("Media Foundation");
+        let rate_control = |bitrate_kbps, quality_level| {
+            let parameters =
+                build_replay_encoding_parameters(240, bitrate_kbps, quality_level, true)
+                    .expect("encoding parameters");
+            unsafe { parameters.GetUINT32(&CODECAPI_AVEncCommonRateControlMode) }.ok()
+        };
+        assert_eq!(
+            rate_control(Some(40_000), Some(20)),
+            Some(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32)
+        );
+        assert_eq!(
+            rate_control(None, Some(20)),
+            Some(eAVEncCommonRateControlMode_Quality.0 as u32)
+        );
+        assert_eq!(rate_control(None, None), None);
     }
 
     fn make_request(method: &str, params: Option<HashMap<String, serde_json::Value>>) -> Request {
@@ -2605,7 +2614,7 @@ mod tests {
     #[test]
     fn replay_ring_byte_stream_supports_sync_and_async_writes() {
         let apartment = RecordingApartment::initialize().expect("MTA apartment");
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.expect("Media Foundation");
+        retain_media_foundation().expect("Media Foundation");
 
         let ring = Arc::new(Mutex::new(Fmp4ReplayRing::new(ReplayRingConfig::default())));
         let stream: IMFByteStream = ReplayRingByteStream::new(ring.clone()).into();
@@ -2660,9 +2669,6 @@ mod tests {
 
         drop(callback);
         drop(stream);
-        unsafe {
-            let _ = MFShutdown();
-        }
         drop(apartment);
     }
 
