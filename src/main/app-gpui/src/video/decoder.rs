@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 #[cfg(test)]
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use herogpui::gpui::BackgroundExecutor;
 
@@ -298,7 +298,6 @@ pub struct VideoDecoder {
 pub(crate) struct DecoderOpening {
     commands: Sender<Command>,
     info: smol::channel::Receiver<Option<VideoInfo>>,
-    deadline: Instant,
 }
 
 impl DecoderOpening {
@@ -311,16 +310,12 @@ impl DecoderOpening {
         cancelled: Option<&FrameCancellation>,
         superseded: Option<&FrameCancellation>,
     ) -> Result<Option<VideoDecoder>, Self> {
-        let ready = smol::future::or(async { self.info.recv().await.ok().flatten() }, async {
-            smol::Timer::at(self.deadline).await;
-            None
-        });
         let info = smol::block_on(smol::future::or(
             async {
                 wait_for_cancellation(cancelled).await;
                 Err(())
             },
-            smol::future::or(async { Ok(ready.await) }, async {
+            smol::future::or(async { Ok(self.info.recv().await.ok().flatten()) }, async {
                 wait_for_cancellation(superseded).await;
                 Err(())
             }),
@@ -369,18 +364,13 @@ impl VideoDecoder {
         let (commands, command_rx) = mpsc::channel();
         let (info_tx, info) = smol::channel::bounded(1);
         let owned = path.to_path_buf();
-        let deadline = Instant::now() + Duration::from_secs(10);
 
         std::thread::Builder::new()
             .name("video-decoder".into())
             .spawn(move || backend::run(owned, max_decode_size, command_rx, info_tx))
             .ok()?;
 
-        Some(DecoderOpening {
-            commands,
-            info,
-            deadline,
-        })
+        Some(DecoderOpening { commands, info })
     }
 
     pub fn set_preview_max_size(&self, max_decode_size: Option<(u32, u32)>) {
@@ -2818,11 +2808,7 @@ mod tests {
     fn a_cancelled_metadata_wait_preserves_the_pending_decoder() {
         let (commands, receiver) = mpsc::channel();
         let (info_tx, info) = smol::channel::bounded(1);
-        let opening = DecoderOpening {
-            commands,
-            info,
-            deadline: Instant::now() + Duration::from_secs(10),
-        };
+        let opening = DecoderOpening { commands, info };
         let (cancel, cancelled) = smol::channel::bounded(1);
         let warmup = opening.request_warmup(0.5, cancelled.clone()).unwrap();
         let command = expect_frame(receiver.try_recv().unwrap());
@@ -2853,6 +2839,15 @@ mod tests {
             .flatten()
             .unwrap();
         assert_eq!(ready.info(), info);
+    }
+
+    #[test]
+    fn a_backend_that_exits_without_metadata_ends_the_open() {
+        let (commands, _receiver) = mpsc::channel();
+        let (info_tx, info) = smol::channel::bounded(1);
+        let opening = DecoderOpening { commands, info };
+        drop(info_tx);
+        assert!(opening.finish().is_none());
     }
 
     #[cfg(windows)]
