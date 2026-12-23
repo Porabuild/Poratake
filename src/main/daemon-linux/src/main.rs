@@ -5,6 +5,8 @@ mod camera_source;
 #[cfg(target_os = "linux")]
 mod capture;
 #[cfg(target_os = "linux")]
+mod child_lifetime;
+#[cfg(target_os = "linux")]
 mod desktop_wallpaper;
 #[cfg(target_os = "linux")]
 mod freeze_screen;

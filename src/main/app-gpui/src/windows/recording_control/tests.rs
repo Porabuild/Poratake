@@ -1213,13 +1213,9 @@ fn microphone_menu_matches_electron_rows(cx: &mut gpui::TestAppContext) {
             focus_handle: cx.focus_handle(),
             recorder_error_subscription: None,
             recorder_terminal_error: None,
-            #[cfg(target_os = "macos")]
             stop_previous_state: None,
-            #[cfg(target_os = "macos")]
             stop_target_closed: false,
-            #[cfg(target_os = "macos")]
             start_target_closed: false,
-            #[cfg(target_os = "macos")]
             start_stop_requested: None,
             recording_error_generation: 0,
             #[cfg(target_os = "macos")]
@@ -1466,13 +1462,9 @@ fn bounds_notification_opens_the_pending_device_menu(cx: &mut gpui::TestAppConte
             focus_handle: cx.focus_handle(),
             recorder_error_subscription: None,
             recorder_terminal_error: None,
-            #[cfg(target_os = "macos")]
             stop_previous_state: None,
-            #[cfg(target_os = "macos")]
             stop_target_closed: false,
-            #[cfg(target_os = "macos")]
             start_target_closed: false,
-            #[cfg(target_os = "macos")]
             start_stop_requested: None,
             recording_error_generation: 0,
             #[cfg(target_os = "macos")]
@@ -1582,6 +1574,76 @@ fn terminal_stop_errors_distinguish_unrecoverable_and_retryable_failures() {
         &rpc("INVALID_STATE"),
         RecorderState::Paused
     ));
+}
+
+#[test]
+fn only_a_cancelled_start_is_discarded_without_a_failure() {
+    let rpc = |code: &str| {
+        anyhow::Error::new(crate::daemon::DaemonRpcError {
+            code: code.into(),
+            message: "stop failed".into(),
+        })
+    };
+    assert!(is_cancelled_start(&rpc("START_CANCELLED")));
+    assert!(!is_cancelled_start(&rpc("INVALID_STATE")));
+    assert!(!is_cancelled_start(&rpc("STOP_FAILED")));
+    assert!(!is_cancelled_start(&anyhow::anyhow!("START_CANCELLED")));
+}
+
+#[herogpui::test]
+fn stopping_a_cancelled_start_closes_the_toolbar_and_removes_the_project(
+    cx: &mut gpui::TestAppContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = Arc::new(
+        crate::config::store::ConfigStore::load_at(directory.path().join("config.json")).unwrap(),
+    );
+    let project = directory.path().join("cancelled.poratake");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("recording.mov"), b"partial").unwrap();
+    let toolbar = cx.update(|cx| {
+        herogpui::init(cx);
+        crate::state::set_test_state(cx, config);
+        RecordingControl::open(
+            cx,
+            RecordingTarget::Screen,
+            ScreenRect {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 250,
+            },
+            None,
+            None,
+            None,
+            PreferenceScope::Global,
+        );
+        registry::handle(RegistryKind::RecordingControl, cx)
+            .unwrap()
+            .downcast::<RecordingControl>()
+            .unwrap()
+    });
+    let closed = toolbar
+        .update(cx, |control, window, cx| {
+            control.mode = Mode::Recording;
+            control.project = Some(project.clone());
+            control.stop_failed(
+                anyhow::Error::new(crate::daemon::DaemonRpcError {
+                    code: "START_CANCELLED".into(),
+                    message: "the recording was stopped before it started".into(),
+                }),
+                recorder::RecorderState::Starting,
+                false,
+                window,
+                cx,
+            )
+        })
+        .unwrap();
+    assert!(closed);
+    cx.run_until_parked();
+    assert!(!project.exists());
+    cx.update(|cx| assert!(!registry::is_open(RegistryKind::RecordingControl, cx)));
+    assert_eq!(recorder::state(), recorder::RecorderState::Idle);
 }
 
 #[herogpui::test]

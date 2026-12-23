@@ -11,7 +11,8 @@ use gpui::{
 use herogpui::gpui;
 use poratake_daemon_common::contract::{CameraPreviewRequest, CameraPreviewUpdateRequest};
 use poratake_daemon_common::contract::{
-    RECORDING_TARGET_CLOSED, SCREEN_RECORDER_ERROR_EVENT, SYSTEM_EXIT_EVENT,
+    RECORDING_START_CANCELLED, RECORDING_TARGET_CLOSED, SCREEN_RECORDER_ERROR_EVENT,
+    SYSTEM_EXIT_EVENT,
 };
 
 use crate::capture::overlay::ScreenRect;
@@ -89,6 +90,12 @@ fn can_cancel_with_escape(mode: Mode) -> bool {
     mode == Mode::PreRecording
 }
 
+fn is_cancelled_start(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::daemon::DaemonRpcError>()
+        .is_some_and(|rpc| rpc.code == RECORDING_START_CANCELLED)
+}
+
 fn is_terminal_stop_error(error: &anyhow::Error, state: recorder::RecorderState) -> bool {
     let Some(rpc) = error.downcast_ref::<crate::daemon::DaemonRpcError>() else {
         return false;
@@ -164,13 +171,9 @@ pub struct RecordingControl {
     focus_handle: FocusHandle,
     recorder_error_subscription: Option<crate::daemon::EventSubscription>,
     recorder_terminal_error: Option<Arc<parking_lot::Mutex<Option<String>>>>,
-    #[cfg(target_os = "macos")]
     stop_previous_state: Option<recorder::RecorderState>,
-    #[cfg(target_os = "macos")]
     stop_target_closed: bool,
-    #[cfg(target_os = "macos")]
     start_target_closed: bool,
-    #[cfg(target_os = "macos")]
     start_stop_requested: Option<bool>,
     recording_error_generation: u64,
     #[cfg(target_os = "macos")]
@@ -357,13 +360,9 @@ impl RecordingControl {
                     focus_handle: cx.focus_handle(),
                     recorder_error_subscription: None,
                     recorder_terminal_error: None,
-                    #[cfg(target_os = "macos")]
                     stop_previous_state: None,
-                    #[cfg(target_os = "macos")]
                     stop_target_closed: false,
-                    #[cfg(target_os = "macos")]
                     start_target_closed: false,
-                    #[cfg(target_os = "macos")]
                     start_stop_requested: None,
                     recording_error_generation: 0,
                     #[cfg(target_os = "macos")]
@@ -869,11 +868,8 @@ impl RecordingControl {
         self.recording_error_generation = self.recording_error_generation.wrapping_add(1);
         self.recorder_error_subscription = None;
         self.recorder_terminal_error = None;
-        #[cfg(target_os = "macos")]
-        {
-            self.start_target_closed = false;
-            self.start_stop_requested = None;
-        }
+        self.start_target_closed = false;
+        self.start_stop_requested = None;
         let removed = remove_empty_failed_start_project(project, &error);
         let message = if removed {
             error.to_string()
@@ -1309,7 +1305,6 @@ impl RecordingControl {
         if started {
             self.tick(cx);
         }
-        #[cfg(target_os = "macos")]
         if let crate::daemon::ScreenRecordingStart::Pending(response) = start {
             let (sender, receiver) = smol::channel::bounded(1);
             std::thread::spawn(move || {
@@ -1398,8 +1393,6 @@ impl RecordingControl {
             })
             .detach();
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = start;
         cx.notify();
     }
 
@@ -1582,7 +1575,6 @@ impl RecordingControl {
                         {
                             return false;
                         }
-                        #[cfg(target_os = "macos")]
                         if recorder::state() == recorder::RecorderState::Starting {
                             if code == RECORDING_TARGET_CLOSED {
                                 this.start_target_closed = true;
@@ -1590,7 +1582,6 @@ impl RecordingControl {
                             return true;
                         }
                         if code == RECORDING_TARGET_CLOSED {
-                            #[cfg(target_os = "macos")]
                             if recorder::state() == recorder::RecorderState::Stopping {
                                 this.stop_target_closed = true;
                                 return true;
@@ -1613,16 +1604,35 @@ impl RecordingControl {
     }
 
     fn fail_recording(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        let message = match self.abandon_recording(window, cx) {
+            Some(project) => format!(
+                "{message} Partial recording files may be available at {}.",
+                project.display()
+            ),
+            None => message,
+        };
+        crate::windows::toast::Toast::show(cx, "Recording failed", message);
+    }
+
+    fn start_cancelled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.abandon_recording(window, cx) else {
+            return;
+        };
+        discard_recording_output(project, cx);
+    }
+
+    fn abandon_recording(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PathBuf> {
         self.recording_error_generation = self.recording_error_generation.wrapping_add(1);
         self.recorder_error_subscription = None;
         self.recorder_terminal_error = None;
-        #[cfg(target_os = "macos")]
-        {
-            self.stop_previous_state = None;
-            self.stop_target_closed = false;
-            self.start_target_closed = false;
-            self.start_stop_requested = None;
-        }
+        self.stop_previous_state = None;
+        self.stop_target_closed = false;
+        self.start_target_closed = false;
+        self.start_stop_requested = None;
         self.hide_camera_preview(cx);
         let daemon = crate::state::state(cx).daemon;
         if daemon.is_running() {
@@ -1630,13 +1640,7 @@ impl RecordingControl {
         } else {
             recorder::force_idle();
         }
-        let message = match self.project.take() {
-            Some(project) => format!(
-                "{message} Partial recording files may be available at {}.",
-                project.display()
-            ),
-            None => message,
-        };
+        let project = self.project.take();
         self.started_at = None;
         self.paused_at = None;
         self.paused_total = Duration::ZERO;
@@ -1645,7 +1649,7 @@ impl RecordingControl {
         registry::close(RegistryKind::RecordingControl, cx);
         Self::finish_closed_handoff(cx);
         crate::intents::refresh_shell(cx);
-        crate::windows::toast::Toast::show(cx, "Recording failed", message);
+        project
     }
 
     pub(crate) fn finish(
@@ -1657,7 +1661,6 @@ impl RecordingControl {
         if recorder::state() == recorder::RecorderState::Stopping {
             return false;
         }
-        #[cfg(target_os = "macos")]
         if recorder::state() == recorder::RecorderState::Starting {
             self.start_stop_requested = Some(discard);
         }
@@ -1742,6 +1745,10 @@ impl RecordingControl {
             self.fail_recording(message, window, cx);
             return true;
         }
+        if is_cancelled_start(&error) {
+            self.start_cancelled(window, cx);
+            return true;
+        }
         if is_terminal_stop_error(&error, initiated_state) {
             self.fail_recording(error.to_string(), window, cx);
             return true;
@@ -1780,13 +1787,10 @@ impl RecordingControl {
         self.recording_error_generation = self.recording_error_generation.wrapping_add(1);
         self.recorder_error_subscription = None;
         self.recorder_terminal_error = None;
-        #[cfg(target_os = "macos")]
-        {
-            self.stop_previous_state = None;
-            self.stop_target_closed = false;
-            self.start_target_closed = false;
-            self.start_stop_requested = None;
-        }
+        self.stop_previous_state = None;
+        self.stop_target_closed = false;
+        self.start_target_closed = false;
+        self.start_stop_requested = None;
 
         let project = self.project.take();
         self.started_at = None;
@@ -1802,27 +1806,7 @@ impl RecordingControl {
             return true;
         };
         if discard {
-            cx.spawn(async move |_, cx| {
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        remove_recording_output(&project).map_err(|error| (project, error))
-                    })
-                    .await;
-                let Err((project, error)) = result else {
-                    return;
-                };
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    cx.update(|cx| {
-                        crate::windows::toast::Toast::show(
-                            cx,
-                            "Recording could not be discarded",
-                            format!("Check the recording at {}. {error}", project.display()),
-                        );
-                    });
-                }
-            })
-            .detach();
+            discard_recording_output(project, cx);
             return true;
         }
 
@@ -2092,6 +2076,30 @@ fn execute_post_stop_action(action: &str, output_path: &std::path::Path, cx: &mu
         }
         _ => {}
     }
+}
+
+fn discard_recording_output(project: PathBuf, cx: &mut Context<RecordingControl>) {
+    cx.spawn(async move |_, cx| {
+        let result = cx
+            .background_executor()
+            .spawn(
+                async move { remove_recording_output(&project).map_err(|error| (project, error)) },
+            )
+            .await;
+        let Err((project, error)) = result else {
+            return;
+        };
+        if error.kind() != std::io::ErrorKind::NotFound {
+            cx.update(|cx| {
+                crate::windows::toast::Toast::show(
+                    cx,
+                    "Recording could not be discarded",
+                    format!("Check the recording at {}. {error}", project.display()),
+                );
+            });
+        }
+    })
+    .detach();
 }
 
 fn remove_recording_output(path: &std::path::Path) -> std::io::Result<()> {

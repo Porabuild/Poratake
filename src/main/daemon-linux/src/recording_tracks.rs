@@ -20,6 +20,7 @@ use std::time::Duration;
 use poratake_daemon_common::ffmpeg;
 
 use crate::camera_source::{CameraHub, CameraTrackHandle};
+use crate::child_lifetime::spawn_with_daemon_lifetime;
 use crate::pipewire_audio::{
     AUDIO_BIT_RATE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioCaptureTarget, PipeWireAudioTrack,
     normalized_target_device,
@@ -430,14 +431,13 @@ fn spawn_pulse_track(
         }
         TrackKind::Camera => return None,
     };
-    let mut child = match command
+    command
         .arg("-y")
         .arg(&path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+        .stderr(Stdio::null());
+    let mut child = match spawn_with_daemon_lifetime(command) {
         Ok(child) => child,
         Err(error) => {
             eprintln!(

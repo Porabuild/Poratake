@@ -5,6 +5,7 @@ pub const INSTANT_REPLAY_ERROR_EVENT: &str = "instant-replay:error";
 pub const INSTANT_REPLAY_STATE_EVENT: &str = "instant-replay:state";
 pub const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 pub const RECORDING_TARGET_CLOSED: &str = "TARGET_CLOSED";
+pub const RECORDING_START_CANCELLED: &str = "START_CANCELLED";
 pub const SCREEN_RECORDER_ERROR_EVENT: &str = "screen-recorder:error";
 pub const RECORDING_OVERLAY_TARGET_CLOSED_EVENT: &str = "recording-overlay:target-closed";
 pub const SCROLL_CAPTURE_CANCELLED_EVENT: &str = "scroll-capture:cancelled";
