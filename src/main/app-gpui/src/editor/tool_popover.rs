@@ -443,7 +443,7 @@ mod tests {
             "roman"
         );
         assert!(cx.debug_bounds("tool-choice-number-numeric").is_some());
-        cx.click("select-trigger-Name(\"number-start\")");
+        cx.click("select-trigger-number-start");
         cx.press("down enter");
         assert_eq!(
             editor.read_with(cx, |editor, _| editor.number_start_value),
@@ -453,7 +453,7 @@ mod tests {
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(110));
         cx.settle();
-        cx.click("select-trigger-Name(\"number-size\")");
+        cx.click("select-trigger-number-size");
         cx.press("escape");
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(110));

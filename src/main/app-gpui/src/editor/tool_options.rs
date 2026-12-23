@@ -512,7 +512,7 @@ mod interaction_tests {
             crate::editor::window::EditorWindow::from_file(path.to_str().unwrap(), window, cx)
         });
         cx.settle();
-        let trigger = "select-trigger-Name(\"tool-option-thickness\")";
+        let trigger = "select-trigger-tool-option-thickness";
         cx.click(trigger);
         let content = cx.expect("tool-option-thickness-content-1");
         let indicator = cx.expect("tool-option-thickness-selected-indicator");
