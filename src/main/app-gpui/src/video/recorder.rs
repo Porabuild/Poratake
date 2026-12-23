@@ -156,12 +156,8 @@ pub fn start(
     let result = match daemon.screen_recorder().start(&request) {
         Ok(result) => result,
         Err(error) => {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             release_camera_protection(daemon);
-            #[cfg(windows)]
-            if let Err(error) = set_camera_content_protection(daemon, false) {
-                eprintln!("[recorder] camera content protection rollback failed: {error}");
-            }
             crate::video::instant_replay::resume_after_recording();
             let context = format!("screen-recorder start failed: {error}");
             return Err(error.context(context));
@@ -169,13 +165,11 @@ pub fn start(
     };
     match &result {
         crate::daemon::ScreenRecordingStart::Started => apply(Transition::Started),
-        #[cfg(target_os = "macos")]
         crate::daemon::ScreenRecordingStart::Pending(_) => apply(Transition::StartPending),
     };
     Ok(result)
 }
 
-#[cfg(target_os = "macos")]
 pub fn confirm_started() {
     apply(Transition::StartConfirmed);
 }
@@ -298,12 +292,7 @@ pub fn stop(daemon: &DaemonHandle) -> anyhow::Result<RecordingStop> {
 }
 
 pub fn complete_stop(daemon: &DaemonHandle) {
-    #[cfg(target_os = "macos")]
     release_camera_protection(daemon);
-    #[cfg(not(target_os = "macos"))]
-    if let Err(error) = set_camera_content_protection(daemon, false) {
-        eprintln!("[recorder] camera content protection failed: {error}");
-    }
     apply(Transition::Stopped);
     crate::video::instant_replay::resume_after_recording();
 }
@@ -318,6 +307,13 @@ pub fn release_camera_protection(daemon: &DaemonHandle) {
         })
         .detach(),
         Err(error) => eprintln!("[recorder] camera content protection failed: {error}"),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn release_camera_protection(daemon: &DaemonHandle) {
+    if let Err(error) = set_camera_content_protection(daemon, false) {
+        eprintln!("[recorder] camera content protection failed: {error}");
     }
 }
 

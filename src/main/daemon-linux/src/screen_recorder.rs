@@ -17,9 +17,9 @@
 
 use image::RgbaImage;
 use poratake_daemon_common::contract::{
-    RECORDING_TARGET_CLOSED, SCREEN_RECORDER_MODULE, ScreenRecorderCapabilities,
-    ScreenRecorderMethod, ScreenRecorderMicrophoneRequest, ScreenRecorderStartRequest,
-    ScreenRecorderToggleRequest, resolve_scaled_dimensions,
+    RECORDING_START_CANCELLED, RECORDING_TARGET_CLOSED, SCREEN_RECORDER_MODULE,
+    ScreenRecorderCapabilities, ScreenRecorderMethod, ScreenRecorderMicrophoneRequest,
+    ScreenRecorderStartRequest, ScreenRecorderToggleRequest, resolve_scaled_dimensions,
 };
 use poratake_daemon_common::ffmpeg;
 use poratake_daemon_common::geometry::CaptureRect;
@@ -112,6 +112,8 @@ const PUMP_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 /// the root pixmap briefly) before the session is declared broken.
 const MAX_CONSECUTIVE_GRAB_FAILURES: u32 = 30;
 
+const START_CANCELLED_MESSAGE: &str = "the recording was stopped before it started";
+
 pub struct ScreenRecorderModule {
     backend: Backend,
     recording: Arc<Mutex<Option<ActiveRecording>>>,
@@ -125,6 +127,7 @@ pub struct ScreenRecorderModule {
     /// Settings-surface track toggles, scoped to the running session.
     track_prefs: Arc<TrackPrefs>,
     setup_pending: Arc<Mutex<Option<u64>>>,
+    cancellable_setup: Arc<Mutex<Option<u64>>>,
     camera_hub: Arc<CameraHub>,
 }
 
@@ -331,6 +334,7 @@ impl ScreenRecorderModule {
             fatal: Mutex::new(None),
             track_prefs: Arc::new(TrackPrefs::default()),
             setup_pending: Arc::new(Mutex::new(None)),
+            cancellable_setup: Arc::new(Mutex::new(None)),
             camera_hub,
         }
     }
@@ -454,6 +458,8 @@ impl ScreenRecorderModule {
         let recording_slot = self.recording.clone();
         let track_prefs = self.track_prefs.clone();
         let setup_pending = self.setup_pending.clone();
+        let cancellable_setup = self.cancellable_setup.clone();
+        *cancellable_setup.lock().unwrap() = Some(generation);
         let camera_hub = self.camera_hub.clone();
         let backend = self.backend;
         let frame_rate = wire.frame_rate;
@@ -575,6 +581,15 @@ impl ScreenRecorderModule {
                     return;
                 }
             };
+            if *cancellable_setup.lock().unwrap() != Some(generation) {
+                clear_setup_pending(&setup_pending, generation);
+                respond_error(
+                    &request_id,
+                    RECORDING_START_CANCELLED,
+                    START_CANCELLED_MESSAGE,
+                );
+                return;
+            }
             let encoded_size = even_video_dimensions((grab.width as u32, grab.height as u32));
             let output_size = resolve_scaled_dimensions(
                 encoded_size.0,
@@ -749,8 +764,7 @@ impl ScreenRecorderModule {
 
             let pump_stdin = stdin.clone();
 
-            let mut recording = recording_slot.lock().unwrap();
-            *recording = Some(ActiveRecording {
+            let mut active = ActiveRecording {
                 control: control.clone(),
                 child,
                 stdin,
@@ -768,7 +782,20 @@ impl ScreenRecorderModule {
                 camera_device: configured_camera_device,
                 direct_audio,
                 has_pulse_muxed_audio,
-            });
+            };
+            let mut recording = recording_slot.lock().unwrap();
+            if !claim_setup(&cancellable_setup, generation) {
+                drop(recording);
+                respond_error(
+                    &request_id,
+                    RECORDING_START_CANCELLED,
+                    START_CANCELLED_MESSAGE,
+                );
+                active.pump_done = None;
+                cleanup_failed_start(active, setup_pending, PUMP_EXIT_TIMEOUT);
+                return;
+            }
+            *recording = Some(active);
             clear_setup_pending(&setup_pending, generation);
             drop(recording);
 
@@ -820,6 +847,11 @@ impl ScreenRecorderModule {
                         &completion_setup_pending,
                         Some(generation),
                     ) else {
+                        respond_error(
+                            &completion_request_id,
+                            RECORDING_START_CANCELLED,
+                            START_CANCELLED_MESSAGE,
+                        );
                         return;
                     };
                     completion_prefs.clear();
@@ -961,6 +993,14 @@ impl ScreenRecorderModule {
 
     fn stop(&self, request: &Request) -> Reply {
         self.reap_if_dead();
+        if cancel_setup(
+            &self.recording,
+            &self.setup_pending,
+            &self.cancellable_setup,
+        ) {
+            self.track_prefs.clear();
+            return reply_error(RECORDING_START_CANCELLED, START_CANCELLED_MESSAGE);
+        }
         let Some(active) = take_session(&self.recording, &self.setup_pending, None) else {
             return reply_error("INVALID_STATE", "no recording is active");
         };
@@ -1091,6 +1131,27 @@ fn reserve_setup(
     }
     *pending = Some(generation);
     true
+}
+
+fn cancel_setup(
+    slot: &Mutex<Option<ActiveRecording>>,
+    setup_pending: &Mutex<Option<u64>>,
+    cancellable_setup: &Mutex<Option<u64>>,
+) -> bool {
+    let recording = slot.lock().unwrap();
+    if recording.is_some() {
+        return false;
+    }
+    let pending = *setup_pending.lock().unwrap();
+    pending.is_some_and(|generation| claim_setup(cancellable_setup, generation))
+}
+
+fn claim_setup(cancellable_setup: &Mutex<Option<u64>>, generation: u64) -> bool {
+    cancellable_setup
+        .lock()
+        .unwrap()
+        .take_if(|current| *current == generation)
+        .is_some()
 }
 
 fn clear_setup_pending(setup_pending: &Mutex<Option<u64>>, generation: u64) {
@@ -3308,6 +3369,42 @@ mod tests {
             }
             _ => panic!("expected synchronous error while setup_pending is reserved"),
         }
+    }
+
+    fn stop_code(module: &mut ScreenRecorderModule) -> String {
+        let request = Request {
+            id: "stop-1".into(),
+            module: SCREEN_RECORDER_MODULE.into(),
+            method: ScreenRecorderMethod::Stop.id().into(),
+            params: None,
+        };
+        match module.handle(&request) {
+            Reply::Now(Err((code, _))) => code,
+            _ => panic!("expected a synchronous stop error"),
+        }
+    }
+
+    #[test]
+    fn stopping_during_setup_cancels_that_start_once() {
+        let mut module = ScreenRecorderModule::new(Backend::X11, Arc::new(CameraHub::new()));
+        *module.setup_pending.lock().unwrap() = Some(3);
+        *module.cancellable_setup.lock().unwrap() = Some(3);
+
+        assert_eq!(stop_code(&mut module), RECORDING_START_CANCELLED);
+        assert!(!claim_setup(&module.cancellable_setup, 3));
+        assert_eq!(*module.setup_pending.lock().unwrap(), Some(3));
+        assert_eq!(stop_code(&mut module), "INVALID_STATE");
+    }
+
+    #[test]
+    fn stopping_after_setup_ended_does_not_report_a_cancelled_start() {
+        let mut module = ScreenRecorderModule::new(Backend::X11, Arc::new(CameraHub::new()));
+        *module.cancellable_setup.lock().unwrap() = Some(3);
+        assert_eq!(stop_code(&mut module), "INVALID_STATE");
+
+        *module.setup_pending.lock().unwrap() = Some(4);
+        assert_eq!(stop_code(&mut module), "INVALID_STATE");
+        assert!(claim_setup(&module.cancellable_setup, 3));
     }
 
     fn make_test_control() -> Arc<PumpControl> {

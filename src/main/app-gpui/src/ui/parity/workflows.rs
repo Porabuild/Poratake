@@ -25,9 +25,10 @@ pub(super) use layout::{
     balance_restoration, balanced_attachment_edges, framed_attachment_layout,
     large_attachment_preview, restored_pixelation, simple_inset_preview,
 };
-pub(super) use recording::recording_preference_handoffs;
 #[cfg(target_os = "macos")]
-pub(super) use recording::{accept_fixture_barrier, wait_for_recording_start};
+pub(super) use recording::accept_fixture_barrier;
+pub(super) use recording::recording_preference_handoffs;
+pub(super) use recording::wait_for_recording_start;
 pub(super) use reopen::{fractional_annotation_draft, fractional_annotation_reopen};
 #[cfg(target_os = "macos")]
 pub(super) use reopen::{ordered_redaction_reopen, scaled_blackout_reopen};

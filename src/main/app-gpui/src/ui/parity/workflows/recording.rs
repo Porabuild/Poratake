@@ -542,25 +542,34 @@ fn recorded_editor_and_export(
     cx.update(|cx| registry::close(WindowKind::VideoEditor, cx));
 }
 
-#[cfg(target_os = "macos")]
 pub(in crate::ui::parity) fn wait_for_recording_start(cx: &mut HeadlessAppContext) {
-    use crate::windows::recording_control::RecordingControl;
-    use crate::windows::registry::{self, WindowKind};
-
     let started = std::time::Instant::now();
     while crate::video::recorder::state() == crate::video::recorder::RecorderState::Starting
-        || cx.update(|cx| {
-            crate::capture::overlay::pending_recording_preparation(cx).is_some()
-                || registry::handle(WindowKind::RecordingControl, cx)
-                    .and_then(|handle| handle.downcast::<RecordingControl>())
-                    .and_then(|handle| handle.read(cx).ok())
-                    .is_some_and(RecordingControl::parity_protection_pending)
-        })
+        || recording_preparation_pending(cx)
     {
         cx.run_until_parked();
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
         std::thread::yield_now();
     }
+}
+
+#[cfg(target_os = "macos")]
+fn recording_preparation_pending(cx: &mut HeadlessAppContext) -> bool {
+    use crate::windows::recording_control::RecordingControl;
+    use crate::windows::registry::{self, WindowKind};
+
+    cx.update(|cx| {
+        crate::capture::overlay::pending_recording_preparation(cx).is_some()
+            || registry::handle(WindowKind::RecordingControl, cx)
+                .and_then(|handle| handle.downcast::<RecordingControl>())
+                .and_then(|handle| handle.read(cx).ok())
+                .is_some_and(RecordingControl::parity_protection_pending)
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn recording_preparation_pending(_cx: &mut HeadlessAppContext) -> bool {
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -1936,7 +1945,6 @@ pub(in crate::ui::parity) fn recording_preference_handoffs(
             let recording_before = super::super::daemon_fixture::calls(output).len();
             click_measured(cx, control, "recording-controls", 2);
             cx.run_until_parked();
-            #[cfg(target_os = "macos")]
             wait_for_recording_start(cx);
             let first_calls = super::super::daemon_fixture::calls(output);
             let first_attempt = &first_calls[recording_before..];

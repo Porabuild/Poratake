@@ -1046,7 +1046,6 @@ pub struct ScreenRecorderClient<'a> {
 
 pub enum ScreenRecordingStart {
     Started,
-    #[cfg(target_os = "macos")]
     Pending(Receiver<std::result::Result<Value, DaemonRpcError>>),
 }
 
@@ -1096,33 +1095,21 @@ impl ScreenRecorderClient<'_> {
     pub fn start(&self, request: &ScreenRecorderStartRequest) -> Result<ScreenRecordingStart> {
         request.validate().map_err(anyhow::Error::msg)?;
         self.daemon.ensure_running()?;
-        #[cfg(target_os = "macos")]
-        {
-            let (_, response) = self.daemon.begin_call(
-                SCREEN_RECORDER_MODULE,
-                ScreenRecorderMethod::Start.id(),
-                Some(serde_json::to_value(request)?),
-            )?;
-            match response.try_recv() {
-                Ok(Ok(_)) => Ok(ScreenRecordingStart::Started),
-                Ok(Err(error)) => Err(anyhow::Error::new(error)),
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    Ok(ScreenRecordingStart::Pending(response))
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Err(anyhow!("Request dropped: {SCREEN_RECORDER_MODULE}.start"))
-                }
+        let (_, response) = self.daemon.begin_call(
+            SCREEN_RECORDER_MODULE,
+            ScreenRecorderMethod::Start.id(),
+            Some(serde_json::to_value(request)?),
+        )?;
+        match response.try_recv() {
+            Ok(Ok(_)) => Ok(ScreenRecordingStart::Started),
+            Ok(Err(error)) => Err(anyhow::Error::new(error)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                Ok(ScreenRecordingStart::Pending(response))
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow!("Request dropped: {SCREEN_RECORDER_MODULE}.start"))
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        self.daemon
-            .call_with_timeout(
-                SCREEN_RECORDER_MODULE,
-                ScreenRecorderMethod::Start.id(),
-                Some(serde_json::to_value(request)?),
-                Duration::from_secs(60),
-            )
-            .map(|_| ScreenRecordingStart::Started)
     }
 
     #[cfg(not(target_os = "macos"))]

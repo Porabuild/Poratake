@@ -29,7 +29,7 @@ impl RecorderState {
     all(not(target_os = "macos"), not(test)),
     expect(
         dead_code,
-        reason = "only the macOS daemon confirms starts and stops asynchronously"
+        reason = "only the macOS daemon confirms pauses and stops asynchronously"
     )
 )]
 pub(super) enum Transition {
