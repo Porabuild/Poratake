@@ -33,10 +33,9 @@ reason in the parity audit.
   state (`window.use_keyed_state` through the local helpers). An `Rc<Cell<_>>`
   created during `render` lasts one frame; a press itself may repaint before the
   move or release arrives.
-- Derive every keyed-state key from the component's instance id. Bare literal
-  keys make separate controls share state.
-- Two controls created from the same helper or loop still need distinct ids;
-  `#[track_caller]` is not an instance identity.
+- Keyed-state keys and element ids come from `herogpui_core::element_id`;
+  `element_id_audit.py` and clippy reject the bare forms. Two controls made by
+  one helper or loop still need distinct ids.
 - Live form state must survive builder reconstruction. Render-time snapshots do
   not track current values, validity, focus, reset, or successful/disabled
   status.
@@ -46,8 +45,6 @@ reason in the parity audit.
 
 ## Events and focus
 
-- `on_click` and `.active(..)` require a stateful element: assign `.id(..)`
-  first. `.hover(..)` does not.
 - GPUI activates a focused clickable element on Enter and Space. Do not bind a
   second key handler for the same action or it will fire twice.
 - A root key handler must verify that its own focus handle owns the event before
@@ -103,9 +100,10 @@ reason in the parity audit.
 
 ## Layout, rendering, and animation
 
-- `Pixels` has a private inner field; use `f32::from(value)`.
+The compiler and clippy enforce type and conversion rules; read their messages.
+
 - The pinned GPUI has no div-level rotate/scale, `select_none`, `grow`, or
-  `uppercase`. Verify alternatives against the pinned git source.
+  `uppercase`. Verify alternatives against the locked sources (`bash .shots/gpui-src.sh`).
 - Use `ActiveTheme::reduce_motion(cx)` for the reduced-motion preference. It
   now reads GPUI's own `App::reduce_motion()` global — one flag, so a plain
   `gpui::Animation` is suppressed too — but keep spelling the trait call
@@ -121,10 +119,8 @@ reason in the parity audit.
   `src/icon.rs`); the gallery serves those through `HeroGpuiAssets`.
 - Custom components that hold children need an explicit `ParentElement::extend`
   implementation.
-- Branches returning different element types need `.into_any_element()`.
 - Clone theme tokens before a nested `render(window, cx)` call rather than
   holding a borrow from `cx.colors()`.
-- Theme tokens are already `Hsla`; do not wrap them in `Hsla::from(..)`.
 - Divs are block layout by default. Put controls in a flex parent when they
   should hug content like HeroUI's `inline-flex` elements.
 - GPUI has no ancestor context propagation. Composite owners such as `Form`
@@ -258,6 +254,14 @@ Harness rules:
   gap. `harness::still()` is _not_ the lever here: reduced motion also removes
   `anim::pressed`'s slot, which changes the intrinsic width of the surrounding
   layout.
+
+Observe behavior, not source text (`.shots/source_pin_audit.py` ratchets
+source pins). `test_probe::render` (`src/test_probe.rs`) draws a component in a
+test window and returns each resolved `anim::hover_fade`, press and Switch
+motion, spinner colour and rotating-indicator turn; `painted_quads` reads the
+painted frame; `a11y_frame` hands back the AccessKit handlers a frame registered
+(the test platform cannot deliver a request) so a test can invoke them. An audit
+claim backed by a test names it with `test_evidence.TestEvidence`.
 
 An intentionally failing test is useful only after its expectation is checked
 against the exact upstream contract. Correct the expectation when it encodes
