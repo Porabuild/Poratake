@@ -1,5 +1,5 @@
 use super::camera_devices::{enumerate_cameras, select_camera};
-use crate::com::{MtaInterface, retain_process_mta};
+use crate::com::{MtaGuard, MtaInterface, retain_process_mta};
 use crate::overlay::{
     create_popup_window, default_wndproc, disable_window_transitions, ensure_window_class,
     monitors, scale_for_dpi,
@@ -30,7 +30,6 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFMediaType_Video,
     MFSTARTUP_FULL, MFShutdown, MFStartup, MFVideoFormat_RGB32,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GetClientRect, GetWindowRect, HTCAPTION, HWND_TOPMOST, LWA_ALPHA, PostMessageW,
@@ -1012,13 +1011,10 @@ fn capture_loop(
         ready(Err(error.to_string()));
         return;
     }
-    let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let _mta = MtaGuard::try_enter();
     let started = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) };
     if let Err(error) = started {
         ready(Err(error.to_string()));
-        if initialized {
-            unsafe { CoUninitialize() };
-        }
         return;
     }
 
@@ -1071,9 +1067,6 @@ fn capture_loop(
         Err(error) => {
             ready(Err(error));
             let _ = unsafe { MFShutdown() };
-            if initialized {
-                unsafe { CoUninitialize() };
-            }
             return;
         }
     };
@@ -1084,9 +1077,6 @@ fn capture_loop(
         drop(reader);
         drop(source);
         let _ = unsafe { MFShutdown() };
-        if initialized {
-            unsafe { CoUninitialize() };
-        }
         return;
     };
     *active = Some(CaptureInterrupt {
@@ -1103,9 +1093,6 @@ fn capture_loop(
         drop(reader);
         drop(source);
         let _ = unsafe { MFShutdown() };
-        if initialized {
-            unsafe { CoUninitialize() };
-        }
         return;
     }
 
@@ -1148,9 +1135,6 @@ fn capture_loop(
     drop(reader);
     drop(source);
     let _ = unsafe { MFShutdown() };
-    if initialized {
-        unsafe { CoUninitialize() };
-    }
 }
 
 fn take_capture(runtime: &CameraRuntime) -> Option<CaptureSession> {
@@ -1184,10 +1168,8 @@ fn stop_capture_session(session: CaptureSession) {
         .and_then(|mut interrupt| interrupt.take());
     if let Some(interrupt) = interrupt {
         let interrupter = std::thread::spawn(move || {
-            let retained = retain_process_mta().is_ok();
-            let initialized =
-                retained && unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-            if initialized {
+            let mta = MtaGuard::try_enter();
+            if mta.is_entered() {
                 unsafe {
                     interrupt.reader.with(|reader| {
                         let _ = reader.Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32);
@@ -1196,9 +1178,8 @@ fn stop_capture_session(session: CaptureSession) {
                         let _ = source.Shutdown();
                     });
                 }
-                drop(interrupt);
-                unsafe { CoUninitialize() };
             }
+            drop(interrupt);
         });
         let _ = interrupter.join();
     }

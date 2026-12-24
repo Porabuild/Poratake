@@ -6,7 +6,7 @@ members = ["daemon-common", "daemon-linux", "daemon-win", "app-gpui"]
 rust-version = "1.100"
 
 [workspace.dependencies]
-herogpui = "=0.17.0"
+herogpui = "=0.17.1"
 
 [patch.crates-io]
 gpui_renderer_d3d11 = { path = "../../vendor/gpui_renderer_d3d11" }

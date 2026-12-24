@@ -12,36 +12,44 @@ class KeyboardTracker: SyncableTracker {
     
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var retainedSelf: Unmanaged<KeyboardTracker>?
     private var isActive: Bool = false
     
     private var isSynced: Bool = false
     private var syncTime: Date?
     private var pendingEvents: [(key: String, keyCode: Int, modifiers: [String], type: String, wallTime: Date)] = []
     private let syncQueue = DispatchQueue(label: "com.porabuild.poratake.keyboard-tracker.sync")
+
+    deinit {
+        teardownEventTap()
+    }
     
     func start(videoPath: String) {
-        self.startTime = Date()
-        self.eventCount = 0
-        self.isPaused = false
-        self.pauseStartTime = nil
-        self.totalPausedTime = 0
-        self.isSynced = false
-        self.syncTime = nil
-        self.pendingEvents = []
-        
+        teardownEventTap()
         let videoDir = (videoPath as NSString).deletingLastPathComponent
-        keysFilePath = (videoDir as NSString).appendingPathComponent("keys.json")
-        
-        guard let path = keysFilePath else { return }
+        let path = (videoDir as NSString).appendingPathComponent("keys.json")
         FileManager.default.createFile(atPath: path, contents: nil)
-        fileHandle = FileHandle(forWritingAtPath: path)
-        
+        let handle = FileHandle(forWritingAtPath: path)
         let header = """
             {
               "events": [
             
             """
-        fileHandle?.write(header.data(using: .utf8)!)
+        handle?.write(header.data(using: .utf8)!)
+
+        syncQueue.sync {
+            self.startTime = Date()
+            self.eventCount = 0
+            self.isPaused = false
+            self.pauseStartTime = nil
+            self.totalPausedTime = 0
+            self.isSynced = false
+            self.syncTime = nil
+            self.pendingEvents = []
+            self.keysFilePath = path
+            self.fileHandle = handle
+            self.isActive = true
+        }
         
         setupEventTap()
     }
@@ -53,41 +61,82 @@ class KeyboardTracker: SyncableTracker {
         
         let callback: CGEventTapCallBack = { (proxy, type, event, refcon) -> Unmanaged<CGEvent>? in
             guard let refcon = refcon else {
-                return Unmanaged.passRetained(event)
+                return Unmanaged.passUnretained(event)
             }
             
             let tracker = Unmanaged<KeyboardTracker>.fromOpaque(refcon).takeUnretainedValue()
             tracker.handleKeyEvent(event, type: type)
             
-            return Unmanaged.passRetained(event)
+            return Unmanaged.passUnretained(event)
         }
-        
-        eventTap = CGEvent.tapCreate(
+
+        let retained = Unmanaged.passRetained(self)
+        guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .listenOnly,
             eventsOfInterest: eventMask,
             callback: callback,
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
-        )
-        
-        guard let tap = eventTap else {
+            userInfo: retained.toOpaque()
+        ) else {
+            retained.release()
             return
         }
         
-        runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        
-        guard let source = runLoopSource else {
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+            CFMachPortInvalidate(tap)
+            retained.release()
+            return
+        }
+
+        let installed = syncQueue.sync { () -> Bool in
+            guard isActive, eventTap == nil else {
+                return false
+            }
+            retainedSelf = retained
+            eventTap = tap
+            runLoopSource = source
+            return true
+        }
+        guard installed else {
+            CFMachPortInvalidate(tap)
+            retained.release()
             return
         }
         
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
-        isActive = true
+    }
+
+    private func teardownEventTap() {
+        let (tap, source, retained) = syncQueue.sync { () -> (CFMachPort?, CFRunLoopSource?, Unmanaged<KeyboardTracker>?) in
+            let state = (eventTap, runLoopSource, retainedSelf)
+            eventTap = nil
+            runLoopSource = nil
+            retainedSelf = nil
+            return state
+        }
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+        }
+        if let source {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        if let retained {
+            if Thread.isMainThread {
+                retained.release()
+            } else {
+                DispatchQueue.main.async {
+                    retained.release()
+                }
+            }
+        }
     }
     
     private func handleKeyEvent(_ event: CGEvent, type: CGEventType) {
-        guard isActive, !isPaused else { return }
+        let activeAndUnpaused = syncQueue.sync { isActive && !isPaused }
+        guard activeAndUnpaused else { return }
         
         let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
         let flags = event.flags
@@ -121,7 +170,7 @@ class KeyboardTracker: SyncableTracker {
         recordEvent(key: keyName, keyCode: keyCode, modifiers: modifiers, type: eventType)
     }
     
-    private func keyCodeToKeyName(_ keyCode: Int) -> String {
+    func keyCodeToKeyName(_ keyCode: Int) -> String {
         switch keyCode {
         case 0: return "A"
         case 1: return "S"
@@ -236,8 +285,9 @@ class KeyboardTracker: SyncableTracker {
         }
     }
     
-    private func recordEvent(key: String, keyCode: Int, modifiers: [String], type: String) {
+    func recordEvent(key: String, keyCode: Int, modifiers: [String], type: String) {
         syncQueue.sync {
+            guard isActive, !isPaused else { return }
             if isSynced {
                 writeEvent(
                     timestamp: getCurrentTimestamp(),
@@ -275,76 +325,73 @@ class KeyboardTracker: SyncableTracker {
     }
     
     func pause() {
-        guard !isPaused else { return }
-        isPaused = true
-        pauseStartTime = Date()
+        syncQueue.sync {
+            guard !isPaused else { return }
+            isPaused = true
+            pauseStartTime = Date()
+        }
     }
     
     func resume() {
-        guard isPaused, let pauseStart = pauseStartTime else { return }
-        totalPausedTime += Date().timeIntervalSince(pauseStart)
-        pauseStartTime = nil
-        isPaused = false
+        syncQueue.sync {
+            guard isPaused, let pauseStart = pauseStartTime else { return }
+            totalPausedTime += Date().timeIntervalSince(pauseStart)
+            pauseStartTime = nil
+            isPaused = false
+        }
     }
     
     func stop() -> String? {
-        isActive = false
-        
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
+        syncQueue.sync {
+            isActive = false
         }
-        
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-        
-        eventTap = nil
-        runLoopSource = nil
-        
-        let effectiveStart = syncTime ?? startTime
-        
-        guard let handle = fileHandle,
-              let path = keysFilePath,
-              let start = effectiveStart
-        else {
-            return nil
-        }
-        
-        var duration = Date().timeIntervalSince(start) - totalPausedTime
-        if isPaused, let pauseStart = pauseStartTime {
-            duration -= Date().timeIntervalSince(pauseStart)
-        }
-        
-        let sampleRate = eventCount > 0 && duration > 0 ? Int(Double(eventCount) / duration) : 0
-        
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let startTimeStr = formatter.string(from: start)
-        
-        if eventCount > 0 {
-            let currentPos = handle.offsetInFile
-            if currentPos >= 2 {
-                handle.seek(toFileOffset: currentPos - 2)
-                handle.write("\n".data(using: .utf8)!)
+        teardownEventTap()
+        return syncQueue.sync {
+            let effectiveStart = syncTime ?? startTime
+            
+            guard let handle = fileHandle,
+                  let path = keysFilePath,
+                  let start = effectiveStart
+            else {
+                return nil
             }
-        }
-        
-        let footer = """
-              ],
-              "meta": {
-                "startTime": "\(startTimeStr)",
-                "duration": \(String(format: "%.3f", duration)),
-                "sampleRate": \(sampleRate)
-              }
+            
+            var duration = Date().timeIntervalSince(start) - totalPausedTime
+            if isPaused, let pauseStart = pauseStartTime {
+                duration -= Date().timeIntervalSince(pauseStart)
             }
-            """
-        handle.write(footer.data(using: .utf8)!)
-        handle.closeFile()
-        
-        fileHandle = nil
-        keysFilePath = nil
-        
-        return path
+            
+            let sampleRate = eventCount > 0 && duration > 0 ? Int(Double(eventCount) / duration) : 0
+            
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let startTimeStr = formatter.string(from: start)
+            
+            if eventCount > 0 {
+                let currentPos = handle.offsetInFile
+                if currentPos >= 2 {
+                    handle.seek(toFileOffset: currentPos - 2)
+                    handle.write("\n".data(using: .utf8)!)
+                }
+            }
+            
+            let footer = """
+                  ],
+                  "meta": {
+                    "startTime": "\(startTimeStr)",
+                    "duration": \(String(format: "%.3f", duration)),
+                    "sampleRate": \(sampleRate)
+                  }
+                }
+                """
+            handle.write(footer.data(using: .utf8)!)
+            handle.closeFile()
+            
+            fileHandle = nil
+            keysFilePath = nil
+            
+            return path
+        }
     }
     
     private func getCurrentTimestamp() -> Double {
@@ -355,12 +402,33 @@ class KeyboardTracker: SyncableTracker {
         }
         return Date().timeIntervalSince(start) - totalPausedTime
     }
+
+    static func jsonEscaped(_ value: String) -> String {
+        var result = ""
+        result.reserveCapacity(value.count)
+        for scalar in value.unicodeScalars {
+            switch scalar.value {
+            case 0x5C: result.append("\\\\")
+            case 0x22: result.append("\\\"")
+            case 0x08: result.append("\\b")
+            case 0x0C: result.append("\\f")
+            case 0x0A: result.append("\\n")
+            case 0x0D: result.append("\\r")
+            case 0x09: result.append("\\t")
+            case 0x00..<0x20:
+                result.append(String(format: "\\u%04x", scalar.value))
+            default:
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
+    }
     
     private func writeEvent(timestamp: Double, key: String, keyCode: Int, modifiers: [String], type: String) {
         guard let handle = fileHandle else { return }
         
-        let modifiersJson = modifiers.map { "\"\($0)\"" }.joined(separator: ",")
-        let eventJson = "    {\"timestamp\":\(String(format: "%.3f", timestamp)),\"key\":\"\(key)\",\"keyCode\":\(keyCode),\"modifiers\":[\(modifiersJson)],\"type\":\"\(type)\"},\n"
+        let modifiersJson = modifiers.map { "\"\(Self.jsonEscaped($0))\"" }.joined(separator: ",")
+        let eventJson = "    {\"timestamp\":\(String(format: "%.3f", timestamp)),\"key\":\"\(Self.jsonEscaped(key))\",\"keyCode\":\(keyCode),\"modifiers\":[\(modifiersJson)],\"type\":\"\(Self.jsonEscaped(type))\"},\n"
         
         handle.write(eventJson.data(using: .utf8)!)
         eventCount += 1

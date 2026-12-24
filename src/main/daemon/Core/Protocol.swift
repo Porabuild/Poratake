@@ -137,22 +137,32 @@ struct AnyCodable: Codable {
     }
 }
 
-func sendResponse(_ response: Response) {
-    guard let data = try? JSONEncoder().encode(response),
-          let json = String(data: data, encoding: .utf8) else {
-        return
+private let stdoutLock = NSLock()
+
+private func writeStdoutLine(_ data: Data) {
+    var line = data
+    line.append(0x0A)
+    stdoutLock.lock()
+    defer { stdoutLock.unlock() }
+    line.withUnsafeBytes { buffer in
+        guard let baseAddress = buffer.baseAddress, buffer.count > 0 else { return }
+        _ = fwrite(baseAddress, 1, buffer.count, stdout)
     }
-    print(json)
     fflush(stdout)
 }
 
-func sendEvent(_ event: Event) {
-    guard let data = try? JSONEncoder().encode(event),
-          let json = String(data: data, encoding: .utf8) else {
+func sendResponse(_ response: Response) {
+    guard let data = try? JSONEncoder().encode(response) else {
         return
     }
-    print(json)
-    fflush(stdout)
+    writeStdoutLine(data)
+}
+
+func sendEvent(_ event: Event) {
+    guard let data = try? JSONEncoder().encode(event) else {
+        return
+    }
+    writeStdoutLine(data)
 }
 
 func parseRequest(_ line: String) -> Request? {

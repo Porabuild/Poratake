@@ -36,10 +36,7 @@ use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
     IWICBitmapFrameEncode, IWICImagingFactory, WICBitmapEncoderNoCache,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage,
-    CoInitializeEx, CoUninitialize,
-};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
 use windows::Win32::System::Memory::{
     GetProcessHeap, HEAP_FLAGS, HeapCompact, SETPROCESSWORKINGSETSIZEEX_FLAGS,
     SetProcessWorkingSetSizeEx,
@@ -667,7 +664,8 @@ fn write_png_with(
     // call that needs cross-apartment work, leaving requests unanswered.
     crate::com::retain_process_mta()
         .map_err(|error| format!("Failed to initialize COM: {error}"))?;
-    let _apartment = MtaApartment::initialize()?;
+    let _apartment = crate::com::MtaGuard::enter()
+        .map_err(|error| format!("Failed to join the process MTA: {error}"))?;
     crate::trace::trace("write_png mta ok");
 
     let factory: IWICImagingFactory =
@@ -729,23 +727,6 @@ fn write_png_with(
     crate::trace::trace("write_png done");
 
     Ok(())
-}
-
-struct MtaApartment;
-
-impl MtaApartment {
-    fn initialize() -> Result<Self, String> {
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-            .ok()
-            .map_err(|error| format!("Failed to join the process MTA: {error}"))?;
-        Ok(Self)
-    }
-}
-
-impl Drop for MtaApartment {
-    fn drop(&mut self) {
-        unsafe { CoUninitialize() };
-    }
 }
 
 struct CachedStaging {
@@ -2025,7 +2006,7 @@ mod tests {
             .write_image(path.to_string_lossy().as_ref())
             .expect("write streamed PNG");
         crate::com::retain_process_mta().expect("retain process MTA");
-        let _apartment = MtaApartment::initialize().expect("join process MTA");
+        let _apartment = crate::com::MtaGuard::enter().expect("join process MTA");
         let factory: IWICImagingFactory = unsafe {
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                 .expect("create WIC factory")

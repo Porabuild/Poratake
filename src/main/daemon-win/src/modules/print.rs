@@ -1,4 +1,4 @@
-use crate::com::retain_process_mta;
+use crate::com::StaGuard;
 use crate::overlay::bitmap_info;
 use crate::protocol::{Request, params, respond_error, respond_success};
 use crate::router::{Module, Reply, method_not_found};
@@ -22,10 +22,7 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::Storage::Xps::{AbortDoc, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoUninitialize,
-};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Controls::Dialogs::{
     PD_NOPAGENUMS, PD_NOSELECTION, PD_RESULT_PRINT, PD_RETURNDC, PD_USEDEVMODECOPIESANDCOLLATE,
     PRINTDLGEXW, PrintDlgExW, START_PAGE_GENERAL,
@@ -122,29 +119,6 @@ impl PrintModule {
     }
 }
 
-struct ComApartment;
-
-impl ComApartment {
-    fn initialize() -> Result<Self, String> {
-        retain_process_mta()
-            .map_err(|error| format!("Failed to retain the process COM apartment: {error}"))?;
-        unsafe {
-            CoInitializeEx(None, COINIT_APARTMENTTHREADED)
-                .ok()
-                .map_err(|error| format!("Failed to initialize printing: {error}"))?;
-        }
-        Ok(ComApartment)
-    }
-}
-
-impl Drop for ComApartment {
-    fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
-        }
-    }
-}
-
 struct DecodedImage {
     width: u32,
     height: u32,
@@ -154,10 +128,14 @@ struct DecodedImage {
 }
 
 fn print_png(image_data: &[u8], request_id: &str) {
-    let _apartment = match ComApartment::initialize() {
+    let _apartment = match StaGuard::enter() {
         Ok(apartment) => apartment,
-        Err(message) => {
-            respond_error(request_id, "PRINT_FAILED", &message);
+        Err(error) => {
+            respond_error(
+                request_id,
+                "PRINT_FAILED",
+                &format!("Failed to initialize printing: {error}"),
+            );
             return;
         }
     };

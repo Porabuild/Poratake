@@ -1,7 +1,7 @@
 use super::camera_devices::{enumerate_cameras, select_camera};
 use super::camera_preview::RecordingPreview;
 use super::recorder_types::{RecorderError, StagedAsset};
-use crate::com::retain_process_mta;
+use crate::com::MtaGuard;
 use crate::encoder_writer::EncoderWriter;
 use crate::mf::{create_attributes, create_video_type, wide_path};
 use crate::time_format::format_system_time;
@@ -26,7 +26,6 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateSourceReaderFromMediaSource, MFSTARTUP_FULL, MFShutdown, MFStartup, MFVideoFormat_H264,
     MFVideoFormat_RGB32,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::{PCWSTR, implement};
 
 const CAMERA_VIDEO_NAME: &str = "camera.mov";
@@ -545,32 +544,24 @@ fn handle_command(
 }
 
 struct CameraApartment {
-    com_initialized: bool,
+    _mta: MtaGuard,
     mf_started: bool,
 }
 
 impl CameraApartment {
     fn initialize() -> Result<Self, RecorderError> {
-        retain_process_mta().map_err(|error| {
+        let mta = MtaGuard::enter().map_err(|error| {
             RecorderError::start(format!(
-                "Failed to retain the process COM apartment: {error}"
+                "Failed to initialize camera COM apartment: {error}"
             ))
         })?;
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-            .ok()
-            .map_err(|error| {
-                RecorderError::start(format!(
-                    "Failed to initialize camera COM apartment: {error}"
-                ))
-            })?;
-        if let Err(error) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) } {
-            unsafe { CoUninitialize() };
-            return Err(RecorderError::start(format!(
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(|error| {
+            RecorderError::start(format!(
                 "Failed to start Media Foundation for camera capture: {error}"
-            )));
-        }
+            ))
+        })?;
         Ok(Self {
-            com_initialized: true,
+            _mta: mta,
             mf_started: true,
         })
     }
@@ -583,10 +574,6 @@ impl Drop for CameraApartment {
                 let _ = MFShutdown();
             }
             self.mf_started = false;
-        }
-        if self.com_initialized {
-            unsafe { CoUninitialize() };
-            self.com_initialized = false;
         }
     }
 }

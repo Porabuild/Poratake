@@ -21,6 +21,8 @@ use super::video_pipeline::{
     create_dxgi_device_manager, display_refresh_rate, effective_video_bitrate_for_codec,
     mf_attribute_error, monitor_contains, pool_needs_recreation,
 };
+use crate::com::WinRtMtaGuard;
+#[cfg(test)]
 use crate::com::retain_process_mta;
 use crate::display_calibration::transfer_for_blocking;
 use crate::display_color::{DisplayTransfer, capture_pixel_format};
@@ -63,7 +65,6 @@ use windows::Win32::Media::MediaFoundation::{
 #[cfg(test)]
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::{IsWindow, MONITORINFOF_PRIMARY};
 #[cfg(test)]
 use windows::core::Interface;
@@ -352,7 +353,7 @@ fn run_worker(
     generation: u64,
     started: Arc<AtomicBool>,
 ) {
-    let apartment = match RecordingApartment::initialize() {
+    let apartment = match WinRtMtaGuard::enter() {
         Ok(apartment) => apartment,
         Err(error) => {
             let failure = RecorderError::start(format!(
@@ -677,24 +678,6 @@ fn fail_worker(
     runtime.abort();
     set_idle(shared, generation);
     report_worker_failure(error, start_sender, failure_sender);
-}
-
-pub(super) struct RecordingApartment;
-
-impl RecordingApartment {
-    pub(super) fn initialize() -> Result<Self, windows::core::Error> {
-        retain_process_mta()?;
-        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
-        Ok(Self)
-    }
-}
-
-impl Drop for RecordingApartment {
-    fn drop(&mut self) {
-        unsafe {
-            RoUninitialize();
-        }
-    }
 }
 
 fn handle_command(

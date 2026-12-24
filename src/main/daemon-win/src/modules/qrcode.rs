@@ -1,4 +1,4 @@
-use crate::com::retain_process_mta;
+use crate::com::MtaGuard;
 use crate::protocol::Request;
 use crate::router::{Module, Reply, method_not_found};
 use poratake_daemon_common::contract::{QRCODE_MODULE, QrCodeMethod};
@@ -11,9 +11,7 @@ use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat8bppGray, IWICImagingFactory, IWICPalette,
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::PCWSTR;
 
 pub struct QrCodeModule {
@@ -57,30 +55,10 @@ fn detect_qr_code(image_path: &std::path::Path) -> Result<String, String> {
 }
 
 fn load_greyscale(image_path: &std::path::Path) -> Result<(Vec<u8>, usize, usize), String> {
-    let _apartment = QrApartment::initialize()?;
+    let _apartment =
+        MtaGuard::enter().map_err(|error| format!("Failed to initialize COM: {error}"))?;
 
     load_greyscale_inner(image_path)
-}
-
-struct QrApartment;
-
-impl QrApartment {
-    fn initialize() -> Result<Self, String> {
-        retain_process_mta()
-            .map_err(|error| format!("Failed to retain the process COM apartment: {error}"))?;
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-            .ok()
-            .map_err(|error| format!("Failed to initialize COM: {error}"))?;
-        Ok(Self)
-    }
-}
-
-impl Drop for QrApartment {
-    fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
-        }
-    }
 }
 
 fn load_greyscale_inner(image_path: &std::path::Path) -> Result<(Vec<u8>, usize, usize), String> {

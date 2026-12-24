@@ -361,6 +361,12 @@ impl Drop for ActiveReader {
     }
 }
 
+struct CachedAvfFrame {
+    timestamp: f64,
+    valid_until: Option<f64>,
+    frame: DecodedFrame,
+}
+
 pub(crate) struct AvfVideoDecoder {
     asset: Retained<AnyObject>,
     track: Retained<AnyObject>,
@@ -370,8 +376,9 @@ pub(crate) struct AvfVideoDecoder {
     current: Option<TimedAvfFrame>,
     next: Option<TimedAvfFrame>,
     prefetch: VecDeque<TimedAvfFrame>,
-    recent: VecDeque<TimedAvfFrame>,
+    recent: VecDeque<CachedAvfFrame>,
     recent_bytes: usize,
+    recent_sequence_active: bool,
     pool: FramePool,
     eof: bool,
 }
@@ -414,6 +421,7 @@ impl AvfVideoDecoder {
             prefetch: VecDeque::new(),
             recent: VecDeque::new(),
             recent_bytes: 0,
+            recent_sequence_active: false,
             pool: FramePool::new(pool_capacity),
             eof: false,
         }
@@ -491,6 +499,7 @@ impl AvfVideoDecoder {
         self.prefetch.clear();
         self.recent.clear();
         self.recent_bytes = 0;
+        self.recent_sequence_active = false;
         self.pool.clear();
         self.eof = false;
     }
@@ -630,61 +639,84 @@ impl AvfVideoDecoder {
     }
 
     fn lookup_recent(&self, time: f64, expected: (u32, u32)) -> Option<DecodedFrame> {
-        let half_frame = 0.5 / self.info.frame_rate.max(1.0);
-        let mut best: Option<&TimedAvfFrame> = None;
-        for entry in &self.recent {
+        Self::lookup_recent_in(&self.recent, time, expected)
+    }
+
+    fn lookup_recent_in(
+        recent: &VecDeque<CachedAvfFrame>,
+        time: f64,
+        expected: (u32, u32),
+    ) -> Option<DecodedFrame> {
+        for entry in recent.iter().rev() {
             if (entry.frame.width, entry.frame.height) != expected {
                 continue;
             }
-            if entry.timestamp <= time {
-                match best {
-                    Some(prev) if entry.timestamp <= prev.timestamp => {}
-                    _ => best = Some(entry),
-                }
+            if (entry.timestamp - time).abs() < 1e-6 {
+                return Some(entry.frame.clone());
             }
-        }
-        let candidate = best?;
-        let next_exists = self.recent.iter().any(|entry| {
-            (entry.frame.width, entry.frame.height) == expected
-                && entry.timestamp > candidate.timestamp
-                && entry.timestamp <= candidate.timestamp + (half_frame * 3.0)
-        });
-        if time - candidate.timestamp <= half_frame * 2.0 || next_exists {
-            return Some(candidate.frame.clone());
+            if entry.timestamp <= time && entry.valid_until.is_some_and(|until| time < until) {
+                return Some(entry.frame.clone());
+            }
         }
         None
     }
 
     fn record_recent(&mut self, frame: &TimedAvfFrame) {
+        Self::record_recent_in(
+            &mut self.recent,
+            &mut self.recent_bytes,
+            &mut self.recent_sequence_active,
+            frame,
+        );
+    }
+
+    fn record_recent_in(
+        recent: &mut VecDeque<CachedAvfFrame>,
+        recent_bytes: &mut usize,
+        sequence_active: &mut bool,
+        frame: &TimedAvfFrame,
+    ) {
         let byte_len = frame.frame.bgra.len();
         if byte_len > MAX_CACHE_BYTES {
+            *sequence_active = false;
             return;
         }
-        if self
-            .recent
-            .back()
-            .is_some_and(|back| (back.timestamp - frame.timestamp).abs() < 1e-6)
-        {
+        if *sequence_active {
+            if let Some(back) = recent.back_mut() {
+                if (back.frame.width, back.frame.height) == (frame.frame.width, frame.frame.height)
+                    && back.timestamp < frame.timestamp
+                {
+                    back.valid_until = Some(frame.timestamp);
+                }
+            }
+        }
+        if recent.back().is_some_and(|back| {
+            (back.timestamp - frame.timestamp).abs() < 1e-6
+                && (back.frame.width, back.frame.height) == (frame.frame.width, frame.frame.height)
+        }) {
             return;
         }
-        while self.recent.len() >= MAX_CACHE_FRAMES
-            || self.recent_bytes.saturating_add(byte_len) > MAX_CACHE_BYTES
+        while recent.len() >= MAX_CACHE_FRAMES
+            || recent_bytes.saturating_add(byte_len) > MAX_CACHE_BYTES
         {
-            let Some(evicted) = self.recent.pop_front() else {
+            let Some(evicted) = recent.pop_front() else {
                 break;
             };
-            self.recent_bytes = self.recent_bytes.saturating_sub(evicted.frame.bgra.len());
+            *recent_bytes = recent_bytes.saturating_sub(evicted.frame.bgra.len());
         }
-        self.recent_bytes = self.recent_bytes.saturating_add(byte_len);
-        self.recent.push_back(TimedAvfFrame {
+        *recent_bytes = recent_bytes.saturating_add(byte_len);
+        recent.push_back(CachedAvfFrame {
             timestamp: frame.timestamp,
+            valid_until: None,
             frame: frame.frame.clone(),
         });
+        *sequence_active = true;
     }
 
     fn start_reader_at(&mut self, start_seconds: f64) -> Option<()> {
         self.reader = None;
         self.eof = false;
+        self.recent_sequence_active = false;
         autoreleasepool(|_| unsafe {
             let reader_cls = AnyClass::get(c"AVAssetReader")?;
             let mut error: *mut AnyObject = std::ptr::null_mut();
@@ -2275,6 +2307,77 @@ mod tests {
         assert!(
             matches!(outcome, Err(ref msg) if msg.contains("AVAssetWriter failed:")),
             "unexpected outcome: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn recent_avf_cache_tracks_exact_sequential_intervals_and_breaks_on_seek() {
+        let make = |timestamp: f64, value: u8| TimedAvfFrame {
+            timestamp,
+            frame: DecodedFrame {
+                width: 2,
+                height: 2,
+                bgra: vec![value; 16].into(),
+            },
+        };
+        let mut recent = VecDeque::new();
+        let mut bytes = 0usize;
+        let mut sequence_active = false;
+
+        AvfVideoDecoder::record_recent_in(
+            &mut recent,
+            &mut bytes,
+            &mut sequence_active,
+            &make(0.0, 1),
+        );
+        assert_eq!(
+            AvfVideoDecoder::lookup_recent_in(&recent, 0.0, (2, 2)).map(|f| f.bgra[0]),
+            Some(1)
+        );
+        assert!(AvfVideoDecoder::lookup_recent_in(&recent, 0.016, (2, 2)).is_none());
+
+        AvfVideoDecoder::record_recent_in(
+            &mut recent,
+            &mut bytes,
+            &mut sequence_active,
+            &make(1.0 / 60.0, 2),
+        );
+        assert_eq!(
+            AvfVideoDecoder::lookup_recent_in(&recent, 0.010, (2, 2)).map(|f| f.bgra[0]),
+            Some(1)
+        );
+        assert!(AvfVideoDecoder::lookup_recent_in(&recent, 0.030, (2, 2)).is_none());
+
+        sequence_active = false;
+        AvfVideoDecoder::record_recent_in(
+            &mut recent,
+            &mut bytes,
+            &mut sequence_active,
+            &make(0.100, 3),
+        );
+        assert!(AvfVideoDecoder::lookup_recent_in(&recent, 0.050, (2, 2)).is_none());
+        assert_eq!(
+            AvfVideoDecoder::lookup_recent_in(&recent, 0.100, (2, 2)).map(|f| f.bgra[0]),
+            Some(3)
+        );
+
+        sequence_active = false;
+        AvfVideoDecoder::record_recent_in(
+            &mut recent,
+            &mut bytes,
+            &mut sequence_active,
+            &TimedAvfFrame {
+                timestamp: 0.100,
+                frame: DecodedFrame {
+                    width: 4,
+                    height: 4,
+                    bgra: vec![4; 64].into(),
+                },
+            },
+        );
+        assert_eq!(
+            AvfVideoDecoder::lookup_recent_in(&recent, 0.100, (4, 4)).map(|f| f.bgra[0]),
+            Some(4)
         );
     }
 }

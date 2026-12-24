@@ -307,6 +307,14 @@ jobs:
             -o "$RUNNER_TEMP/ocr-bounding-boxes-test" &
           pids+=($!)
 
+          swiftc -target "$arch-apple-macosx13.0" \
+            src/main/daemon/Core/Protocol.swift \
+            src/main/daemon/ScreenRecorder/Types/RecorderTypes.swift \
+            src/main/daemon/ScreenRecorder/Trackers/KeyboardTracker.swift \
+            tests/native/protocol-and-keyboard-tracker.swift \
+            -o "$RUNNER_TEMP/protocol-and-keyboard-tracker-test" &
+          pids+=($!)
+
           wait_all
 
           for test in \
@@ -419,6 +427,7 @@ jobs:
           run_parallel "$RUNNER_TEMP/instant-replay-active-window-test"
           run_parallel "$RUNNER_TEMP/instant-replay-recovery-test"
           run_parallel "$RUNNER_TEMP/ocr-bounding-boxes-test"
+          run_parallel "$RUNNER_TEMP/protocol-and-keyboard-tracker-test"
           run_parallel "$RUNNER_TEMP/recording-display-selection-test"
           run_parallel "$RUNNER_TEMP/recording-empty-video-test"
           run_parallel "$RUNNER_TEMP/recording-module-error-order-test"
@@ -472,6 +481,10 @@ jobs:
       - name: Test GPUI shell
         if: ${{ needs.changes.outputs.rust_shared == 'true' }}
         run: cargo nextest run --locked --manifest-path src/main/app-gpui/Cargo.toml --no-fail-fast
+
+      - name: Test Metal atlas
+        if: ${{ needs.changes.outputs.rust_shared == 'true' }}
+        run: cargo test --locked --manifest-path src/main/Cargo.toml --package gpui_platform_apple --lib -- metal_atlas::tests
 
   linux-gpui:
     name: Linux GPUI
@@ -603,6 +616,9 @@ jobs:
       - name: Test Windows clipboard image formats and staging frames
         id: clipboard_formats
         run: cargo test --locked --manifest-path src/main/Cargo.toml --package gpui_platform_windows --lib -- clipboard::tests window::tests::only_app_cloaked_windows_keep_receiving_staging_frames
+
+      - name: Test Direct3D 11 atlas
+        run: cargo test --locked --manifest-path src/main/Cargo.toml --package gpui_renderer_d3d11 --lib -- directx_atlas::tests
 
       - name: Test native Windows clipboard roundtrip
         if: ${{ !cancelled() && steps.clipboard_formats.outcome == 'success' }}
