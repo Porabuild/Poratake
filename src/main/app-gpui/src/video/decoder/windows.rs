@@ -242,7 +242,7 @@ impl ActiveReader {
         cursor: &mut DecodeCursor,
         pool: &crate::video::frame_pool::FramePool,
     ) -> bool {
-        let frame_info = if self.frame_info.is_valid() {
+        let mut frame_info = if self.frame_info.is_valid() {
             self.frame_info
         } else {
             info
@@ -264,10 +264,17 @@ impl ActiveReader {
         {
             return false;
         }
-        if stream_flags
-            & (MF_SOURCE_READERF_ERROR.0 as u32 | MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)
-            != 0
-        {
+        if stream_flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+            return false;
+        }
+        if stream_flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+            let updated = describe(&self.source);
+            if updated.is_valid() {
+                frame_info = updated;
+                self.frame_info = updated;
+            }
+        }
+        if stream_flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             return false;
         }
         let Some(sample) = sample else {
@@ -289,16 +296,14 @@ impl ActiveReader {
         pool: &crate::video::frame_pool::FramePool,
         is_interrupted: &dyn Fn() -> bool,
     ) -> Option<DecodedFrame> {
-        let frame_info = if self.frame_info.is_valid() {
-            self.frame_info
-        } else {
-            info
-        };
+        if !self.frame_info.is_valid() {
+            self.frame_info = info;
+        }
         let frame = read_frame(
             &self.source,
             time,
             info,
-            frame_info,
+            &mut self.frame_info,
             cursor,
             pool,
             is_interrupted,
@@ -306,21 +311,35 @@ impl ActiveReader {
         if frame.is_some() || is_interrupted() || !self.hardware {
             return frame;
         }
-        let (source, dxva, sw_info) = open_reader_with_mode(path, false, self.output_size)?;
+        let (source, dxva, mut sw_info, cleared_output_size) =
+            match open_reader_with_mode(path, false, self.output_size) {
+                Some((source, dxva, sw_info)) => (source, dxva, sw_info, None),
+                None if self.output_size.is_some() => {
+                    let (source, dxva, sw_info) = open_reader_with_mode(path, false, None)?;
+                    (source, dxva, sw_info, self.output_size)
+                }
+                None => return None,
+            };
+        if let Some(failed) = cleared_output_size {
+            self.output_size = None;
+            self.failed_output_size = Some(failed);
+        }
         self.source = source;
         self._dxva = dxva;
         self.frame_info = sw_info;
         self.hardware = false;
         cursor.clear();
-        read_frame(
+        let frame = read_frame(
             &self.source,
             time,
             info,
-            sw_info,
+            &mut sw_info,
             cursor,
             pool,
             is_interrupted,
-        )
+        );
+        self.frame_info = sw_info;
+        frame
     }
 }
 
@@ -365,16 +384,24 @@ unsafe fn open_reader_with_fallback(
             return Some((reader, info, Some(initial)));
         }
     }
-    let (source, dxva, info) = open_reader_with_mode(path, false, None)?;
+    let (source, dxva, mut info) = open_reader_with_mode(path, false, None)?;
+    let mut probe_info = info;
+    let initial = info
+        .is_valid()
+        .then(|| probe_initial_frame(&source, &mut probe_info, pool))
+        .flatten();
+    if probe_info.is_valid() {
+        info = probe_info;
+    }
     let reader = ActiveReader {
         source,
         _dxva: dxva,
         output_size: None,
         failed_output_size: None,
-        frame_info: info,
+        frame_info: probe_info,
         hardware: false,
     };
-    Some((reader, info, None))
+    Some((reader, info, initial))
 }
 
 unsafe fn open_reader_with_mode(
@@ -605,7 +632,7 @@ unsafe fn read_frame(
     reader: &IMFSourceReader,
     time: f64,
     info: VideoInfo,
-    frame_info: VideoInfo,
+    frame_info: &mut VideoInfo,
     cursor: &mut DecodeCursor,
     pool: &crate::video::frame_pool::FramePool,
     is_interrupted: &dyn Fn() -> bool,
@@ -653,9 +680,15 @@ unsafe fn read_frame(
         if stream_flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
             return None;
         }
+        if stream_flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+            let updated = describe(reader);
+            if updated.is_valid() {
+                *frame_info = updated;
+            }
+        }
         if stream_flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             if let Some((timestamp, sample)) = candidate {
-                let frame = copy_sample(&sample, frame_info, pool)?;
+                let frame = copy_sample(&sample, *frame_info, pool)?;
                 cursor.replace_current(Some(TimedFrame { timestamp, frame }));
                 cursor.replace_next(None);
             } else if !retried_tail && cursor.frame().is_none() && info.duration > 0.0 {
@@ -673,15 +706,15 @@ unsafe fn read_frame(
         };
         if timestamp > position.saturating_add(TIMESTAMP_TOLERANCE) {
             if let Some((timestamp, sample)) = candidate {
-                let frame = copy_sample(&sample, frame_info, pool)?;
+                let frame = copy_sample(&sample, *frame_info, pool)?;
                 cursor.replace_current(Some(TimedFrame { timestamp, frame }));
             }
-            let frame = copy_sample(&sample, frame_info, pool)?;
+            let frame = copy_sample(&sample, *frame_info, pool)?;
             cursor.replace_next(Some(TimedFrame { timestamp, frame }));
             return cursor.frame();
         }
         if timestamp >= position.saturating_sub(TIMESTAMP_TOLERANCE) {
-            let frame = copy_sample(&sample, frame_info, pool)?;
+            let frame = copy_sample(&sample, *frame_info, pool)?;
             cursor.replace_current(Some(TimedFrame { timestamp, frame }));
             cursor.replace_next(None);
             return cursor.frame();
@@ -690,16 +723,45 @@ unsafe fn read_frame(
     }
 }
 
+fn validate_row_bounds(
+    first_row_offset: usize,
+    buffer_len: usize,
+    pitch: i32,
+    row_bytes: usize,
+    height: usize,
+) -> bool {
+    if row_bytes == 0 || height == 0 || pitch == 0 {
+        return false;
+    }
+    let Ok(abs_pitch) = usize::try_from(pitch.unsigned_abs()) else {
+        return false;
+    };
+    if abs_pitch < row_bytes {
+        return false;
+    }
+    let Some(span) = (height - 1).checked_mul(abs_pitch) else {
+        return false;
+    };
+    let Some(first_row_end) = first_row_offset.checked_add(row_bytes) else {
+        return false;
+    };
+    if pitch > 0 {
+        return first_row_offset
+            .checked_add(span)
+            .and_then(|last_row_start| last_row_start.checked_add(row_bytes))
+            .is_some_and(|end| end <= buffer_len);
+    }
+    first_row_end <= buffer_len && first_row_offset >= span
+}
+
 unsafe fn copy_sample(
     sample: &IMFSample,
     info: VideoInfo,
     pool: &crate::video::frame_pool::FramePool,
 ) -> Option<DecodedFrame> {
     let buffer = sample.ConvertToContiguousBuffer().ok()?;
-    let stride = (info.width * 4) as i32;
+    let stride = i32::try_from(info.width.checked_mul(4)?).ok()?;
 
-    // RGB32 frames are bottom-up unless the buffer reports otherwise, so
-    // the 2D interface is preferred when the decoder offers it.
     if let Ok(two_d) = buffer.cast::<IMF2DBuffer2>() {
         let mut scanline = std::ptr::null_mut();
         let mut pitch = 0i32;
@@ -714,7 +776,7 @@ unsafe fn copy_sample(
                 &mut length,
             )
             .ok()?;
-        let frame = copy_rows(scanline, pitch, info, pool);
+        let frame = copy_rows(start, length as usize, scanline, pitch, info, pool);
         let _ = two_d.Unlock2D();
         return frame;
     }
@@ -725,25 +787,36 @@ unsafe fn copy_sample(
     buffer
         .Lock(&mut data, Some(&mut max_length), Some(&mut current_length))
         .ok()?;
-    let frame = copy_rows(data, stride, info, pool);
+    let frame = copy_rows(data, current_length as usize, data, stride, info, pool);
     let _ = buffer.Unlock();
     frame
 }
 
-/// Copies `info.height` rows, honouring a negative pitch (bottom-up).
 unsafe fn copy_rows(
-    start: *mut u8,
+    buffer_start: *const u8,
+    buffer_len: usize,
+    scanline: *const u8,
     pitch: i32,
     info: VideoInfo,
     pool: &crate::video::frame_pool::FramePool,
 ) -> Option<DecodedFrame> {
-    if start.is_null() || info.width == 0 || info.height == 0 {
+    if buffer_start.is_null() || scanline.is_null() || info.width == 0 || info.height == 0 {
         return None;
     }
-    let row_bytes = (info.width * 4) as usize;
+    let row_bytes = (info.width as usize).checked_mul(4)?;
     let height = info.height as usize;
-    let mut bgra = pool.take(row_bytes * height);
-    blit_bgra_rows(start, pitch, row_bytes, height, &mut bgra);
+    let start_addr = buffer_start as usize;
+    let scanline_addr = scanline as usize;
+    if scanline_addr < start_addr {
+        return None;
+    }
+    let first_row_offset = scanline_addr - start_addr;
+    if !validate_row_bounds(first_row_offset, buffer_len, pitch, row_bytes, height) {
+        return None;
+    }
+    let total_bytes = row_bytes.checked_mul(height)?;
+    let mut bgra = pool.take(total_bytes);
+    blit_bgra_rows(scanline, pitch, row_bytes, height, &mut bgra);
 
     Some(DecodedFrame {
         width: info.width,
@@ -906,12 +979,17 @@ mod tests {
                 )
                 .unwrap();
             IMFMediaSource::from_raw(media_source).Shutdown().unwrap();
-            assert!(
-                read_frame(&reader.source, 0.1, info, info, &mut cursor, &pool, &|| {
-                    false
-                })
-                .is_none()
-            );
+            let mut probe_info = info;
+            assert!(read_frame(
+                &reader.source,
+                0.1,
+                info,
+                &mut probe_info,
+                &mut cursor,
+                &pool,
+                &|| false,
+            )
+            .is_none());
 
             let frame = reader.read_frame(&path, 0.1, info, &mut cursor, &pool, &|| false);
 
@@ -924,6 +1002,22 @@ mod tests {
             let _ = MFShutdown();
             CoUninitialize();
         }
+    }
+
+    #[test]
+    fn row_bounds_reject_truncated_narrow_and_overflowing_buffers() {
+        assert!(validate_row_bounds(0, 16, 8, 8, 2));
+        assert!(validate_row_bounds(0, 24, 12, 8, 2));
+        assert!(validate_row_bounds(8, 16, -8, 8, 2));
+        assert!(validate_row_bounds(12, 20, -12, 8, 2));
+        assert!(!validate_row_bounds(0, 15, 8, 8, 2));
+        assert!(!validate_row_bounds(0, 16, 0, 8, 2));
+        assert!(!validate_row_bounds(0, 16, 4, 8, 2));
+        assert!(!validate_row_bounds(0, 16, -4, 8, 2));
+        assert!(!validate_row_bounds(4, 16, -8, 8, 2));
+        assert!(!validate_row_bounds(10, 16, -8, 8, 2));
+        assert!(!validate_row_bounds(usize::MAX - 4, usize::MAX, 8, 8, 2));
+        assert!(!validate_row_bounds(0, usize::MAX, i32::MAX, 8, usize::MAX));
     }
 
     #[test]

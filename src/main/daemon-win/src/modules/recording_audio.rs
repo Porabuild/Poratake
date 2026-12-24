@@ -1,6 +1,6 @@
 use super::audio_device_watch::AudioDeviceWatcher;
 use super::recorder_types::{RecorderError, RecordingConfig, StagedAsset};
-use crate::com::retain_process_mta;
+use crate::com::MtaGuard;
 use crate::mf::{create_attributes, wide_path};
 use poratake_daemon_common::audio_dsp::{
     FADE_FRAMES, StereoResampler, apply_fade_in, soft_limit, soft_limit_i32_to_i16,
@@ -32,10 +32,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateSinkWriterFromURL, MFMediaType_Audio, MFSTARTUP_FULL, MFShutdown, MFStartup,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize, STGM_READ,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::PCWSTR;
 
@@ -712,7 +709,7 @@ fn run_audio_worker(
     health: Sender<RecorderError>,
     clock: Arc<Mutex<AudioClockState>>,
 ) {
-    let apartment = match ComApartment::initialize() {
+    let _apartment = match MtaGuard::enter() {
         Ok(apartment) => apartment,
         Err(error) => {
             let failure = RecorderError::start(format!(
@@ -747,8 +744,6 @@ fn run_audio_worker(
             Err(error) => {
                 let _ = ready.send(Err(error.clone()));
                 let _ = completion.send(Err(error));
-                drop(capture);
-                drop(apartment);
                 return;
             }
         },
@@ -759,8 +754,6 @@ fn run_audio_worker(
         let _ = ready.send(Err(error.clone()));
         let _ = completion.send(Err(error));
         sink.abort();
-        drop(capture);
-        drop(apartment);
         return;
     }
 
@@ -783,17 +776,17 @@ fn run_audio_worker(
                 continue;
             }
             Ok(Some(AudioCommand::Stop(duration))) => {
-                capture = None;
+                drop(capture.take());
                 break processor.finish(duration);
             }
             Ok(Some(AudioCommand::Abort)) => {
-                capture = None;
+                drop(capture.take());
                 processor.abort();
                 break Err(RecorderError::stop("Audio recording was aborted"));
             }
             Ok(None) => {}
             Err(error) => {
-                capture = None;
+                drop(capture.take());
                 processor.abort();
                 fatal = true;
                 break Err(error);
@@ -813,7 +806,7 @@ fn run_audio_worker(
 
         let wait = unsafe { WaitForSingleObject(active.event.handle, CAPTURE_WAIT_MS) };
         if !should_drain(wait) {
-            capture = None;
+            drop(capture.take());
             processor.abort();
             fatal = true;
             break Err(RecorderError::capture(format!(
@@ -827,7 +820,7 @@ fn run_audio_worker(
                 let _ = reconfigure_capture(kind, selected.clone(), &mut capture, &mut processor);
             }
             Err(DrainError::Processing(error)) => {
-                capture = None;
+                drop(capture.take());
                 processor.abort();
                 fatal = true;
                 break Err(error);
@@ -839,8 +832,6 @@ fn run_audio_worker(
         let _ = health.send(error.clone());
     }
     let _ = completion.send(result);
-    drop(capture);
-    drop(apartment);
 }
 
 fn receive_audio_command(
@@ -907,24 +898,6 @@ fn reconfigure_capture(
     processor.set_active(true);
     *capture = Some(active);
     Ok(())
-}
-
-struct ComApartment;
-
-impl ComApartment {
-    fn initialize() -> Result<Self, windows::core::Error> {
-        retain_process_mta()?;
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
-        Ok(Self)
-    }
-}
-
-impl Drop for ComApartment {
-    fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -2361,7 +2334,7 @@ mod tests {
     #[test]
     #[ignore = "requires an active Windows audio output device"]
     fn system_audio_reopens_the_live_endpoint() {
-        let _apartment = ComApartment::initialize().expect("initialize audio MTA");
+        let _apartment = MtaGuard::enter().expect("initialize audio MTA");
         let clock = Arc::new(Mutex::new(AudioClockState::default()));
         clock.lock().expect("lock audio clock").sync(0);
         let mixer = Arc::new(Mutex::new(MuxedAudioMixer::new()));
@@ -2828,7 +2801,7 @@ mod tests {
             output_path.display()
         );
 
-        let _apartment = ComApartment::initialize().expect("initialize Media Foundation MTA");
+        let _apartment = MtaGuard::enter().expect("initialize Media Foundation MTA");
         let encoder = AudioEncoder::new(&output_path).expect("create AAC audio-only writer");
         let clock = Arc::new(Mutex::new(AudioClockState::default()));
         clock.lock().expect("lock fixture audio clock").sync(0);

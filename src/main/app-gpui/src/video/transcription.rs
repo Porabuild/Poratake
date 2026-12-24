@@ -1029,8 +1029,15 @@ fn write_whisper_audio_streaming(
     let source_rate = crate::video::encoder::AUDIO_SAMPLE_RATE;
     let mic = crate::video::project::mic_audio_path(project);
     let system = crate::video::project::system_audio_path(project);
+    let embedded = crate::video::project::embedded_audio_path(project);
+    let mut candidates = vec![mic, system];
+    if let Some(embedded_path) = embedded {
+        if !candidates.iter().any(|existing| existing == &embedded_path) {
+            candidates.push(embedded_path);
+        }
+    }
     let mut saw_file = false;
-    for candidate in [mic, system] {
+    for candidate in candidates {
         if cancel.is_cancelled() {
             return Err(CANCELLED_ERROR.to_string());
         }
@@ -1112,16 +1119,13 @@ fn run_whisper_with_fallback(
     )
 }
 
-fn run_whisper(
-    cli: &Path,
+fn build_whisper_args(
     model: &Path,
     wav: &Path,
     json_stem: &Path,
     options: &Options,
-    cancel: &CancelSignal,
-    on_progress: &dyn Fn(u8),
-) -> Result<(), String> {
-    let base_args: Vec<String> = vec![
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
         "-m".into(),
         model.to_string_lossy().to_string(),
         "-f".into(),
@@ -1136,8 +1140,11 @@ fn run_whisper(
         "-dtw".into(),
         dtw_preset(&options.model).to_string(),
     ];
-
-    let mut args = base_args.clone();
+    let language = options.language.trim();
+    if !language.is_empty() {
+        args.push("-l".into());
+        args.push(language.to_string());
+    }
     if let Some(prompt) = options
         .prompt
         .as_ref()
@@ -1146,6 +1153,19 @@ fn run_whisper(
         args.push("--prompt".into());
         args.push(prompt.clone());
     }
+    args
+}
+
+fn run_whisper(
+    cli: &Path,
+    model: &Path,
+    wav: &Path,
+    json_stem: &Path,
+    options: &Options,
+    cancel: &CancelSignal,
+    on_progress: &dyn Fn(u8),
+) -> Result<(), String> {
+    let args = build_whisper_args(model, wav, json_stem, options);
 
     let (success, stderr) = spawn_whisper(cli, &args, cancel, on_progress)?;
     if success {
@@ -1717,5 +1737,70 @@ mod tests {
         let expected = wav_bytes(&to_whisper_pcm(&samples, 48_000), WHISPER_SAMPLE_RATE);
         let actual = std::fs::read(&output).unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn whisper_args_include_language_and_prompt() {
+        let model = Path::new("model.bin");
+        let wav = Path::new("audio.wav");
+        let stem = Path::new("out");
+
+        let default_args = build_whisper_args(model, wav, stem, &Options::default());
+        assert!(default_args.windows(2).any(|pair| pair == ["-l", "auto"]));
+
+        let spanish = Options {
+            language: "es".to_string(),
+            prompt: Some("Poratake".to_string()),
+            ..Options::default()
+        };
+        let spanish_args = build_whisper_args(model, wav, stem, &spanish);
+        assert!(spanish_args.windows(2).any(|pair| pair == ["-l", "es"]));
+        assert!(spanish_args
+            .windows(2)
+            .any(|pair| pair == ["--prompt", "Poratake"]));
+
+        let blank = Options {
+            language: "   ".to_string(),
+            ..Options::default()
+        };
+        let blank_args = build_whisper_args(model, wav, stem, &blank);
+        assert!(!blank_args.iter().any(|arg| arg == "-l"));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg_attr(target_os = "macos", ignore = "requires development FFmpeg")]
+    #[test]
+    fn write_whisper_audio_streaming_falls_back_to_embedded_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("direct.poratake");
+        std::fs::create_dir_all(&project).unwrap();
+        let recording = crate::video::project::recording_video_path(&project);
+        let output = dir.path().join("whisper.wav");
+        let settings = crate::video::encoder::Settings {
+            width: 64,
+            height: 64,
+            frame_rate: 30,
+            bitrate: 500_000,
+            has_audio: true,
+        };
+        let mut encoder = crate::video::encoder::Encoder::create(&recording, settings).unwrap();
+        for _ in 0..6 {
+            encoder.write_frame(vec![64; 64 * 64 * 4]).unwrap();
+        }
+        let pcm: Vec<u8> = (0..9600)
+            .flat_map(|i| {
+                let left = ((i * 17) % 16000 - 8000) as i16;
+                let right = ((i * 13) % 16000 - 8000) as i16;
+                [left.to_le_bytes(), right.to_le_bytes()].concat()
+            })
+            .collect();
+        encoder.write_audio(pcm, 0).unwrap();
+        encoder.finish_cancellable(&|| false).unwrap();
+        let cancel = CancelSignal::new();
+        write_whisper_audio_streaming(&project, &output, &cancel).unwrap();
+        let actual = std::fs::read(&output).unwrap();
+        assert!(actual.starts_with(b"RIFF"));
+        assert!(actual.len() > 44);
+        assert_eq!(&actual[8..12], b"WAVE");
     }
 }

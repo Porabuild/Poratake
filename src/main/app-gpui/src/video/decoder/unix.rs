@@ -38,28 +38,49 @@ const RECENT_CACHE_FRAMES: usize = 6;
 const RECENT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const PREFETCH_DEPTH: usize = 3;
 
+struct CachedFrame {
+    timestamp: f64,
+    valid_until: Option<f64>,
+    frame: DecodedFrame,
+}
+
 #[derive(Default)]
 struct RecentFrameCache {
-    frames: std::collections::VecDeque<TimedFrame>,
+    frames: std::collections::VecDeque<CachedFrame>,
     bytes: usize,
+    sequence_active: bool,
 }
 
 impl RecentFrameCache {
     fn clear(&mut self) {
         self.frames.clear();
         self.bytes = 0;
+        self.sequence_active = false;
+    }
+
+    fn break_sequence(&mut self) {
+        self.sequence_active = false;
     }
 
     fn record(&mut self, frame: &TimedFrame) {
         let byte_len = frame.frame.bgra.len();
         if byte_len > RECENT_CACHE_BYTES {
+            self.sequence_active = false;
             return;
         }
-        if self
-            .frames
-            .back()
-            .is_some_and(|back| (back.timestamp - frame.timestamp).abs() < 1e-6)
-        {
+        if self.sequence_active {
+            if let Some(back) = self.frames.back_mut() {
+                if (back.frame.width, back.frame.height) == (frame.frame.width, frame.frame.height)
+                    && back.timestamp < frame.timestamp
+                {
+                    back.valid_until = Some(frame.timestamp);
+                }
+            }
+        }
+        if self.frames.back().is_some_and(|back| {
+            (back.timestamp - frame.timestamp).abs() < 1e-6
+                && (back.frame.width, back.frame.height) == (frame.frame.width, frame.frame.height)
+        }) {
             return;
         }
         while self.frames.len() >= RECENT_CACHE_FRAMES
@@ -71,34 +92,25 @@ impl RecentFrameCache {
             self.bytes = self.bytes.saturating_sub(evicted.frame.bgra.len());
         }
         self.bytes = self.bytes.saturating_add(byte_len);
-        self.frames.push_back(TimedFrame {
+        self.frames.push_back(CachedFrame {
             timestamp: frame.timestamp,
+            valid_until: None,
             frame: frame.frame.clone(),
         });
+        self.sequence_active = true;
     }
 
-    fn lookup(&self, time: f64, frame_rate: f64, expected: (u32, u32)) -> Option<DecodedFrame> {
-        let half_frame = 0.5 / frame_rate.max(1.0);
-        let mut best: Option<&TimedFrame> = None;
-        for entry in &self.frames {
+    fn lookup(&self, time: f64, expected: (u32, u32)) -> Option<DecodedFrame> {
+        for entry in self.frames.iter().rev() {
             if (entry.frame.width, entry.frame.height) != expected {
                 continue;
             }
-            if entry.timestamp <= time {
-                match best {
-                    Some(prev) if entry.timestamp <= prev.timestamp => {}
-                    _ => best = Some(entry),
-                }
+            if (entry.timestamp - time).abs() < 1e-6 {
+                return Some(entry.frame.clone());
             }
-        }
-        let candidate = best?;
-        let next_exists = self.frames.iter().any(|entry| {
-            (entry.frame.width, entry.frame.height) == expected
-                && entry.timestamp > candidate.timestamp
-                && entry.timestamp <= candidate.timestamp + half_frame * 3.0
-        });
-        if time - candidate.timestamp <= half_frame * 2.0 || next_exists {
-            return Some(candidate.frame.clone());
+            if entry.timestamp <= time && entry.valid_until.is_some_and(|until| time < until) {
+                return Some(entry.frame.clone());
+            }
         }
         None
     }
@@ -423,11 +435,7 @@ fn handle_ffmpeg_frame(
         }
         FramePosition::Time(time, _) => {
             let bounded = bounded_time(time, media.video).next_up();
-            if let Some(cached) = recent.lookup(
-                bounded,
-                media.video.frame_rate(),
-                (media.video.width, media.video.height),
-            ) {
+            if let Some(cached) = recent.lookup(bounded, (media.video.width, media.video.height)) {
                 Some(cached)
             } else {
                 read_frame_with_cache(ffmpeg, path, time, media, decoder, recent, wait)
@@ -604,6 +612,7 @@ fn read_first_frame_with_cache(
         return None;
     }
     drop(decoder.take());
+    recent.break_sequence();
     let hwaccel = preferred_hwaccel(ffmpeg);
     let mut process = start_with_hwaccel(ffmpeg, path, media, 0.0, None, hwaccel)?;
     let mut frame = smol::block_on(wait_for_first_frame_with_cache(
@@ -614,6 +623,7 @@ fn read_first_frame_with_cache(
     if frame.is_none() && hwaccel.is_some() && !wait.is_interrupted() {
         disable_hwaccel(ffmpeg);
         drop(process);
+        recent.break_sequence();
         process = start_with_hwaccel(ffmpeg, path, media, 0.0, None, None)?;
         frame = smol::block_on(wait_for_first_frame_with_cache(
             &mut process,
@@ -716,6 +726,7 @@ fn read_frame_with_cache(
     let used_hwaccel = restart && hwaccel.is_some();
     let (mut process, used_trim) = if restart {
         drop(decoder.take());
+        recent.break_sequence();
         let preroll_start = (time - STREAM_SEEK_PREROLL).max(0.0);
         let seek_start = if preroll_start > 0.0 { time } else { 0.0 };
         let lookbehind = time - 1.0 / media.video.frame_rate();
@@ -740,6 +751,7 @@ fn read_frame_with_cache(
         let seek_start = process.seek_start;
         let fallback = process.fallback_seek_start;
         drop(process);
+        recent.break_sequence();
         process = start_with_hwaccel(ffmpeg, path, media, seek_start, used_trim, None)?;
         process.fallback_seek_start = fallback;
         frame = smol::block_on(wait_for_frame_with_cache(
@@ -754,6 +766,7 @@ fn read_frame_with_cache(
     }
     if let Some(preroll_start) = process.fallback_seek_start.filter(|_| frame.is_ok()) {
         drop(process);
+        recent.break_sequence();
         process = start_with_hwaccel(ffmpeg, path, media, preroll_start, None, None)?;
         frame = smol::block_on(wait_for_frame_with_cache(
             &mut process,
@@ -1933,5 +1946,41 @@ esac
             args.contains("scale=2:2:flags=fast_bilinear,setsar=1,showinfo=checksum=0"),
             "{args}"
         );
+    }
+
+    #[test]
+    fn recent_frame_cache_tracks_exact_sequential_intervals_and_breaks_on_seek() {
+        let make = |timestamp: f64, value: u8| TimedFrame {
+            timestamp,
+            frame: DecodedFrame {
+                width: 2,
+                height: 2,
+                bgra: vec![value; 16].into(),
+            },
+        };
+        let mut cache = RecentFrameCache::default();
+        cache.record(&make(0.0, 1));
+        assert_eq!(cache.lookup(0.0, (2, 2)).map(|f| f.bgra[0]), Some(1));
+        assert!(cache.lookup(1.0 / 60.0, (2, 2)).is_none());
+
+        cache.record(&make(1.0 / 60.0, 2));
+        assert_eq!(cache.lookup(0.010, (2, 2)).map(|f| f.bgra[0]), Some(1));
+        assert!(cache.lookup(0.030, (2, 2)).is_none());
+
+        cache.break_sequence();
+        cache.record(&make(0.100, 3));
+        assert!(cache.lookup(0.050, (2, 2)).is_none());
+        assert_eq!(cache.lookup(0.100, (2, 2)).map(|f| f.bgra[0]), Some(3));
+
+        cache.break_sequence();
+        cache.record(&TimedFrame {
+            timestamp: 0.100,
+            frame: DecodedFrame {
+                width: 4,
+                height: 4,
+                bgra: vec![4; 64].into(),
+            },
+        });
+        assert_eq!(cache.lookup(0.100, (4, 4)).map(|f| f.bgra[0]), Some(4));
     }
 }

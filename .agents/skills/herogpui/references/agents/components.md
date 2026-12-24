@@ -1,8 +1,7 @@
 # Component implementation
 
-Read this guide before changing `crates/herogpui-components`. It records the
-Pinned GPUI constraints and test patterns that repeatedly produce plausible but
-incorrect ports.
+Read this guide before changing `crates/herogpui-components`. It records
+pinned GPUI constraints and test patterns that often produce incorrect ports.
 
 ## Component model
 
@@ -136,6 +135,7 @@ The compiler and clippy enforce type and conversion rules; read their messages.
   adjacent cells.
 - Keep the listener/state-owning element's id stable across animations. Animate
   a child, not a wrapper whose animation generation changes the full id path.
+- Before adding endless motion or work in `render`, read `docs/agents/performance.md` in HeroGPUI.
 - Use the repository's `Curve` cubic-bezier implementation for v3 easing tokens;
   do not substitute GPUI's nearest built-in easing.
 - Paint and interaction must use the same color model, axis, range, and

@@ -5,6 +5,7 @@
     "instant-replay-recovery.swift",
     "instant-replay-ring.swift",
     "ocr-bounding-boxes.swift",
+    "protocol-and-keyboard-tracker.swift",
     "recording-display-selection.swift",
     "recording-empty-video.swift",
     "recording-module-error-order.swift",

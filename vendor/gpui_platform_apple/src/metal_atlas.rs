@@ -93,7 +93,11 @@ impl MetalAtlas {
         &self,
         id: AtlasTextureId,
     ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
-        Some(self.state.lock().backend.texture(id)?.metal_texture.clone())
+        let mut lock = self.state.lock();
+        let upcoming_frame_id = lock.backend.next_frame_id.saturating_add(1);
+        let texture = lock.backend.texture_mut(id)?;
+        texture.last_frame_id = texture.last_frame_id.max(upcoming_frame_id);
+        Some(texture.metal_texture.clone())
     }
 }
 
@@ -160,10 +164,12 @@ impl AtlasBackend for MetalAtlasTextures {
     ) -> Result<AtlasTile> {
         let upload = AtlasUpload::new(kind, size, bytes)?;
         let tile = self.allocate(size, kind, is_image)?;
+        let upcoming_frame_id = self.next_frame_id.saturating_add(1);
         let texture = self
-            .texture(tile.texture_id)
+            .texture_mut(tile.texture_id)
             .context("looking up allocated atlas texture")?;
         texture.upload(tile.bounds.origin, &upload)?;
+        texture.last_frame_id = upcoming_frame_id;
         Ok(tile)
     }
 
@@ -178,7 +184,7 @@ impl AtlasBackend for MetalAtlasTextures {
         }
         let upload = AtlasUpload::new(tile.texture_id.kind, size, bytes)?;
         let min_in_flight = self.in_flight_frames.iter().copied().min();
-        let active_frame_id = self.in_flight_frames.last().copied().unwrap_or(0);
+        let upcoming_frame_id = self.next_frame_id.saturating_add(1);
         let device = self.device.clone();
         let supports_shared_storage = self.supports_shared_storage;
         let textures = match tile.texture_id.kind {
@@ -235,7 +241,7 @@ impl AtlasBackend for MetalAtlasTextures {
             }
         }
         texture.upload(tile.bounds.origin, &upload)?;
-        texture.last_frame_id = active_frame_id;
+        texture.last_frame_id = upcoming_frame_id;
         Ok(true)
     }
 
@@ -468,6 +474,19 @@ impl MetalAtlasTextures {
             AtlasTextureKind::Subpixel => unreachable!(),
         };
         textures.textures.get(id.index as usize)?.as_ref()
+    }
+
+    fn texture_mut(&mut self, id: AtlasTextureId) -> Option<&mut MetalAtlasTexture> {
+        let textures = match id.kind {
+            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
+            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+            AtlasTextureKind::Subpixel => unreachable!(),
+        };
+        textures
+            .textures
+            .get_mut(id.index as usize)?
+            .as_mut()
+            .filter(|texture| texture.id == id)
     }
 }
 
@@ -1155,5 +1174,33 @@ mod tests {
                 .map(|t| Retained::as_ptr(&t)),
             ptr_b
         );
+    }
+
+    #[test]
+    fn test_update_or_insert_ping_pongs_when_texture_was_bound_by_later_in_flight_frame() {
+        let Some(atlas) = create_atlas().map(Arc::new) else {
+            return;
+        };
+        let frame_size = size(DevicePixels(640), DevicePixels(360));
+        let key = make_image_key(44, 0);
+        let frame_a = vec![1u8; 640 * 360 * 4];
+        let frame_b = vec![2u8; 640 * 360 * 4];
+
+        let tile = atlas
+            .update_or_insert(key.clone(), frame_size, &frame_a)
+            .unwrap();
+        let guard_a = atlas.begin_frame();
+        let bound_ptr = atlas
+            .metal_texture(tile.texture_id)
+            .map(|t| Retained::as_ptr(&t));
+        let guard_b = atlas.begin_frame();
+        drop(guard_a);
+
+        let updated = atlas.update_or_insert(key, frame_size, &frame_b).unwrap();
+        let updated_ptr = atlas
+            .metal_texture(updated.texture_id)
+            .map(|t| Retained::as_ptr(&t));
+        assert_ne!(updated_ptr, bound_ptr);
+        drop(guard_b);
     }
 }

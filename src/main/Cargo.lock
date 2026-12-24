@@ -3151,9 +3151,9 @@ checksum = "fc0fef456e4baa96da950455cd02c081ca953b141298e41db3fc7e36b1da849c"
 
 [[package]]
 name = "herogpui"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "716790db1415651633c6fd81c36db0e7ac8cecf1c054efc70b647da790588e30"
+checksum = "4ec4404b644fa2c3ac78a76f5e05f57dd12e49d298b6fb6a84f4d2188f33aa09"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -3164,9 +3164,9 @@ dependencies = [
 
 [[package]]
 name = "herogpui-components"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5d291217fe646ae6130e64799379b341e337de92325d5e107490e6234b03577"
+checksum = "46a7102c139fb989ea1a371020b4c83c728841a3ab427ffd144707e4d9cfb450"
 dependencies = [
  "gpui",
  "herogpui-core",
@@ -3186,18 +3186,18 @@ dependencies = [
 
 [[package]]
 name = "herogpui-core"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce8110dd8c53a3430b0abbf98d1672d2fa0ca724bf5b63524fe0dc718d446a9e"
+checksum = "f399a08da3ff536cdff1e93672b50b0e0535f11e32f4503b8def58ca9e889b13"
 dependencies = [
  "gpui",
 ]
 
 [[package]]
 name = "herogpui-theme"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a96377da13bbd487e1e86f877186a5f58a2b7d69307773df1cf1e26bd259c2ee"
+checksum = "36ac34e0c1017d55b103b9f7b76529929800b23bdb4a7965b88b3b4677b1a820"
 dependencies = [
  "gpui",
  "herogpui-core",

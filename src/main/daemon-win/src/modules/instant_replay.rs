@@ -8,8 +8,7 @@ use super::replay_hevc::{HevcMuxer, create_frame_sink};
 use super::replay_hud::{self, HudCorner, HudUpdate, indicator_visible};
 use super::screen_capture::{
     CaptureTarget, FIRST_FRAME_TIMEOUT, FRAME_WAIT, FrameMessage, LatestFrameReceiver,
-    MonitorTarget, RecordingApartment, WindowsCapture, effective_frame_rate, enumerate_monitors,
-    frame_time,
+    MonitorTarget, WindowsCapture, effective_frame_rate, enumerate_monitors, frame_time,
 };
 use super::video_pipeline::{
     VideoFrameSurfacePool, VideoTimeline, apply_bt709_colorimetry, apply_h264_profile_and_level,
@@ -861,7 +860,7 @@ fn run_replay_worker(
     generation: u64,
     started: Arc<AtomicBool>,
 ) {
-    let apartment = match RecordingApartment::initialize() {
+    let apartment = match crate::com::WinRtMtaGuard::enter() {
         Ok(apartment) => apartment,
         Err(error) => {
             set_idle(&shared, generation);
@@ -2637,7 +2636,7 @@ mod tests {
 
     #[test]
     fn replay_ring_byte_stream_supports_sync_and_async_writes() {
-        let apartment = RecordingApartment::initialize().expect("MTA apartment");
+        let apartment = crate::com::WinRtMtaGuard::enter().expect("MTA apartment");
         retain_media_foundation().expect("Media Foundation");
 
         let ring = Arc::new(Mutex::new(Fmp4ReplayRing::new(ReplayRingConfig::default())));

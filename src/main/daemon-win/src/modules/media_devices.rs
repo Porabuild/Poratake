@@ -3,7 +3,7 @@ use super::recording_audio::{
     AudioFormat, AudioKind, HNS_PER_SECOND, OwnedHandle, channel_sample, parse_audio_format,
     select_device,
 };
-use crate::com::retain_process_mta;
+use crate::com::MtaGuard;
 use crate::protocol::{Request, params, send_event};
 use crate::router::{Module, Reply, method_not_found};
 use poratake_daemon_common::contract::{
@@ -26,10 +26,7 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize, STGM_READ,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{PCWSTR, PWSTR, Result};
 
@@ -37,24 +34,6 @@ const MIC_LEVEL_EVENT: &str = "media-devices:mic-level";
 const MIC_LEVEL_INTERVAL: Duration = Duration::from_millis(50);
 const MIC_LEVEL_WAIT_MS: u32 = 100;
 const MIC_LEVEL_FLOOR_DB: f32 = 60.0;
-
-struct ComApartment;
-
-impl ComApartment {
-    fn initialize() -> Result<Self> {
-        retain_process_mta()?;
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
-        Ok(Self)
-    }
-}
-
-impl Drop for ComApartment {
-    fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
-        }
-    }
-}
 
 struct MediaFoundation;
 
@@ -74,7 +53,7 @@ impl Drop for MediaFoundation {
 }
 
 pub fn enumerate_microphones() -> Result<Vec<MediaDevice>> {
-    let _apartment = ComApartment::initialize()?;
+    let _apartment = MtaGuard::enter()?;
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }?;
     let collection = unsafe { enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) }?;
@@ -101,7 +80,7 @@ pub fn enumerate_microphones() -> Result<Vec<MediaDevice>> {
 }
 
 pub fn enumerate_cameras() -> std::result::Result<Vec<MediaDevice>, String> {
-    let _apartment = ComApartment::initialize().map_err(|error| error.to_string())?;
+    let _apartment = MtaGuard::enter().map_err(|error| error.to_string())?;
     let _media_foundation = MediaFoundation::initialize().map_err(|error| error.to_string())?;
     enumerate_camera_devices().map(|devices| {
         devices
@@ -257,7 +236,7 @@ fn list_kinds(kinds: &[MediaDeviceKind]) -> (bool, bool) {
 }
 
 fn default_microphone_id() -> Option<String> {
-    let _apartment = ComApartment::initialize().ok()?;
+    let _apartment = MtaGuard::enter().ok()?;
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
     let device = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eMultimedia) }.ok()?;
@@ -270,7 +249,7 @@ fn run_mic_level_worker(
     stop: Arc<AtomicBool>,
     ready: Sender<std::result::Result<(), String>>,
 ) {
-    let _apartment = match ComApartment::initialize() {
+    let _apartment = match MtaGuard::enter() {
         Ok(apartment) => apartment,
         Err(error) => {
             let _ = ready.send(Err(format!(

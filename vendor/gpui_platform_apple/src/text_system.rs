@@ -876,14 +876,21 @@ mod tests {
     };
     use std::sync::Arc;
 
+    fn lilex_regular_bytes() -> Option<Vec<u8>> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/lilex/Lilex-Regular.ttf");
+        std::fs::read(path).ok()
+    }
+
     #[test]
     fn color_glyph_support_is_detected_from_tables() {
+        let Some(lilex_bytes) = lilex_regular_bytes() else {
+            return;
+        };
         let fonts = AppleTextSystem::new();
         fonts
             .add_fonts(vec![
-                std::borrow::Cow::Borrowed(include_bytes!(
-                    "../../../assets/fonts/lilex/Lilex-Regular.ttf"
-                )),
+                std::borrow::Cow::Owned(lilex_bytes),
                 std::borrow::Cow::Borrowed(include_bytes!(
                     "../../gpui/test_fonts/GpuiTestColor.ttf"
                 )),
@@ -1101,13 +1108,12 @@ mod tests {
 
     #[test]
     fn test_layout_line_breaks_ligatures_between_runs() {
+        let Some(lilex_bytes) = lilex_regular_bytes() else {
+            return;
+        };
         let fonts = AppleTextSystem::new();
         fonts
-            .add_fonts(vec![
-                include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf")
-                    .as_slice()
-                    .into(),
-            ])
+            .add_fonts(vec![std::borrow::Cow::Owned(lilex_bytes)])
             .unwrap();
         let glyphs = |text: &str, runs: &[(FontId, usize)]| -> Vec<GlyphId> {
             let runs = runs

@@ -3,9 +3,9 @@ name: herogpui
 description: 'HeroGPUI — native Rust/GPUI port of HeroUI v3.2.7. Use when building GPUI UIs with HeroGPUI: ThemeProvider, ThemeBuilder::components, named recipes, Buttons, forms, overlays, or reading crate docs. Keywords: HeroGPUI, herogpui, GPUI, HeroUI, ThemeBuilder, recipe.'
 metadata:
   author: herogpui
-  source: https://github.com/Porabuild/HeroGPUI/blob/f1ddb2e130b6bf3d39e4535aac8d420903690e61/skills/herogpui/SKILL.md
-  version: '0.17.0'
-  source_commit: f1ddb2e130b6bf3d39e4535aac8d420903690e61
+  source: https://github.com/Porabuild/HeroGPUI/blob/204298dd140522ac5621812a6a609b6f7374cb88/skills/herogpui/SKILL.md
+  version: '0.17.1'
+  source_commit: 204298dd140522ac5621812a6a609b6f7374cb88
 ---
 
 # HeroGPUI Development Guide
@@ -18,13 +18,13 @@ This skill is for HeroGPUI only. Do not apply HeroUI v2 APIs, do not invent a CS
 
 ## Poratake's pinned references
 
-Use the exact published HeroGPUI 0.17.0 release with GPUI 0.3.0 and Rust 1.100.1. [upstream.json](upstream.json) records the tag, revision, and reference checksums.
+Use the exact published HeroGPUI 0.17.1 release with GPUI 0.3.0 and Rust 1.100.1. [upstream.json](upstream.json) records the tag, revision, and reference checksums.
 
 - Start with [the local LLM component reference](references/llms.txt). Search for the relevant component or API instead of reading the whole reference.
 - When modifying HeroGPUI itself, use its [workflow](references/agents/workflow.md), [component implementation](references/agents/components.md), [parity audits](references/agents/parity.md), and [gallery verification](references/agents/gallery.md) guides. Their paths and commands refer to the HeroGPUI checkout; Poratake's own repository instructions govern work here.
 - Resolve implementation paths from the pinned dependency's `manifest_path` in `cargo metadata --locked --manifest-path src/main/Cargo.toml --format-version 1` when source inspection is needed.
-- Poratake patches GPUI core, Apple, macOS, Windows and Direct3D 11 under `vendor/`. Consult [the patch inventory](../../../docs/gpui-vendoring.md) before changing any pin.
-- All four HeroGPUI crates resolve to the published 0.17.0 registry release with locked checksums.
+- Poratake patches GPUI core, Apple, macOS, Windows, Direct3D 11, and WGPU under `vendor/`. Consult [the patch inventory](../../../docs/gpui-vendoring.md) before changing any pin.
+- All four HeroGPUI crates resolve to the published 0.17.1 registry release with locked checksums.
 - Use `Select::fit_panel_width(true)` for intrinsic panel sizing. Compact owner windows use Poratake’s `Tooltip::presenter` integration so HeroGPUI owns the lifecycle. Windows uses a capture-excluded native surface. macOS preserves AppKit hover help and in-window keyboard tooltips; its native capture behavior still needs verification. The built-in separate-window presenter does not enforce capture exclusion.
 
 ## CRITICAL: Theme-first appearance
@@ -53,7 +53,7 @@ Do not invent Poratake-specific or app-specific field names in the library. App 
 ## Installation
 
 ```toml
-herogpui = "=0.17.0"
+herogpui = "=0.17.1"
 ```
 
 ```rust
@@ -194,6 +194,13 @@ These APIs are included in HeroGPUI 0.15.1. Existing 0.15.0 code remains compati
 
 HeroGPUI 0.15.2 adds `Select::fit_panel_width` / `intrinsic_panel_width`, external tooltip presenters (`TooltipPresenter`, `TooltipPresentationRequest`, `TooltipPresenterMode`), and typed `TooltipStyle`, `PopoverStyle`, `TextAreaStyle`, and `TabsStyle` recipes. Read the bundled LLM reference for their contracts. These additions are included in the published 0.15.2 release.
 
+### Changes in 0.17.1
+
+Existing 0.17 code remains compatible.
+
+- `Spinner`, `Skeleton`, indeterminate `ProgressBar` / `ProgressCircle` and the text caret no longer render the enclosing view on every display frame. Spinners with the same duration, and skeletons, now move in step.
+- `Calendar` and `RangeCalendar` redraw faster: one month heading is built per month shown, not per day cell.
+
 ### Changes in 0.17.0
 
 - **Breaking (`herogpui-components`):** `anim::hover_fade` now takes 6 parameters with `HoverFadeSpec::new((idle, hovered))` instead of 8 positional parameters.
@@ -271,6 +278,16 @@ Button::new("save")
     .variant(Variant::Primary)
     .recipe("compact");
 ```
+
+---
+
+## Performance
+
+Components have no view of their own, so any frame they ask for renders the whole enclosing view.
+
+- Prefer `Spinner`, `Skeleton` and `ProgressBar` to a hand-written `.repeat()` animation: they already limit how often your view renders.
+- Write your own endless animations as `.repeat_synced().with_steps(n)`, about 40 steps a second for a fade and 80 for a moving edge. Spin an svg with `Svg::with_timed_transformation`, which renders nothing.
+- Do not build formatters, parse or highlight inside `render`. Build once and cache the result.
 
 ---
 

@@ -1,4 +1,4 @@
-use crate::com::retain_process_mta;
+use crate::com::MtaGuard;
 use poratake_daemon_common::contract::{EncoderCapability, ScreenRecorderCapabilities};
 use std::path::Path;
 use windows::Win32::Media::MediaFoundation::{
@@ -8,9 +8,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_ENUM_FLAG_SYNCMFT, MFT_ENUM_HARDWARE_URL_Attribute, MFT_FRIENDLY_NAME_Attribute,
     MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
 };
-use windows::Win32::System::Com::{
-    COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::core::GUID;
 
 const NVENC_AV1_MIN_EXACT_SIZE: (u32, u32) = (1920, 1088);
@@ -44,24 +42,6 @@ impl WindowsVideoCodec {
             Self::Av1 => MFVideoFormat_AV1,
             Self::Hevc => MFVideoFormat_HEVC,
             Self::H264 => MFVideoFormat_H264,
-        }
-    }
-}
-
-struct ProbeComApartment;
-
-impl ProbeComApartment {
-    fn initialize() -> windows::core::Result<Self> {
-        retain_process_mta()?;
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
-        Ok(Self)
-    }
-}
-
-impl Drop for ProbeComApartment {
-    fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
         }
     }
 }
@@ -104,17 +84,13 @@ fn probe_encoders_with_mf() -> Vec<EncoderCapability> {
     {
         return cached.clone();
     }
-    let Ok(apartment) = ProbeComApartment::initialize() else {
+    let Ok(_apartment) = MtaGuard::enter() else {
         return Vec::new();
     };
-    let Ok(media_foundation) = ProbeMediaFoundation::initialize() else {
-        drop(apartment);
+    let Ok(_media_foundation) = ProbeMediaFoundation::initialize() else {
         return Vec::new();
     };
-    let encoders = probe_encoders_in_mf();
-    drop(media_foundation);
-    drop(apartment);
-    encoders
+    probe_encoders_in_mf()
 }
 
 pub fn probe_encoders_in_mf() -> Vec<EncoderCapability> {

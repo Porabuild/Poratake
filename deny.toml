@@ -35,7 +35,7 @@ ignore = [
   { id = "RUSTSEC-2026-0370", reason = "zvariant is unmaintained but only reachable on Linux through the D-Bus stack (zbus, atspi, accesskit_unix, ashpd, oo7, notify-rust) that gpui_platform_linux and rfd's desktop-portal backend pull in; no safe upgrade exists" },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names is unmaintained but only reachable on Linux through the D-Bus stack (zbus, atspi, accesskit_unix, ashpd, oo7, notify-rust) that gpui_platform_linux and rfd's desktop-portal backend pull in; no safe upgrade exists" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is unmaintained but only used at build time by zvariant on Linux (the D-Bus stack that gpui_platform_linux and rfd's desktop-portal backend pull in); no safe upgrade exists" },
-  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained but used directly by poratake-gpui and transitively by gpui / gpui_scheduler 0.3.0 (pinned by herogpui 0.17.0)" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained but used directly by poratake-gpui and transitively by gpui / gpui_scheduler 0.3.0 (pinned by herogpui 0.17.1)" },
 ]
 
 [bans]

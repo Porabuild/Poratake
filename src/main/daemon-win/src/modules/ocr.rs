@@ -1,4 +1,4 @@
-use crate::com::retain_process_mta;
+use crate::com::WinRtMtaGuard;
 use crate::protocol::{Request, params as parse_params, respond_error, respond_success};
 use crate::router::{Module, Reply, method_not_found};
 use poratake_daemon_common::contract::{
@@ -12,7 +12,6 @@ use windows::Graphics::Imaging::{
 };
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::{FileAccessMode, StorageFile};
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::core::HSTRING;
 
 const OCR_SCALE_FACTOR: u32 = 2;
@@ -67,7 +66,7 @@ impl OcrModule {
 }
 
 fn recognize_text(image_path: &str) -> windows::core::Result<OcrRecognizeResult> {
-    let _apartment = OcrApartment::initialize()?;
+    let _apartment = WinRtMtaGuard::enter()?;
     let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(image_path))?.join()?;
     let stream = file.OpenAsync(FileAccessMode::Read)?.join()?;
     let decoder = BitmapDecoder::CreateAsync(&stream)?.join()?;
@@ -176,24 +175,6 @@ fn fit_ocr_dimensions(width: u32, height: u32, maximum: u32) -> (u32, u32) {
     let scaled_width =
         ((u64::from(width) * u64::from(scaled_longest_side)) / u64::from(height)).max(1) as u32;
     (scaled_width, scaled_longest_side)
-}
-
-struct OcrApartment;
-
-impl OcrApartment {
-    fn initialize() -> windows::core::Result<Self> {
-        retain_process_mta()?;
-        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
-        Ok(Self)
-    }
-}
-
-impl Drop for OcrApartment {
-    fn drop(&mut self) {
-        unsafe {
-            RoUninitialize();
-        }
-    }
 }
 
 #[cfg(test)]

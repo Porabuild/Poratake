@@ -101,7 +101,7 @@ class FreezeScreenModule: Module {
             options: .listenOnly,
             eventsOfInterest: CGEventMask(1 << CGEventType.keyDown.rawValue),
             callback: { _, _, event, refcon -> Unmanaged<CGEvent>? in
-                guard let refcon = refcon else { return Unmanaged.passRetained(event) }
+                guard let refcon = refcon else { return Unmanaged.passUnretained(event) }
                 let module = Unmanaged<FreezeScreenModule>.fromOpaque(refcon).takeUnretainedValue()
                 
                 if event.getIntegerValueField(.keyboardEventKeycode) == 49 {
@@ -111,7 +111,7 @@ class FreezeScreenModule: Module {
                     }
                 }
                 
-                return Unmanaged.passRetained(event)
+                return Unmanaged.passUnretained(event)
             },
             userInfo: retained.toOpaque()
         ) else {
@@ -131,6 +131,7 @@ class FreezeScreenModule: Module {
     private func stopKeyMonitor() {
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
         }
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)

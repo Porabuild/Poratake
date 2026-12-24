@@ -34,7 +34,6 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CombineRgn, CreateRectRgn, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
     FrameRect, HFONT, InvalidateRect, PAINTSTRUCT, RGN_DIFF, SetWindowRgn,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, TME_LEAVE,
     TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_RETURN,
@@ -93,28 +92,6 @@ fn dpi_for_scale_factor(scale_factor: f64) -> u32 {
     (96.0 * scale_factor).round().max(96.0) as u32
 }
 
-struct WorkerMtaGuard {
-    should_uninit: bool,
-}
-
-impl WorkerMtaGuard {
-    fn enter() -> Self {
-        let _ = crate::com::retain_process_mta();
-        let should_uninit = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-        Self { should_uninit }
-    }
-}
-
-impl Drop for WorkerMtaGuard {
-    fn drop(&mut self) {
-        if self.should_uninit {
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
-}
-
 struct CaptureJob {
     state: Arc<Mutex<CaptureState>>,
     accumulator: Arc<Mutex<FrameAccumulator>>,
@@ -158,7 +135,7 @@ impl CaptureWorker {
         thread::Builder::new()
             .name("scroll-capture-frame".to_string())
             .spawn(move || {
-                let _mta = WorkerMtaGuard::enter();
+                let _mta = crate::com::MtaGuard::try_enter();
                 while let Ok(job) = rx.recv() {
                     let state = job.state.clone();
                     let generation = job.generation;

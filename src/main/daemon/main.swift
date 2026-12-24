@@ -27,12 +27,17 @@ if !router.matchesModules(DaemonContract.macOSModules) {
     fatalError("daemon modules do not match the generated contract")
 }
 
+var signalSources: [DispatchSourceSignal] = []
+
 func setupSignalHandlers() {
-    signal(SIGINT) { _ in
-        exit(0)
-    }
-    signal(SIGTERM) { _ in
-        exit(0)
+    for sig in [SIGINT, SIGTERM] {
+        signal(sig, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: sig, queue: DispatchQueue.global())
+        source.setEventHandler {
+            _exit(0)
+        }
+        source.resume()
+        signalSources.append(source)
     }
 }
 
