@@ -38,6 +38,7 @@ Your GPU hides failures. Media Foundation picks a hardware encoder and decoder w
 ffprobe -v error -select_streams v -show_entries stream=profile,has_b_frames,start_pts output.mp4
 ```
 
+- Export a 64×64 clip on a PC with a GPU as well. Hardware encoders have a minimum frame size, so small videos take the software path while the rest of the pipeline still uses the GPU. CI does not cover this combination.
 - Preview and saved video must match, including zoom, trims, cuts and composited layers.
 - Repeat a failing test under parallel load before calling it flaky.
 
