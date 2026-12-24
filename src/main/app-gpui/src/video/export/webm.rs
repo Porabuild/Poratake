@@ -4,12 +4,13 @@ use std::path::PathBuf;
 use rusty_opus::{Application, OpusEncoder};
 use rusty_vp9::{Error as Vp9Error, Vp9Encoder, Vp9EncoderConfig};
 
+#[cfg(test)]
 use crate::video::audio;
 use crate::video::encoder::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 
 use super::ebml::{WebmConfig, WebmMuxer, OPUS_PRE_SKIP};
 use super::gif::phase_fraction;
-use super::pipeline::{build_audio, compose_pixmap, Session};
+use super::pipeline::{run_composed_frames, ExportAudioMixer, PixelFormat, Session};
 use super::spec::Request;
 
 const WEBM_ENCODE_SHARE: f32 = 0.95;
@@ -82,17 +83,54 @@ fn rgba_to_i420(
     }
 }
 
+pub(super) enum WebmAudioSource {
+    Mixer(ExportAudioMixer),
+    #[cfg(test)]
+    Pcm(audio::Pcm),
+}
+
+impl WebmAudioSource {
+    fn total_samples(&self) -> usize {
+        match self {
+            Self::Mixer(mixer) => mixer.total_samples(),
+            #[cfg(test)]
+            Self::Pcm(pcm) => pcm.len(),
+        }
+    }
+
+    fn render_chunk(&mut self, start_sample: usize, out: &mut [i16]) {
+        match self {
+            Self::Mixer(mixer) => mixer.render_chunk(start_sample, out),
+            #[cfg(test)]
+            Self::Pcm(pcm) => {
+                let end = start_sample.saturating_add(out.len()).min(pcm.len());
+                if start_sample < end {
+                    let count = end - start_sample;
+                    out[..count].copy_from_slice(&pcm[start_sample..end]);
+                    out[count..].fill(0);
+                } else {
+                    out.fill(0);
+                }
+            }
+        }
+    }
+}
+
 struct OpusAudioPump {
     encoder: OpusEncoder,
-    samples: Vec<i16>,
+    source: WebmAudioSource,
+    offset_frames: usize,
+    content_frames: usize,
+    total_frames: usize,
     frame_cursor: usize,
     packet_index: u64,
+    pcm_buf: Vec<i16>,
     float_buf: Vec<f32>,
     packet_buf: [u8; 4000],
 }
 
 impl OpusAudioPump {
-    fn new(pcm: audio::Pcm, first_frame_duration: f64) -> Result<Self, String> {
+    fn new(source: WebmAudioSource, first_frame_duration: f64) -> Result<Self, String> {
         let mut encoder =
             OpusEncoder::new(AUDIO_SAMPLE_RATE as i32, OPUS_CHANNELS, Application::Audio)
                 .map_err(|error| format!("could not start the Opus encoder: {error:?}"))?;
@@ -100,44 +138,51 @@ impl OpusAudioPump {
 
         let offset_frames =
             (first_frame_duration.max(0.0) * f64::from(AUDIO_SAMPLE_RATE)).round() as usize;
-        let mut samples = Vec::with_capacity(
-            offset_frames * OPUS_CHANNELS + pcm.len() + usize::from(OPUS_PRE_SKIP) * OPUS_CHANNELS,
-        );
-        samples.resize(offset_frames * OPUS_CHANNELS, 0);
-        samples.extend(pcm);
-        samples.resize(
-            samples.len() + usize::from(OPUS_PRE_SKIP) * OPUS_CHANNELS,
-            0,
-        );
+        let content_frames = source.total_samples() / OPUS_CHANNELS;
+        let total_frames = offset_frames + content_frames + usize::from(OPUS_PRE_SKIP);
 
         Ok(Self {
             encoder,
-            samples,
+            source,
+            offset_frames,
+            content_frames,
+            total_frames,
             frame_cursor: 0,
             packet_index: 0,
+            pcm_buf: vec![0_i16; OPUS_FRAME_SAMPLES * OPUS_CHANNELS],
             float_buf: vec![0.0_f32; OPUS_FRAME_SAMPLES * OPUS_CHANNELS],
             packet_buf: [0_u8; 4000],
         })
     }
 
     fn next_timestamp_ms(&self) -> Option<u64> {
-        let total_frames = self.samples.len() / OPUS_CHANNELS;
-        (self.frame_cursor < total_frames).then_some(self.packet_index * 20)
+        (self.frame_cursor < self.total_frames).then_some(self.packet_index * 20)
     }
 
     fn encode_next(&mut self) -> Result<Option<(u64, Vec<u8>)>, String> {
         let Some(ts_ms) = self.next_timestamp_ms() else {
             return Ok(None);
         };
-        let chunk_len = OPUS_FRAME_SAMPLES * OPUS_CHANNELS;
-        let start = self.frame_cursor * OPUS_CHANNELS;
-        let available = self.samples.len().saturating_sub(start).min(chunk_len);
         self.float_buf.fill(0.0);
-        for (dst, src) in self.float_buf[..available]
-            .iter_mut()
-            .zip(&self.samples[start..start + available])
-        {
-            *dst = *src as f32 / 32768.0;
+        let chunk_start = self.frame_cursor;
+        let chunk_end = chunk_start.saturating_add(OPUS_FRAME_SAMPLES);
+        let content_start = self.offset_frames;
+        let content_end = content_start.saturating_add(self.content_frames);
+        let overlap_start = chunk_start.max(content_start);
+        let overlap_end = chunk_end.min(content_end);
+        if overlap_start < overlap_end {
+            let frames = overlap_end - overlap_start;
+            let samples = frames * OPUS_CHANNELS;
+            let src_sample = (overlap_start - content_start) * OPUS_CHANNELS;
+            let dst_sample = (overlap_start - chunk_start) * OPUS_CHANNELS;
+            self.source
+                .render_chunk(src_sample, &mut self.pcm_buf[..samples]);
+            for (dst, src) in self.float_buf[dst_sample..dst_sample + samples]
+                .iter_mut()
+                .zip(&self.pcm_buf[..samples])
+            {
+                *dst = *src as f32 / 32768.0;
+            }
         }
         let encoded_len = self
             .encoder
@@ -196,6 +241,131 @@ fn write_vp9_packet<W: Write + Seek>(
     Ok(())
 }
 
+struct WebmFrameEncoder<W: Write + Seek> {
+    vp9: Vp9Encoder,
+    audio_pump: Option<OpusAudioPump>,
+    muxer: WebmMuxer<W>,
+    width: u32,
+    height: u32,
+    fps: u32,
+    y_plane: Vec<u8>,
+    u_plane: Vec<u8>,
+    v_plane: Vec<u8>,
+    emitted_video: u64,
+}
+
+impl<W: Write + Seek> WebmFrameEncoder<W> {
+    fn new(
+        writer: W,
+        width: u32,
+        height: u32,
+        fps: u32,
+        quality_preset: &str,
+        audio_source: Option<WebmAudioSource>,
+        first_frame_duration: f64,
+    ) -> Result<Self, String> {
+        let fps = fps.max(1);
+        let (crf, speed) = vp9_crf_and_speed(quality_preset);
+        let mut vp9 = Vp9Encoder::default();
+        vp9.configure(&Vp9EncoderConfig {
+            crf: Some(crf),
+            fps: Some(f64::from(fps)),
+            speed: Some(speed),
+            keyframe_interval: Some((fps * 2).max(1)),
+            ..Default::default()
+        })
+        .map_err(|error| format!("could not configure the VP9 encoder: {error}"))?;
+
+        let audio_pump = audio_source
+            .map(|source| OpusAudioPump::new(source, first_frame_duration))
+            .transpose()?;
+        let muxer = WebmMuxer::new(
+            writer,
+            WebmConfig {
+                width,
+                height,
+                fps,
+                has_audio: audio_pump.is_some(),
+            },
+        )?;
+        Ok(Self {
+            vp9,
+            audio_pump,
+            muxer,
+            width,
+            height,
+            fps,
+            y_plane: Vec::new(),
+            u_plane: Vec::new(),
+            v_plane: Vec::new(),
+            emitted_video: 0,
+        })
+    }
+
+    fn drain_vp9_packets(
+        &mut self,
+        should_cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), String> {
+        loop {
+            if should_cancel.is_some_and(|cancel| cancel()) {
+                return Err("the export was cancelled".to_string());
+            }
+            match self.vp9.next_packet() {
+                Ok(packet) => {
+                    write_vp9_packet(
+                        packet,
+                        &mut self.emitted_video,
+                        self.fps,
+                        &mut self.audio_pump,
+                        &mut self.muxer,
+                    )?;
+                }
+                Err(Vp9Error::Again) | Err(Vp9Error::Eof) => return Ok(()),
+                Err(error) => {
+                    let action = if should_cancel.is_some() {
+                        "flush"
+                    } else {
+                        "read"
+                    };
+                    return Err(format!("could not {action} VP9 output: {error}"));
+                }
+            }
+        }
+    }
+
+    fn push_frame(&mut self, rgba: &[u8]) -> Result<(), String> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let cw = w.div_ceil(2);
+        rgba_to_i420(
+            rgba,
+            w,
+            h,
+            &mut self.y_plane,
+            &mut self.u_plane,
+            &mut self.v_plane,
+        );
+        self.vp9
+            .push_frame(
+                [&self.y_plane, &self.u_plane, &self.v_plane],
+                [w, cw, cw],
+                self.width,
+                self.height,
+            )
+            .map_err(|error| format!("could not encode a VP9 frame: {error}"))?;
+        self.drain_vp9_packets(None)
+    }
+
+    fn finish(mut self, frame_count: u64, should_cancel: &dyn Fn() -> bool) -> Result<(), String> {
+        self.vp9.flush();
+        self.drain_vp9_packets(Some(should_cancel))?;
+        let total_duration_ms = frame_timestamp_ms(frame_count, self.fps).max(1);
+        drain_audio_until(&mut self.audio_pump, &mut self.muxer, u64::MAX)?;
+        self.muxer.finish(total_duration_ms)
+    }
+}
+
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "testable entry point keeps encoder parameters explicit without extra wrapper types"
@@ -213,81 +383,28 @@ pub(super) fn encode_webm_to_writer<W: Write + Seek>(
     progress: &mut dyn FnMut(f32),
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    let fps = fps.max(1);
-    let (crf, speed) = vp9_crf_and_speed(quality_preset);
-    let mut vp9 = Vp9Encoder::default();
-    vp9.configure(&Vp9EncoderConfig {
-        crf: Some(crf),
-        fps: Some(f64::from(fps)),
-        speed: Some(speed),
-        keyframe_interval: Some((fps * 2).max(1)),
-        ..Default::default()
-    })
-    .map_err(|error| format!("could not configure the VP9 encoder: {error}"))?;
-
-    let mut audio_pump = audio_pcm
-        .map(|pcm| OpusAudioPump::new(pcm, first_frame_duration))
-        .transpose()?;
-    let mut muxer = WebmMuxer::new(
+    let mut encoder = WebmFrameEncoder::new(
         writer,
-        WebmConfig {
-            width,
-            height,
-            fps,
-            has_audio: audio_pump.is_some(),
-        },
+        width,
+        height,
+        fps,
+        quality_preset,
+        audio_pcm.map(WebmAudioSource::Pcm),
+        first_frame_duration,
     )?;
-
-    let w = width as usize;
-    let h = height as usize;
-    let cw = w.div_ceil(2);
-    let mut y_plane = Vec::new();
-    let mut u_plane = Vec::new();
-    let mut v_plane = Vec::new();
-    let mut emitted_video = 0_u64;
-
     for index in 0..frame_count {
         if should_cancel() {
             return Err("the export was cancelled".to_string());
         }
         let rgba = next_rgba(index)?;
-        rgba_to_i420(&rgba, w, h, &mut y_plane, &mut u_plane, &mut v_plane);
-        vp9.push_frame([&y_plane, &u_plane, &v_plane], [w, cw, cw], width, height)
-            .map_err(|error| format!("could not encode a VP9 frame: {error}"))?;
-
-        loop {
-            match vp9.next_packet() {
-                Ok(packet) => {
-                    write_vp9_packet(packet, &mut emitted_video, fps, &mut audio_pump, &mut muxer)?;
-                }
-                Err(Vp9Error::Again) | Err(Vp9Error::Eof) => break,
-                Err(error) => return Err(format!("could not read VP9 output: {error}")),
-            }
-        }
+        encoder.push_frame(&rgba)?;
         progress(phase_fraction(
             0.0,
             WEBM_ENCODE_SHARE,
             (index + 1) as f32 / frame_count.max(1) as f32,
         ));
     }
-
-    vp9.flush();
-    loop {
-        if should_cancel() {
-            return Err("the export was cancelled".to_string());
-        }
-        match vp9.next_packet() {
-            Ok(packet) => {
-                write_vp9_packet(packet, &mut emitted_video, fps, &mut audio_pump, &mut muxer)?;
-            }
-            Err(Vp9Error::Eof) | Err(Vp9Error::Again) => break,
-            Err(error) => return Err(format!("could not flush VP9 output: {error}")),
-        }
-    }
-
-    let total_duration_ms = frame_timestamp_ms(frame_count, fps).max(1);
-    drain_audio_until(&mut audio_pump, &mut muxer, u64::MAX)?;
-    muxer.finish(total_duration_ms)
+    encoder.finish(frame_count, should_cancel)
 }
 
 pub(super) fn run_webm(
@@ -297,12 +414,13 @@ pub(super) fn run_webm(
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<PathBuf, String> {
     let first_frame_duration = session.engine.first_frame_duration();
-    let audio_pcm = build_audio(
+    let audio_source = ExportAudioMixer::new(
         &request.project,
         &request.state,
         session.source_duration,
         (session.total_duration - first_frame_duration).max(0.0),
-    );
+    )
+    .map(WebmAudioSource::Mixer);
     let file = std::fs::File::create(&request.output)
         .map_err(|error| format!("could not create the file: {error}"))?;
     let writer = BufWriter::new(file);
@@ -312,25 +430,29 @@ pub(super) fn run_webm(
     let total_frames = session.total_frames;
     let quality = request.state.export_settings.quality_preset.as_str();
 
-    let result = encode_webm_to_writer(
-        writer,
-        width,
-        height,
-        fps,
-        quality,
-        total_frames,
-        audio_pcm,
-        first_frame_duration,
-        |index| {
-            let timeline_time = index as f64 / fps.max(1) as f64;
-            let frame = compose_pixmap(session, first_frame_duration, timeline_time)?;
-            let bytes = frame.data().to_vec();
-            crate::video::composition::recycle_scratch_pixmap(frame);
-            Ok(bytes)
-        },
-        progress,
-        should_cancel,
-    );
+    let result = (|| -> Result<(), String> {
+        let mut encoder = WebmFrameEncoder::new(
+            writer,
+            width,
+            height,
+            fps,
+            quality,
+            audio_source,
+            first_frame_duration,
+        )?;
+        run_composed_frames(
+            session,
+            first_frame_duration,
+            PixelFormat::OpaqueRgba,
+            &mut |_index, rgba| {
+                encoder.push_frame(&rgba)?;
+                Ok(rgba)
+            },
+            &mut |fraction| progress(phase_fraction(0.0, WEBM_ENCODE_SHARE, fraction)),
+            should_cancel,
+        )?;
+        encoder.finish(total_frames, should_cancel)
+    })();
     if let Err(error) = result {
         let _ = std::fs::remove_file(&request.output);
         return Err(error);
@@ -530,5 +652,141 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 4);
+    }
+
+    #[test]
+    fn webm_parallel_and_streaming_audio_match_sequential_and_clean_up_on_cancel() {
+        use crate::video::composition::opaque::rgba as to_rgba;
+        use crate::video::composition::segments;
+        use crate::video::composition::{Config, Engine};
+        use crate::video::decoder::{VideoDecoder, VideoInfo};
+        use crate::video::export::spec::{export_frame_count, Dimensions};
+        use crate::video::project;
+        use crate::windows::video_editor::model::{Segment, VideoEditorState};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("WebmParity.poratake");
+        std::fs::create_dir(&project_dir).unwrap();
+        let sample_frames = AUDIO_SAMPLE_RATE as usize;
+        let samples: Vec<i16> = (0..sample_frames)
+            .flat_map(|f| {
+                let s = ((f as f64 * 440.0 * std::f64::consts::TAU / f64::from(AUDIO_SAMPLE_RATE))
+                    .sin()
+                    * 10_000.0) as i16;
+                [s, -s]
+            })
+            .collect();
+        let wav = audio::encode_wav(&samples, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS as u16);
+        std::fs::write(project::system_audio_path(&project_dir), wav).unwrap();
+
+        let decoder = VideoDecoder::from_frame_fn_for_test(
+            VideoInfo {
+                width: 64,
+                height: 36,
+                duration: 1.0,
+                frame_rate: 10.0,
+                has_embedded_audio: Some(false),
+            },
+            |time| {
+                let value = (time * 200.0).round().clamp(0.0, 255.0) as u8;
+                [value, value.wrapping_add(40), 180, 255].repeat(64 * 36)
+            },
+        );
+        let mut state = VideoEditorState {
+            source_duration: Some(1.0),
+            segments: vec![Segment::spanning(1.0)],
+            ..VideoEditorState::default()
+        };
+        state.export_settings.format = "webm".into();
+        state.export_settings.quality_preset = "web".into();
+        state.first_frame.enabled = true;
+        state.wallpaper.enabled = false;
+        let video_segments = segments::to_video_segments(&state.segments);
+
+        let parallel_out = dir.path().join("parallel.webm");
+        let cancel_out = dir.path().join("cancel.webm");
+        let make_request = |output: PathBuf| Request {
+            project: project_dir.clone(),
+            output,
+            state: state.clone(),
+        };
+
+        let mut config = Config::new(64.0, 36.0, state.clone());
+        config.fps = 10.0;
+        let mut engine = Engine::new(config);
+        let total_duration = engine.total_duration();
+        let total_frames = export_frame_count(total_duration, 10);
+        let first_frame_duration = engine.first_frame_duration();
+        let mut session = Session {
+            engine: &mut engine,
+            decoder: &decoder,
+            camera: None,
+            video_segments: &video_segments,
+            dimensions: Dimensions {
+                width: 64,
+                height: 36,
+                scale: 1.0,
+            },
+            fps: 10,
+            total_frames,
+            total_duration,
+            source_duration: 1.0,
+            video_frame: None,
+            camera_frame: None,
+            last_video_time: None,
+            last_camera_time: None,
+        };
+        let mut last_progress = 0.0_f32;
+        run_webm(
+            &make_request(parallel_out.clone()),
+            &mut session,
+            &mut |p| {
+                assert!(p >= last_progress);
+                last_progress = p;
+            },
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(last_progress, 1.0);
+
+        let full_pcm = super::super::pipeline::build_audio(
+            &project_dir,
+            &state,
+            1.0,
+            (total_duration - first_frame_duration).max(0.0),
+        );
+        let mut expected = Cursor::new(Vec::<u8>::new());
+        encode_webm_to_writer(
+            &mut expected,
+            64,
+            36,
+            10,
+            "web",
+            total_frames,
+            full_pcm,
+            first_frame_duration,
+            |index| {
+                let t = index as f64 / 10.0;
+                let frame =
+                    super::super::pipeline::compose_pixmap(&mut session, first_frame_duration, t)?;
+                Ok(to_rgba(&frame))
+            },
+            &mut |_| {},
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&parallel_out).unwrap(), expected.into_inner());
+
+        let cancel = AtomicBool::new(false);
+        let err = run_webm(
+            &make_request(cancel_out.clone()),
+            &mut session,
+            &mut |_| cancel.store(true, Ordering::Release),
+            &|| cancel.load(Ordering::Acquire),
+        )
+        .unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(!cancel_out.exists());
     }
 }

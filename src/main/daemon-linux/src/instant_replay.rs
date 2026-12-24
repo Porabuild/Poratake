@@ -587,9 +587,25 @@ fn serialize_reply<T: serde::Serialize>(value: &T) -> Reply {
     }
 }
 
+#[cfg(feature = "wayland")]
+const WAYLAND_ACTIVE_WINDOW_UNSUPPORTED: &str =
+    "active-window instant replay on Wayland requires Hyprland or Sway";
+
 fn validate_start_request(
     backend: Backend,
     wire: &InstantReplayStartRequest,
+) -> Result<(), (&'static str, &'static str)> {
+    #[cfg(feature = "wayland")]
+    let wayland_window_supported = crate::wayland_windows::is_supported();
+    #[cfg(not(feature = "wayland"))]
+    let wayland_window_supported = false;
+    validate_start_request_with(backend, wire, wayland_window_supported)
+}
+
+fn validate_start_request_with(
+    backend: Backend,
+    wire: &InstantReplayStartRequest,
+    wayland_window_supported: bool,
 ) -> Result<(), (&'static str, &'static str)> {
     if let Err(message) = wire.validate() {
         return Err(("INVALID_PARAMS", message));
@@ -599,15 +615,22 @@ fn validate_start_request(
             "CONFIGURATION_ERROR",
             "instant replay needs an X11 or Wayland graphical session",
         )),
-        Backend::Wayland if wire.resolved_capture_mode() == "active-window" => Err((
-            "UNSUPPORTED",
-            "active-window instant replay is not supported on Wayland",
-        )),
+        #[cfg(feature = "wayland")]
+        Backend::Wayland if wire.resolved_capture_mode() == "active-window" => {
+            if wayland_window_supported {
+                Ok(())
+            } else {
+                Err(("UNSUPPORTED", WAYLAND_ACTIVE_WINDOW_UNSUPPORTED))
+            }
+        }
         #[cfg(not(feature = "wayland"))]
-        Backend::Wayland => Err((
-            "CONFIGURATION_ERROR",
-            "Wayland capture support was not included in this build",
-        )),
+        Backend::Wayland => {
+            let _ = wayland_window_supported;
+            Err((
+                "CONFIGURATION_ERROR",
+                "Wayland capture support was not included in this build",
+            ))
+        }
         _ => Ok(()),
     }
 }
@@ -616,48 +639,205 @@ fn is_excluded_replay_pid(pid: u32, excluded_pids: &[u32]) -> bool {
     pid == 0 || pid == std::process::id() || excluded_pids.contains(&pid)
 }
 
-fn letterbox_rgba_into(source: &RgbaImage, target_width: u32, target_height: u32) -> RgbaImage {
+#[cfg(any(feature = "wayland", test))]
+fn intersect_window_crop(
+    window: CaptureRect,
+    monitor_origin: poratake_daemon_common::geometry::DisplayOrigin,
+    scale: (f64, f64),
+    frame_size: (u32, u32),
+) -> Option<(u32, u32, u32, u32)> {
+    if !window.has_positive_size()
+        || frame_size.0 == 0
+        || frame_size.1 == 0
+        || !scale.0.is_finite()
+        || !scale.1.is_finite()
+        || scale.0 <= 0.0
+        || scale.1 <= 0.0
+    {
+        return None;
+    }
+    let fw = f64::from(frame_size.0);
+    let fh = f64::from(frame_size.1);
+    let left = (i64::from(window.x) - i64::from(monitor_origin.x)) as f64 * scale.0;
+    let top = (i64::from(window.y) - i64::from(monitor_origin.y)) as f64 * scale.1;
+    let right = (i64::from(window.x) + i64::from(window.width) - i64::from(monitor_origin.x))
+        as f64
+        * scale.0;
+    let bottom = (i64::from(window.y) + i64::from(window.height) - i64::from(monitor_origin.y))
+        as f64
+        * scale.1;
+    if right <= 0.0 || left >= fw || bottom <= 0.0 || top >= fh {
+        return None;
+    }
+    let x0 = left.round().clamp(0.0, fw) as u32;
+    let y0 = top.round().clamp(0.0, fh) as u32;
+    let x1 = right.round().clamp(0.0, fw) as u32;
+    let y1 = bottom.round().clamp(0.0, fh) as u32;
+    let width = x1.saturating_sub(x0);
+    let height = y1.saturating_sub(y0);
+    if width < 2 || height < 2 {
+        return None;
+    }
+    Some((x0, y0, width, height))
+}
+
+fn letterbox_rgba_slice(
+    src_bytes: &[u8],
+    src_img_w: u32,
+    crop: (u32, u32, u32, u32),
+    target_width: u32,
+    target_height: u32,
+) -> RgbaImage {
     let target_width = target_width.max(2);
     let target_height = target_height.max(2);
-    if source.width() == target_width && source.height() == target_height {
-        return source.clone();
-    }
-    let scale = (f64::from(target_width) / f64::from(source.width().max(1)))
-        .min(f64::from(target_height) / f64::from(source.height().max(1)));
-    let fit_w = (f64::from(source.width()) * scale)
+    let (crop_x, crop_y, crop_w, crop_h) = (crop.0, crop.1, crop.2.max(1), crop.3.max(1));
+    let scale = (f64::from(target_width) / f64::from(crop_w))
+        .min(f64::from(target_height) / f64::from(crop_h));
+    let fit_w = (f64::from(crop_w) * scale)
         .round()
         .clamp(1.0, f64::from(target_width)) as u32;
-    let fit_h = (f64::from(source.height()) * scale)
+    let fit_h = (f64::from(crop_h) * scale)
         .round()
         .clamp(1.0, f64::from(target_height)) as u32;
     let offset_x = (target_width - fit_w) / 2;
     let offset_y = (target_height - fit_h) / 2;
     let mut canvas =
         RgbaImage::from_pixel(target_width, target_height, image::Rgba([0, 0, 0, 255]));
-    let src_w = source.width().max(1);
-    let src_h = source.height().max(1);
-    let src_bytes = source.as_raw();
     let dst_bytes = canvas.as_mut();
-    let src_stride = (src_w as usize) * 4;
+    let src_stride = (src_img_w.max(1) as usize) * 4;
     let dst_stride = (target_width as usize) * 4;
     let x_lut: Vec<usize> = (0..fit_w)
         .map(|dx| {
-            (((u64::from(dx) * u64::from(src_w)) / u64::from(fit_w.max(1)))
-                .min(u64::from(src_w - 1)) as usize)
-                * 4
+            let sx = ((u64::from(dx) * u64::from(crop_w)) / u64::from(fit_w.max(1)))
+                .min(u64::from(crop_w - 1)) as u32;
+            ((crop_x + sx) as usize) * 4
         })
         .collect();
     for dy in 0..fit_h {
-        let sy = ((u64::from(dy) * u64::from(src_h)) / u64::from(fit_h.max(1)))
-            .min(u64::from(src_h - 1)) as usize;
-        let src_row = &src_bytes[sy * src_stride..(sy + 1) * src_stride];
+        let sy = ((u64::from(dy) * u64::from(crop_h)) / u64::from(fit_h.max(1)))
+            .min(u64::from(crop_h - 1)) as u32;
+        let row_offset = ((crop_y + sy) as usize) * src_stride;
         let dst_row_start = ((offset_y + dy) as usize) * dst_stride + (offset_x as usize) * 4;
         for (dx, &sx_off) in x_lut.iter().enumerate() {
+            let src_off = row_offset + sx_off;
             let dst_off = dst_row_start + dx * 4;
-            dst_bytes[dst_off..dst_off + 4].copy_from_slice(&src_row[sx_off..sx_off + 4]);
+            dst_bytes[dst_off..dst_off + 4].copy_from_slice(&src_bytes[src_off..src_off + 4]);
         }
     }
     canvas
+}
+
+#[cfg(any(feature = "wayland", test))]
+fn letterbox_rgba_region(
+    source: Arc<RgbaImage>,
+    crop: (u32, u32, u32, u32),
+    target_width: u32,
+    target_height: u32,
+) -> Arc<RgbaImage> {
+    let target_width = target_width.max(2);
+    let target_height = target_height.max(2);
+    if crop == (0, 0, source.width(), source.height())
+        && source.width() == target_width
+        && source.height() == target_height
+    {
+        return source;
+    }
+    let cx = crop.0.min(source.width().saturating_sub(1));
+    let cy = crop.1.min(source.height().saturating_sub(1));
+    let cw = crop.2.clamp(1, source.width().saturating_sub(cx));
+    let ch = crop.3.clamp(1, source.height().saturating_sub(cy));
+    Arc::new(letterbox_rgba_slice(
+        source.as_raw(),
+        source.width(),
+        (cx, cy, cw, ch),
+        target_width,
+        target_height,
+    ))
+}
+
+fn letterbox_rgba_into(source: &RgbaImage, target_width: u32, target_height: u32) -> RgbaImage {
+    let target_width = target_width.max(2);
+    let target_height = target_height.max(2);
+    if source.width() == target_width && source.height() == target_height {
+        return source.clone();
+    }
+    letterbox_rgba_slice(
+        source.as_raw(),
+        source.width(),
+        (0, 0, source.width(), source.height()),
+        target_width,
+        target_height,
+    )
+}
+
+#[cfg(feature = "wayland")]
+struct WaylandActiveWindowPoller {
+    bounds: Arc<Mutex<Option<CaptureRect>>>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(feature = "wayland")]
+impl WaylandActiveWindowPoller {
+    fn start(excluded_pids: Vec<u32>) -> Self {
+        let initial = crate::wayland_windows::active_window_bounds(&excluded_pids);
+        let bounds = Arc::new(Mutex::new(initial));
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_bounds = bounds.clone();
+        let worker_stop = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("wayland-active-window-poll".into())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_stop;
+                let mut stopped = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*stopped {
+                    let (next, _) = cvar
+                        .wait_timeout(stopped, Duration::from_millis(150))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    stopped = next;
+                    if *stopped {
+                        break;
+                    }
+                    drop(stopped);
+                    let polled = crate::wayland_windows::active_window_bounds(&excluded_pids);
+                    *worker_bounds
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = polled;
+                    stopped = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            })
+            .ok();
+        Self {
+            bounds,
+            stop,
+            thread,
+        }
+    }
+
+    fn current(&self) -> Option<CaptureRect> {
+        *self
+            .bounds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[cfg(feature = "wayland")]
+impl Drop for WaylandActiveWindowPoller {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.stop;
+        *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        cvar.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 fn active_x11_window(
@@ -1040,6 +1220,9 @@ fn open_capture_source(
         Backend::Wayland => {
             #[cfg(feature = "wayland")]
             {
+                if capture_mode == "active-window" && !crate::wayland_windows::is_supported() {
+                    return Err(("UNSUPPORTED", WAYLAND_ACTIVE_WINDOW_UNSUPPORTED.into()));
+                }
                 let selected = display_id.and_then(|_| {
                     list_displays(Backend::Wayland)
                         .ok()
@@ -1062,7 +1245,30 @@ fn open_capture_source(
                     width: width as i32,
                     height: height as i32,
                 };
-                let grab_frame: FrameGrabber = Box::new(move || source.next_frame());
+                let grab_frame: FrameGrabber = if capture_mode == "active-window" {
+                    let poller = WaylandActiveWindowPoller::start(excluded_pids.to_vec());
+                    let mut last_frame: Option<Arc<RgbaImage>> = None;
+                    Box::new(move || {
+                        let frame = source.next_frame()?;
+                        let origin = source.logical_origin();
+                        let scale = source.scale();
+                        if let Some(window) = poller.current()
+                            && let Some(crop) =
+                                intersect_window_crop(window, origin, scale, frame.dimensions())
+                        {
+                            let fitted = letterbox_rgba_region(frame, crop, width, height);
+                            last_frame = Some(fitted.clone());
+                            return Ok(fitted);
+                        }
+                        if let Some(previous) = last_frame.clone() {
+                            return Ok(previous);
+                        }
+                        last_frame = Some(frame.clone());
+                        Ok(frame)
+                    })
+                } else {
+                    Box::new(move || source.next_frame())
+                };
                 Ok(OpenedCapture {
                     grab_frame,
                     grab_rect: grab,
@@ -2282,18 +2488,155 @@ mod tests {
     }
 
     #[test]
-    fn active_window_rejects_wayland_and_excludes_configured_pids() {
+    fn active_window_validates_wayland_and_excludes_configured_pids() {
         let request = InstantReplayStartRequest {
             capture_mode: Some("active-window".into()),
             excluded_pids: Some(vec![777]),
             ..Default::default()
         };
-        let err = validate_start_request(Backend::Wayland, &request).unwrap_err();
-        assert_eq!(err.0, "UNSUPPORTED");
+        #[cfg(not(feature = "wayland"))]
+        {
+            assert_eq!(
+                validate_start_request_with(Backend::Wayland, &request, false)
+                    .unwrap_err()
+                    .0,
+                "CONFIGURATION_ERROR"
+            );
+            assert_eq!(
+                validate_start_request_with(Backend::Wayland, &request, true)
+                    .unwrap_err()
+                    .0,
+                "CONFIGURATION_ERROR"
+            );
+        }
+        #[cfg(feature = "wayland")]
+        {
+            assert_eq!(
+                validate_start_request_with(Backend::Wayland, &request, false)
+                    .unwrap_err()
+                    .0,
+                "UNSUPPORTED"
+            );
+            assert!(validate_start_request_with(Backend::Wayland, &request, true).is_ok());
+        }
         assert!(is_excluded_replay_pid(0, &[777]));
         assert!(is_excluded_replay_pid(std::process::id(), &[777]));
         assert!(is_excluded_replay_pid(777, &[777]));
         assert!(!is_excluded_replay_pid(1234, &[777]));
+    }
+
+    #[test]
+    fn intersect_window_crop_handles_hidpi_origins_overhang_and_disjoint_rects() {
+        use poratake_daemon_common::geometry::DisplayOrigin;
+
+        let origin = DisplayOrigin { x: 1920, y: 0 };
+        assert_eq!(
+            intersect_window_crop(
+                CaptureRect {
+                    x: 2020,
+                    y: 100,
+                    width: 400,
+                    height: 300,
+                },
+                origin,
+                (1.0, 1.0),
+                (1920, 1080),
+            ),
+            Some((100, 100, 400, 300))
+        );
+        assert_eq!(
+            intersect_window_crop(
+                CaptureRect {
+                    x: 1920,
+                    y: 0,
+                    width: 400,
+                    height: 200,
+                },
+                origin,
+                (1.25, 1.25),
+                (2400, 1350),
+            ),
+            Some((0, 0, 500, 250))
+        );
+        assert_eq!(
+            intersect_window_crop(
+                CaptureRect {
+                    x: -200,
+                    y: -100,
+                    width: 500,
+                    height: 400,
+                },
+                DisplayOrigin { x: 0, y: 0 },
+                (2.0, 2.0),
+                (2560, 1440),
+            ),
+            Some((0, 0, 600, 600))
+        );
+        assert_eq!(
+            intersect_window_crop(
+                CaptureRect {
+                    x: 1500,
+                    y: 100,
+                    width: 300,
+                    height: 300,
+                },
+                origin,
+                (1.0, 1.0),
+                (1920, 1080),
+            ),
+            None
+        );
+        assert_eq!(
+            intersect_window_crop(
+                CaptureRect {
+                    x: 1920,
+                    y: 0,
+                    width: 1,
+                    height: 100,
+                },
+                origin,
+                (1.0, 1.0),
+                (1920, 1080),
+            ),
+            None
+        );
+        assert_eq!(
+            intersect_window_crop(
+                CaptureRect {
+                    x: 1920,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                },
+                origin,
+                (0.0, 1.0),
+                (1920, 1080),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn letterbox_rgba_region_zero_copies_full_frame_and_crops_with_letterbox() {
+        let full = Arc::new(RgbaImage::from_pixel(
+            100,
+            100,
+            image::Rgba([20, 120, 220, 255]),
+        ));
+        let reused = letterbox_rgba_region(full.clone(), (0, 0, 100, 100), 100, 100);
+        assert!(Arc::ptr_eq(&full, &reused));
+
+        let mut source = RgbaImage::from_pixel(100, 100, image::Rgba([10, 10, 10, 255]));
+        for y in 25..75 {
+            for x in 25..75 {
+                source.put_pixel(x, y, image::Rgba([200, 60, 40, 255]));
+            }
+        }
+        let fitted = letterbox_rgba_region(Arc::new(source), (25, 25, 50, 50), 200, 100);
+        assert_eq!(fitted.dimensions(), (200, 100));
+        assert_eq!(*fitted.get_pixel(10, 50), image::Rgba([0, 0, 0, 255]));
+        assert_eq!(*fitted.get_pixel(100, 50), image::Rgba([200, 60, 40, 255]));
+        assert_eq!(*fitted.get_pixel(190, 50), image::Rgba([0, 0, 0, 255]));
     }
 
     #[test]

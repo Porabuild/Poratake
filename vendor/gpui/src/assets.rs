@@ -69,6 +69,7 @@ impl PartialEq for RenderImage {
 impl Eq for RenderImage {}
 
 impl RenderImage {
+    #[expect(missing_docs)]
     pub fn allocate_id() -> ImageId {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
         ImageId(NEXT_ID.fetch_add(1, SeqCst))
@@ -84,6 +85,7 @@ impl RenderImage {
         }
     }
 
+    #[expect(missing_docs)]
     pub fn new_streaming(
         id: ImageId,
         revision: u64,
@@ -98,6 +100,7 @@ impl RenderImage {
         }
     }
 
+    #[expect(missing_docs)]
     pub fn revision(&self) -> u64 {
         self.revision
     }

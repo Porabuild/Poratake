@@ -10,6 +10,7 @@ herogpui = "=0.17.0"
 
 [patch.crates-io]
 gpui_renderer_d3d11 = { path = "../../vendor/gpui_renderer_d3d11" }
+gpui_renderer_wgpu = { path = "../../vendor/gpui_renderer_wgpu" }
 gpui = { path = "../../vendor/gpui" }
 gpui_platform_apple = { path = "../../vendor/gpui_platform_apple" }
 gpui_platform_macos = { path = "../../vendor/gpui_platform_macos" }

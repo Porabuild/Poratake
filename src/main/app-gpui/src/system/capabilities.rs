@@ -39,7 +39,11 @@ fn wayland_supported(
     if !capabilities.screen_cast {
         return false;
     }
-    if feature == Feature::ScreenshotWindow && !capabilities.wayland_window_capture {
+    if matches!(
+        feature,
+        Feature::ScreenshotWindow | Feature::InstantReplayActiveWindow
+    ) && !capabilities.wayland_window_capture
+    {
         return false;
     }
     runtime_dependency(feature).is_none_or(|met| met(&capabilities))
@@ -255,8 +259,56 @@ mod tests {
             probes(false, false, false)
         ));
         assert!(LINUX_X11_FEATURES.contains(&Feature::InstantReplayActiveWindow));
-        assert!(!LINUX_WAYLAND_FEATURES.contains(&Feature::InstantReplayActiveWindow));
+        assert!(LINUX_WAYLAND_FEATURES.contains(&Feature::InstantReplayActiveWindow));
         assert!(!HEADLESS_FEATURES.contains(&Feature::InstantReplayActiveWindow));
+        assert!(wayland_supported(
+            Feature::InstantReplayActiveWindow,
+            || {
+                LinuxCapabilities {
+                    screen_cast: true,
+                    ffmpeg_encoder: true,
+                    ocr_engine: false,
+                    global_shortcuts: false,
+                    wayland_window_capture: true,
+                }
+            }
+        ));
+        assert!(!wayland_supported(
+            Feature::InstantReplayActiveWindow,
+            || {
+                LinuxCapabilities {
+                    screen_cast: true,
+                    ffmpeg_encoder: true,
+                    ocr_engine: false,
+                    global_shortcuts: false,
+                    wayland_window_capture: false,
+                }
+            }
+        ));
+        assert!(!wayland_supported(
+            Feature::InstantReplayActiveWindow,
+            || {
+                LinuxCapabilities {
+                    screen_cast: true,
+                    ffmpeg_encoder: false,
+                    ocr_engine: false,
+                    global_shortcuts: false,
+                    wayland_window_capture: true,
+                }
+            }
+        ));
+        assert!(!wayland_supported(
+            Feature::InstantReplayActiveWindow,
+            || {
+                LinuxCapabilities {
+                    screen_cast: false,
+                    ffmpeg_encoder: true,
+                    ocr_engine: false,
+                    global_shortcuts: false,
+                    wayland_window_capture: true,
+                }
+            }
+        ));
         assert!(x11_supported(
             Feature::InstantReplayActiveWindow,
             probes(false, true, false)

@@ -377,27 +377,75 @@ pub(crate) struct AvfVideoDecoder {
 }
 
 impl AvfVideoDecoder {
+    fn open_video_track(
+        path: &Path,
+    ) -> Option<(Retained<AnyObject>, Retained<AnyObject>, u32, u32, Rotation)> {
+        let asset = create_url_asset(path)?;
+        let track = first_track(&asset, unsafe { AVMediaTypeVideo })?;
+        let natural: CGSize = unsafe { msg_send![&*track, naturalSize] };
+        let transform: CGAffineTransform = unsafe { msg_send![&*track, preferredTransform] };
+        let rotation = Rotation::from_transform(transform)?;
+        let mut width = natural.width.round().max(0.0) as u32;
+        let mut height = natural.height.round().max(0.0) as u32;
+        if rotation.swaps_dimensions() {
+            std::mem::swap(&mut width, &mut height);
+        }
+        if width == 0 || height == 0 {
+            return None;
+        }
+        Some((asset, track, width, height, rotation))
+    }
+
+    fn new_shell(
+        asset: Retained<AnyObject>,
+        track: Retained<AnyObject>,
+        info: VideoInfo,
+        rotation: Rotation,
+        pool_capacity: usize,
+    ) -> Self {
+        Self {
+            asset,
+            track,
+            reader: None,
+            info,
+            rotation,
+            current: None,
+            next: None,
+            prefetch: VecDeque::new(),
+            recent: VecDeque::new(),
+            recent_bytes: 0,
+            pool: FramePool::new(pool_capacity),
+            eof: false,
+        }
+    }
+
+    pub(crate) fn first_frame_scaled(path: &Path, max_size: (u32, u32)) -> Option<DecodedFrame> {
+        autoreleasepool(|_| {
+            let (asset, track, width, height, rotation) = Self::open_video_track(path)?;
+            let target_size =
+                crate::video::decoder::resolve_decode_dimensions(width, height, Some(max_size));
+            let info = VideoInfo {
+                width,
+                height,
+                duration: 0.0,
+                frame_rate: 30.0,
+                has_embedded_audio: None,
+            };
+            let mut decoder = Self::new_shell(asset, track, info, rotation, 1);
+            decoder.start_reader_at(0.0)?;
+            let timed = decoder.pull_from_reader(Some(target_size))?;
+            Some(timed.frame)
+        })
+    }
+
     pub(crate) fn open(path: &Path) -> Option<Self> {
         autoreleasepool(|_| {
-            let asset = create_url_asset(path)?;
-            let track = first_track(&asset, unsafe { AVMediaTypeVideo })?;
+            let (asset, track, width, height, rotation) = Self::open_video_track(path)?;
             let audio_track = first_track(&asset, unsafe { AVMediaTypeAudio });
 
-            let natural: CGSize = unsafe { msg_send![&*track, naturalSize] };
-            let transform: CGAffineTransform = unsafe { msg_send![&*track, preferredTransform] };
-            let rotation = Rotation::from_transform(transform)?;
             let nominal_fps: f32 = unsafe { msg_send![&*track, nominalFrameRate] };
             let asset_duration: CMTime = unsafe { msg_send![&*asset, duration] };
             let track_range: CMTimeRange = unsafe { msg_send![&*track, timeRange] };
-
-            let mut width = natural.width.round().max(0.0) as u32;
-            let mut height = natural.height.round().max(0.0) as u32;
-            if rotation.swaps_dimensions() {
-                std::mem::swap(&mut width, &mut height);
-            }
-            if width == 0 || height == 0 {
-                return None;
-            }
 
             let asset_secs = unsafe { CMTimeGetSeconds(asset_duration) };
             let track_secs = unsafe { CMTimeGetSeconds(track_range.duration) };
@@ -423,20 +471,7 @@ impl AvfVideoDecoder {
                 has_embedded_audio: Some(audio_track.is_some()),
             };
 
-            let mut decoder = Self {
-                asset,
-                track,
-                reader: None,
-                info,
-                rotation,
-                current: None,
-                next: None,
-                prefetch: VecDeque::new(),
-                recent: VecDeque::new(),
-                recent_bytes: 0,
-                pool: FramePool::new(8),
-                eof: false,
-            };
+            let mut decoder = Self::new_shell(asset, track, info, rotation, 8);
             decoder.start_reader_at(0.0)?;
             let frame = decoder.pull_from_reader(None)?;
             decoder.record_recent(&frame);

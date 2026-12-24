@@ -1120,4 +1120,40 @@ mod tests {
             third_ptr
         );
     }
+
+    #[test]
+    fn test_update_or_insert_reallocates_on_size_change() {
+        let Some(atlas) = create_atlas().map(Arc::new) else {
+            return;
+        };
+        let key = make_image_key(43, 0);
+        let size_a = size(DevicePixels(640), DevicePixels(360));
+        let size_b = size(DevicePixels(800), DevicePixels(450));
+        let bytes_a = vec![1u8; 640 * 360 * 4];
+        let bytes_b = vec![2u8; 800 * 450 * 4];
+        let bytes_c = vec![3u8; 800 * 450 * 4];
+
+        let tile_a = atlas
+            .update_or_insert(key.clone(), size_a, &bytes_a)
+            .unwrap();
+        assert_eq!(tile_a.bounds.size, size_a);
+
+        let tile_b = atlas
+            .update_or_insert(key.clone(), size_b, &bytes_b)
+            .unwrap();
+        assert_eq!(tile_b.bounds.size, size_b);
+        let ptr_b = atlas
+            .metal_texture(tile_b.texture_id)
+            .map(|t| Retained::as_ptr(&t));
+
+        let tile_c = atlas.update_or_insert(key, size_b, &bytes_c).unwrap();
+        assert_eq!(tile_c.texture_id, tile_b.texture_id);
+        assert_eq!(tile_c.bounds.size, size_b);
+        assert_eq!(
+            atlas
+                .metal_texture(tile_c.texture_id)
+                .map(|t| Retained::as_ptr(&t)),
+            ptr_b
+        );
+    }
 }

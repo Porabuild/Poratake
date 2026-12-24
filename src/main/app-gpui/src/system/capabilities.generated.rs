@@ -104,6 +104,7 @@ pub const LINUX_WAYLAND_FEATURES: &[Feature] = &[
     Feature::AllInOne,
     Feature::Recording,
     Feature::InstantReplay,
+    Feature::InstantReplayActiveWindow,
     Feature::VideoEditor,
     Feature::FreezeScreen,
     Feature::DisplaySelector,

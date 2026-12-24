@@ -39,25 +39,73 @@ struct ItemMedia {
     features: RecordingFeatures,
 }
 
-fn load_media_batch(
-    pending: impl IntoIterator<Item = (String, PathBuf, HistoryItemType)>,
+const MAX_MEDIA_WORKERS: usize = 4;
+
+fn load_media_item(id: String, path: PathBuf, kind: HistoryItemType) -> (String, ItemMedia) {
+    let media = ItemMedia {
+        thumbnail: crate::thumbnails::ensure(&path, kind),
+        features: if kind == HistoryItemType::Video {
+            recording_features(&path)
+        } else {
+            RecordingFeatures::default()
+        },
+    };
+    (id, media)
+}
+
+fn load_media_batch<I>(
+    pending: I,
     canceled: smol::channel::Receiver<()>,
-) -> Vec<(String, ItemMedia)> {
-    pending
-        .into_iter()
-        .take_while(|_| !canceled.is_closed())
-        .map(|(id, path, kind)| {
-            let media = ItemMedia {
-                thumbnail: crate::thumbnails::ensure(&path, kind),
-                features: if kind == HistoryItemType::Video {
-                    recording_features(&path)
-                } else {
-                    RecordingFeatures::default()
-                },
-            };
-            (id, media)
-        })
-        .collect()
+) -> Vec<(String, ItemMedia)>
+where
+    I: IntoIterator<Item = (String, PathBuf, HistoryItemType)>,
+    I::IntoIter: Send,
+{
+    if canceled.is_closed() {
+        return Vec::new();
+    }
+    let worker_count = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(2)
+        .clamp(1, MAX_MEDIA_WORKERS);
+    let source = parking_lot::Mutex::new((pending.into_iter(), 0_usize));
+    let mut results: Vec<(usize, (String, ItemMedia))> = Vec::new();
+    std::thread::scope(|scope| {
+        let source = &source;
+        let handles: Vec<_> = (0..worker_count)
+            .map(|_| {
+                let canceled = canceled.clone();
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    while let Some((index, (id, path, kind))) = {
+                        let mut guard = source.lock();
+                        if canceled.is_closed() {
+                            None
+                        } else {
+                            let next_index = guard.1;
+                            guard.0.next().and_then(|item| {
+                                if canceled.is_closed() {
+                                    return None;
+                                }
+                                guard.1 = next_index + 1;
+                                Some((next_index, item))
+                            })
+                        }
+                    } {
+                        local.push((index, load_media_item(id, path, kind)));
+                    }
+                    local
+                })
+            })
+            .collect();
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                results.extend(local);
+            }
+        }
+    });
+    results.sort_unstable_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, entry)| entry).collect()
 }
 
 pub struct HistoryWindow {
@@ -397,7 +445,7 @@ impl HistoryWindow {
         window.remove_window();
     }
 
-    fn load_media(&mut self, cx: &mut Context<Self>) {
+    fn pending_media(&self, cx: &App) -> Vec<(String, PathBuf, HistoryItemType)> {
         let mut seen = std::collections::HashSet::new();
         let mut pending = Vec::new();
         for item in self.visible(cx) {
@@ -418,6 +466,11 @@ impl HistoryWindow {
                 ));
             }
         }
+        pending
+    }
+
+    fn load_media(&mut self, cx: &mut Context<Self>) {
+        let pending = self.pending_media(cx);
         if pending.is_empty() {
             return;
         }
@@ -833,11 +886,16 @@ impl HistoryWindow {
         .detach();
     }
 
+    fn begin_clear_all(&mut self) {
+        self.media_cancel.take();
+        self.mutation_status = Some("Clearing history…");
+    }
+
     pub fn clear_all(&mut self, cx: &mut Context<Self>) {
         if !self.can_mutate() {
             return;
         }
-        self.mutation_status = Some("Clearing history…");
+        self.begin_clear_all();
         cx.notify();
         cx.spawn(async move |entity, cx| {
             let result = cx
@@ -898,16 +956,21 @@ impl HistoryWindow {
             let _ = entity.update(cx, |this, cx| {
                 this.mutation_status = None;
                 let Some(retained) = retained else {
+                    if !this.closing && !this.items.is_empty() {
+                        this.load_media(cx);
+                    }
                     cx.notify();
                     return;
                 };
                 let retained_ids: std::collections::HashSet<_> =
                     retained.iter().map(|item| item.id.clone()).collect();
                 this.items = retained;
+                this.media.retain(|id, _| retained_ids.contains(id));
                 if this.items.is_empty() {
                     this.media_cancel.take();
+                } else if !this.closing {
+                    this.load_media(cx);
                 }
-                this.media.retain(|id, _| retained_ids.contains(id));
                 this.selected_index = 0;
                 this.scroll_to_top();
                 cx.notify();
@@ -2768,5 +2831,100 @@ mod tests {
 
         assert!(visual.debug_bounds("history-row-item-0").is_some());
         assert!(visual.debug_bounds("history-row-item-49").is_none());
+    }
+
+    #[herogpui::test]
+    fn load_media_batch_preserves_visible_first_order_and_cancels_cleanly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(ConfigStore::load_at(directory.path().join("config.json")).unwrap());
+        cx.update(|cx| crate::state::set_test_state(cx, store.clone()));
+
+        let mut items = Vec::with_capacity(30);
+        for index in 0..30 {
+            let file_path = directory.path().join(format!("shot-{index:02}.png"));
+            image::RgbaImage::from_pixel(16, 16, image::Rgba([index as u8 * 7, 120, 200, 255]))
+                .save(&file_path)
+                .unwrap();
+            items.push(HistoryItem {
+                id: format!("item-{index:02}"),
+                timestamp: 100 - index as i64,
+                original_path: file_path.to_string_lossy().into_owned(),
+                r#type: HistoryItemType::Screenshot,
+                editor_state: None,
+                duration: None,
+                pinned: index >= 26,
+            });
+        }
+
+        let (history, visual) = herogpui::test::open_window(cx, |window, cx| {
+            let mut history = HistoryWindow::new(store.clone(), window, cx);
+            history.loading = false;
+            history.items = items.clone();
+            history.filter = HistoryFilter::Pinned;
+            history.sort_order = HistorySortOrder::Newest;
+            history
+        });
+
+        let (cancel, canceled) = smol::channel::bounded(1);
+        let ordered_pending = history.read_with(visual, |history, cx| history.pending_media(cx));
+        assert_eq!(ordered_pending.len(), 30);
+        assert_eq!(ordered_pending[0].0, "item-26");
+        assert_eq!(ordered_pending[3].0, "item-29");
+        assert_eq!(ordered_pending[4].0, "item-00");
+        let loaded = load_media_batch(ordered_pending.clone(), canceled.clone());
+        assert_eq!(loaded.len(), 30);
+        assert_eq!(loaded[0].0, "item-26");
+        assert_eq!(loaded[3].0, "item-29");
+        assert_eq!(loaded[4].0, "item-00");
+        assert!(loaded.iter().all(|(_, media)| media.thumbnail.is_some()));
+
+        drop(cancel);
+        let cancelled = load_media_batch(ordered_pending, canceled);
+        assert!(cancelled.is_empty());
+
+        visual.update(|_, cx| {
+            history.update(cx, |history, cx| {
+                history.load_media(cx);
+                assert!(history.media_cancel.is_some());
+            });
+        });
+        visual.run_until_parked();
+        history.read_with(visual, |history, _| {
+            assert_eq!(history.media.len(), 30);
+        });
+
+        visual.update(|_, cx| {
+            history.update(cx, |history, cx| {
+                history.media.clear();
+                history.load_media(cx);
+                assert!(history.media_cancel.is_some());
+                history.begin_clear_all();
+                assert!(history.media_cancel.is_none());
+            });
+        });
+        visual.run_until_parked();
+
+        visual.update(|window, cx| {
+            history.update(cx, |history, cx| {
+                history.mutation_status = None;
+                history.media.clear();
+                history.load_media(cx);
+                assert!(history.media_cancel.is_some());
+                history.close(window, cx);
+                assert!(history.closing);
+                assert!(history.media_cancel.is_none());
+                assert!(history.media.is_empty());
+            });
+        });
+        visual.run_until_parked();
+        history.read_with(visual, |history, _| {
+            assert!(history.media.is_empty());
+        });
+
+        for item in &items {
+            crate::thumbnails::remove(std::path::Path::new(&item.original_path));
+        }
     }
 }
