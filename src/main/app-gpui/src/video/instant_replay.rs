@@ -182,6 +182,22 @@ pub(crate) fn build_start_request(
     dark: bool,
     accent_hex: String,
 ) -> InstantReplayStartRequest {
+    build_start_request_with_active_window_support(
+        config,
+        supports_mkv,
+        is_supported(Feature::InstantReplayActiveWindow),
+        dark,
+        accent_hex,
+    )
+}
+
+fn build_start_request_with_active_window_support(
+    config: &SettingsConfig,
+    supports_mkv: bool,
+    supports_active_window: bool,
+    dark: bool,
+    accent_hex: String,
+) -> InstantReplayStartRequest {
     let mut recording = config.recording.clone();
     recording.normalize();
     let (output_width, output_height) =
@@ -194,7 +210,7 @@ pub(crate) fn build_start_request(
         .saturating_mul(1_000);
     let container =
         crate::video::recorder::resolved_direct_container(&recording.container, supports_mkv);
-    let source_mode = if is_supported(Feature::InstantReplayActiveWindow) {
+    let source_mode = if supports_active_window {
         poratake_daemon_common::contract::normalize_replay_source_mode(
             &recording.instant_replay.source_mode,
         )
@@ -905,7 +921,13 @@ mod tests {
         assert_eq!(mkv_request.container.as_deref(), Some("mkv"));
 
         config.recording.instant_replay.source_mode = "active-window".into();
-        let active_req = build_start_request(&config, false, true, "#3b82f6".into());
+        let active_req = build_start_request_with_active_window_support(
+            &config,
+            false,
+            true,
+            true,
+            "#3b82f6".into(),
+        );
         assert!(active_req.validate().is_ok());
         assert_eq!(active_req.source_mode.as_deref(), Some("active-window"));
         assert!(active_req
@@ -913,6 +935,16 @@ mod tests {
             .as_deref()
             .is_some_and(|pids| pids.contains(&std::process::id())));
         assert_eq!(active_req.quality_preset.as_deref(), Some("custom"));
+
+        let fallback_req = build_start_request_with_active_window_support(
+            &config,
+            false,
+            false,
+            true,
+            "#3b82f6".into(),
+        );
+        assert_eq!(fallback_req.source_mode.as_deref(), Some("display"));
+        assert!(fallback_req.excluded_pids.is_none());
     }
 
     #[test]
@@ -964,7 +996,13 @@ mod tests {
 
         let mut source_mode_config = config.clone();
         source_mode_config.recording.instant_replay.source_mode = "active-window".into();
-        let active_mode = build_start_request(&source_mode_config, true, true, "#3b82f6".into());
+        let active_mode = build_start_request_with_active_window_support(
+            &source_mode_config,
+            true,
+            true,
+            true,
+            "#3b82f6".into(),
+        );
         assert!(capture_pipeline_changed(&base, &active_mode));
 
         let mut preset_config = config.clone();

@@ -296,6 +296,33 @@ pub(super) fn encode(
         )?;
     }
 
+    let result = run_overlapped_frames(
+        session,
+        first_frame_duration,
+        &mut |frame| {
+            let mut buffer = encoder.take_reusable_buffer();
+            bgra_into(&frame, &mut buffer);
+            crate::video::composition::recycle_scratch_pixmap(frame);
+            encoder.write_frame(buffer)
+        },
+        progress,
+        should_cancel,
+    );
+    if result.is_err() {
+        drop(encoder);
+        return result;
+    }
+
+    encoder.finish_cancellable(should_cancel)
+}
+
+fn run_overlapped_frames(
+    session: &mut Session<'_>,
+    first_frame_duration: f64,
+    write_frame: &mut dyn FnMut(Pixmap) -> Result<(), String>,
+    progress: &mut dyn FnMut(f32),
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<(), String> {
     let mut pending = (session.total_frames > 0).then(|| {
         session.start_decode_for_time(
             first_frame_duration,
@@ -308,7 +335,6 @@ pub(super) fn encode(
     for index in 0..session.total_frames {
         if should_cancel() {
             drop(pending);
-            drop(encoder);
             return Err("the export was cancelled".to_string());
         }
 
@@ -335,15 +361,12 @@ pub(super) fn encode(
         }
 
         let frame = session.render_current(timeline_time)?;
-        let mut buffer = encoder.take_reusable_buffer();
-        bgra_into(&frame, &mut buffer);
-        crate::video::composition::recycle_scratch_pixmap(frame);
-        encoder.write_frame(buffer)?;
+        write_frame(frame)?;
         progress((index + 1) as f32 / session.total_frames as f32);
     }
 
     drop(pending);
-    encoder.finish_cancellable(should_cancel)
+    Ok(())
 }
 
 fn write_export_audio(
@@ -758,19 +781,14 @@ mod tests {
             last_video_time: None,
             last_camera_time: None,
         };
-        let dir = tempfile::tempdir().unwrap();
-        let request = Request {
-            project: dir.path().to_path_buf(),
-            output: dir.path().join("cancelled.mp4"),
-            state,
-        };
         let cancelled = AtomicBool::new(false);
-        let result = encode(
-            &request,
-            &request.output,
+        let mut written_frames = 0_usize;
+        let result = run_overlapped_frames(
             &mut session,
-            EncodeOptions {
-                include_audio: false,
+            0.0,
+            &mut |_| {
+                written_frames += 1;
+                Ok(())
             },
             &mut |_| {
                 cancelled.store(true, Ordering::Release);
@@ -778,5 +796,6 @@ mod tests {
             &|| cancelled.load(Ordering::Acquire),
         );
         assert_eq!(result, Err("the export was cancelled".to_string()));
+        assert_eq!(written_frames, 1);
     }
 }
