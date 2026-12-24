@@ -996,21 +996,18 @@ fn open_capture_source(
                         active_atom,
                         pid_atom,
                         &excluded,
+                    ) && let Ok(captured) = capture_x11_drawable(
+                        &region.connection,
+                        screen,
+                        xcb::x::Drawable::Window(window),
+                        0,
+                        0,
+                        width,
+                        height,
                     ) {
-                        if let Ok(captured) = capture_x11_drawable(
-                            &region.connection,
-                            screen,
-                            xcb::x::Drawable::Window(window),
-                            0,
-                            0,
-                            width,
-                            height,
-                        ) {
-                            let fitted =
-                                Arc::new(letterbox_rgba_into(&captured, target_w, target_h));
-                            last_frame = Some(fitted.clone());
-                            return Ok(fitted);
-                        }
+                        let fitted = Arc::new(letterbox_rgba_into(&captured, target_w, target_h));
+                        last_frame = Some(fitted.clone());
+                        return Ok(fitted);
                     }
                     if let Some(previous) = last_frame.clone() {
                         return Ok(previous);
