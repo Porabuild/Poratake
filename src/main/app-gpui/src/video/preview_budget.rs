@@ -69,10 +69,11 @@ pub fn adjust_preview_quality(
     budget: Duration,
 ) -> (usize, u16) {
     let render_elapsed = elapsed.saturating_sub(decode_wait);
-    if render_elapsed > budget && index > 0 {
+    let severe_stall = elapsed > budget.mul_f32(2.0);
+    if (render_elapsed > budget || severe_stall) && index > 0 {
         return (index - 1, 0);
     }
-    if render_elapsed >= budget.mul_f32(0.65) {
+    if render_elapsed >= budget.mul_f32(0.65) || elapsed > budget.mul_f32(1.25) {
         return (index, 0);
     }
     let fast_frames = fast_frames.saturating_add(1);

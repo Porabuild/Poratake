@@ -68,20 +68,17 @@ pub fn sample_rect(
 /// Crops the capture to `key`, blurs it, and uploads it. Returns the existing
 /// backdrop untouched when the key has not moved.
 pub(crate) fn build(
-    cached: Option<ZoomBackdrop>,
     key: BackdropKey,
     base: &crate::editor::base_image::BaseImage,
 ) -> Option<ZoomBackdrop> {
-    if let Some(existing) = cached {
-        if existing.key == key {
-            return Some(existing);
-        }
-    }
-
     let crop = base.rgba_crop(key.x as u32, key.y as u32, key.width, key.height);
     let mut pixmap = crate::editor::export::from_rgba(&crop)?;
     crate::render::blur::blur(&mut pixmap, BLUR_SIGMA);
-    let blurred = crate::editor::export::to_rgba(&pixmap);
+    let blurred = image::RgbaImage::from_raw(
+        pixmap.width(),
+        pixmap.height(),
+        crate::video::composition::opaque::bgra(&pixmap),
+    )?;
 
     let frame = image::Frame::new(blurred);
     Some(ZoomBackdrop {
@@ -144,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn the_blur_is_rebuilt_only_when_the_sampled_region_moves() {
+    fn builds_a_blurred_backdrop_for_the_requested_region() {
         let base = crate::editor::base_image::BaseImage::new(image::RgbaImage::new(200, 200));
         let key = BackdropKey {
             x: 10,
@@ -152,19 +149,27 @@ mod tests {
             width: 40,
             height: 20,
         };
-        let first = build(None, key, &base).expect("built");
-        // Held for the whole test: without a live strong reference the first
-        // allocation can be freed and the rebuilt one handed the same address,
-        // which would make the final assertion fail at random.
-        let held = first.image();
-        let pointer = Arc::as_ptr(&held);
-        // Same key: the identical upload is reused.
-        let again = build(Some(first), key, &base).expect("reused");
-        assert_eq!(Arc::as_ptr(&again.image), pointer);
-        // Moved: a fresh one.
-        let moved = BackdropKey { x: 20, ..key };
-        let rebuilt = build(Some(again), moved, &base).expect("rebuilt");
-        assert_ne!(Arc::as_ptr(&rebuilt.image), pointer);
-        drop(held);
+        let built = build(key, &base).expect("built");
+        assert_eq!(built.key(), key);
+        assert_eq!(built.image().size(0).width.0, 40);
+        assert_eq!(built.image().size(0).height.0, 20);
+    }
+
+    #[test]
+    fn outputs_bgra_pixels_without_swapping_red_and_blue() {
+        let mut solid_red = image::RgbaImage::new(32, 32);
+        for pixel in solid_red.pixels_mut() {
+            *pixel = image::Rgba([255, 0, 0, 255]);
+        }
+        let base = crate::editor::base_image::BaseImage::new(solid_red);
+        let key = BackdropKey {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 32,
+        };
+        let backdrop = build(key, &base).expect("built");
+        let bytes = backdrop.image().as_bytes(0).expect("bytes").to_vec();
+        assert_eq!(&bytes[..4], &[0, 0, 255, 255]);
     }
 }

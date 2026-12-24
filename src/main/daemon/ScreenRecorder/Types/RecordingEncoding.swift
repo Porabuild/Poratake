@@ -191,24 +191,25 @@ enum RecordingEncoding {
         qualityPreset: String,
         codec: String
     ) -> Int {
-        let pixels = Double(max(1, width)) * Double(max(1, height))
-        let fpsWeight = Double(min(max(fps, 1), 240)) + 30.0
-        let baseKbps = (pixels * fpsWeight) / 12_500.0
+        let pixels = max(1.0, Double(max(1, width)) * Double(max(1, height)))
+        let pixelFactor = pow(pixels / 2_073_600.0, 0.85)
+        let fpsFactor = pow(Double(min(max(fps, 1), 240)) / 60.0, 0.65)
+        let baseKbps = 12_000.0 * pixelFactor * fpsFactor
         let presetMultiplier: Double
         switch qualityPreset {
         case "low":
-            presetMultiplier = 0.55
+            presetMultiplier = 0.60
         case "high":
-            presetMultiplier = 1.60
+            presetMultiplier = 1.50
         default:
             presetMultiplier = 1.0
         }
         let codecMultiplier: Double
         switch codec {
         case "av1":
-            codecMultiplier = 0.60
+            codecMultiplier = 0.58
         case "hevc":
-            codecMultiplier = 0.72
+            codecMultiplier = 0.70
         case "prores":
             codecMultiplier = 4.0
         default:
@@ -223,10 +224,20 @@ enum RecordingEncoding {
         width: Int,
         height: Int,
         fps: Int,
+        requestedCodec: String = "h264",
+        activeCodec: String,
         qualityPreset: String?,
-        codec: String,
         bitrateKbps: Int?
     ) -> Int {
+        if requestedCodec == "auto", let preset = qualityPreset {
+            return recordingBitrateKbps(
+                width: width,
+                height: height,
+                fps: fps,
+                qualityPreset: preset,
+                codec: activeCodec
+            )
+        }
         if let bitrateKbps {
             return min(max(bitrateKbps, 500), 200_000)
         }
@@ -235,7 +246,7 @@ enum RecordingEncoding {
             height: height,
             fps: fps,
             qualityPreset: qualityPreset ?? "medium",
-            codec: codec
+            codec: activeCodec
         )
     }
 
@@ -257,6 +268,7 @@ enum RecordingEncoding {
         frameRate: Int,
         bitrateKbps: Int?,
         qualityPreset: String? = nil,
+        requestedCodec: String? = nil,
         codecName overrideCodecName: String? = nil
     ) -> [String: Any] {
         if codec == .proRes422 {
@@ -271,8 +283,9 @@ enum RecordingEncoding {
             width: width,
             height: height,
             fps: frameRate,
+            requestedCodec: requestedCodec ?? resolvedCodec,
+            activeCodec: resolvedCodec,
             qualityPreset: qualityPreset,
-            codec: resolvedCodec,
             bitrateKbps: bitrateKbps
         ) * 1000
         var compression: [String: Any] = [

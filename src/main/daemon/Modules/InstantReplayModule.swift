@@ -7,8 +7,8 @@ final class InstantReplayModule: Module {
 
     private static let allowedCodecs: Set<String> = ["auto", "h264", "hevc", "av1"]
     private static let allowedContainers: Set<String> = ["mp4", "mkv", "mov"]
-    private static let allowedSourceModes: Set<String> = ["display", "active-window"]
-    private static let allowedQualityPresets: Set<String> = ["low", "medium", "high", "custom"]
+    private static let allowedCaptureModes: Set<String> = ["display", "active-window"]
+    private static let allowedQualityPresets: Set<String> = ["low", "medium", "high"]
 
     private let recorder = InstantReplayRecorder()
 
@@ -178,34 +178,29 @@ final class InstantReplayModule: Module {
             config.displayID = CGDirectDisplayID(displayId)
         }
 
-        switch parseOptionalAllowedString(params["sourceMode"], allowed: allowedSourceModes, message: "sourceMode must be display or active-window") {
+        switch parseOptionalInt(params["frameRate"], range: 1...240, field: "frameRate") {
         case .failure(let error): return .failure(error)
-        case .success(let mode): if let mode { config.sourceMode = mode }
+        case .success(let fps): if let fps { config.frameRate = fps }
         }
 
-        if let rawExcluded = params["excludedPids"], !(rawExcluded.value is NSNull) {
-            guard let values = rawExcluded.value as? [Any] else {
+        switch parseOptionalAllowedString(params["captureMode"], allowed: allowedCaptureModes, message: "captureMode must be display or active-window") {
+        case .failure(let error): return .failure(error)
+        case .success(let mode): if let mode { config.captureMode = mode }
+        }
+
+        if let rawExcludedPids = params["excludedPids"], !(rawExcludedPids.value is NSNull) {
+            guard let items = rawExcludedPids.array() else {
                 return .failure(ValidationError(message: "excludedPids must be an array of unsigned integers"))
             }
-            var pids: [pid_t] = []
-            pids.reserveCapacity(values.count)
-            for item in values {
-                guard let integer = item as? Int, let pid = pid_t(exactly: integer), pid >= 0 else {
-                    return .failure(ValidationError(message: "excludedPids must contain unsigned integers"))
+            var pids: [UInt32] = []
+            pids.reserveCapacity(items.count)
+            for item in items {
+                guard let number = item as? Int, let pid = UInt32(exactly: number) else {
+                    return .failure(ValidationError(message: "excludedPids must be an array of unsigned integers"))
                 }
                 pids.append(pid)
             }
             config.excludedPids = pids
-        }
-
-        switch parseOptionalAllowedString(params["qualityPreset"], allowed: allowedQualityPresets, message: "qualityPreset must be low, medium, high, or custom") {
-        case .failure(let error): return .failure(error)
-        case .success(let preset): config.qualityPreset = preset
-        }
-
-        switch parseOptionalInt(params["frameRate"], range: 1...240, field: "frameRate") {
-        case .failure(let error): return .failure(error)
-        case .success(let fps): if let fps { config.frameRate = fps }
         }
 
         switch parseOptionalAllowedString(params["codec"], allowed: allowedCodecs, message: "codec must be auto, h264, hevc, or av1") {
@@ -216,6 +211,11 @@ final class InstantReplayModule: Module {
         switch parseOptionalAllowedString(params["container"], allowed: allowedContainers, message: "container must be mp4, mkv, or mov") {
         case .failure(let error): return .failure(error)
         case .success(let container): config.container = container
+        }
+
+        switch parseOptionalAllowedString(params["qualityPreset"], allowed: allowedQualityPresets, message: "qualityPreset must be low, medium, or high") {
+        case .failure(let error): return .failure(error)
+        case .success(let preset): config.qualityPreset = preset
         }
 
         switch parseOptionalInt(params["bitrateKbps"], range: 500...200_000, field: "bitrateKbps") {

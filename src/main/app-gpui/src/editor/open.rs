@@ -18,10 +18,11 @@ pub fn open_clipboard(cx: &mut App) {
             .spawn(async move {
                 let buffer = crate::render::images::decode(&image.bytes)
                     .context("The clipboard image could not be decoded")?;
+                let rgba = buffer.into_rgba8();
                 let path = resolve_destination();
                 let temporary = crate::capture::prepare_screenshot(&path)?;
                 let format = crate::render::images::ImageOutputFormat::from_path(&path);
-                if let Err(error) = format.save(&buffer.into_rgba8(), &temporary) {
+                if let Err(error) = format.save(&rgba, &temporary) {
                     let _ = std::fs::remove_file(&temporary);
                     return Err(error).context("Could not write the clipboard image");
                 }
@@ -31,7 +32,7 @@ pub fn open_clipboard(cx: &mut App) {
                     })?
                     .to_string_lossy()
                     .into_owned();
-                let prepared = PreparedScreenshot::open(&path);
+                let prepared = Ok(PreparedScreenshot::from_rgba(rgba));
                 Ok((path, prepared))
             })
             .await;

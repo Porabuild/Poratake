@@ -224,6 +224,7 @@ fn run_gif_direct(
         );
         elapsed_centiseconds = next_centiseconds;
         let frame = image::Frame::from_parts(to_opaque_rgba_buffer(&composed), 0, 0, delay);
+        crate::video::composition::recycle_scratch_pixmap(composed);
         encoder
             .encode_frame(frame)
             .map_err(|error| format!("could not write a frame: {error}"))?;

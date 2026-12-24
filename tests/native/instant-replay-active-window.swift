@@ -15,61 +15,79 @@ struct InstantReplayActiveWindowTests {
             width: 1920,
             height: 1080,
             fps: 60,
+            requestedCodec: "auto",
+            activeCodec: "h264",
             qualityPreset: "low",
-            codec: "h264",
             bitrateKbps: nil
         )
         let medH264 = RecordingEncoding.effectiveVideoBitrateKbps(
             width: 1920,
             height: 1080,
             fps: 60,
+            requestedCodec: "auto",
+            activeCodec: "h264",
             qualityPreset: "medium",
-            codec: "h264",
-            bitrateKbps: nil
+            bitrateKbps: 12_000
         )
         let highH264 = RecordingEncoding.effectiveVideoBitrateKbps(
             width: 1920,
             height: 1080,
             fps: 60,
+            requestedCodec: "auto",
+            activeCodec: "h264",
             qualityPreset: "high",
-            codec: "h264",
             bitrateKbps: nil
         )
         let medHevc = RecordingEncoding.effectiveVideoBitrateKbps(
             width: 1920,
             height: 1080,
             fps: 60,
+            requestedCodec: "auto",
+            activeCodec: "hevc",
             qualityPreset: "medium",
-            codec: "hevc",
-            bitrateKbps: nil
+            bitrateKbps: 12_000
         )
         let medAv1 = RecordingEncoding.effectiveVideoBitrateKbps(
             width: 1920,
             height: 1080,
             fps: 60,
+            requestedCodec: "auto",
+            activeCodec: "av1",
             qualityPreset: "medium",
-            codec: "av1",
-            bitrateKbps: nil
+            bitrateKbps: 12_000
         )
         let explicit = RecordingEncoding.effectiveVideoBitrateKbps(
             width: 1920,
             height: 1080,
             fps: 60,
-            qualityPreset: "custom",
-            codec: "h264",
+            requestedCodec: "auto",
+            activeCodec: "hevc",
+            qualityPreset: nil,
             bitrateKbps: 12_345
         )
+        let explicitCodec = RecordingEncoding.effectiveVideoBitrateKbps(
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            requestedCodec: "hevc",
+            activeCodec: "hevc",
+            qualityPreset: "medium",
+            bitrateKbps: 25_000
+        )
 
+        require(medH264 == 12_000, "1080p60 medium H.264 must be 12_000 kbps")
         require(lowH264 < medH264 && medH264 < highH264, "qualityPreset should scale bitrate monotonically")
-        require(medAv1 < medHevc && medHevc < medH264, "codec should scale bitrate identically to contract")
-        require(explicit == 12_345, "explicit bitrateKbps override must win")
+        require(medAv1 < medHevc && medHevc < medH264, "auto codec should scale bitrate identically to contract")
+        require(explicit == 12_345, "explicit bitrateKbps override must win when qualityPreset is nil")
+        require(explicitCodec == 25_000, "explicit codec must honor bitrateKbps override")
         require(
             RecordingEncoding.effectiveVideoBitrateKbps(
                 width: 1920,
                 height: 1080,
                 fps: 60,
+                requestedCodec: "h264",
+                activeCodec: "h264",
                 qualityPreset: nil,
-                codec: "h264",
                 bitrateKbps: nil
             ) == medH264,
             "nil qualityPreset must default to medium"

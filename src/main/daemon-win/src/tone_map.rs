@@ -1,6 +1,8 @@
 use crate::display_color::{DisplayTransfer, TRANSFER_LEVELS};
 use poratake_daemon_common::geometry::fit_rect;
+use std::cell::Cell;
 use std::ffi::CStr;
+use std::sync::LazyLock;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
@@ -111,7 +113,7 @@ float4 FitPixelMain(FitVertex input) : SV_TARGET
 const LETTERBOX_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Params {
     offset_x: i32,
     offset_y: i32,
@@ -120,7 +122,7 @@ struct Params {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct FitParams {
     source_origin: [f32; 2],
     source_extent: [f32; 2],
@@ -239,25 +241,54 @@ fn transfer_view(
     view.ok_or_else(|| "The display transfer view was not created".to_string())
 }
 
+struct CachedBytecode {
+    tone_vs: Result<Vec<u8>, String>,
+    tone_ps: Result<Vec<u8>, String>,
+    fit_vs: Result<Vec<u8>, String>,
+    fit_ps: Result<Vec<u8>, String>,
+}
+
+fn compile_bytes(entry: &CStr, target: &CStr) -> Result<Vec<u8>, String> {
+    let blob = compile(entry, target)?;
+    Ok(blob_bytes(&blob).to_vec())
+}
+
+static SHADER_CACHE: LazyLock<CachedBytecode> = LazyLock::new(|| CachedBytecode {
+    tone_vs: compile_bytes(c"VertexMain", c"vs_5_0"),
+    tone_ps: compile_bytes(c"PixelMain", c"ps_5_0"),
+    fit_vs: compile_bytes(c"FitVertexMain", c"vs_5_0"),
+    fit_ps: compile_bytes(c"FitPixelMain", c"ps_5_0"),
+});
+
 fn create_shaders(
     device: &ID3D11Device,
-    vertex_entry: &CStr,
-    pixel_entry: &CStr,
+    is_fit: bool,
     label: &str,
 ) -> Result<(ID3D11VertexShader, ID3D11PixelShader), String> {
-    let vertex_code = compile(vertex_entry, c"vs_5_0")?;
-    let pixel_code = compile(pixel_entry, c"ps_5_0")?;
+    let (vertex_code, pixel_code) = if is_fit {
+        (
+            SHADER_CACHE.fit_vs.as_deref(),
+            SHADER_CACHE.fit_ps.as_deref(),
+        )
+    } else {
+        (
+            SHADER_CACHE.tone_vs.as_deref(),
+            SHADER_CACHE.tone_ps.as_deref(),
+        )
+    };
+    let vertex_code = vertex_code.map_err(Clone::clone)?;
+    let pixel_code = pixel_code.map_err(Clone::clone)?;
 
     let mut vertex = None;
     unsafe {
         device
-            .CreateVertexShader(blob_bytes(&vertex_code), None, Some(&mut vertex))
+            .CreateVertexShader(vertex_code, None, Some(&mut vertex))
             .map_err(|error| format!("Failed to create {label} vertex shader: {error}"))?;
     }
     let mut pixel = None;
     unsafe {
         device
-            .CreatePixelShader(blob_bytes(&pixel_code), None, Some(&mut pixel))
+            .CreatePixelShader(pixel_code, None, Some(&mut pixel))
             .map_err(|error| format!("Failed to create {label} pixel shader: {error}"))?;
     }
 
@@ -310,18 +341,20 @@ pub struct ToneMapStage {
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
     params: ID3D11Buffer,
+    last_params: Cell<Option<Params>>,
     transfer: ID3D11ShaderResourceView,
     inverse_white_scale: f32,
 }
 
 impl ToneMapStage {
     pub fn new(device: &ID3D11Device, transfer: &DisplayTransfer) -> Result<Self, String> {
-        let (vertex, pixel) = create_shaders(device, c"VertexMain", c"PixelMain", "tone map")?;
+        let (vertex, pixel) = create_shaders(device, false, "tone map")?;
 
         Ok(Self {
             vertex,
             pixel,
             params: create_constants(device, std::mem::size_of::<Params>(), "tone map")?,
+            last_params: Cell::new(None),
             transfer: transfer_view(device, transfer)?,
             inverse_white_scale: 1.0 / transfer.white(),
         })
@@ -343,7 +376,10 @@ impl ToneMapStage {
         };
 
         unsafe {
-            upload_constants(context, &self.params, &params, "tone map")?;
+            if self.last_params.get() != Some(params) {
+                upload_constants(context, &self.params, &params, "tone map")?;
+                self.last_params.set(Some(params));
+            }
 
             context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
             context.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -378,6 +414,7 @@ pub struct FitStage {
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
     params: ID3D11Buffer,
+    last_params: Cell<Option<FitParams>>,
     sampler: ID3D11SamplerState,
     transfer: Option<ID3D11ShaderResourceView>,
     inverse_white_scale: f32,
@@ -385,7 +422,7 @@ pub struct FitStage {
 
 impl FitStage {
     pub fn new(device: &ID3D11Device, transfer: Option<&DisplayTransfer>) -> Result<Self, String> {
-        let (vertex, pixel) = create_shaders(device, c"FitVertexMain", c"FitPixelMain", "fit")?;
+        let (vertex, pixel) = create_shaders(device, true, "fit")?;
         let descriptor = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
             AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -415,10 +452,29 @@ impl FitStage {
             vertex,
             pixel,
             params: create_constants(device, std::mem::size_of::<FitParams>(), "fit")?,
+            last_params: Cell::new(None),
             sampler: sampler.ok_or("The fit sampler was not created")?,
             transfer,
             inverse_white_scale,
         })
+    }
+
+    pub fn set_transfer(
+        &mut self,
+        device: &ID3D11Device,
+        transfer: Option<&DisplayTransfer>,
+    ) -> Result<(), String> {
+        let (view, inverse_white_scale) = match transfer {
+            Some(transfer) => (
+                Some(transfer_view(device, transfer)?),
+                1.0 / transfer.white(),
+            ),
+            None => (None, 0.0),
+        };
+        self.transfer = view;
+        self.inverse_white_scale = inverse_white_scale;
+        self.last_params.set(None);
+        Ok(())
     }
 
     pub fn run(
@@ -456,11 +512,20 @@ impl FitStage {
             padding: 0.0,
         };
 
+        let covers_full = fit.x <= 0.5
+            && fit.y <= 0.5
+            && fit.width >= frame.0 as f64 - 0.5
+            && fit.height >= frame.1 as f64 - 0.5;
         unsafe {
-            upload_constants(context, &self.params, &params, "fit")?;
+            if self.last_params.get() != Some(params) {
+                upload_constants(context, &self.params, &params, "fit")?;
+                self.last_params.set(Some(params));
+            }
 
             context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
-            context.ClearRenderTargetView(target, &LETTERBOX_COLOR);
+            if !covers_full {
+                context.ClearRenderTargetView(target, &LETTERBOX_COLOR);
+            }
             context.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 TopLeftX: fit.x as f32,
                 TopLeftY: fit.y as f32,

@@ -111,15 +111,17 @@ type SetWindowCompositionAttributeFn =
 const FUNCTION_NAME: &[u8] = b"SetWindowCompositionAttribute\0";
 
 fn resolve() -> Option<SetWindowCompositionAttributeFn> {
-    use windows::core::{w, PCSTR};
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    static RESOLVED: std::sync::LazyLock<Option<SetWindowCompositionAttributeFn>> =
+        std::sync::LazyLock::new(|| {
+            use windows::core::{w, PCSTR};
+            use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
-    let module = unsafe { GetModuleHandleW(w!("user32.dll")) }.ok()?;
-    let address = unsafe { GetProcAddress(module, PCSTR(FUNCTION_NAME.as_ptr())) }?;
-    let entry_point = address as *const core::ffi::c_void;
-    // A Win32 entry point and a function pointer to it are the same width on
-    // every platform this shell builds for.
-    Some(unsafe { std::mem::transmute_copy(&entry_point) })
+            let module = unsafe { GetModuleHandleW(w!("user32.dll")) }.ok()?;
+            let address = unsafe { GetProcAddress(module, PCSTR(FUNCTION_NAME.as_ptr())) }?;
+            let entry_point = address as *const core::ffi::c_void;
+            Some(unsafe { std::mem::transmute_copy(&entry_point) })
+        });
+    *RESOLVED
 }
 
 /// Removes the window's accent policy, and with it the top-edge highlight that

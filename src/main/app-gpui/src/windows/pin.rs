@@ -253,17 +253,25 @@ impl PinWindow {
 
     fn copy_image(&self, cx: &mut App) {
         let image_size = self.image.size(0);
-        let Some(bytes) = self.image.as_bytes(0) else {
+        let Some(bytes) = self.image.as_bytes(0).map(<[u8]>::to_vec) else {
             return;
         };
-        let Ok(png) = crate::render::images::encode_bgra_srgb_png(
-            image_size.width.0 as u32,
-            image_size.height.0 as u32,
-            bytes,
-        ) else {
-            return;
-        };
-        crate::system::clipboard::ClipboardService::write_png(cx, png);
+        let width = image_size.width.0 as u32;
+        let height = image_size.height.0 as u32;
+        cx.spawn(async move |cx| {
+            let png =
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::render::images::encode_bgra_srgb_png(width, height, &bytes)
+                    })
+                    .await;
+            if let Ok(png) = png {
+                cx.update(|cx| {
+                    crate::system::clipboard::ClipboardService::write_png(cx, png);
+                });
+            }
+        })
+        .detach();
     }
 
     fn flip_horizontally(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -24,15 +24,31 @@ const MIN_PREVIEW_DECODE_HEIGHT: u32 = 720;
 const INITIAL_PREVIEW_DECODE_SIZE: (u32, u32) = (1920, 1080);
 
 pub(super) fn needs_native_decode(state: &VideoEditorState) -> bool {
-    !state.zoom_segments.is_empty()
-        || state.drawing_segments.iter().any(|segment| {
-            segment.annotations.iter().any(|annotation| {
-                matches!(
-                    annotation,
-                    crate::editor::annotations::Annotation::Redact { .. }
-                )
-            })
+    state.drawing_segments.iter().any(|segment| {
+        segment.annotations.iter().any(|annotation| {
+            matches!(
+                annotation,
+                crate::editor::annotations::Annotation::Redact { .. }
+            )
         })
+    })
+}
+
+fn max_zoom_scale(state: &VideoEditorState) -> f64 {
+    state
+        .zoom_segments
+        .iter()
+        .map(|segment| segment.zoom_level)
+        .filter(|scale| scale.is_finite() && *scale > 1.0)
+        .fold(1.0_f64, f64::max)
+}
+
+fn zoomed_decode_ceiling(state: &VideoEditorState, viewport: (u32, u32)) -> (u32, u32) {
+    let zoom = max_zoom_scale(state);
+    (
+        ((f64::from(viewport.0) * zoom).ceil() as u32).max(MIN_PREVIEW_DECODE_WIDTH),
+        ((f64::from(viewport.1) * zoom).ceil() as u32).max(MIN_PREVIEW_DECODE_HEIGHT),
+    )
 }
 
 pub(super) fn viewport_decode_ceiling(viewport: (u32, u32)) -> (u32, u32) {
@@ -63,6 +79,7 @@ pub struct Source {
     preview_max_size: Option<(u32, u32)>,
     applied_max_decode_size: Option<(u32, u32)>,
     output_pool: crate::video::frame_pool::FramePool,
+    last_playback_active: bool,
 }
 
 struct CameraWarmup {
@@ -140,6 +157,7 @@ impl Source {
             preview_max_size,
             applied_max_decode_size: effective_max,
             output_pool: crate::video::frame_pool::FramePool::new(2),
+            last_playback_active: false,
         })
     }
 
@@ -153,6 +171,7 @@ impl Source {
             None
         } else {
             self.preview_max_size
+                .map(|size| zoomed_decode_ceiling(&self.engine.config().state, size))
         };
         if self.applied_max_decode_size == effective {
             return;
@@ -161,6 +180,33 @@ impl Source {
         self.video_frame = None;
         if let Some(video) = &self.video {
             video.set_preview_max_size(effective);
+        }
+    }
+
+    pub(super) fn set_playback_active(&mut self, active: bool) {
+        if self.last_playback_active == active {
+            return;
+        }
+        self.last_playback_active = active;
+        if let Some(video) = &self.video {
+            video.set_playback_active(active);
+        }
+        if let Some(camera) = &self.camera {
+            camera.set_playback_active(active);
+        }
+    }
+
+    fn maintain_inactive_camera(&mut self, adjusted: f64, video_time: f64) {
+        let state = &self.engine.config().state;
+        if state.camera_style.visible
+            && state
+                .camera_segments
+                .iter()
+                .any(|segment| segment.end_time > adjusted)
+        {
+            self.warm_camera(video_time);
+        } else {
+            self.release_inactive_camera();
         }
     }
 
@@ -223,19 +269,7 @@ impl Source {
         if self.engine.config().subtitle_data == subtitle_data {
             return;
         }
-        let current = self.engine.config();
-        let mut next = Config::new(
-            current.video_width,
-            current.video_height,
-            current.state.clone(),
-        );
-        next.fps = current.fps;
-        next.cursor_data = current.cursor_data.clone();
-        next.keyboard_data = current.keyboard_data.clone();
-        next.subtitle_data = subtitle_data;
-        next.background_image = current.background_image.clone();
-        next.first_frame_image = current.first_frame_image.clone();
-        self.engine = Engine::new(next);
+        self.engine.set_subtitle_data(subtitle_data);
     }
 
     /// Composes the frame at `timeline_time`.
@@ -278,6 +312,7 @@ impl Source {
             let video_time = segments::map_timeline_to_video_time(adjusted, &self.video_segments)
                 .or_else(|| self.video_segments.last().map(|segment| segment.end_time))
                 .unwrap_or(adjusted);
+            self.maintain_inactive_camera(adjusted, video_time);
             let native_size = self.video.as_ref().map(|decoder| {
                 let info = decoder.info();
                 (info.width, info.height)
@@ -293,53 +328,42 @@ impl Source {
             let started = Instant::now();
             let decoded = self
                 .video
-                .as_ref()
-                .and_then(|decoder| decoder.frame_at_size(video_time, decode_size, cancelled));
+                .as_ref()?
+                .frame_at_size(video_time, decode_size, cancelled)?;
             *decode_wait += started.elapsed();
-            if let Some(frame) = decoded {
-                let fits = max_dimensions
-                    .is_none_or(|(max_w, max_h)| frame.width <= max_w && frame.height <= max_h);
-                let byte_len = (frame.width as usize)
-                    .saturating_mul(frame.height as usize)
-                    .saturating_mul(4);
-                if fits && frame.width > 0 && frame.height > 0 && frame.bgra.len() == byte_len {
-                    self.video_frame = None;
-                    let should_warm = {
-                        let state = &self.engine.config().state;
-                        state.camera_style.visible
-                            && state
-                                .camera_segments
-                                .iter()
-                                .any(|segment| segment.end_time > adjusted)
-                    };
-                    if should_warm {
-                        self.warm_camera(video_time);
-                    } else {
-                        self.release_inactive_camera();
-                    }
-                    let next_rev = revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    let size = gpui::size(
-                        gpui::DevicePixels(frame.width as i32),
-                        gpui::DevicePixels(frame.height as i32),
-                    );
-                    return Some(Arc::new(gpui::RenderImage::new_streaming(
-                        surface_id,
-                        next_rev,
-                        size,
-                        Arc::new(frame.bgra),
-                    )));
-                }
-                let pixmap = self.render(
-                    timeline_time,
-                    max_dimensions,
-                    Frames {
-                        video: frame.to_pixmap().as_ref().map(Pixmap::as_ref),
-                        camera: None,
-                    },
-                )?;
-                let image = self.pixmap_to_streaming_image(surface_id, revision, &pixmap);
-                crate::video::composition::recycle_scratch_pixmap(pixmap);
-                return image;
+            let target = max_dimensions.and_then(|limit| {
+                let resolved = crate::video::decoder::resolve_decode_dimensions(
+                    decoded.width,
+                    decoded.height,
+                    Some(limit),
+                );
+                (resolved != (decoded.width, decoded.height)).then_some(resolved)
+            });
+            let direct = match target {
+                Some((width, height)) => crate::video::decoder::downscale_bgra_frame(
+                    &decoded,
+                    width,
+                    height,
+                    &self.output_pool,
+                ),
+                None => decoded,
+            };
+            let byte_len = (direct.width as usize)
+                .saturating_mul(direct.height as usize)
+                .saturating_mul(4);
+            if direct.width > 0 && direct.height > 0 && direct.bgra.len() == byte_len {
+                self.video_frame = None;
+                let next_rev = revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let size = gpui::size(
+                    gpui::DevicePixels(direct.width as i32),
+                    gpui::DevicePixels(direct.height as i32),
+                );
+                return Some(Arc::new(gpui::RenderImage::new_streaming(
+                    surface_id,
+                    next_rev,
+                    size,
+                    Arc::new(direct.bgra),
+                )));
             }
             return None;
         }
@@ -446,12 +470,36 @@ impl Source {
                 }),
             );
         }
-        let video = cached_frame(&mut self.video_frame, video_time, decode_wait, || {
+        let video_needs_decode = self
+            .video_frame
+            .as_ref()
+            .is_none_or(|frame| (frame.time - video_time).abs() >= f64::EPSILON);
+        let camera_visible = self.engine.camera_visible_at(timeline_time);
+        let camera_needs_decode = camera_visible
+            && self
+                .camera_frame
+                .as_ref()
+                .is_none_or(|frame| (frame.time - video_time).abs() >= f64::EPSILON);
+        let pending_camera = if camera_needs_decode && camera_wait.is_none() {
+            if let Some(camera_decoder) = self.camera.as_ref() {
+                camera_decoder.begin_frame_at_size(video_time, None, cancelled)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let pending_video = if video_needs_decode {
             self.video
                 .as_ref()?
-                .frame_at_size(video_time, decode_size, cancelled)
+                .begin_frame_at_size(video_time, decode_size, cancelled)
+        } else {
+            None
+        };
+        let video = cached_frame(&mut self.video_frame, video_time, decode_wait, || {
+            pending_video.and_then(crate::video::decoder::PendingFrame::wait)
         })?;
-        let camera = if self.engine.camera_visible_at(timeline_time) {
+        let camera = if camera_visible {
             let camera_wait_superseded = camera_wait.map(|(superseded, _)| superseded);
             if let Some(opening) = self.camera_opening.take() {
                 let open_started = Instant::now();
@@ -466,9 +514,16 @@ impl Source {
                 }
             }
             self.camera_decode_active = self.camera.is_some();
-            let camera = cached_frame(&mut self.camera_frame, video_time, decode_wait, || {
-                decode_frame(self.camera.as_ref(), video_time, cancelled, camera_wait)
-            });
+            let camera = match pending_camera {
+                Some(pending) => {
+                    cached_frame(&mut self.camera_frame, video_time, decode_wait, || {
+                        pending.wait()
+                    })
+                }
+                None => cached_frame(&mut self.camera_frame, video_time, decode_wait, || {
+                    decode_frame(self.camera.as_ref(), video_time, cancelled, camera_wait)
+                }),
+            };
             if camera.is_none()
                 && (self.has_decoded_camera
                     || cancelled.is_some_and(FrameCancellation::is_closed)
@@ -479,17 +534,7 @@ impl Source {
             self.has_decoded_camera |= camera.is_some();
             camera
         } else {
-            let state = &self.engine.config().state;
-            if state.camera_style.visible
-                && state
-                    .camera_segments
-                    .iter()
-                    .any(|segment| segment.end_time > adjusted)
-            {
-                self.warm_camera(video_time);
-            } else {
-                self.release_inactive_camera();
-            }
+            self.maintain_inactive_camera(adjusted, video_time);
             None
         };
 
@@ -555,16 +600,8 @@ impl Source {
             video.set_playback_active(false);
             video.release_frames();
         }
+        self.last_playback_active = false;
         self.park_camera_decoder();
-    }
-
-    pub(super) fn set_playback_active(&mut self, active: bool) {
-        if let Some(video) = &self.video {
-            video.set_playback_active(active);
-        }
-        if let Some(camera) = &self.camera {
-            camera.set_playback_active(active);
-        }
     }
 
     fn render(
@@ -589,10 +626,11 @@ fn screen_decode_size(
     composition: (u32, u32),
     viewport: Option<(u32, u32)>,
 ) -> Option<(u32, u32)> {
-    if !cfg!(any(target_os = "macos", target_os = "linux")) || needs_native_decode(state) {
+    if needs_native_decode(state) {
         return None;
     }
-    crate::video::preview_budget::preview_decode_size(native_size, composition, viewport?)
+    let viewport = zoomed_decode_ceiling(state, viewport?);
+    crate::video::preview_budget::preview_decode_size(native_size, composition, viewport)
 }
 
 fn decode_frame(
@@ -786,7 +824,6 @@ mod tests {
         assert!(Source::open(&missing, VideoEditorState::default()).is_none());
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn preview_keeps_source_pixels_for_zoom_and_redaction() {
         use crate::editor::annotations::Annotation;
@@ -800,7 +837,15 @@ mod tests {
             Some((1280, 720))
         );
 
-        state.zoom_segments.push(ZoomSegment::default());
+        state.zoom_segments.push(ZoomSegment {
+            zoom_level: 2.0,
+            ..Default::default()
+        });
+        assert_eq!(
+            screen_decode_size(&state, native, native, viewport),
+            Some((2560, 1440))
+        );
+        state.zoom_segments[0].zoom_level = 4.0;
         assert_eq!(screen_decode_size(&state, native, native, viewport), None);
         state.zoom_segments.clear();
 
@@ -844,6 +889,7 @@ mod tests {
             preview_max_size: None,
             applied_max_decode_size: None,
             output_pool: crate::video::frame_pool::FramePool::new(2),
+            last_playback_active: false,
         };
         let video_time = 0.5;
         let decoded = DecodedFrame {
@@ -935,6 +981,7 @@ mod tests {
             preview_max_size: None,
             applied_max_decode_size: None,
             output_pool: crate::video::frame_pool::FramePool::new(2),
+            last_playback_active: false,
         };
         let screen = DecodedFrame {
             width: 320,
@@ -1017,6 +1064,7 @@ mod tests {
             preview_max_size: None,
             applied_max_decode_size: None,
             output_pool: crate::video::frame_pool::FramePool::new(2),
+            last_playback_active: false,
         };
         source.set_preview_max_size(Some((1600, 900)));
         assert_eq!(source.applied_max_decode_size, Some((1600, 900)));
@@ -1024,6 +1072,28 @@ mod tests {
         let mut zoomed = VideoEditorState::default();
         zoomed.zoom_segments.push(ZoomSegment::default());
         source.set_state(zoomed);
+        assert_eq!(source.applied_max_decode_size, Some((1600, 900)));
+
+        let mut redacted = VideoEditorState::default();
+        redacted
+            .drawing_segments
+            .push(crate::windows::video_editor::model::DrawingSegment {
+                id: "draw-1".into(),
+                start_time: 0.0,
+                end_time: 1.0,
+                canvas_width: 1920.0,
+                canvas_height: 1080.0,
+                annotations: vec![crate::editor::annotations::Annotation::Redact {
+                    id: "redact-1".into(),
+                    x: 10.0,
+                    y: 10.0,
+                    width: 40.0,
+                    height: 40.0,
+                    style: "blur".into(),
+                    intensity: 5.0,
+                }],
+            });
+        source.set_state(redacted);
         assert_eq!(source.applied_max_decode_size, None);
 
         source.set_state(VideoEditorState::default());

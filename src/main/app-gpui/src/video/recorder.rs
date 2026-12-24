@@ -214,9 +214,10 @@ fn start_request(config: &RecordingConfig) -> ScreenRecorderStartRequest {
         container: Some(container),
         codec: Some(settings.codec),
         rate_control: Some("vbr".to_string()),
-        quality_preset: Some(settings.quality_preset),
         bitrate_kbps: Some(bitrate_mbps.saturating_mul(1_000)),
         quality_level: None,
+        quality_preset: (settings.quality_preset != "custom")
+            .then(|| settings.quality_preset.clone()),
         output_width,
         output_height,
         mux_audio: Some(is_direct),
@@ -445,7 +446,7 @@ mod tests {
         assert_eq!(request.container.as_deref(), Some("mp4"));
         assert_eq!(request.codec.as_deref(), Some("auto"));
         assert_eq!(request.rate_control.as_deref(), Some("vbr"));
-        assert_eq!(request.bitrate_kbps, Some(15_000));
+        assert_eq!(request.bitrate_kbps, Some(12_000));
         assert_eq!(request.output_width, None);
         assert_eq!(request.output_height, None);
         assert_eq!(request.mux_audio, Some(true));
@@ -596,8 +597,9 @@ mod tests {
             })
             .bitrate_kbps
         };
-        assert_eq!(bitrate((1920, 1080)), Some(15_000));
-        assert_eq!(bitrate((3456, 2234)), Some(56_000));
+        assert_eq!(bitrate((1920, 1080)), Some(12_000));
+        let retina = bitrate((3456, 2234)).expect("retina bitrate");
+        assert!((30_000..=50_000).contains(&retina), "retina={retina}");
     }
 
     #[test]

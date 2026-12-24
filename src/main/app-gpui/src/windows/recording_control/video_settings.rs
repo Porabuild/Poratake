@@ -75,6 +75,17 @@ pub(crate) const REPLAY_RAM_CAPS: &[(&str, &str)] = &[
     ("4096", "4 GB"),
 ];
 
+pub(crate) const REPLAY_CAPTURE_MODES: &[(&str, &str)] = &[
+    (
+        poratake_daemon_common::contract::INSTANT_REPLAY_DEFAULT_CAPTURE_MODE,
+        "Fullscreen (Display)",
+    ),
+    (
+        poratake_daemon_common::contract::INSTANT_REPLAY_CAPTURE_MODE_ACTIVE_WINDOW,
+        "Active Window",
+    ),
+];
+
 pub(crate) const REPLAY_HUD_CORNERS: &[(&str, &str)] = &[
     ("top-right", "Top right"),
     ("top-left", "Top left"),
@@ -947,6 +958,28 @@ fn render_replay_tab<V: 'static>(
     .size(Size::Sm)
     .aria_label("Show indicator");
 
+    let capture_mode_items = rows::picker_items(REPLAY_CAPTURE_MODES.iter().copied());
+    let capture_mode_value = rows::selected_value(&capture_mode_items, &replay.capture_mode);
+    let capture_mode_select = Select::new(
+        SharedString::from(format!("{id_prefix}-replay-capture-mode")),
+        capture_mode_items,
+    )
+    .recipe("compact")
+    .fit_panel_width(true)
+    .w(px(172.0))
+    .aria_label("Capture source")
+    .value(capture_mode_value)
+    .on_selection_change(cx.listener(|_, value: &Option<SharedString>, _, cx| {
+        let Some(value) = value else {
+            return;
+        };
+        let mode = value.to_string();
+        update_recording_settings(cx, move |recording| {
+            recording.instant_replay.capture_mode = mode;
+        });
+        cx.notify();
+    }));
+
     let hud_corner_items = rows::picker_items(REPLAY_HUD_CORNERS.iter().copied());
     let hud_corner_value = rows::selected_value(&hud_corner_items, &replay.hud_corner);
     let hud_corner_select = Select::new(
@@ -997,8 +1030,23 @@ fn render_replay_tab<V: 'static>(
         &config.shortcuts.recording.save_instant_replay,
     );
 
-    vec![
-        header_card.into_any_element(),
+    let mut rows = vec![header_card.into_any_element()];
+    if crate::system::capabilities::is_supported(
+        crate::system::capabilities::Feature::InstantReplayActiveWindow,
+    ) {
+        rows.push(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(rows::label("Capture source", theme))
+                .child(capture_mode_select)
+                .into_any_element(),
+        );
+    }
+    rows.extend([
         div()
             .flex()
             .flex_col()
@@ -1137,7 +1185,8 @@ fn render_replay_tab<V: 'static>(
                     .child(shortcuts_text),
             )
             .into_any_element(),
-    ]
+    ]);
+    rows
 }
 
 pub(crate) fn render_modal<V: 'static>(

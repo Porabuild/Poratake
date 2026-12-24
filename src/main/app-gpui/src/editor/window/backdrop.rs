@@ -65,6 +65,7 @@ impl EditorWindow {
         self.backdrop_key = None;
         self.backdrop_pending = false;
         self.rendered_backdrop_key = None;
+        self.zoom_backdrop_requested = None;
         self.pre_crop = None;
         let mut snapshot = self.snapshot.borrow_mut();
         snapshot.image = None;

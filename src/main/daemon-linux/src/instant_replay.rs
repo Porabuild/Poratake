@@ -13,9 +13,9 @@ use poratake_daemon_common::contract::{
     INSTANT_REPLAY_ERROR_EVENT, INSTANT_REPLAY_MODULE, INSTANT_REPLAY_SAVED_EVENT,
     INSTANT_REPLAY_STATE_EVENT, InstantReplayConfigureRequest, InstantReplayHudRequest,
     InstantReplayMethod, InstantReplaySaveRequest, InstantReplaySaveResult,
-    InstantReplayStartRequest, InstantReplayStatus, normalize_replay_duration_seconds,
-    normalize_replay_hud_corner, normalize_replay_hud_mode, normalize_replay_max_ram_mb,
-    resolve_scaled_dimensions,
+    InstantReplayStartRequest, InstantReplayStatus, effective_video_bitrate_kbps,
+    normalize_replay_duration_seconds, normalize_replay_hud_corner, normalize_replay_hud_mode,
+    normalize_replay_max_ram_mb, resolve_scaled_dimensions,
 };
 use poratake_daemon_common::ffmpeg::{
     self, DEFAULT_REPLAY_GOP_SECONDS, LinuxVideoCodec, ReplayAudioPipe, ReplayEncoderArgs,
@@ -598,7 +598,7 @@ fn validate_start_request(
             "CONFIGURATION_ERROR",
             "instant replay needs an X11 or Wayland graphical session",
         )),
-        Backend::Wayland if wire.source_mode.as_deref() == Some("active-window") => Err((
+        Backend::Wayland if wire.resolved_capture_mode() == "active-window" => Err((
             "UNSUPPORTED",
             "active-window instant replay is not supported on Wayland",
         )),
@@ -953,7 +953,7 @@ fn empty_rect() -> CaptureRect {
 fn open_capture_source(
     backend: Backend,
     display_id: Option<u32>,
-    source_mode: &str,
+    capture_mode: &str,
     excluded_pids: &[u32],
     frame_rate: u32,
     capture_cursor: bool,
@@ -978,7 +978,7 @@ fn open_capture_source(
                     height: i32::from(region.crtc_height),
                 }
             };
-            let grab_frame: FrameGrabber = if source_mode == "active-window" {
+            let grab_frame: FrameGrabber = if capture_mode == "active-window" {
                 let target_w = grab.width.max(2) as u32;
                 let target_h = grab.height.max(2) as u32;
                 let active_atom =
@@ -1114,12 +1114,12 @@ fn run_replay_session(
 ) {
     let frame_rate = wire.resolved_frame_rate();
     let capture_cursor = wire.capture_cursor.unwrap_or(true);
-    let source_mode = wire.source_mode.as_deref().unwrap_or("display");
+    let capture_mode = wire.resolved_capture_mode();
     let excluded_pids = wire.excluded_pids.as_deref().unwrap_or(&[]);
     let opened = match open_capture_source(
         backend,
         wire.display_id,
-        source_mode,
+        capture_mode,
         excluded_pids,
         frame_rate,
         capture_cursor,
@@ -1168,16 +1168,19 @@ fn run_replay_session(
     let x264_available = ffmpeg::probe_linux_video_capabilities(&ffmpeg_binary)
         .iter()
         .any(|cap| cap.backend == "libx264");
-    let effective_bitrate_kbps = Some(
-        poratake_daemon_common::contract::effective_video_bitrate_kbps(
+    let effective_bitrate_kbps = if wire.bitrate_kbps.is_some() || wire.quality_preset.is_some() {
+        Some(effective_video_bitrate_kbps(
             output_size.0,
             output_size.1,
             frame_rate,
-            wire.quality_preset.as_deref(),
+            requested_codec,
             selected_encoder.codec.as_str(),
+            wire.quality_preset.as_deref(),
             wire.bitrate_kbps,
-        ),
-    );
+        ))
+    } else {
+        None
+    };
     let rate = resolve_video_rate(None, effective_bitrate_kbps, wire.quality_level);
 
     let include_audio = wire.include_audio.unwrap_or(true);
@@ -2315,7 +2318,7 @@ mod tests {
     #[test]
     fn active_window_rejects_wayland_and_excludes_configured_pids() {
         let request = InstantReplayStartRequest {
-            source_mode: Some("active-window".into()),
+            capture_mode: Some("active-window".into()),
             excluded_pids: Some(vec![777]),
             ..Default::default()
         };

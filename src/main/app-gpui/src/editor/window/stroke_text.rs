@@ -493,6 +493,7 @@ impl EditorWindow {
 
             self.replace_image(cropped.render_image());
             self.base_image = Some(Arc::new(cropped));
+            self.zoom_backdrop_requested = None;
             self.inset_color = None;
             self.balance_crop = None;
             self.refresh_balance_crop();

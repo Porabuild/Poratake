@@ -386,8 +386,11 @@ fn write_export_audio(
         let take_frames = (total_frames - frame_offset).min(EXPORT_AUDIO_CHUNK_FRAMES);
         chunk.resize(take_frames * channels, 0);
         mixer.render_chunk(frame_offset * channels, &mut chunk);
-        let time =
-            base_offset + (frame_offset as i64) * UNITS_PER_SECOND / i64::from(AUDIO_SAMPLE_RATE);
+        let time = base_offset.saturating_add(
+            (u128::from(frame_offset as u64) * (UNITS_PER_SECOND as u128)
+                + u128::from(AUDIO_SAMPLE_RATE / 2))
+            .saturating_div(u128::from(AUDIO_SAMPLE_RATE)) as i64,
+        );
         encoder.write_audio(audio::to_bytes(&chunk), time)?;
         frame_offset += take_frames;
     }

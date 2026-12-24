@@ -954,6 +954,7 @@ impl EditorWindow {
             self.image_height = pre.height;
             self.replace_image(pre.base_image.render_image());
             self.base_image = Some(pre.base_image);
+            self.zoom_backdrop_requested = None;
             self.inset_color = None;
             self.balance_crop = None;
             self.refresh_balance_crop();

@@ -127,14 +127,21 @@ pub fn object_key(config: &S3ProviderConfig, filename: &str) -> String {
 /// Percent-encodes a key the way S3 canonical URIs expect: every byte outside
 /// the unreserved set, with `/` kept as a path separator.
 pub fn encode_key(key: &str) -> String {
-    key.bytes()
-        .map(|byte| match byte {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(key.len());
+    for byte in key.bytes() {
+        match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
-                (byte as char).to_string()
+                out.push(byte as char);
             }
-            other => format!("%{other:02X}"),
-        })
-        .collect()
+            other => {
+                out.push('%');
+                out.push(HEX[(other >> 4) as usize] as char);
+                out.push(HEX[(other & 0x0f) as usize] as char);
+            }
+        }
+    }
+    out
 }
 
 fn missing_field(config: &S3ProviderConfig) -> Option<&'static str> {

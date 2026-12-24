@@ -307,7 +307,6 @@ impl VideoEditorWindow {
         self.compose_in_flight = true;
         self.queued_frame = None;
         let generation = self.preview_frame_generation;
-        let park_after_first_preview = self.preview_image.is_none() && !active_motion;
         let release_at_end = !active_motion
             && self.preview_playhead.is_none()
             && time > 0.0
@@ -347,13 +346,6 @@ impl VideoEditorWindow {
                     );
                     if release_at_end && !cancelled.is_closed() {
                         guard.release_buffered_frames();
-                    }
-                    if park_after_first_preview
-                        && !release_at_end
-                        && image.is_some()
-                        && !cancelled.is_closed()
-                    {
-                        guard.park_decoders();
                     }
                     (image, started.elapsed(), decode_wait)
                 })
@@ -531,6 +523,7 @@ impl VideoEditorWindow {
             }
             self.scrub_audio_generation += 1;
             self.sync_audio_transport();
+            self.request_frame(cx);
             self.drive_playback(cx);
         } else {
             self.playback_clock = None;
@@ -627,12 +620,14 @@ impl VideoEditorWindow {
             return;
         }
         let generation = self.audio_generation;
+        let open_device = !self.preview_audio.has_device();
         let inputs = crate::video::preview_audio::RebuildInputs::capture(
             &project,
             &self.state,
             self.preview_audio.cache(),
             self.has_system_audio != Some(false),
-        );
+        )
+        .with_open_device(open_device);
         let task = cx
             .background_executor()
             .spawn(async move { crate::video::preview_audio::build_stems(inputs) });
@@ -645,6 +640,9 @@ impl VideoEditorWindow {
                 let deferred = this.defer_covered_playback();
                 let offset = this.playhead - first_frame_duration(&this.state);
                 this.preview_audio.install(built, &this.state, offset);
+                if this.is_playing {
+                    this.sync_audio_transport();
+                }
                 if deferred != this.defer_covered_playback() {
                     this.advance_playback(cx);
                     this.schedule_playback(cx);

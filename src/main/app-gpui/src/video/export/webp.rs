@@ -110,7 +110,9 @@ pub(super) fn run_webp(
         |index| {
             let timeline_time = index as f64 / fps.max(1) as f64;
             let composed = compose_pixmap(session, first_frame_duration, timeline_time)?;
-            Ok(to_rgba(&composed))
+            let rgba = to_rgba(&composed);
+            crate::video::composition::recycle_scratch_pixmap(composed);
+            Ok(rgba)
         },
         progress,
         should_cancel,

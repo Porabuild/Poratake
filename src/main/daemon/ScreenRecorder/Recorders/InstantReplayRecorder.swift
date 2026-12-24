@@ -9,14 +9,14 @@ import UniformTypeIdentifiers
 
 struct InstantReplayConfig: Sendable {
     var displayID: CGDirectDisplayID? = nil
-    var sourceMode: String = "display"
-    var excludedPids: [pid_t] = []
+    var captureMode: String = "display"
+    var excludedPids: [UInt32] = []
     var frameRate: Int = 60
     var codec: String? = nil
     var container: String? = nil
-    var qualityPreset: String? = nil
     var bitrateKbps: Int? = nil
     var qualityLevel: Int? = nil
+    var qualityPreset: String? = nil
     var outputWidth: Int? = nil
     var outputHeight: Int? = nil
     var includeAudio: Bool = true
@@ -657,8 +657,8 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
 
         let excludedWindowIDs = Set(RecordingCaptureWindowRegistry.shared.currentWindowIDs() + [hudWindowID].compactMap { $0 })
         let excludedWindows = content.windows.filter { excludedWindowIDs.contains($0.windowID) }
-        let useActiveWindow = config.sourceMode == "active-window"
-        let excludedPIDs = Set(config.excludedPids + [ProcessInfo.processInfo.processIdentifier])
+        let useActiveWindow = config.captureMode == "active-window"
+        let excludedPIDs = Set(config.excludedPids.map { pid_t($0) } + [ProcessInfo.processInfo.processIdentifier])
         let filter: SCContentFilter
         if useActiveWindow,
            let frontmost = NSWorkspace.shared.frontmostApplication,
@@ -715,6 +715,7 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
             frameRate: frameRate,
             bitrateKbps: config.bitrateKbps,
             qualityPreset: config.qualityPreset,
+            requestedCodec: config.codec ?? "auto",
             codecName: resolvedCodec.name
         )
         if var compression = videoSettings[AVVideoCompressionPropertiesKey] as? [String: Any] {

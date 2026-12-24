@@ -2,6 +2,9 @@ use super::audio_device_watch::AudioDeviceWatcher;
 use super::recorder_types::{RecorderError, RecordingConfig, StagedAsset};
 use crate::com::retain_process_mta;
 use crate::mf::{create_attributes, wide_path};
+use poratake_daemon_common::audio_dsp::{
+    FADE_FRAMES, StereoResampler, apply_fade_in, soft_limit, soft_limit_i32_to_i16,
+};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
@@ -44,7 +47,10 @@ const AAC_BITS_PER_SAMPLE: u32 = 16;
 const AAC_BLOCK_ALIGN: u32 = AAC_CHANNELS * AAC_BITS_PER_SAMPLE / 8;
 const CAPTURE_WAIT_MS: u32 = 100;
 const SILENCE_CHUNK_FRAMES: u32 = 4_096;
-const MIX_LATENCY_FRAMES: u64 = 2_880;
+const AAC_FRAME_FRAMES: u64 = 1_024;
+const MIX_LATENCY_FRAMES: u64 = 9_600;
+const JITTER_DEADBAND_HNS: i64 = 50_000;
+const WASAPI_BUFFER_DURATION_HNS: i64 = 2_000_000;
 const MAX_MIXER_STAGING_FRAMES: usize = 480_000;
 const MAX_PENDING_AUDIO_BYTES: usize = 16 * 1024 * 1024;
 const SYSTEM_AUDIO_FILE: &str = "system.m4a";
@@ -214,6 +220,7 @@ struct AudioSegment {
 
 pub struct MuxedAudioChunk {
     pub timestamp_hns: i64,
+    pub duration_hns: i64,
     pub frames: u32,
     pub pcm16: Vec<u8>,
 }
@@ -240,7 +247,11 @@ impl MuxedAudioMixer {
     }
 
     pub(super) fn set_active(&mut self, kind: AudioKind, active: bool) {
-        self.tracks[kind.index()].active = active;
+        let track = &mut self.tracks[kind.index()];
+        if active && !track.active {
+            track.last_end_frame = track.last_end_frame.max(self.emitted_frames);
+        }
+        track.active = active;
     }
 
     pub(super) fn push_silence(&mut self, kind: AudioKind, timestamp_hns: i64, frames: u32) {
@@ -340,19 +351,31 @@ impl MuxedAudioMixer {
         let mut chunks = Vec::new();
         while self.emitted_frames < emit_until {
             let remaining = emit_until - self.emitted_frames;
-            let chunk_frames = remaining.min(u64::from(SILENCE_CHUNK_FRAMES)) as u32;
+            let chunk_frames = if flush_all {
+                remaining.min(u64::from(SILENCE_CHUNK_FRAMES)) as u32
+            } else {
+                let aligned = (remaining / AAC_FRAME_FRAMES) * AAC_FRAME_FRAMES;
+                if aligned == 0 {
+                    break;
+                }
+                aligned.min(u64::from(SILENCE_CHUNK_FRAMES)) as u32
+            };
             let mut pcm16 = Vec::with_capacity(chunk_frames as usize * AAC_BLOCK_ALIGN as usize);
             for _ in 0..chunk_frames {
                 let (left_sum, right_sum) = self.staging.pop_front().unwrap_or((0, 0));
-                let left = left_sum.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-                let right = right_sum.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                let left = soft_limit_i32_to_i16(left_sum);
+                let right = soft_limit_i32_to_i16(right_sum);
                 pcm16.extend_from_slice(&left.to_le_bytes());
                 pcm16.extend_from_slice(&right.to_le_bytes());
             }
-            let timestamp_hns = u64_frames_to_hns(self.emitted_frames, AAC_SAMPLE_RATE);
-            self.emitted_frames = self.emitted_frames.saturating_add(u64::from(chunk_frames));
+            let timestamp_hns = u64_frames_to_hns_round(self.emitted_frames, AAC_SAMPLE_RATE);
+            let next_emitted = self.emitted_frames.saturating_add(u64::from(chunk_frames));
+            let end_hns = u64_frames_to_hns_round(next_emitted, AAC_SAMPLE_RATE);
+            let duration_hns = end_hns.saturating_sub(timestamp_hns).max(1);
+            self.emitted_frames = next_emitted;
             chunks.push(MuxedAudioChunk {
                 timestamp_hns,
+                duration_hns,
                 frames: chunk_frames,
                 pcm16,
             });
@@ -964,7 +987,7 @@ impl WasapiCapture {
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 flags,
-                HNS_PER_SECOND,
+                WASAPI_BUFFER_DURATION_HNS,
                 0,
                 mix_format,
                 None,
@@ -1371,11 +1394,15 @@ struct AudioProcessor {
     sink: Option<AudioSink>,
     format: AudioFormat,
     clock: Arc<Mutex<AudioClockState>>,
-    next_time: i64,
+    emitted_frames: u64,
     last_source_end: Option<i64>,
     pending: VecDeque<BufferedAudioPacket>,
     pending_bytes: usize,
     pcm_scratch: Vec<u8>,
+    stereo_scratch: Vec<(f32, f32)>,
+    resampled_scratch: Vec<(f32, f32)>,
+    resampler: StereoResampler,
+    fade_in_remaining: usize,
 }
 
 impl AudioProcessor {
@@ -1384,12 +1411,20 @@ impl AudioProcessor {
             sink: Some(sink),
             format,
             clock,
-            next_time: 0,
+            emitted_frames: 0,
             last_source_end: None,
             pending: VecDeque::new(),
             pending_bytes: 0,
             pcm_scratch: Vec::new(),
+            stereo_scratch: Vec::new(),
+            resampled_scratch: Vec::new(),
+            resampler: StereoResampler::new(format.sample_rate, AAC_SAMPLE_RATE),
+            fade_in_remaining: 0,
         }
+    }
+
+    fn expected_time_hns(&self) -> i64 {
+        u64_frames_to_hns_round(self.emitted_frames, AAC_SAMPLE_RATE)
     }
 
     fn set_active(&self, active: bool) {
@@ -1403,6 +1438,9 @@ impl AudioProcessor {
         self.last_source_end = None;
         self.pending.clear();
         self.pending_bytes = 0;
+        self.resampler
+            .reconfigure(format.sample_rate, AAC_SAMPLE_RATE);
+        self.fade_in_remaining = FADE_FRAMES;
     }
 
     fn process(&mut self, packet: AudioPacket) -> Result<(), RecorderError> {
@@ -1441,10 +1479,21 @@ impl AudioProcessor {
         let discontinuity = packet.flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
 
         for segment in segments {
-            if discontinuity || segment.timestamp > self.next_time {
+            let expected = self.expected_time_hns();
+            let delta = segment.timestamp.saturating_sub(expected);
+            if discontinuity {
+                self.resampler.reset();
+                self.fade_in_remaining = FADE_FRAMES;
+                if delta > 0 {
+                    self.fill_until(segment.timestamp)?;
+                }
+            } else if delta > JITTER_DEADBAND_HNS {
+                self.resampler.reset();
                 self.fill_until(segment.timestamp)?;
+                self.fade_in_remaining = FADE_FRAMES;
             }
-            self.write_segment(&packet, segment, silent)?;
+            let effective_discontinuity = discontinuity || delta.abs() > JITTER_DEADBAND_HNS;
+            self.write_segment(&packet, segment, silent, effective_discontinuity)?;
         }
         Ok(())
     }
@@ -1515,31 +1564,37 @@ impl AudioProcessor {
         packet: &AudioPacket,
         mut segment: AudioSegment,
         silent: bool,
+        allow_trim: bool,
     ) -> Result<(), RecorderError> {
-        if segment.timestamp < self.next_time {
-            let overlap = self.next_time - segment.timestamp;
+        let expected = self.expected_time_hns();
+        if !allow_trim {
+            segment.timestamp = expected;
+        } else if segment.timestamp < expected {
+            let overlap = expected - segment.timestamp;
             let trim =
                 hns_to_frames_ceil(overlap, self.format.sample_rate).min(segment.frame_count);
             segment.first_frame += trim;
             segment.frame_count -= trim;
-            segment.timestamp = segment
-                .timestamp
-                .saturating_add(frames_to_hns(trim, self.format.sample_rate));
+            segment.timestamp = expected;
+            self.resampler.reset();
+            self.fade_in_remaining = FADE_FRAMES;
         }
         if segment.frame_count == 0 {
             return Ok(());
         }
 
-        let output_frames = resampled_frame_count(segment.frame_count, self.format.sample_rate);
-        if output_frames == 0 {
-            return Ok(());
-        }
         let sink = self
             .sink
             .as_mut()
             .ok_or_else(|| RecorderError::capture("Audio encoder is unavailable"))?;
-        if silent {
-            sink.write_silence(output_frames, segment.timestamp)?;
+        let output_frames = if silent {
+            let frames = resampled_frame_count(segment.frame_count, self.format.sample_rate);
+            if frames == 0 {
+                return Ok(());
+            }
+            self.resampler.reset();
+            sink.write_silence(frames, expected)?;
+            frames
         } else {
             let byte_offset = usize::try_from(segment.first_frame)
                 .unwrap_or(usize::MAX)
@@ -1552,24 +1607,48 @@ impl AudioProcessor {
             }
             let data =
                 unsafe { std::slice::from_raw_parts(packet.data.add(byte_offset), byte_length) };
-            convert_to_pcm16(
-                data,
-                segment.frame_count,
-                self.format,
-                output_frames,
+            let frames = if self.resampler.is_passthrough() {
+                convert_to_pcm16_passthrough(
+                    data,
+                    segment.frame_count,
+                    self.format,
+                    &mut self.pcm_scratch,
+                )?;
+                segment.frame_count
+            } else {
+                decode_to_stereo_f32(
+                    data,
+                    segment.frame_count,
+                    self.format,
+                    &mut self.stereo_scratch,
+                )?;
+                self.resampler
+                    .process(&self.stereo_scratch, &mut self.resampled_scratch);
+                encode_stereo_f32_to_pcm16(&self.resampled_scratch, &mut self.pcm_scratch);
+                self.resampled_scratch.len() as u32
+            };
+            if frames == 0 {
+                return Ok(());
+            }
+            apply_fade_in(
                 &mut self.pcm_scratch,
-            )?;
-            sink.write(&self.pcm_scratch, output_frames, segment.timestamp)?;
-        }
-        self.next_time = segment
-            .timestamp
-            .saturating_add(frames_to_hns(output_frames, AAC_SAMPLE_RATE));
+                &mut self.fade_in_remaining,
+                FADE_FRAMES,
+            );
+            sink.write(&self.pcm_scratch, frames, expected)?;
+            frames
+        };
+        self.emitted_frames = self.emitted_frames.saturating_add(u64::from(output_frames));
         Ok(())
     }
 
     fn fill_until(&mut self, target: i64) -> Result<(), RecorderError> {
-        while self.next_time < target {
-            let missing = target - self.next_time;
+        loop {
+            let expected = self.expected_time_hns();
+            if expected >= target {
+                break;
+            }
+            let missing = target - expected;
             let frames = hns_to_frames_floor(missing, AAC_SAMPLE_RATE).min(SILENCE_CHUNK_FRAMES);
             if frames == 0 {
                 break;
@@ -1577,10 +1656,8 @@ impl AudioProcessor {
             self.sink
                 .as_mut()
                 .ok_or_else(|| RecorderError::capture("Audio encoder is unavailable"))?
-                .write_silence(frames, self.next_time)?;
-            self.next_time = self
-                .next_time
-                .saturating_add(frames_to_hns(frames, AAC_SAMPLE_RATE));
+                .write_silence(frames, expected)?;
+            self.emitted_frames = self.emitted_frames.saturating_add(u64::from(frames));
         }
         Ok(())
     }
@@ -1683,6 +1760,7 @@ pub(super) fn write_pcm16_audio_sample(
     data: &[u8],
     frames: u32,
     timestamp: i64,
+    duration_hns: Option<i64>,
 ) -> Result<(), RecorderError> {
     let length = u32::try_from(data.len())
         .map_err(|_| RecorderError::capture("Captured audio packet is too large"))?;
@@ -1720,7 +1798,11 @@ pub(super) fn write_pcm16_audio_sample(
             RecorderError::capture(format!("Failed to set AAC sample time: {error}"))
         })?;
         sample
-            .SetSampleDuration(frames_to_hns(frames, AAC_SAMPLE_RATE))
+            .SetSampleDuration(
+                duration_hns
+                    .unwrap_or_else(|| frames_to_hns(frames, AAC_SAMPLE_RATE))
+                    .max(1),
+            )
             .map_err(|error| {
                 RecorderError::capture(format!("Failed to set AAC sample duration: {error}"))
             })?;
@@ -1833,7 +1915,7 @@ impl AudioEncoder {
             .writer
             .as_ref()
             .ok_or_else(|| RecorderError::capture("AAC sink writer is unavailable"))?;
-        write_pcm16_audio_sample(writer, self.stream_index, data, frames, timestamp)
+        write_pcm16_audio_sample(writer, self.stream_index, data, frames, timestamp, None)
     }
 
     fn finish(mut self) -> Result<StagedAsset, RecorderError> {
@@ -1901,11 +1983,10 @@ fn is_standard_stereo(format: AudioFormat) -> bool {
     format.channels == AAC_CHANNELS && matches!(format.channel_mask, None | Some(0) | Some(0x3))
 }
 
-fn convert_to_pcm16(
+fn convert_to_pcm16_passthrough(
     data: &[u8],
     source_frames: u32,
     format: AudioFormat,
-    output_frames: u32,
     output: &mut Vec<u8>,
 ) -> Result<(), RecorderError> {
     output.clear();
@@ -1915,48 +1996,80 @@ fn convert_to_pcm16(
     if data.len() < source_bytes {
         return Err(RecorderError::capture("Captured audio packet is truncated"));
     }
-    let output_bytes = usize::try_from(output_frames)
+    if source_frames == 0 {
+        return Ok(());
+    }
+    let output_bytes = usize::try_from(source_frames)
         .unwrap_or(usize::MAX)
         .checked_mul(AAC_BLOCK_ALIGN as usize)
         .ok_or_else(|| RecorderError::capture("Converted audio packet is too large"))?;
-    if source_frames == 0 || output_frames == 0 {
-        return Ok(());
-    }
     output.reserve(output_bytes);
-
-    if format.sample_rate == AAC_SAMPLE_RATE
-        && source_frames == output_frames
-        && is_standard_stereo(format)
-    {
+    if is_standard_stereo(format) {
         return convert_stereo_48k_to_pcm16(&data[..source_bytes], source_frames, format, output);
     }
-
     let mix = ChannelMixTable::for_format(format);
-    if format.sample_rate == AAC_SAMPLE_RATE && source_frames == output_frames {
-        for frame in 0..source_frames {
-            let (left, right) = stereo_sample(data, frame, format, &mix)?;
-            output.extend_from_slice(&float_to_i16(left).to_le_bytes());
-            output.extend_from_slice(&float_to_i16(right).to_le_bytes());
-        }
-        return Ok(());
-    }
-
-    for output_frame in 0..output_frames {
-        let source_position = if output_frames == 1 || source_frames == 1 {
-            0.0
-        } else {
-            output_frame as f64 * (source_frames - 1) as f64 / (output_frames - 1) as f64
-        };
-        let lower = source_position.floor() as u32;
-        let upper = (lower + 1).min(source_frames - 1);
-        let fraction = (source_position - f64::from(lower)) as f32;
-        let lower_sample = stereo_sample(data, lower, format, &mix)?;
-        let upper_sample = stereo_sample(data, upper, format, &mix)?;
-        let left = lower_sample.0 + (upper_sample.0 - lower_sample.0) * fraction;
-        let right = lower_sample.1 + (upper_sample.1 - lower_sample.1) * fraction;
+    for frame in 0..source_frames {
+        let (left, right) = stereo_sample(data, frame, format, &mix)?;
         output.extend_from_slice(&float_to_i16(left).to_le_bytes());
         output.extend_from_slice(&float_to_i16(right).to_le_bytes());
     }
+    Ok(())
+}
+
+fn decode_to_stereo_f32(
+    data: &[u8],
+    source_frames: u32,
+    format: AudioFormat,
+    output: &mut Vec<(f32, f32)>,
+) -> Result<(), RecorderError> {
+    output.clear();
+    let source_bytes = usize::try_from(source_frames)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(format.block_align as usize);
+    if data.len() < source_bytes {
+        return Err(RecorderError::capture("Captured audio packet is truncated"));
+    }
+    if source_frames == 0 {
+        return Ok(());
+    }
+    output.reserve(source_frames as usize);
+    let mix = ChannelMixTable::for_format(format);
+    for frame in 0..source_frames {
+        output.push(stereo_sample(data, frame, format, &mix)?);
+    }
+    Ok(())
+}
+
+fn encode_stereo_f32_to_pcm16(input: &[(f32, f32)], output: &mut Vec<u8>) {
+    output.clear();
+    output.reserve(input.len() * AAC_BLOCK_ALIGN as usize);
+    for &(left, right) in input {
+        output.extend_from_slice(
+            &poratake_daemon_common::audio_dsp::soft_limit_f32_to_i16(left).to_le_bytes(),
+        );
+        output.extend_from_slice(
+            &poratake_daemon_common::audio_dsp::soft_limit_f32_to_i16(right).to_le_bytes(),
+        );
+    }
+}
+
+#[cfg(test)]
+fn convert_to_pcm16(
+    data: &[u8],
+    source_frames: u32,
+    format: AudioFormat,
+    output_frames: u32,
+    output: &mut Vec<u8>,
+) -> Result<(), RecorderError> {
+    if format.sample_rate == AAC_SAMPLE_RATE && source_frames == output_frames {
+        return convert_to_pcm16_passthrough(data, source_frames, format, output);
+    }
+    let mut stereo = Vec::new();
+    decode_to_stereo_f32(data, source_frames, format, &mut stereo)?;
+    let mut resampler = StereoResampler::new(format.sample_rate, AAC_SAMPLE_RATE);
+    let mut resampled = Vec::new();
+    resampler.process(&stereo, &mut resampled);
+    encode_stereo_f32_to_pcm16(&resampled, output);
     Ok(())
 }
 
@@ -2001,8 +2114,23 @@ impl ChannelMixTable {
     fn for_format(format: AudioFormat) -> Self {
         let mut gains = [(0.0_f32, 0.0_f32); MAX_PRECOMPUTED_CHANNELS];
         let len = (format.channels as usize).min(MAX_PRECOMPUTED_CHANNELS);
+        let mut left_sum = 0.0_f32;
+        let mut right_sum = 0.0_f32;
         for (index, entry) in gains.iter_mut().take(len).enumerate() {
-            *entry = channel_gains(format, index as u32);
+            let gain = channel_gains(format, index as u32);
+            left_sum += gain.0.abs();
+            right_sum += gain.1.abs();
+            *entry = gain;
+        }
+        if format.channels > 2 {
+            let max_sum = left_sum.max(right_sum);
+            if max_sum > 1.0 {
+                let scale = 1.0 / max_sum;
+                for entry in gains.iter_mut().take(len) {
+                    entry.0 *= scale;
+                    entry.1 *= scale;
+                }
+            }
         }
         Self { gains, len }
     }
@@ -2054,7 +2182,7 @@ fn stereo_sample(
         left += sample * left_gain;
         right += sample * right_gain;
     }
-    Ok((left.clamp(-1.0, 1.0), right.clamp(-1.0, 1.0)))
+    Ok((soft_limit(left), soft_limit(right)))
 }
 
 fn channel_speaker(mask: u32, channel: u32) -> Option<u32> {
@@ -2142,9 +2270,9 @@ fn frames_to_hns(frames: u32, sample_rate: u32) -> i64 {
         .saturating_div(i64::from(sample_rate).max(1))
 }
 
-fn u64_frames_to_hns(frames: u64, sample_rate: u32) -> i64 {
-    let hns =
-        u128::from(frames).saturating_mul(HNS_PER_SECOND as u128) / u128::from(sample_rate.max(1));
+fn u64_frames_to_hns_round(frames: u64, sample_rate: u32) -> i64 {
+    let rate = u128::from(sample_rate.max(1));
+    let hns = (u128::from(frames).saturating_mul(HNS_PER_SECOND as u128) + rate / 2) / rate;
     hns.min(i64::MAX as u128) as i64
 }
 
@@ -2396,24 +2524,44 @@ mod tests {
             floating_point: true,
         };
         let mut ramp = Vec::new();
-        for (left, right) in [(0.0_f32, 1.0_f32), (1.0_f32, 0.0_f32)] {
-            ramp.extend_from_slice(&left.to_le_bytes());
-            ramp.extend_from_slice(&right.to_le_bytes());
+        for index in 0..32_u32 {
+            let value = index as f32 / 31.0;
+            ramp.extend_from_slice(&value.to_le_bytes());
+            ramp.extend_from_slice(&(1.0 - value).to_le_bytes());
         }
-        let output_frames = resampled_frame_count(2, rate_24k.sample_rate);
-        assert_eq!(output_frames, 4);
-        convert_to_pcm16(&ramp, 2, rate_24k, output_frames, &mut scratch)
+        let output_frames = resampled_frame_count(32, rate_24k.sample_rate);
+        convert_to_pcm16(&ramp, 32, rate_24k, output_frames, &mut scratch)
             .expect("24k to 48k resample");
         let resampled = pcm16_pairs(&scratch);
-        assert_eq!(resampled.len(), 4);
-        assert_eq!(resampled[0], (0, i16::MAX));
-        assert_eq!(resampled[3], (i16::MAX, 0));
-        assert!(resampled[1].0 > resampled[0].0 && resampled[1].0 < resampled[2].0);
-        assert!(resampled[1].1 < resampled[0].1 && resampled[1].1 > resampled[2].1);
+        assert!(resampled.len() >= 40);
+        assert!(resampled.last().unwrap().0 > resampled.first().unwrap().0);
+        assert!(resampled.last().unwrap().1 < resampled.first().unwrap().1);
     }
 
     #[test]
-    fn muxed_audio_mixer_sums_and_clamps_system_and_mic_stereo_pcm() {
+    fn surround_downmix_normalizes_gain_without_hard_clipping() {
+        let format_5_1 = AudioFormat {
+            sample_rate: AAC_SAMPLE_RATE,
+            channels: 6,
+            bits_per_sample: 32,
+            valid_bits_per_sample: 32,
+            block_align: 24,
+            channel_mask: Some(0x3F),
+            floating_point: true,
+        };
+        let mut input = Vec::with_capacity(24);
+        for _ in 0..6 {
+            input.extend_from_slice(&1.0_f32.to_le_bytes());
+        }
+        let mut scratch = Vec::new();
+        convert_to_pcm16(&input, 1, format_5_1, 1, &mut scratch).expect("5.1 downmix");
+        let (left, right) = pcm16_pairs(&scratch)[0];
+        assert!(left > 20_000 && left < i16::MAX);
+        assert!(right > 20_000 && right < i16::MAX);
+    }
+
+    #[test]
+    fn muxed_audio_mixer_sums_and_soft_limits_system_and_mic_stereo_pcm() {
         let mut mixer = MuxedAudioMixer::new();
         mixer.set_active(AudioKind::System, true);
         mixer.set_active(AudioKind::Microphone, true);
@@ -2433,7 +2581,10 @@ mod tests {
         mixer.push_pcm(AudioKind::System, 0, &system);
         mixer.push_pcm(AudioKind::Microphone, 0, &mic);
 
-        let chunks = mixer.drain_chunks(frames_to_hns(4, AAC_SAMPLE_RATE), false);
+        let live = mixer.drain_chunks(frames_to_hns(4, AAC_SAMPLE_RATE), false);
+        assert!(live.is_empty());
+
+        let chunks = mixer.drain_chunks(frames_to_hns(4, AAC_SAMPLE_RATE), true);
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].timestamp_hns, 0);
         assert_eq!(chunks[0].frames, 4);
@@ -2441,11 +2592,43 @@ mod tests {
             pcm16_pairs(&chunks[0].pcm16),
             vec![
                 (15_000, -8_000),
-                (i16::MAX, i16::MIN),
+                (
+                    soft_limit_i32_to_i16(50_000),
+                    soft_limit_i32_to_i16(-50_000)
+                ),
                 (0, 0),
-                (i16::MAX, i16::MIN),
+                (
+                    soft_limit_i32_to_i16(i32::from(i16::MAX) + 1_000),
+                    soft_limit_i32_to_i16(i32::from(i16::MIN) - 1_000)
+                ),
             ]
         );
+    }
+
+    #[test]
+    fn muxed_audio_mixer_emits_1024_frame_contiguous_chunks_and_absorbs_late_packets() {
+        let mut mixer = MuxedAudioMixer::new();
+        mixer.set_active(AudioKind::System, true);
+        mixer.set_active(AudioKind::Microphone, true);
+
+        let late_frames = 5_760_u64;
+        let system_pairs = vec![(1_000_i16, -1_000_i16); late_frames as usize];
+        mixer.push_pcm(AudioKind::System, 0, &encode_pcm16_pairs(&system_pairs));
+        let early_drain =
+            mixer.drain_chunks(u64_frames_to_hns_round(late_frames, AAC_SAMPLE_RATE), false);
+        assert!(early_drain.is_empty());
+
+        mixer.push_pcm(AudioKind::Microphone, 0, &encode_pcm16_pairs(&system_pairs));
+        let chunks =
+            mixer.drain_chunks(u64_frames_to_hns_round(late_frames, AAC_SAMPLE_RATE), false);
+        assert_eq!(chunks.len(), 2);
+        let mut expected_time = 0_i64;
+        for chunk in &chunks {
+            assert_eq!(chunk.frames % AAC_FRAME_FRAMES as u32, 0);
+            assert_eq!(chunk.timestamp_hns, expected_time);
+            expected_time += chunk.duration_hns;
+        }
+        assert_eq!(pcm16_pairs(&chunks[0].pcm16)[0], (2_000, -2_000));
     }
 
     #[test]
@@ -2454,28 +2637,28 @@ mod tests {
         mixer.set_active(AudioKind::System, true);
         mixer.set_active(AudioKind::Microphone, true);
 
-        let total_frames = (MIX_LATENCY_FRAMES + 480) as usize;
+        let total_frames = (MIX_LATENCY_FRAMES + 1_200) as usize;
         let mic_pairs = vec![(1_200_i16, -1_200_i16); total_frames];
         mixer.push_pcm(AudioKind::Microphone, 0, &encode_pcm16_pairs(&mic_pairs));
 
         let live_chunks = mixer.drain_chunks(
-            u64_frames_to_hns(total_frames as u64, AAC_SAMPLE_RATE),
+            u64_frames_to_hns_round(total_frames as u64, AAC_SAMPLE_RATE),
             false,
         );
         assert_eq!(live_chunks.len(), 1);
         assert_eq!(live_chunks[0].timestamp_hns, 0);
-        assert_eq!(live_chunks[0].frames, 480);
+        assert_eq!(live_chunks[0].frames, 1_024);
         assert_eq!(pcm16_pairs(&live_chunks[0].pcm16)[0], (1_200, -1_200));
 
         let flush_chunks = mixer.drain_chunks(
-            u64_frames_to_hns(total_frames as u64, AAC_SAMPLE_RATE),
+            u64_frames_to_hns_round(total_frames as u64, AAC_SAMPLE_RATE),
             true,
         );
         let flushed_frames: u32 = flush_chunks.iter().map(|chunk| chunk.frames).sum();
-        assert_eq!(flushed_frames, MIX_LATENCY_FRAMES as u32);
+        assert_eq!(flushed_frames, (MIX_LATENCY_FRAMES + 176) as u32);
         assert_eq!(
             flush_chunks[0].timestamp_hns,
-            frames_to_hns(480, AAC_SAMPLE_RATE)
+            u64_frames_to_hns_round(1_024, AAC_SAMPLE_RATE)
         );
     }
 
@@ -2515,46 +2698,105 @@ mod tests {
         mixer.set_active(AudioKind::System, true);
         mixer.set_active(AudioKind::Microphone, false);
 
-        let first_end = u64::from(SILENCE_CHUNK_FRAMES) + 500;
+        let first_end = u64::from(SILENCE_CHUNK_FRAMES) + 1_200;
         let system_samples = vec![(2_500_i16, -2_500_i16); first_end as usize];
         mixer.push_pcm(AudioKind::System, 0, &encode_pcm16_pairs(&system_samples));
 
-        let chunks = mixer.drain_chunks(u64_frames_to_hns(first_end, AAC_SAMPLE_RATE), false);
+        let chunks = mixer.drain_chunks(u64_frames_to_hns_round(first_end, AAC_SAMPLE_RATE), false);
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].frames, SILENCE_CHUNK_FRAMES);
         assert_eq!(chunks[0].timestamp_hns, 0);
-        assert_eq!(chunks[1].frames, 500);
+        assert_eq!(chunks[1].frames, 1_024);
         assert_eq!(
             chunks[1].timestamp_hns,
-            u64_frames_to_hns(u64::from(SILENCE_CHUNK_FRAMES), AAC_SAMPLE_RATE)
+            u64_frames_to_hns_round(u64::from(SILENCE_CHUNK_FRAMES), AAC_SAMPLE_RATE)
         );
 
         mixer.set_active(AudioKind::System, false);
-        let muted_end = first_end + 1_000;
-        let muted_chunks = mixer.drain_chunks(u64_frames_to_hns(muted_end, AAC_SAMPLE_RATE), false);
+        let muted_end = first_end + 1_024;
+        let muted_chunks =
+            mixer.drain_chunks(u64_frames_to_hns_round(muted_end, AAC_SAMPLE_RATE), false);
         assert_eq!(muted_chunks.len(), 1);
-        assert_eq!(muted_chunks[0].frames, 1_000);
-        assert!(
-            pcm16_pairs(&muted_chunks[0].pcm16)
-                .iter()
-                .all(|&p| p == (0, 0))
-        );
+        assert_eq!(muted_chunks[0].frames, 1_024);
+        let muted_pairs = pcm16_pairs(&muted_chunks[0].pcm16);
+        assert!(muted_pairs[..176].iter().all(|&p| p == (2_500, -2_500)));
+        assert!(muted_pairs[176..].iter().all(|&p| p == (0, 0)));
 
         mixer.set_active(AudioKind::Microphone, true);
-        let mic_start_hns = u64_frames_to_hns(muted_end, AAC_SAMPLE_RATE);
+        let mic_start = u64::from(SILENCE_CHUNK_FRAMES) + 2_048;
+        let mic_start_hns = u64_frames_to_hns_round(mic_start, AAC_SAMPLE_RATE);
         mixer.push_pcm(
             AudioKind::Microphone,
             mic_start_hns,
             &encode_pcm16_pairs(&[(9_000, -9_000), (3_000, -3_000)]),
         );
-        let resumed_chunks =
-            mixer.drain_chunks(u64_frames_to_hns(muted_end + 2, AAC_SAMPLE_RATE), true);
+        let resumed_chunks = mixer.drain_chunks(
+            u64_frames_to_hns_round(mic_start + 2, AAC_SAMPLE_RATE),
+            true,
+        );
         assert_eq!(resumed_chunks.len(), 1);
         assert_eq!(resumed_chunks[0].timestamp_hns, mic_start_hns);
         assert_eq!(
             pcm16_pairs(&resumed_chunks[0].pcm16),
             vec![(9_000, -9_000), (3_000, -3_000)]
         );
+    }
+
+    #[test]
+    fn audio_processor_absorbs_small_qpc_jitter_without_trimming_or_silence() {
+        let mixer = Arc::new(Mutex::new(MuxedAudioMixer::new()));
+        let clock = Arc::new(Mutex::new(AudioClockState::default()));
+        clock.lock().expect("lock").sync(0);
+        let format = AudioFormat {
+            sample_rate: AAC_SAMPLE_RATE,
+            channels: AAC_CHANNELS,
+            bits_per_sample: AAC_BITS_PER_SAMPLE,
+            valid_bits_per_sample: AAC_BITS_PER_SAMPLE,
+            block_align: AAC_BLOCK_ALIGN,
+            channel_mask: Some(0x3),
+            floating_point: false,
+        };
+        let sink = AudioSink::Muxed {
+            kind: AudioKind::System,
+            mixer: mixer.clone(),
+        };
+        let mut processor = AudioProcessor::new(sink, format, clock);
+        processor.set_active(true);
+
+        let jitter_hns = [0_i64, -1, 500, -20_000, 20_000, -5_000, 1];
+        let packet_frames = 480_u32;
+        let mut total_frames = 0_u64;
+        for (index, &jitter) in jitter_hns.iter().enumerate() {
+            let mut pairs = Vec::with_capacity(packet_frames as usize);
+            for frame in 0..packet_frames {
+                let sample = ((index as u32 * packet_frames + frame) % 10_000 + 1_000) as i16;
+                pairs.push((sample, -sample));
+            }
+            let mut bytes = encode_pcm16_pairs(&pairs);
+            let qpc = u64_frames_to_hns_round(total_frames, AAC_SAMPLE_RATE).saturating_add(jitter);
+            processor
+                .process(AudioPacket {
+                    data: bytes.as_mut_ptr(),
+                    frames: packet_frames,
+                    flags: 0,
+                    qpc_position: qpc.max(0),
+                })
+                .expect("process jittered packet");
+            total_frames += u64::from(packet_frames);
+        }
+        assert_eq!(processor.emitted_frames, total_frames);
+        let chunks = mixer
+            .lock()
+            .expect("lock mixer")
+            .drain_chunks(u64_frames_to_hns_round(total_frames, AAC_SAMPLE_RATE), true);
+        let out_frames: u32 = chunks.iter().map(|c| c.frames).sum();
+        assert_eq!(u64::from(out_frames), total_frames);
+        for chunk in chunks {
+            for (left, right) in pcm16_pairs(&chunk.pcm16) {
+                assert_ne!(left, 0);
+                assert_eq!(left, -right);
+            }
+        }
     }
 
     #[test]
@@ -2640,7 +2882,7 @@ mod tests {
                     })
                     .expect("write a silent loopback packet");
                 assert_eq!(
-                    processor.next_time,
+                    processor.expected_time_hns(),
                     frames_to_hns(start + frames, AAC_SAMPLE_RATE)
                 );
                 continue;

@@ -93,15 +93,17 @@ pub fn gif_dimensions(
 }
 
 pub fn bitrate(width: u32, height: u32, fps: u32, quality: &str, has_camera: bool) -> u32 {
-    let (factor, min_mbps, max_mbps) = match quality {
-        "social" => (0.07, 8.0, 16.0),
-        "web" => (0.028, 1.5, 4.0),
-        "web-low" => (0.018, 0.6, 1.5),
-        _ => (0.15, 12.0, 100.0),
+    let pixels = (width as f64 * height as f64).max(1.0);
+    let pixel_factor = (pixels / 2_073_600.0).powf(0.85);
+    let fps_factor = (fps.max(1) as f64 / 60.0).powf(0.65);
+    let content_factor = if has_camera { 1.08 } else { 1.0 };
+    let (base_mbps, min_mbps, max_mbps) = match quality {
+        "social" => (10.0, 4.0, 32.0),
+        "web" => (4.5, 1.5, 12.0),
+        "web-low" => (2.0, 0.6, 5.0),
+        _ => (16.0, 8.0, 80.0),
     };
-    let content_factor = if has_camera { 1.15 } else { 1.1 };
-    let pixels = width as f64 * height as f64;
-    let mbps = (pixels * fps as f64 * factor * content_factor) / 1_000_000.0;
+    let mbps = base_mbps * pixel_factor * fps_factor * content_factor;
     (mbps.clamp(min_mbps, max_mbps) * 1_000_000.0).round() as u32
 }
 

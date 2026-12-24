@@ -100,6 +100,35 @@ pub fn window_bounds(window: HWND) -> Option<RECT> {
     Some(rect)
 }
 
+pub(super) fn eligible_capture_window(window: HWND) -> Option<(RECT, u32)> {
+    if !unsafe { IsWindowVisible(window) }.as_bool() {
+        return None;
+    }
+    if unsafe { IsIconic(window) }.as_bool() {
+        return None;
+    }
+    let ex_style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
+    if ex_style & WS_EX_TOOLWINDOW.0 != 0 {
+        return None;
+    }
+    if is_cloaked(window) {
+        return None;
+    }
+    let class_name = window_class_name(window);
+    if EXCLUDED_CLASSES.contains(&class_name.as_str()) {
+        return None;
+    }
+    let rect = window_bounds(window)?;
+    if rect_width(&rect) < MIN_WINDOW_SIZE || rect_height(&rect) < MIN_WINDOW_SIZE {
+        return None;
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut pid));
+    }
+    (pid != 0 && pid != unsafe { GetCurrentProcessId() }).then_some((rect, pid))
+}
+
 fn collect_target_windows() -> Vec<WindowInfo> {
     let mut targets: Vec<WindowInfo> = Vec::new();
 
@@ -107,41 +136,9 @@ fn collect_target_windows() -> Vec<WindowInfo> {
         let targets = unsafe { &mut *(lparam.0 as *mut Vec<WindowInfo>) };
         let keep_enumerating = windows::core::BOOL(1);
 
-        if !unsafe { IsWindowVisible(window) }.as_bool() {
-            return keep_enumerating;
-        }
-        if unsafe { IsIconic(window) }.as_bool() {
-            return keep_enumerating;
-        }
-
-        let ex_style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
-        if ex_style & WS_EX_TOOLWINDOW.0 != 0 {
-            return keep_enumerating;
-        }
-        if is_cloaked(window) {
-            return keep_enumerating;
-        }
-
-        let class_name = window_class_name(window);
-        if EXCLUDED_CLASSES.contains(&class_name.as_str()) {
-            return keep_enumerating;
-        }
-
-        let Some(rect) = window_bounds(window) else {
+        let Some((rect, pid)) = eligible_capture_window(window) else {
             return keep_enumerating;
         };
-        if rect_width(&rect) < MIN_WINDOW_SIZE || rect_height(&rect) < MIN_WINDOW_SIZE {
-            return keep_enumerating;
-        }
-
-        let mut pid: u32 = 0;
-        unsafe {
-            GetWindowThreadProcessId(window, Some(&mut pid));
-        }
-        if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
-            return keep_enumerating;
-        }
-
         let owner_name = window_process_name(pid);
         let raw_title = window_title(window);
         let title = if raw_title.is_empty() {

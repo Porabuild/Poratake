@@ -303,6 +303,11 @@ class ScreenRecorderModule: Module {
                 return "qualityLevel"
             }
         }
+        if let value = params["qualityPreset"], !(value.value is NSNull) {
+            guard let preset = value.string(), ["low", "medium", "high"].contains(preset) else {
+                return "qualityPreset"
+            }
+        }
         for field in ["includeAudio", "micEnabled", "cameraEnabled", "keyboardEnabled"] {
             if let value = params[field], !(value.value is Bool) {
                 return field
@@ -327,7 +332,6 @@ class ScreenRecorderModule: Module {
             ("container", ["mp4", "mkv", "mov"]),
             ("codec", ["auto", "h264", "hevc", "av1", "prores"]),
             ("rateControl", ["vbr", "cbr", "cq"]),
-            ("qualityPreset", ["low", "medium", "high", "custom"]),
         ]
         for (field, allowed) in allowedEnums {
             guard let value = params[field], !(value.value is NSNull) else { continue }

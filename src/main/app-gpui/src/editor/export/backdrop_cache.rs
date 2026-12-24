@@ -11,7 +11,7 @@ use crate::render::{color, gradient};
 use super::PreviewEdgeImage;
 
 const BACKDROP_CACHE_LIMIT: usize = 2;
-const BACKDROP_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+const BACKDROP_CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
 const LIVE_BACKGROUND_MAX_SIDE: u32 = 1024;
 
 #[derive(Clone, PartialEq, Eq)]

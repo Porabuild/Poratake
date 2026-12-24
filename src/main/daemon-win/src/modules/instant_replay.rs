@@ -3,6 +3,7 @@ use super::recording_audio::{AudioCaptureSet, AudioDevice, write_pcm16_audio_sam
 use super::recording_codecs::{
     WindowsVideoCodec, probe_encoders_in_mf, quality_level_to_mf_quality, resolve_codec_candidates,
 };
+use super::replay_active_window::{ForegroundWatcher, resolve_initial_active_window};
 use super::replay_hevc::{HevcMuxer, create_frame_sink};
 use super::replay_hud::{self, HudCorner, HudUpdate, indicator_visible};
 use super::screen_capture::{
@@ -11,8 +12,9 @@ use super::screen_capture::{
     frame_time,
 };
 use super::video_pipeline::{
-    VideoFrameSurfacePool, VideoTimeline, apply_h264_profile_and_level, codec_api_for_stream,
-    create_d3d_device, create_dxgi_device_manager, effective_video_bitrate, mf_attribute_error,
+    VideoFrameSurfacePool, VideoTimeline, apply_bt709_colorimetry, apply_h264_profile_and_level,
+    codec_api_for_stream, create_d3d_device, create_dxgi_device_manager,
+    effective_video_bitrate_for_codec, mf_attribute_error,
 };
 use crate::display_color::DisplayTransfer;
 use crate::encoder_writer::EncoderWriter;
@@ -26,7 +28,7 @@ use poratake_daemon_common::contract::{
     INSTANT_REPLAY_SAVED_EVENT, INSTANT_REPLAY_STATE_EVENT, InstantReplayConfigureRequest,
     InstantReplayHudRequest, InstantReplayMethod, InstantReplaySaveRequest,
     InstantReplaySaveResult, InstantReplayStartRequest, InstantReplayStatus,
-    normalize_replay_duration_seconds, normalize_replay_max_ram_mb,
+    normalize_replay_duration_seconds, normalize_replay_max_ram_mb, resolve_scaled_dimensions,
 };
 use poratake_daemon_common::replay_ring::{Fmp4ReplayRing, ReplayRingConfig};
 use serde_json::json;
@@ -37,6 +39,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Graphics::Capture::Direct3D11CaptureFrame;
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, E_POINTER, POINT};
 use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Device, ID3D11DeviceContext};
@@ -208,13 +211,13 @@ struct SaveContext {
 #[derive(Clone, Debug)]
 struct ReplayConfig {
     display_id: Option<i32>,
-    source_mode: String,
+    capture_mode: String,
     excluded_pids: Vec<u32>,
     frame_rate: u32,
     codec: String,
-    quality_preset: Option<String>,
     bitrate_kbps: Option<u32>,
     quality_level: Option<u32>,
+    quality_preset: Option<String>,
     output_width: Option<u32>,
     output_height: Option<u32>,
     include_audio: bool,
@@ -247,15 +250,18 @@ impl ReplayConfig {
             buffer_duration_seconds,
             monitor_point: POINT { x: 0, y: 0 },
         };
+        let capture_mode = wire.resolved_capture_mode().to_string();
+        let excluded_pids = wire.excluded_pids.unwrap_or_default();
+        let quality_preset = wire.quality_preset;
         Ok(Self {
             display_id,
-            source_mode: wire.source_mode.unwrap_or_else(|| "display".to_string()),
-            excluded_pids: wire.excluded_pids.unwrap_or_default(),
+            capture_mode,
+            excluded_pids,
             frame_rate,
             codec: wire.codec.unwrap_or_else(|| "auto".to_string()),
-            quality_preset: wire.quality_preset,
             bitrate_kbps: wire.bitrate_kbps,
             quality_level: wire.quality_level,
+            quality_preset,
             output_width: wire.output_width,
             output_height: wire.output_height,
             include_audio: wire.include_audio.unwrap_or(true),
@@ -932,6 +938,10 @@ fn run_replay_worker(
             break;
         }
 
+        if start_sender.is_none() {
+            runtime.poll_foreground_switch();
+        }
+
         if start_sender.is_some() && Instant::now() >= start_deadline {
             fail_worker(
                 RecorderError::capture("Timed out waiting for the first instant replay frame"),
@@ -944,6 +954,25 @@ fn run_replay_worker(
             break;
         }
 
+        if runtime.capture.is_none() {
+            runtime.wait_for_window_event(FRAME_WAIT);
+            if start_sender.is_none() {
+                runtime.poll_foreground_switch();
+                if let Err(error) = runtime.advance_idle_timeline(unsafe { MFGetSystemTime() }) {
+                    fail_worker(
+                        error,
+                        &mut runtime,
+                        &shared,
+                        &mut start_sender,
+                        &mut failure_sender,
+                        generation,
+                    );
+                    break;
+                }
+            }
+            continue;
+        }
+
         let frame_message = match runtime.capture_controls.try_recv() {
             Ok(message) => Ok(message),
             Err(std::sync::mpsc::TryRecvError::Empty)
@@ -952,9 +981,6 @@ fn run_replay_worker(
                 .recv_timeout(FRAME_WAIT)
                 .map(FrameMessage::Frame),
         };
-        if start_sender.is_none() {
-            runtime.refresh_active_window_target();
-        }
 
         match frame_message {
             Ok(FrameMessage::Frame(frame)) => {
@@ -1025,6 +1051,9 @@ fn run_replay_worker(
                 }
             }
             Ok(FrameMessage::Closed(_)) => {
+                if runtime.handle_capture_closed() {
+                    continue;
+                }
                 fail_worker(
                     RecorderError::capture("The captured display was disconnected"),
                     &mut runtime,
@@ -1130,6 +1159,7 @@ fn audio_recording_config(config: &ReplayConfig) -> RecordingConfig {
         rate_control: None,
         bitrate_kbps: config.bitrate_kbps,
         quality_level: config.quality_level,
+        quality_preset: config.quality_preset.clone(),
         output_width: config.output_width,
         output_height: config.output_height,
         mux_audio: true,
@@ -1147,18 +1177,10 @@ struct ReplayRuntime {
     capture: Option<WindowsCapture>,
     encoder: Option<ReplayEncoder>,
     audio: Option<AudioCaptureSet>,
-    winrt_device: windows::Graphics::DirectX::Direct3D11::IDirect3DDevice,
     frames: LatestFrameReceiver<Direct3D11CaptureFrame>,
     capture_controls: Receiver<FrameMessage>,
     timeline: VideoTimeline,
     last_frame_source: i64,
-    active_window_mode: bool,
-    active_window_handle: Option<isize>,
-    excluded_pids: Vec<u32>,
-    output_width: Option<u32>,
-    output_height: Option<u32>,
-    capture_cursor: bool,
-    frame_rate: u32,
     include_audio: bool,
     mic_enabled: bool,
     mic_device_id: Option<String>,
@@ -1167,67 +1189,21 @@ struct ReplayRuntime {
     max_ram_mb: u32,
     disk_spill_enabled: bool,
     hud: HudSettings,
+    active_window_mode: bool,
+    excluded_pids: Vec<u32>,
+    current_window_hwnd: Option<isize>,
+    foreground_watcher: Option<ForegroundWatcher>,
+    foreground_rx: Option<Receiver<isize>>,
+    winrt_device: IDirect3DDevice,
+    canvas_width: u32,
+    canvas_height: u32,
+    capture_cursor: bool,
+    frame_rate: u32,
 }
 
+#[cfg(test)]
 fn is_excluded_pid(pid: u32, excluded_pids: &[u32]) -> bool {
     pid == 0 || pid == std::process::id() || excluded_pids.contains(&pid)
-}
-
-fn foreground_eligible_window(excluded_pids: &[u32]) -> Option<isize> {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    };
-
-    let hwnd: HWND = unsafe { GetForegroundWindow() };
-    if hwnd.0.is_null() {
-        return None;
-    }
-    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
-        return None;
-    }
-    let mut cloaked = 0u32;
-    let _ = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            std::ptr::from_mut(&mut cloaked).cast(),
-            std::mem::size_of::<u32>() as u32,
-        )
-    };
-    if cloaked != 0 {
-        return None;
-    }
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if is_excluded_pid(pid, excluded_pids) {
-        return None;
-    }
-    Some(hwnd.0 as isize)
-}
-
-fn resolve_active_window_target(hwnd: isize) -> Result<CaptureTarget, RecorderError> {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
-
-    let monitors = enumerate_monitors()?;
-    if monitors.is_empty() {
-        return Err(RecorderError::configuration("No display was found"));
-    }
-    let monitor_handle =
-        unsafe { MonitorFromWindow(HWND(hwnd as *mut c_void), MONITOR_DEFAULTTONEAREST) };
-    let monitor = monitors
-        .iter()
-        .find(|candidate| candidate.handle == monitor_handle.0 as isize)
-        .or_else(|| monitors.iter().find(|candidate| candidate.primary))
-        .cloned()
-        .unwrap_or_else(|| monitors[0].clone());
-    Ok(CaptureTarget {
-        monitor,
-        requested_area: None,
-        window: Some(hwnd),
-    })
 }
 
 impl ReplayRuntime {
@@ -1235,54 +1211,64 @@ impl ReplayRuntime {
         config: &ReplayConfig,
         ring: Arc<Mutex<Fmp4ReplayRing>>,
     ) -> Result<Self, RecorderError> {
-        let active_window_mode = config.source_mode == "active-window";
-        let mut excluded_pids = config.excluded_pids.clone();
-        if !excluded_pids.contains(&std::process::id()) {
-            excluded_pids.push(std::process::id());
-        }
-        let initial_window = if active_window_mode {
-            foreground_eligible_window(&excluded_pids)
+        let active_window_mode = config.capture_mode == "active-window";
+        let display_target = resolve_display_target(config.display_id)?;
+        let monitors = enumerate_monitors()?;
+        let initial_window_hwnd = if active_window_mode {
+            resolve_initial_active_window(&config.excluded_pids).map(|hwnd| hwnd.0 as isize)
         } else {
             None
         };
-        let target = match initial_window {
-            Some(hwnd) => resolve_active_window_target(hwnd)
-                .or_else(|_| resolve_display_target(config.display_id))?,
-            None => resolve_display_target(config.display_id)?,
+        let target = match initial_window_hwnd {
+            Some(hwnd) => CaptureTarget::for_window(hwnd, &monitors)
+                .unwrap_or_else(|_| display_target.clone()),
+            None => display_target.clone(),
         };
-        let active_window_handle = target.window;
+        let current_window_hwnd = target.window;
         let frame_rate = effective_frame_rate(config.frame_rate, target.monitor.refresh_rate);
         let target_monitor = HMONITOR(target.monitor.handle as *mut c_void);
         let anchor_point = monitor_anchor_point(&target.monitor);
         let (device, context, winrt_device) = create_d3d_device(Some(target_monitor))?;
+
+        let (req_width, req_height) = if active_window_mode {
+            let (cw, ch) = active_window_canvas_size(
+                display_target.monitor.rect,
+                config.output_width,
+                config.output_height,
+            );
+            (Some(cw), Some(ch))
+        } else {
+            (config.output_width, config.output_height)
+        };
+
         let (capture, frames, capture_controls, layout) = WindowsCapture::prepare(
             winrt_device.clone(),
             target,
-            config.output_width,
-            config.output_height,
+            req_width,
+            req_height,
             config.capture_cursor,
             frame_rate,
         )?;
-        let mux_audio = config.include_audio || config.mic_enabled;
-        let resolved_bitrate_kbps = config.bitrate_kbps.unwrap_or_else(|| {
-            poratake_daemon_common::contract::effective_video_bitrate_kbps(
-                layout.width,
-                layout.height,
-                frame_rate,
-                config.quality_preset.as_deref(),
-                &config.codec,
-                None,
+        let (canvas_width, canvas_height) = if active_window_mode {
+            (
+                req_width.unwrap_or(layout.width),
+                req_height.unwrap_or(layout.height),
             )
-        });
+        } else {
+            (layout.width, layout.height)
+        };
+        let mux_audio = config.include_audio || config.mic_enabled;
         let encoder_config = ReplayEncoderConfig {
-            width: layout.width,
-            height: layout.height,
+            width: canvas_width,
+            height: canvas_height,
             frame_rate,
             codec: config.codec.clone(),
-            bitrate_kbps: Some(resolved_bitrate_kbps),
+            bitrate_kbps: config.bitrate_kbps,
             quality_level: config.quality_level,
+            quality_preset: config.quality_preset.clone(),
             mux_audio,
         };
+        let follows_window = active_window_mode || layout.follows_target;
         let encoder = match ReplayEncoder::new(
             ring,
             &encoder_config,
@@ -1290,8 +1276,8 @@ impl ReplayRuntime {
             context,
             layout.crop,
             layout.transfer,
-            active_window_mode || layout.scaled_crop,
-            active_window_mode,
+            layout.scaled_crop,
+            follows_window,
         ) {
             Ok(encoder) => encoder,
             Err(error) => {
@@ -1308,6 +1294,15 @@ impl ReplayRuntime {
             }
         };
 
+        let (foreground_watcher, foreground_rx) = if active_window_mode {
+            match ForegroundWatcher::start(config.excluded_pids.clone()) {
+                Ok((watcher, rx)) => (Some(watcher), Some(rx)),
+                Err(_) => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
         let mut hud = config.hud.clone();
         hud.monitor_point = anchor_point;
 
@@ -1315,18 +1310,10 @@ impl ReplayRuntime {
             capture: Some(capture),
             encoder: Some(encoder),
             audio: Some(audio),
-            winrt_device,
             frames,
             capture_controls,
             timeline: VideoTimeline::new(frame_rate),
             last_frame_source: 0,
-            active_window_mode,
-            active_window_handle,
-            excluded_pids,
-            output_width: config.output_width,
-            output_height: config.output_height,
-            capture_cursor: config.capture_cursor,
-            frame_rate,
             include_audio: config.include_audio,
             mic_enabled: config.mic_enabled,
             mic_device_id: config.mic_device_id.clone(),
@@ -1335,55 +1322,101 @@ impl ReplayRuntime {
             max_ram_mb: config.max_ram_mb,
             disk_spill_enabled: config.disk_spill_enabled,
             hud,
+            active_window_mode,
+            excluded_pids: config.excluded_pids.clone(),
+            current_window_hwnd,
+            foreground_watcher,
+            foreground_rx,
+            winrt_device,
+            canvas_width,
+            canvas_height,
+            capture_cursor: config.capture_cursor,
+            frame_rate,
         })
     }
 
-    fn refresh_active_window_target(&mut self) {
+    fn wait_for_window_event(&mut self, timeout: Duration) {
+        let Some(rx) = self.foreground_rx.as_ref() else {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "no active capture or foreground hook channel is available to wait on"
+            )]
+            std::thread::sleep(timeout);
+            return;
+        };
+        if let Ok(hwnd) = rx.recv_timeout(timeout)
+            && self.current_window_hwnd != Some(hwnd)
+        {
+            let _ = self.switch_to_window(hwnd);
+        }
+    }
+
+    fn poll_foreground_switch(&mut self) {
         if !self.active_window_mode {
             return;
         }
-        let Some(hwnd) = foreground_eligible_window(&self.excluded_pids) else {
+        let Some(rx) = self.foreground_rx.as_ref() else {
             return;
         };
-        if self.active_window_handle == Some(hwnd) {
+        let mut latest = None;
+        while let Ok(hwnd) = rx.try_recv() {
+            latest = Some(hwnd);
+        }
+        let Some(hwnd) = latest else {
+            return;
+        };
+        if self.current_window_hwnd == Some(hwnd) {
             return;
         }
-        let Ok(target) = resolve_active_window_target(hwnd) else {
-            return;
+        let _ = self.switch_to_window(hwnd);
+    }
+
+    fn switch_to_window(&mut self, hwnd: isize) -> bool {
+        let Ok(monitors) = enumerate_monitors() else {
+            return false;
         };
-        let Ok((next_capture, next_frames, next_controls, next_layout)) = WindowsCapture::prepare(
+        let Ok(target) = CaptureTarget::for_window(hwnd, &monitors) else {
+            return false;
+        };
+        let Ok((next_capture, next_frames, next_controls, layout)) = WindowsCapture::prepare(
             self.winrt_device.clone(),
             target,
-            self.output_width,
-            self.output_height,
+            Some(self.canvas_width),
+            Some(self.canvas_height),
             self.capture_cursor,
             self.frame_rate,
         ) else {
-            return;
+            return false;
         };
         if next_capture.start().is_err() {
             next_capture.close();
-            return;
+            return false;
         }
         if let Some(previous) = self.capture.replace(next_capture) {
             previous.close();
         }
-        if let Some(encoder) = self.encoder.as_mut() {
-            if let Err(error) = encoder
-                .surfaces
-                .set_follows_target(true, next_layout.transfer)
-            {
-                eprintln!(
-                    "[instant-replay] failed to update target fit stage: {}",
-                    error.message
-                );
-                return;
-            }
-            encoder.surfaces.forget_source_views();
-        }
         self.frames = next_frames;
         self.capture_controls = next_controls;
-        self.active_window_handle = Some(hwnd);
+        self.current_window_hwnd = Some(hwnd);
+        if let Some(encoder) = self.encoder.as_mut() {
+            encoder.forget_source_views();
+            let _ = encoder.set_fit_transfer(layout.transfer);
+        }
+        true
+    }
+
+    fn handle_capture_closed(&mut self) -> bool {
+        if !self.active_window_mode {
+            return false;
+        }
+        self.current_window_hwnd = None;
+        if let Some(previous) = self.capture.take() {
+            previous.close();
+        }
+        if let Some(hwnd) = resolve_initial_active_window(&self.excluded_pids) {
+            let _ = self.switch_to_window(hwnd.0 as isize);
+        }
+        true
     }
 
     fn start(&self) -> Result<(), RecorderError> {
@@ -1416,6 +1449,18 @@ impl ReplayRuntime {
         let Some(timestamp) = self.timeline.timestamp_for(source_time) else {
             return Ok(false);
         };
+        if self.current_window_hwnd.is_some()
+            && let Some(capture) = self.capture.as_mut()
+            && let Ok(refresh) = capture.refresh_window_pool(content)
+            && let Some(encoder) = self.encoder.as_mut()
+        {
+            if refresh.recreated {
+                encoder.forget_source_views();
+            }
+            if refresh.transfer_changed {
+                let _ = encoder.set_fit_transfer(refresh.transfer);
+            }
+        }
         let encoder = self
             .encoder
             .as_mut()
@@ -1466,7 +1511,12 @@ impl ReplayRuntime {
         }
         let chunks = audio.drain_muxed_chunks(self.timeline.end_timestamp(), false);
         for chunk in chunks {
-            encoder.write_audio(&chunk.pcm16, chunk.frames, chunk.timestamp_hns)?;
+            encoder.write_audio(
+                &chunk.pcm16,
+                chunk.frames,
+                chunk.timestamp_hns,
+                chunk.duration_hns,
+            )?;
         }
         Ok(())
     }
@@ -1548,6 +1598,7 @@ impl ReplayRuntime {
     }
 
     fn finish(&mut self) {
+        self.foreground_watcher.take();
         self.timeline.observe(unsafe { MFGetSystemTime() });
         if let Some(capture) = self.capture.take() {
             capture.close();
@@ -1561,6 +1612,7 @@ impl ReplayRuntime {
     }
 
     fn abort(&mut self) {
+        self.foreground_watcher.take();
         if let Some(capture) = self.capture.take() {
             capture.close();
         }
@@ -1747,6 +1799,7 @@ struct ReplayEncoderConfig {
     codec: String,
     bitrate_kbps: Option<u32>,
     quality_level: Option<u32>,
+    quality_preset: Option<String>,
     mux_audio: bool,
 }
 
@@ -1783,7 +1836,7 @@ impl ReplayEncoder {
         crop: D3D11_BOX,
         transfer: Option<Arc<DisplayTransfer>>,
         scaled_crop: bool,
-        follows_target: bool,
+        follows_window: bool,
     ) -> Result<Self, RecorderError> {
         retain_media_foundation().map_err(|error| {
             RecorderError::capture(format!("Failed to start Media Foundation: {error}"))
@@ -1796,7 +1849,7 @@ impl ReplayEncoder {
             crop,
             transfer,
             scaled_crop,
-            follows_target,
+            follows_window,
         )
     }
 
@@ -1808,14 +1861,8 @@ impl ReplayEncoder {
         crop: D3D11_BOX,
         transfer: Option<Arc<DisplayTransfer>>,
         scaled_crop: bool,
-        follows_target: bool,
+        follows_window: bool,
     ) -> Result<Self, RecorderError> {
-        let bitrate = effective_video_bitrate(
-            config.width,
-            config.height,
-            config.frame_rate,
-            config.bitrate_kbps,
-        );
         let capabilities = probe_encoders_in_mf();
         let candidates =
             resolve_codec_candidates(&config.codec, &capabilities, (config.width, config.height));
@@ -1827,6 +1874,15 @@ impl ReplayEncoder {
             if let Ok(mut guard) = ring.lock() {
                 guard.clear();
             }
+            let bitrate = effective_video_bitrate_for_codec(
+                config.width,
+                config.height,
+                config.frame_rate,
+                &config.codec,
+                candidate.as_str(),
+                config.quality_preset.as_deref(),
+                config.bitrate_kbps,
+            );
             let byte_stream: IMFByteStream = ReplayRingByteStream::new(ring.clone()).into();
             match open_fmp4_sink_writer(&byte_stream, &manager, candidate, config, bitrate) {
                 Ok(writer) => {
@@ -1854,7 +1910,7 @@ impl ReplayEncoder {
             config.height,
             crop,
             transfer,
-            follows_target,
+            follows_window,
             scaled_crop,
         )?;
 
@@ -1888,17 +1944,44 @@ impl ReplayEncoder {
         self.hardware
     }
 
-    fn write_audio(&self, data: &[u8], frames: u32, timestamp: i64) -> Result<(), RecorderError> {
+    fn write_audio(
+        &self,
+        data: &[u8],
+        frames: u32,
+        timestamp: i64,
+        duration_hns: i64,
+    ) -> Result<(), RecorderError> {
         let Some(stream_index) = self.audio_stream_index else {
             return Ok(());
         };
+        if let Some(muxer) = self.muxer.as_ref() {
+            muxer.write_encoded_frames()?;
+        }
         let writer = self
             .muxer
             .as_ref()
             .map(HevcMuxer::writer)
             .or(self.writer.as_deref())
             .ok_or_else(|| RecorderError::capture("Replay sink writer is unavailable"))?;
-        write_pcm16_audio_sample(writer, stream_index, data, frames, timestamp)
+        write_pcm16_audio_sample(
+            writer,
+            stream_index,
+            data,
+            frames,
+            timestamp,
+            Some(duration_hns),
+        )
+    }
+
+    fn forget_source_views(&mut self) {
+        self.surfaces.forget_source_views();
+    }
+
+    fn set_fit_transfer(
+        &mut self,
+        transfer: Option<Arc<DisplayTransfer>>,
+    ) -> Result<(), RecorderError> {
+        self.surfaces.set_fit_transfer(transfer)
     }
 
     fn write(
@@ -2027,6 +2110,7 @@ fn open_fmp4_sink_writer(
         video_output_type
             .SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, gop_frames)
             .map_err(mf_attribute_error)?;
+        apply_bt709_colorimetry(&video_output_type);
     }
     if codec == WindowsVideoCodec::H264 {
         apply_h264_profile_and_level(
@@ -2336,6 +2420,17 @@ fn create_pcm_input_type() -> Result<IMFMediaType, RecorderError> {
     Ok(input_type)
 }
 
+fn active_window_canvas_size(
+    display_rect: windows::Win32::Foundation::RECT,
+    output_width: Option<u32>,
+    output_height: Option<u32>,
+) -> (u32, u32) {
+    let monitor_w = ((display_rect.right - display_rect.left).max(2) as u32) & !1;
+    let monitor_h = ((display_rect.bottom - display_rect.top).max(2) as u32) & !1;
+    let (w, h) = resolve_scaled_dimensions(monitor_w, monitor_h, output_width, output_height);
+    ((w & !1).max(2), (h & !1).max(2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2628,6 +2723,41 @@ mod tests {
             !settings
                 .merge_hud_request(&InstantReplayHudRequest::default())
                 .visible
+        );
+    }
+
+    #[test]
+    fn replay_config_from_wire_defaults_to_display_and_preserves_active_window_fields() {
+        let default_cfg = ReplayConfig::from_wire(InstantReplayStartRequest::default())
+            .expect("default replay config");
+        assert_eq!(default_cfg.capture_mode, "display");
+        assert!(default_cfg.excluded_pids.is_empty());
+        assert_eq!(default_cfg.quality_preset, None);
+
+        let window_cfg = ReplayConfig::from_wire(InstantReplayStartRequest {
+            capture_mode: Some("active-window".to_string()),
+            excluded_pids: Some(vec![42, 108]),
+            quality_preset: Some("high".to_string()),
+            ..Default::default()
+        })
+        .expect("active-window replay config");
+        assert_eq!(window_cfg.capture_mode, "active-window");
+        assert_eq!(window_cfg.excluded_pids, vec![42, 108]);
+        assert_eq!(window_cfg.quality_preset.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn active_window_canvas_uses_display_dimensions_not_initial_small_window() {
+        let display = windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert_eq!(active_window_canvas_size(display, None, None), (1920, 1080));
+        assert_eq!(
+            active_window_canvas_size(display, Some(1280), Some(720)),
+            (1280, 720)
         );
     }
 }

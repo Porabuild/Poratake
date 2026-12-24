@@ -45,7 +45,9 @@ impl EditorWindow {
                 (left, top, right - left, bottom - top)
             });
             snap.balance_crop = self.balance_crop;
-            snap.layers = self.layers.clone();
+            if snap.layers != self.layers {
+                snap.layers.clone_from(&self.layers);
+            }
             snap.spacing = wallpaper.spacing;
             snap.image = self.image.clone();
             snap.image_tiles = self.image_tiles.clone();
@@ -275,8 +277,6 @@ impl EditorWindow {
     pub(super) fn refresh_zoom_backdrop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::editor::zoom_backdrop;
 
-        let previous = self.zoom_backdrop.as_ref().map(|backdrop| backdrop.key());
-        let previous_image = self.zoom_backdrop.as_ref().map(|backdrop| backdrop.image());
         let key = (|| {
             let bar = (*self.zoom_bar_bounds.borrow())?;
             let content = (*self.bounds.borrow())?;
@@ -290,24 +290,59 @@ impl EditorWindow {
             )
         })();
 
-        self.zoom_backdrop = match (key, self.base_image.as_ref()) {
-            (Some(key), Some(base)) => zoom_backdrop::build(self.zoom_backdrop.take(), key, base),
-            _ => None,
-        };
-
-        if let Some(old_image) = previous_image {
-            let still_live = self
-                .zoom_backdrop
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(&current.image(), &old_image));
-            if !still_live {
-                let _ = window.drop_image(old_image);
+        let Some(key) = key else {
+            self.zoom_backdrop_requested = None;
+            if let Some(previous) = self.zoom_backdrop.take() {
+                let _ = window.drop_image(previous.image());
+                cx.notify();
             }
+            return;
+        };
+        if self.zoom_backdrop.as_ref().is_some_and(|b| b.key() == key)
+            || self.zoom_backdrop_requested == Some(key)
+        {
+            return;
         }
-
-        if self.zoom_backdrop.as_ref().map(|b| b.key()) != previous {
-            cx.notify();
-        }
+        let Some(base) = self.base_image.clone() else {
+            return;
+        };
+        let base_ptr = Arc::as_ptr(&base);
+        self.zoom_backdrop_requested = Some(key);
+        cx.spawn(async move |entity, cx| {
+            let built = cx
+                .background_executor()
+                .spawn(async move { zoom_backdrop::build(key, &base) })
+                .await;
+            let _ = entity.update(cx, |this, cx| {
+                if this.zoom_backdrop_requested != Some(key) {
+                    return;
+                }
+                if this
+                    .base_image
+                    .as_ref()
+                    .is_none_or(|current| Arc::as_ptr(current) != base_ptr)
+                {
+                    this.zoom_backdrop_requested = None;
+                    return;
+                }
+                this.zoom_backdrop_requested = None;
+                let Some(next) = built else {
+                    return;
+                };
+                if this
+                    .zoom_backdrop
+                    .as_ref()
+                    .is_some_and(|current| current.key() == next.key())
+                {
+                    return;
+                }
+                if let Some(previous) = this.zoom_backdrop.replace(next) {
+                    cx.drop_image(previous.image(), None);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 

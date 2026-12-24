@@ -32,9 +32,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::MediaFoundation::{
     ICodecAPI, IMF2DBuffer, IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult,
-    IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFSinkWriter, MF_MT_MPEG2_LEVEL,
-    MF_MT_MPEG2_PROFILE, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
-    MFCreateTrackedSample,
+    IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
+    MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_PRIMARIES,
+    MF_MT_YUV_MATRIX, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateTrackedSample,
+    MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
 };
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -47,8 +48,6 @@ pub const UNPACED_UPDATES_PER_FRAME: i64 = 4;
 pub const ENCODER_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ENCODER_TEXTURE_COUNT: usize = 6;
 pub const MAX_SOURCE_VIEWS: usize = 8;
-pub const MIN_VIDEO_BITRATE: u64 = 4_000_000;
-pub const MAX_VIDEO_BITRATE: u64 = 50_000_000;
 
 pub struct TextureSlotPool {
     available: VecDeque<usize>,
@@ -514,9 +513,31 @@ pub fn create_bgra_textures(
     Ok(textures)
 }
 
+pub fn cached_texture_length(
+    lengths: &mut [Option<u32>],
+    slot: usize,
+    buffer: &IMFMediaBuffer,
+) -> Result<u32, RecorderError> {
+    if let Some(cached) = lengths.get(slot).copied().flatten() {
+        return Ok(cached);
+    }
+    let plane: IMF2DBuffer = buffer.cast().map_err(|error| {
+        RecorderError::capture(format!("Failed to access encoder texture planes: {error}"))
+    })?;
+    let measured = unsafe { plane.GetContiguousLength() }.map_err(|error| {
+        RecorderError::capture(format!("Failed to measure the encoder texture: {error}"))
+    })?;
+    if let Some(entry) = lengths.get_mut(slot) {
+        *entry = Some(measured);
+    }
+    Ok(measured)
+}
+
 pub fn create_tracked_texture_sample(
     texture: &ID3D11Texture2D,
     callback: &IMFAsyncCallback,
+    texture_lengths: &mut [Option<u32>],
+    slot: usize,
     timestamp: i64,
     duration: i64,
 ) -> Result<IMFSample, RecorderError> {
@@ -524,12 +545,7 @@ pub fn create_tracked_texture_sample(
         .map_err(|error| {
             RecorderError::capture(format!("Failed to wrap encoder texture: {error}"))
         })?;
-    let plane: IMF2DBuffer = buffer.cast().map_err(|error| {
-        RecorderError::capture(format!("Failed to access encoder texture planes: {error}"))
-    })?;
-    let length = unsafe { plane.GetContiguousLength() }.map_err(|error| {
-        RecorderError::capture(format!("Failed to measure the encoder texture: {error}"))
-    })?;
+    let length = cached_texture_length(texture_lengths, slot, &buffer)?;
     unsafe {
         buffer.SetCurrentLength(length).map_err(|error| {
             RecorderError::capture(format!("Failed to size the encoder buffer: {error}"))
@@ -590,6 +606,7 @@ pub struct VideoFrameSurfacePool {
     target_views: Vec<ID3D11RenderTargetView>,
     source_views: BoundedViewCache<ID3D11Texture2D, ID3D11ShaderResourceView>,
     textures: Vec<ID3D11Texture2D>,
+    texture_lengths: Vec<Option<u32>>,
     texture_slots: TextureSlotPool,
     texture_releases: Receiver<usize>,
     release_callbacks: Vec<IMFAsyncCallback>,
@@ -638,6 +655,7 @@ impl VideoFrameSurfacePool {
             frame_size: (width, height),
             target_views,
             source_views: BoundedViewCache::new(MAX_SOURCE_VIEWS),
+            texture_lengths: vec![None; textures.len()],
             textures,
             texture_slots: TextureSlotPool::new(ENCODER_TEXTURE_COUNT),
             texture_releases,
@@ -654,9 +672,12 @@ impl VideoFrameSurfacePool {
         &mut self,
         transfer: Option<Arc<DisplayTransfer>>,
     ) -> Result<(), RecorderError> {
-        self.fit =
-            Some(FitStage::new(&self.device, transfer.as_deref()).map_err(RecorderError::capture)?);
-        Ok(())
+        let Some(stage) = self.fit.as_mut() else {
+            return Ok(());
+        };
+        stage
+            .set_transfer(&self.device, transfer.as_deref())
+            .map_err(RecorderError::capture)
     }
 
     pub fn set_follows_target(
@@ -853,6 +874,8 @@ impl VideoFrameSurfacePool {
         let sample = create_tracked_texture_sample(
             &self.textures[slot],
             &self.release_callbacks[slot],
+            &mut self.texture_lengths,
+            slot,
             timestamp,
             duration,
         )?;
@@ -872,6 +895,8 @@ impl VideoFrameSurfacePool {
         let sample = create_tracked_texture_sample(
             &self.textures[slot],
             &self.release_callbacks[slot],
+            &mut self.texture_lengths,
+            slot,
             timestamp,
             duration,
         )?;
@@ -923,23 +948,51 @@ pub fn apply_h264_profile_and_level(
     Ok(())
 }
 
+pub fn apply_bt709_colorimetry(media_type: &IMFMediaType) {
+    unsafe {
+        let _ = media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let _ = media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+    }
+}
+
+pub fn effective_video_bitrate_for_codec(
+    width: u32,
+    height: u32,
+    frame_rate: u32,
+    requested_codec: &str,
+    active_codec: &str,
+    quality_preset: Option<&str>,
+    bitrate_kbps: Option<u32>,
+) -> u32 {
+    poratake_daemon_common::contract::effective_video_bitrate_kbps(
+        width,
+        height,
+        frame_rate,
+        requested_codec,
+        active_codec,
+        quality_preset,
+        bitrate_kbps,
+    )
+    .saturating_mul(1_000)
+}
+
+#[cfg(test)]
 pub fn effective_video_bitrate(
     width: u32,
     height: u32,
     frame_rate: u32,
     bitrate_kbps: Option<u32>,
 ) -> u32 {
-    match bitrate_kbps {
-        Some(kbps) => kbps.saturating_mul(1_000),
-        None => video_bitrate(width, height, frame_rate),
-    }
-}
-
-pub fn video_bitrate(width: u32, height: u32, frame_rate: u32) -> u32 {
-    let pixels = u64::from(width).saturating_mul(u64::from(height));
-    let rate_weight = u64::from(frame_rate).saturating_add(30);
-    let raw = pixels.saturating_mul(rate_weight) / 15;
-    raw.clamp(MIN_VIDEO_BITRATE, MAX_VIDEO_BITRATE) as u32
+    effective_video_bitrate_for_codec(
+        width,
+        height,
+        frame_rate,
+        "h264",
+        "h264",
+        None,
+        bitrate_kbps,
+    )
 }
 
 struct H264LevelLimits {

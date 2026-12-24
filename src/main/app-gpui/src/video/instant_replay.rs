@@ -210,18 +210,19 @@ fn build_start_request_with_active_window_support(
         .saturating_mul(1_000);
     let container =
         crate::video::recorder::resolved_direct_container(&recording.container, supports_mkv);
-    let source_mode = if supports_active_window {
-        poratake_daemon_common::contract::normalize_replay_source_mode(
-            &recording.instant_replay.source_mode,
+    let capture_mode = if supports_active_window {
+        poratake_daemon_common::contract::normalize_replay_capture_mode(
+            &recording.instant_replay.capture_mode,
         )
     } else {
-        "display"
+        poratake_daemon_common::contract::INSTANT_REPLAY_DEFAULT_CAPTURE_MODE
     };
-    let excluded_pids = (source_mode == "active-window").then(|| vec![std::process::id()]);
-    let quality_preset = Some(recording.quality_preset.clone());
+    let excluded_pids = (capture_mode == "active-window").then(|| vec![std::process::id()]);
+    let quality_preset =
+        (recording.quality_preset != "custom").then(|| recording.quality_preset.clone());
     InstantReplayStartRequest {
         display_id: None,
-        source_mode: Some(source_mode.to_string()),
+        capture_mode: Some(capture_mode.to_string()),
         excluded_pids,
         frame_rate: Some(recording.frame_rate.clamp(1, 240)),
         codec: Some(resolve_replay_codec(&recording.codec)),
@@ -278,12 +279,13 @@ fn capture_pipeline_changed(
 ) -> bool {
     let added_audio_stream = !request_has_audio(previous) && request_has_audio(next);
     added_audio_stream
-        || previous.source_mode != next.source_mode
+        || previous.capture_mode != next.capture_mode
         || previous.frame_rate != next.frame_rate
         || previous.codec != next.codec
         || previous.container != next.container
         || previous.quality_preset != next.quality_preset
         || previous.bitrate_kbps != next.bitrate_kbps
+        || previous.quality_preset != next.quality_preset
         || previous.output_width != next.output_width
         || previous.output_height != next.output_height
         || previous.capture_cursor != next.capture_cursor
@@ -920,7 +922,7 @@ mod tests {
         let mkv_request = build_start_request(&config, true, false, "#112233".into());
         assert_eq!(mkv_request.container.as_deref(), Some("mkv"));
 
-        config.recording.instant_replay.source_mode = "active-window".into();
+        config.recording.instant_replay.capture_mode = "active-window".into();
         let active_req = build_start_request_with_active_window_support(
             &config,
             false,
@@ -929,12 +931,12 @@ mod tests {
             "#3b82f6".into(),
         );
         assert!(active_req.validate().is_ok());
-        assert_eq!(active_req.source_mode.as_deref(), Some("active-window"));
+        assert_eq!(active_req.capture_mode.as_deref(), Some("active-window"));
         assert!(active_req
             .excluded_pids
             .as_deref()
             .is_some_and(|pids| pids.contains(&std::process::id())));
-        assert_eq!(active_req.quality_preset.as_deref(), Some("custom"));
+        assert_eq!(active_req.quality_preset, None);
 
         let fallback_req = build_start_request_with_active_window_support(
             &config,
@@ -943,7 +945,7 @@ mod tests {
             true,
             "#3b82f6".into(),
         );
-        assert_eq!(fallback_req.source_mode.as_deref(), Some("display"));
+        assert_eq!(fallback_req.capture_mode.as_deref(), Some("display"));
         assert!(fallback_req.excluded_pids.is_none());
     }
 
@@ -994,10 +996,10 @@ mod tests {
         assert!(capture_pipeline_changed(&muted, &mic_only));
         assert!(!capture_pipeline_changed(&mic_only, &base));
 
-        let mut source_mode_config = config.clone();
-        source_mode_config.recording.instant_replay.source_mode = "active-window".into();
+        let mut capture_mode_config = config.clone();
+        capture_mode_config.recording.instant_replay.capture_mode = "active-window".into();
         let active_mode = build_start_request_with_active_window_support(
-            &source_mode_config,
+            &capture_mode_config,
             true,
             true,
             true,

@@ -144,12 +144,22 @@ struct CachedWallpaper {
     pixmap: Pixmap,
 }
 
+struct CachedClipMask {
+    canvas_w: u32,
+    canvas_h: u32,
+    rect_bits: [u32; 4],
+    radius_bits: u32,
+    transform: tiny_skia::Transform,
+    mask: std::sync::Arc<tiny_skia::Mask>,
+}
+
 pub struct Engine {
     config: Config,
     zoom_cache: ZoomCache,
     video_shadows: PathShadowCache,
     camera_shadows: PathShadowCache,
     wallpaper_cache: Option<CachedWallpaper>,
+    clip_mask_cache: Option<CachedClipMask>,
     video_segments: Vec<VideoSegment>,
     cached_dimensions: (u32, u32),
 }
@@ -170,9 +180,130 @@ impl Engine {
             video_shadows: PathShadowCache::default(),
             camera_shadows: PathShadowCache::default(),
             wallpaper_cache: None,
+            clip_mask_cache: None,
             video_segments,
             cached_dimensions,
         }
+    }
+
+    pub fn set_subtitle_data(&mut self, subtitle_data: Option<SubtitleData>) {
+        self.config.subtitle_data = subtitle_data;
+    }
+
+    pub fn can_passthrough_video(&mut self, timeline_time: f64) -> bool {
+        let first_frame_duration = self.first_frame_duration();
+        if first_frame_duration > 0.0 && timeline_time < first_frame_duration {
+            return false;
+        }
+        let state = &self.config.state;
+        if state.wallpaper.enabled
+            && (state.wallpaper.padding > 0.0
+                || state.wallpaper.device_frame
+                || state.wallpaper.shadow > 0.0
+                || state.wallpaper.corners > 0.0
+                || wallpaper::aspect_ratio(&state.wallpaper).is_some()
+                || wallpaper::has_backdrop(
+                    Some(&state.wallpaper),
+                    self.config.background_image.is_some(),
+                ))
+        {
+            return false;
+        }
+        if self.camera_visible_at(timeline_time) {
+            return false;
+        }
+        if state.cursor_style.enabled
+            && self
+                .config
+                .cursor_data
+                .as_ref()
+                .is_some_and(|data| !data.is_empty())
+        {
+            return false;
+        }
+        let adjusted_time = (timeline_time - first_frame_duration).max(0.0);
+        if state.subtitle_style.visible
+            && self.config.subtitle_data.as_ref().is_some_and(|data| {
+                subtitle::active_subtitle(data, &self.video_segments, adjusted_time).is_some()
+            })
+        {
+            return false;
+        }
+        if state.keyboard_style.visible
+            && self.config.keyboard_data.as_ref().is_some_and(|data| {
+                !keyboard::active_keys(
+                    data,
+                    &self.video_segments,
+                    adjusted_time,
+                    &state.keyboard_style,
+                )
+                .is_empty()
+            })
+        {
+            return false;
+        }
+        if state.drawing_segments.iter().any(|segment| {
+            !segment.annotations.is_empty()
+                && timeline_time >= segment.start_time
+                && timeline_time <= segment.end_time
+        }) {
+            return false;
+        }
+        let transform = zoom::calculate_transform(
+            &mut self.zoom_cache,
+            &self.config.state.zoom_segments,
+            Some(&self.config.state.zoom_settings),
+            self.config.cursor_data.as_ref(),
+            &self.video_segments,
+            adjusted_time,
+            self.config.video_width,
+            self.config.video_height,
+        );
+        transform.is_identity()
+    }
+
+    fn apply_cached_rounded_clip(
+        &mut self,
+        canvas: &mut Canvas,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        radius: f32,
+    ) {
+        let canvas_w = canvas.width();
+        let canvas_h = canvas.height();
+        let rect_bits = [x.to_bits(), y.to_bits(), width.to_bits(), height.to_bits()];
+        let radius_bits = radius.to_bits();
+        let transform = canvas.transform();
+        if let Some(cached) = self.clip_mask_cache.as_ref().filter(|c| {
+            c.canvas_w == canvas_w
+                && c.canvas_h == canvas_h
+                && c.rect_bits == rect_bits
+                && c.radius_bits == radius_bits
+                && c.transform == transform
+        }) {
+            canvas.clip_mask(cached.mask.clone());
+            return;
+        }
+        let Some(path) = rounded_rect_path(x, y, width, height, radius) else {
+            return;
+        };
+        let Some(mut mask) = tiny_skia::Mask::new(canvas_w, canvas_h) else {
+            canvas.clip_path(&path, FillRule::Winding);
+            return;
+        };
+        mask.fill_path(&path, FillRule::Winding, true, transform);
+        let mask = std::sync::Arc::new(mask);
+        canvas.clip_mask(mask.clone());
+        self.clip_mask_cache = Some(CachedClipMask {
+            canvas_w,
+            canvas_h,
+            rect_bits,
+            radius_bits,
+            transform,
+            mask,
+        });
     }
 
     fn clear_wallpaper_cache(&mut self) {
@@ -248,78 +379,6 @@ impl Engine {
                 &self.config.state.segments,
                 self.config.state.source_duration.unwrap_or(0.0),
             )
-    }
-
-    pub fn can_passthrough_video(&mut self, timeline_time: f64) -> bool {
-        let first_frame_duration = self.first_frame_duration();
-        if first_frame_duration > 0.0 && timeline_time < first_frame_duration {
-            return false;
-        }
-        let wallpaper = &self.config.state.wallpaper;
-        if wallpaper.enabled
-            && (wallpaper.device_frame
-                || wallpaper.padding != 0.0
-                || wallpaper.corners != 0.0
-                || wallpaper.shadow != 0.0
-                || wallpaper::aspect_ratio(wallpaper).is_some()
-                || wallpaper::has_backdrop(Some(wallpaper), self.config.background_image.is_some()))
-        {
-            return false;
-        }
-        if self.camera_visible_at(timeline_time) {
-            return false;
-        }
-        if self.config.state.cursor_style.enabled
-            && self
-                .config
-                .cursor_data
-                .as_ref()
-                .is_some_and(|data| !data.is_empty())
-        {
-            return false;
-        }
-        if self.config.state.subtitle_style.visible
-            && self
-                .config
-                .subtitle_data
-                .as_ref()
-                .is_some_and(|data| !data.segments.is_empty())
-        {
-            return false;
-        }
-        if self.config.state.keyboard_style.visible
-            && self
-                .config
-                .keyboard_data
-                .as_ref()
-                .is_some_and(|data| !data.events.is_empty())
-        {
-            return false;
-        }
-        if self.config.state.drawing_segments.iter().any(|segment| {
-            !segment.annotations.is_empty()
-                && timeline_time >= segment.start_time
-                && timeline_time <= segment.end_time
-        }) {
-            return false;
-        }
-        let adjusted_time = (timeline_time - first_frame_duration).max(0.0);
-        let transform = zoom::calculate_transform(
-            &mut self.zoom_cache,
-            &self.config.state.zoom_segments,
-            Some(&self.config.state.zoom_settings),
-            self.config.cursor_data.as_ref(),
-            &self.video_segments,
-            adjusted_time,
-            self.config.video_width,
-            self.config.video_height,
-        );
-        if !transform.is_identity() {
-            return false;
-        }
-        let (width, height) = self.dimensions();
-        width == self.config.video_width.round().max(1.0) as u32
-            && height == self.config.video_height.round().max(1.0) as u32
     }
 
     /// Composes a frame at `timeline_time` onto a fresh surface.
@@ -734,7 +793,9 @@ impl Engine {
         layout: &wallpaper::Layout,
     ) {
         let needs_clip = layout.video_clip_radius > 0.0;
-        let clip = (needs_clip || layout.shadow.is_some())
+        let clip = layout
+            .shadow
+            .is_some()
             .then(|| {
                 rounded_rect_path(
                     x as f32,
@@ -758,9 +819,14 @@ impl Engine {
             canvas.set_shadow(None);
         }
         if needs_clip {
-            if let Some(path) = clip.as_ref() {
-                canvas.clip_path(path, FillRule::Winding);
-            }
+            self.apply_cached_rounded_clip(
+                canvas,
+                x as f32,
+                y as f32,
+                self.config.video_width as f32,
+                self.config.video_height as f32,
+                layout.video_clip_radius as f32,
+            );
         }
         canvas.draw_pixmap(
             video,

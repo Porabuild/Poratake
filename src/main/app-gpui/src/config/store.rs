@@ -261,11 +261,8 @@ fn write_sync(
     if protect_cloud_secrets(&mut disk_config.cloud, retained, policy) {
         eprintln!("[settings] failed to protect cloud credential");
     }
-    let temp = path.with_extension("json.tmp");
     let payload = serde_json::to_string_pretty(&disk_config).unwrap_or_else(|_| "{}".to_string());
-    let saved = fs::write(&temp, payload)
-        .and_then(|_| crate::util::atomic_file::replace(&temp, path))
-        .is_ok();
+    let saved = crate::util::atomic_file::write(path, payload.as_bytes()).is_ok();
     if !saved {
         eprintln!("[settings] failed to save config");
     }

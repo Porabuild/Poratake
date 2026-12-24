@@ -115,30 +115,41 @@ impl EditorWindow {
             cx.notify();
             return;
         };
-        let Some(path) = paths.0.iter().find(|path| is_image_path(path)) else {
+        let Some(path) = paths.0.iter().find(|path| is_image_path(path)).cloned() else {
             cx.notify();
             return;
         };
-        let bytes = std::fs::read(path).ok();
-        let image = bytes
-            .as_ref()
-            .and_then(|bytes| image::load_from_memory(bytes).ok());
-        let (Some(bytes), Some(image)) = (bytes, image) else {
-            crate::windows::toast::Toast::show(
-                cx,
-                "Could not attach",
-                "That file could not be read as an image.",
-            );
-            cx.notify();
-            return;
-        };
-        self.push_image_layer(
-            encode_image_data_url(path, &bytes),
-            image.width() as f64,
-            image.height() as f64,
-            edge,
-            cx,
-        );
+        cx.notify();
+        cx.spawn(async move |entity, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = std::fs::read(&path).ok()?;
+                    let image = image::load_from_memory(&bytes).ok()?;
+                    let data_url = encode_image_data_url(&path, &bytes);
+                    Some((data_url, image.width() as f64, image.height() as f64))
+                })
+                .await;
+            let _ = entity.update(cx, |this, cx| {
+                if this.base_image.is_none() {
+                    return;
+                }
+                match loaded {
+                    Some((data_url, width, height)) => {
+                        this.push_image_layer(data_url, width, height, edge, cx);
+                    }
+                    None => {
+                        crate::windows::toast::Toast::show(
+                            cx,
+                            "Could not attach",
+                            "That file could not be read as an image.",
+                        );
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     #[cfg(feature = "parity")]

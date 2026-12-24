@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use poratake_daemon_common::contract::{CameraPreviewRequest, MicrophoneTestRequest};
 
@@ -10,6 +10,10 @@ use crate::daemon::DaemonHandle;
 static LEVEL: AtomicU32 = AtomicU32::new(0);
 static MIC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CAMERA_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MIC_GENERATION: AtomicU64 = AtomicU64::new(0);
+static CAMERA_GENERATION: AtomicU64 = AtomicU64::new(0);
+static MIC_LOCK: Mutex<()> = Mutex::new(());
+static CAMERA_LOCK: Mutex<()> = Mutex::new(());
 static SUBSCRIBED: OnceLock<()> = OnceLock::new();
 
 /// `(data as { level?: number })?.level ?? 0`, clamped -- the meter multiplies
@@ -51,6 +55,14 @@ fn subscribe(daemon: &DaemonHandle) {
     }));
 }
 
+fn notify_settings_window(cx: &mut gpui::App) {
+    if let Some(handle) =
+        crate::windows::registry::handle(crate::windows::registry::WindowKind::Settings, cx)
+    {
+        let _ = handle.update(cx, |_, window, _| window.refresh());
+    }
+}
+
 pub fn start_mic_test(
     daemon: &DaemonHandle,
     device_id: Option<&str>,
@@ -64,26 +76,60 @@ pub fn start_mic_test(
         return;
     }
     subscribe(daemon);
+    let generation = MIC_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
     MIC_ACTIVE.store(true, Ordering::Relaxed);
     LEVEL.store(0f32.to_bits(), Ordering::Relaxed);
     let request = MicrophoneTestRequest {
         device_id: device_id.map(str::to_owned),
         device_name: device_name.map(str::to_owned),
     };
-    if let Err(error) = daemon.media_devices().start_mic_test(&request) {
-        eprintln!("[devices] startMicTest failed: {error}");
-        MIC_ACTIVE.store(false, Ordering::Relaxed);
-    }
+    let daemon = daemon.clone();
+    cx.spawn(async move |cx| {
+        let failed = cx
+            .background_executor()
+            .spawn(async move {
+                let _guard = MIC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                if MIC_GENERATION.load(Ordering::Acquire) != generation {
+                    return false;
+                }
+                if let Err(error) = daemon.media_devices().start_mic_test(&request) {
+                    eprintln!("[devices] startMicTest failed: {error}");
+                    return true;
+                }
+                false
+            })
+            .await;
+        if failed && MIC_GENERATION.load(Ordering::Acquire) == generation {
+            MIC_ACTIVE.store(false, Ordering::Relaxed);
+            cx.update(notify_settings_window);
+        }
+    })
+    .detach();
 }
 
 pub fn stop_mic_test(daemon: &DaemonHandle) {
+    let generation = MIC_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
     if !MIC_ACTIVE.swap(false, Ordering::Relaxed) {
         return;
     }
     LEVEL.store(0f32.to_bits(), Ordering::Relaxed);
-    if let Err(error) = daemon.media_devices().stop_mic_test() {
-        eprintln!("[devices] stopMicTest failed: {error}");
-    }
+    let daemon = daemon.clone();
+    std::thread::Builder::new()
+        .name("poratake-stop-mic-test".into())
+        .spawn(move || {
+            let _guard = MIC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if MIC_GENERATION.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Err(error) = daemon.media_devices().stop_mic_test() {
+                eprintln!("[devices] stopMicTest failed: {error}");
+            }
+        })
+        .ok();
 }
 
 pub fn start_camera_test(
@@ -96,12 +142,33 @@ pub fn start_camera_test(
     if !crate::system::permissions::ensure_access(crate::system::permissions::Device::Camera, cx) {
         return;
     }
+    let generation = CAMERA_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
     CAMERA_ACTIVE.store(true, Ordering::Relaxed);
     let request = camera_preview_request(device_id, device_name, flipped);
-    if let Err(error) = daemon.camera_preview().show(&request) {
-        eprintln!("[devices] camera-preview show failed: {error}");
-        CAMERA_ACTIVE.store(false, Ordering::Relaxed);
-    }
+    let daemon = daemon.clone();
+    cx.spawn(async move |cx| {
+        let failed = cx
+            .background_executor()
+            .spawn(async move {
+                let _guard = CAMERA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                if CAMERA_GENERATION.load(Ordering::Acquire) != generation {
+                    return false;
+                }
+                if let Err(error) = daemon.camera_preview().show(&request) {
+                    eprintln!("[devices] camera-preview show failed: {error}");
+                    return true;
+                }
+                false
+            })
+            .await;
+        if failed && CAMERA_GENERATION.load(Ordering::Acquire) == generation {
+            CAMERA_ACTIVE.store(false, Ordering::Relaxed);
+            cx.update(notify_settings_window);
+        }
+    })
+    .detach();
 }
 
 fn camera_preview_request(
@@ -118,12 +185,25 @@ fn camera_preview_request(
 }
 
 pub fn stop_camera_test(daemon: &DaemonHandle) {
+    let generation = CAMERA_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
     if !CAMERA_ACTIVE.swap(false, Ordering::Relaxed) {
         return;
     }
-    if let Err(error) = daemon.camera_preview().hide() {
-        eprintln!("[devices] camera-preview hide failed: {error}");
-    }
+    let daemon = daemon.clone();
+    std::thread::Builder::new()
+        .name("poratake-stop-camera-test".into())
+        .spawn(move || {
+            let _guard = CAMERA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if CAMERA_GENERATION.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Err(error) = daemon.camera_preview().hide() {
+                eprintln!("[devices] camera-preview hide failed: {error}");
+            }
+        })
+        .ok();
 }
 
 #[cfg(test)]

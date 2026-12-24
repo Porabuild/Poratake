@@ -1,4 +1,4 @@
-use crate::overlay::{scale_for_dpi, to_wide};
+use crate::overlay::scale_for_dpi;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
@@ -131,8 +131,7 @@ pub fn draw_pill(dc: HDC, rect: RECT, radius: i32, fill: COLORREF) {
 }
 
 pub fn draw_label(dc: HDC, label: &str, mut rect: RECT, color: COLORREF) {
-    let wide = to_wide(label);
-    let mut buffer = wide[..wide.len().saturating_sub(1)].to_vec();
+    let mut buffer: Vec<u16> = label.encode_utf16().collect();
 
     unsafe {
         SetBkMode(dc, TRANSPARENT);

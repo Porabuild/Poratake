@@ -409,19 +409,34 @@ impl FrozenComposition {
             let piece_height = (source_bottom - source_top) as usize;
             let first_row = top.max(destination_y);
             let last_row = (top + rows).min(destination_y + destination_height as u32);
-            for y in first_row..last_row {
-                let relative_y = (y - destination_y) as usize;
-                let source_y = source_top as usize + relative_y * piece_height / destination_height;
-                let output_row = (y - top) as usize * stride;
-                for x in 0..destination_width {
-                    let source_x = left as usize + x * piece_width / destination_width;
-                    let source_offset =
-                        (source_y * frame.width as usize + source_x) * BYTES_PER_PIXEL;
-                    let destination_offset = output_row + (destination_x + x) * BYTES_PER_PIXEL;
-                    pixels[destination_offset..destination_offset + BYTES_PER_PIXEL]
-                        .copy_from_slice(
-                            &frame.pixels[source_offset..source_offset + BYTES_PER_PIXEL],
-                        );
+            if piece_width == destination_width && piece_height == destination_height {
+                let row_bytes = destination_width * BYTES_PER_PIXEL;
+                let frame_stride = frame.width as usize * BYTES_PER_PIXEL;
+                let left_offset = left as usize * BYTES_PER_PIXEL;
+                let dst_offset = destination_x * BYTES_PER_PIXEL;
+                for y in first_row..last_row {
+                    let source_y = source_top as usize + (y - destination_y) as usize;
+                    let src_start = source_y * frame_stride + left_offset;
+                    let dst_start = (y - top) as usize * stride + dst_offset;
+                    pixels[dst_start..dst_start + row_bytes]
+                        .copy_from_slice(&frame.pixels[src_start..src_start + row_bytes]);
+                }
+            } else {
+                for y in first_row..last_row {
+                    let relative_y = (y - destination_y) as usize;
+                    let source_y =
+                        source_top as usize + relative_y * piece_height / destination_height;
+                    let output_row = (y - top) as usize * stride;
+                    for x in 0..destination_width {
+                        let source_x = left as usize + x * piece_width / destination_width;
+                        let source_offset =
+                            (source_y * frame.width as usize + source_x) * BYTES_PER_PIXEL;
+                        let destination_offset = output_row + (destination_x + x) * BYTES_PER_PIXEL;
+                        pixels[destination_offset..destination_offset + BYTES_PER_PIXEL]
+                            .copy_from_slice(
+                                &frame.pixels[source_offset..source_offset + BYTES_PER_PIXEL],
+                            );
+                    }
                 }
             }
         }
@@ -1166,7 +1181,6 @@ fn capture_item(
             preserve_alpha,
         )
     });
-    device.staging = None;
 
     let (width, height, pixels) = captured?;
     Ok(DesktopFrame {

@@ -48,6 +48,15 @@ panic = "abort"
 [profile.release.package.poratake-gpui]
 opt-level = 3
 
+[profile.release.package.poratake-daemon]
+opt-level = 3
+
+[profile.release.package.poratake-daemon-common]
+opt-level = 3
+
+[profile.release.package.poratake-daemon-linux]
+opt-level = 3
+
 [profile.release.package.tiny-skia]
 opt-level = 3
 

@@ -19,7 +19,8 @@ use image::RgbaImage;
 use poratake_daemon_common::contract::{
     RECORDING_START_CANCELLED, RECORDING_TARGET_CLOSED, SCREEN_RECORDER_MODULE,
     ScreenRecorderCapabilities, ScreenRecorderMethod, ScreenRecorderMicrophoneRequest,
-    ScreenRecorderStartRequest, ScreenRecorderToggleRequest, resolve_scaled_dimensions,
+    ScreenRecorderStartRequest, ScreenRecorderToggleRequest, effective_video_bitrate_kbps,
+    resolve_scaled_dimensions,
 };
 use poratake_daemon_common::ffmpeg;
 use poratake_daemon_common::geometry::CaptureRect;
@@ -654,13 +655,37 @@ impl ScreenRecorderModule {
             } else {
                 (None, MuxAudioSources::default(), None, false)
             };
-            let encode_config = FfmpegRecordingConfig {
+            let resolve_rate = |active_codec: &str| {
+                if options.rate_control.as_deref() == Some("cq") {
+                    return options.rate;
+                }
+                let explicit_kbps = match options.rate {
+                    ffmpeg::VideoRate::Bitrate(bps) => Some(bps / 1000),
+                    ffmpeg::VideoRate::Crf(_) => None,
+                };
+                if explicit_kbps.is_none() && options.quality_preset.is_none() {
+                    return options.rate;
+                }
+                ffmpeg::VideoRate::Bitrate(
+                    effective_video_bitrate_kbps(
+                        output_size.0,
+                        output_size.1,
+                        frame_rate,
+                        &options.codec,
+                        active_codec,
+                        options.quality_preset.as_deref(),
+                        explicit_kbps,
+                    )
+                    .saturating_mul(1000),
+                )
+            };
+            let mut encode_config = FfmpegRecordingConfig {
                 src_width: encoded_size.0,
                 src_height: encoded_size.1,
                 out_width: output_size.0,
                 out_height: output_size.1,
                 frame_rate,
-                rate: options.rate,
+                rate: resolve_rate(selected_encoder.codec.as_str()),
                 container: options.container,
                 fragmented: options.fragmented,
                 audio_sources,
@@ -679,6 +704,7 @@ impl ScreenRecorderModule {
                         selected_encoder.label()
                     );
                     let fallback_encoder = x264_encoder();
+                    encode_config.rate = resolve_rate(fallback_encoder.codec.as_str());
                     let Some((child, stdin)) = spawn_ffmpeg_with_encoder(
                         &ffmpeg_binary,
                         &fallback_encoder,
@@ -1652,6 +1678,8 @@ struct ResolvedStartOptions {
     rate: ffmpeg::VideoRate,
     output_width: Option<u32>,
     output_height: Option<u32>,
+    quality_preset: Option<String>,
+    rate_control: Option<String>,
     fragmented: bool,
 }
 
@@ -1679,6 +1707,8 @@ impl ResolvedStartOptions {
             rate,
             output_width: wire.output_width,
             output_height: wire.output_height,
+            quality_preset: wire.quality_preset.clone(),
+            rate_control: wire.rate_control.clone(),
             fragmented,
         }
     }

@@ -63,6 +63,7 @@ pub fn clear_transient_caches() {
     crate::editor::export::clear_caches();
     crate::video::composition::cursor_sprites::clear_caches();
     crate::editor::preview_raster::clear_cache();
+    crate::render::blur::reclaim_scratch();
 }
 
 #[derive(Default)]

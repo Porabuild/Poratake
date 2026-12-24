@@ -60,7 +60,21 @@ pub fn render(
     let total_width = (total_duration as f32 * pixels_per_second).max(0.0);
     let mut lane = div().relative().h_full().w(px(total_width)).flex_shrink_0();
 
+    let viewport_width = f32::from(scroll.bounds().size.width);
+    let (visible_start, visible_end) = if viewport_width > 0.0 && pixels_per_second > 0.0 {
+        let overscan = 200.0;
+        let scroll_left = (-f32::from(scroll.offset().x)).max(0.0);
+        let start = ((scroll_left - overscan).max(0.0) / pixels_per_second) as f64;
+        let end = ((scroll_left + viewport_width + overscan) / pixels_per_second) as f64;
+        (start, end)
+    } else {
+        (0.0, total_duration)
+    };
+
     for sub_time in minor_marks(total_duration, pixels_per_second) {
+        if sub_time < visible_start || sub_time > visible_end {
+            continue;
+        }
         let left = sub_time as f32 * pixels_per_second;
         lane = lane.child(
             div()
@@ -74,6 +88,9 @@ pub fn render(
     }
 
     for time in marks(total_duration, pixels_per_second) {
+        if time < visible_start || time > visible_end {
+            continue;
+        }
         let left = time as f32 * pixels_per_second;
         let is_first = time == 0.0;
         lane = lane

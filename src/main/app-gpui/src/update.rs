@@ -353,6 +353,9 @@ pub fn start_download(cx: &mut gpui::App) {
                 let on_progress = move |fraction: f32| {
                     let percent = (fraction * 100.0).round() as u32;
                     let prev = last_percent.swap(percent, std::sync::atomic::Ordering::Relaxed);
+                    if prev == percent {
+                        return;
+                    }
                     if let Ok(mut cell) = progress_cell.lock() {
                         cell.publish(Status::Downloading {
                             version: version_for_progress.clone(),
@@ -360,9 +363,7 @@ pub fn start_download(cx: &mut gpui::App) {
                             notes: notes_for_progress.clone(),
                         });
                     }
-                    if prev != percent {
-                        let _ = progress_tx.try_send(());
-                    }
+                    let _ = progress_tx.try_send(());
                 };
                 #[cfg(target_os = "windows")]
                 if artifact.url.is_empty() {

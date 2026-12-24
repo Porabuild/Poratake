@@ -397,9 +397,13 @@ pub(crate) struct PreparedScreenshot {
 impl PreparedScreenshot {
     pub(crate) fn open(path: &str) -> image::ImageResult<Self> {
         let decoded = crate::render::images::open_rgba8(path)?;
+        Ok(Self::from_rgba(decoded))
+    }
+
+    pub(crate) fn from_rgba(decoded: image::RgbaImage) -> Self {
         let base = Arc::new(BaseImage::new(decoded));
         let tiles = crate::editor::image_tiles::create(&base.render_image());
-        Ok(Self { base, tiles })
+        Self { base, tiles }
     }
 
     pub(crate) fn dimensions(&self) -> (f32, f32) {

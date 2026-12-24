@@ -595,6 +595,7 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             frameRate: frameRate,
             bitrateKbps: bitrateKbps,
             qualityPreset: qualityPreset,
+            requestedCodec: codec ?? (mode == "direct" ? "auto" : "h264"),
             codecName: resolvedCodec.name
         )
 

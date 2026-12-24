@@ -324,7 +324,9 @@ pub(super) fn run_webm(
         |index| {
             let timeline_time = index as f64 / fps.max(1) as f64;
             let frame = compose_pixmap(session, first_frame_duration, timeline_time)?;
-            Ok(frame.data().to_vec())
+            let bytes = frame.data().to_vec();
+            crate::video::composition::recycle_scratch_pixmap(frame);
+            Ok(bytes)
         },
         progress,
         should_cancel,

@@ -26,7 +26,7 @@ pub struct Settings {
     pub has_audio: bool,
 }
 
-const ENCODER_QUEUE_CAPACITY: usize = 2;
+const ENCODER_QUEUE_CAPACITY: usize = 4;
 
 enum Command {
     Video {
@@ -309,6 +309,7 @@ mod backend {
         _device: ID3D11Device,
         context: ID3D11DeviceContext,
         textures: Vec<ID3D11Texture2D>,
+        texture_lengths: Vec<Option<u32>>,
         slots: TextureSlotPool,
         releases: Receiver<usize>,
         callbacks: Vec<IMFAsyncCallback>,
@@ -330,6 +331,7 @@ mod backend {
                 _manager: manager,
                 _device: device,
                 context,
+                texture_lengths: vec![None; textures.len()],
                 textures,
                 slots: TextureSlotPool::new(EXPORT_D3D_TEXTURE_COUNT),
                 releases,
@@ -370,8 +372,15 @@ mod backend {
                 self.row_pitch,
                 0,
             );
-            create_tracked_texture_sample(texture, &self.callbacks[slot], time, duration)
-                .map_err(|error| error.message)
+            create_tracked_texture_sample(
+                texture,
+                &self.callbacks[slot],
+                &mut self.texture_lengths,
+                slot,
+                time,
+                duration,
+            )
+            .map_err(|error| error.message)
         }
     }
 
@@ -578,6 +587,11 @@ mod backend {
         output
             .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
             .map_err(mf_error)?;
+        let _ = output.SetUINT32(&MF_MT_MPEG2_PROFILE, 100);
+        let _ = output.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let _ = output.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = output.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+        let _ = output.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, settings.frame_rate.max(1) * 2);
         set_frame_size(&output, settings.width, settings.height)?;
         set_ratio(&output, &MF_MT_FRAME_RATE, settings.frame_rate.max(1), 1)?;
         set_ratio(&output, &MF_MT_PIXEL_ASPECT_RATIO, 1, 1)?;
@@ -601,9 +615,21 @@ mod backend {
         set_frame_size(&input, settings.width, settings.height)?;
         set_ratio(&input, &MF_MT_FRAME_RATE, settings.frame_rate.max(1), 1)?;
         set_ratio(&input, &MF_MT_PIXEL_ASPECT_RATIO, 1, 1)?;
-        writer
-            .SetInputMediaType(stream, &input, None)
-            .map_err(mf_error)?;
+        let mut params: Option<IMFAttributes> = None;
+        let _ = MFCreateAttributes(&mut params, 2);
+        let configured = params.as_ref().and_then(|attrs| {
+            let _ = attrs.SetUINT32(
+                &CODECAPI_AVEncCommonRateControlMode,
+                eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
+            );
+            let _ = attrs.SetUINT32(&CODECAPI_AVEncMPVGOPSize, settings.frame_rate.max(1) * 2);
+            writer.SetInputMediaType(stream, &input, attrs).ok()
+        });
+        if configured.is_none() {
+            writer
+                .SetInputMediaType(stream, &input, None)
+                .map_err(mf_error)?;
+        }
 
         Ok(stream)
     }

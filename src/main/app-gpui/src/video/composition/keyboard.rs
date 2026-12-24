@@ -112,13 +112,22 @@ pub fn active_keys(
     let Some(video_time) = map_timeline_to_video_time(timeline_time, segments) else {
         return Vec::new();
     };
+    if !style.display_duration.is_finite() || style.display_duration < 0.0 {
+        return Vec::new();
+    }
+    let start_time = video_time - style.display_duration;
+    let start = data
+        .events
+        .partition_point(|event| event.timestamp < start_time);
+    let end = data
+        .events
+        .partition_point(|event| event.timestamp <= video_time);
+    if start >= end {
+        return Vec::new();
+    }
     let mut keys: Vec<ActiveKey> = Vec::new();
-    for event in &data.events {
+    for event in &data.events[start..end] {
         if event.kind != "down" || !is_shortcut_combo(event) {
-            continue;
-        }
-        let since_press = video_time - event.timestamp;
-        if since_press < 0.0 || since_press > style.display_duration {
             continue;
         }
         keys.push(ActiveKey {
