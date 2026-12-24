@@ -18,6 +18,7 @@ runs:
       run: find vendor -type f -exec touch -t 202001010000 {} +
 
     - name: Cache Rust build
+      id: rust-cache
       uses: Swatinem/rust-cache@v2
       with:
         workspaces: src/main
@@ -25,3 +26,44 @@ runs:
         cache-all-crates: true
         save-if: ${{ inputs.save-if == 'true' || (inputs.save-if == '' && github.ref == 'refs/heads/main') }}
         cache-on-failure: true
+
+    - name: Check whether Rust cache restored target artifacts
+      id: check-target
+      shell: bash
+      run: |
+        if [ -d src/main/target ]; then
+          echo "restored=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "restored=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Restore fallback Rust cache across vendor changes
+      id: fallback-cache
+      if: ${{ steps.check-target.outputs.restored != 'true' }}
+      uses: actions/cache/restore@v5
+      with:
+        path: |
+          ~/.cargo/bin
+          ~/.cargo/.crates.toml
+          ~/.cargo/.crates2.json
+          ~/.cargo/registry
+          ~/.cargo/git
+          src/main/target
+        key: v0-rust-${{ inputs.shared-key }}-vendor-fallback-${{ github.run_id }}
+        restore-keys: |
+          v0-rust-${{ inputs.shared-key }}-
+
+    - name: Invalidate cached vendored crate artifacts after fallback restore
+      if: ${{ steps.check-target.outputs.restored != 'true' && steps.fallback-cache.outputs.cache-matched-key != '' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        for dir in vendor/*; do
+          [ -f "$dir/Cargo.toml" ] || continue
+          crate="$(awk -F'"' '/^\[package\]/{p=1;next} /^\[/{p=0} p && /^name[[:space:]]*=/{print $2; exit}' "$dir/Cargo.toml")"
+          [ -n "$crate" ] || continue
+          lib_name="${crate//-/_}"
+          find src/main/target -maxdepth 4 -type d -path '*/.fingerprint/*' -name "${crate}-*" -prune -exec rm -rf {} + 2>/dev/null || true
+          find src/main/target -maxdepth 4 -type d -path '*/build/*' -name "${crate}-*" -prune -exec rm -rf {} + 2>/dev/null || true
+          find src/main/target -maxdepth 4 -path '*/deps/*' \( -name "lib${lib_name}-*" -o -name "${lib_name}-*" \) -prune -exec rm -rf {} + 2>/dev/null || true
+        done

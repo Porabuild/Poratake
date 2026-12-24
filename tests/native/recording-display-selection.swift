@@ -1,3 +1,6 @@
+#if canImport(PoratakeDaemonTimelineTest)
+@testable import PoratakeDaemonTimelineTest
+#endif
 import CoreGraphics
 import Foundation
 import AppKit
