@@ -14,6 +14,8 @@ use crate::windows::video_editor::model::VideoEditorState;
 
 const EXPORT_AUDIO_CHUNK_FRAMES: usize = AUDIO_SAMPLE_RATE as usize;
 const EXPORT_AUDIO_CHUNK_SAMPLES: usize = EXPORT_AUDIO_CHUNK_FRAMES * AUDIO_CHANNELS as usize;
+const PARALLEL_EXPORT_MIN_FRAMES: u64 = 8;
+const MAX_PARALLEL_EXPORT_WORKERS: usize = 4;
 
 use super::gif::run_gif;
 use super::spec::{
@@ -144,8 +146,8 @@ pub(super) struct Session<'a> {
     pub(super) total_frames: u64,
     pub(super) total_duration: f64,
     pub(super) source_duration: f64,
-    pub(super) video_frame: Option<Pixmap>,
-    pub(super) camera_frame: Option<Pixmap>,
+    pub(super) video_frame: Option<std::sync::Arc<Pixmap>>,
+    pub(super) camera_frame: Option<std::sync::Arc<Pixmap>>,
     pub(super) last_video_time: Option<f64>,
     pub(super) last_camera_time: Option<f64>,
 }
@@ -235,8 +237,8 @@ impl Session<'_> {
             .render_frame_at(
                 timeline_time,
                 Frames {
-                    video: self.video_frame.as_ref().map(Pixmap::as_ref),
-                    camera: self.camera_frame.as_ref().map(Pixmap::as_ref),
+                    video: self.video_frame.as_deref().map(Pixmap::as_ref),
+                    camera: self.camera_frame.as_deref().map(Pixmap::as_ref),
                 },
                 self.dimensions.width,
                 self.dimensions.height,
@@ -296,24 +298,282 @@ pub(super) fn encode(
         )?;
     }
 
-    let result = run_overlapped_frames(
-        session,
-        first_frame_duration,
-        &mut |frame| {
-            let mut buffer = encoder.take_reusable_buffer();
-            bgra_into(&frame, &mut buffer);
-            crate::video::composition::recycle_scratch_pixmap(frame);
-            encoder.write_frame(buffer)
-        },
-        progress,
-        should_cancel,
-    );
+    let worker_count =
+        crate::render::blur::pool_worker_count().clamp(1, MAX_PARALLEL_EXPORT_WORKERS);
+    let result = if session.total_frames >= PARALLEL_EXPORT_MIN_FRAMES && worker_count > 1 {
+        run_parallel_frames(
+            session,
+            first_frame_duration,
+            worker_count,
+            &mut |buffer| {
+                encoder.write_frame(buffer)?;
+                Ok(encoder.take_reusable_buffer())
+            },
+            progress,
+            should_cancel,
+        )
+    } else {
+        run_overlapped_frames(
+            session,
+            first_frame_duration,
+            &mut |frame| {
+                let mut buffer = encoder.take_reusable_buffer();
+                bgra_into(&frame, &mut buffer);
+                crate::video::composition::recycle_scratch_pixmap(frame);
+                encoder.write_frame(buffer)
+            },
+            progress,
+            should_cancel,
+        )
+    };
     if result.is_err() {
         drop(encoder);
         return result;
     }
 
     encoder.finish_cancellable(should_cancel)
+}
+
+struct ComposeJob {
+    index: u64,
+    timeline_time: f64,
+    video: std::sync::Arc<Pixmap>,
+    camera: Option<std::sync::Arc<Pixmap>>,
+}
+
+struct JobQueue {
+    jobs: std::collections::VecDeque<ComposeJob>,
+    closed: bool,
+}
+
+fn run_parallel_frames(
+    session: &mut Session<'_>,
+    first_frame_duration: f64,
+    worker_count: usize,
+    write_bgra: &mut dyn FnMut(Vec<u8>) -> Result<Vec<u8>, String>,
+    progress: &mut dyn FnMut(f32),
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::{mpsc, Arc, Condvar, Mutex};
+
+    let total_frames = session.total_frames;
+    let width = session.dimensions.width;
+    let height = session.dimensions.height;
+    let max_in_flight = worker_count.saturating_mul(2).max(2);
+
+    let queue = Arc::new((
+        Mutex::new(JobQueue {
+            jobs: VecDeque::with_capacity(max_in_flight),
+            closed: false,
+        }),
+        Condvar::new(),
+    ));
+    let spares: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::with_capacity(max_in_flight)));
+    let (done_tx, done_rx) = mpsc::channel::<(u64, Result<Vec<u8>, String>)>();
+
+    let mut pending = (total_frames > 0).then(|| {
+        session.start_decode_for_time(
+            first_frame_duration,
+            0.0,
+            session.last_video_time,
+            session.last_camera_time,
+        )
+    });
+
+    let mut ready: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    let mut next_to_write = 0_u64;
+    let mut in_flight = 0_usize;
+
+    let result = std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let mut worker_engine = session.engine.fork_for_worker();
+            let queue = queue.clone();
+            let spares = spares.clone();
+            let done_tx = done_tx.clone();
+            scope.spawn(move || loop {
+                let job = {
+                    let (lock, cvar) = &*queue;
+                    let mut guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    loop {
+                        if let Some(job) = guard.jobs.pop_front() {
+                            break Some(job);
+                        }
+                        if guard.closed {
+                            break None;
+                        }
+                        guard = cvar
+                            .wait(guard)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                };
+                let Some(job) = job else {
+                    break;
+                };
+                let rendered = worker_engine
+                    .render_frame_at(
+                        job.timeline_time,
+                        Frames {
+                            video: Some(job.video.as_ref().as_ref()),
+                            camera: job.camera.as_deref().map(Pixmap::as_ref),
+                        },
+                        width,
+                        height,
+                    )
+                    .ok_or_else(|| "the frame could not be composed".to_string())
+                    .map(|pixmap| {
+                        let mut buffer = spares
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .pop()
+                            .unwrap_or_default();
+                        bgra_into(&pixmap, &mut buffer);
+                        crate::video::composition::recycle_scratch_pixmap(pixmap);
+                        buffer
+                    });
+                let _ = done_tx.send((job.index, rendered));
+            });
+        }
+        drop(done_tx);
+
+        let drain_one = |ready: &mut BTreeMap<u64, Vec<u8>>,
+                         next_to_write: &mut u64,
+                         in_flight: &mut usize,
+                         write_bgra: &mut dyn FnMut(Vec<u8>) -> Result<Vec<u8>, String>,
+                         progress: &mut dyn FnMut(f32)|
+         -> Result<(), String> {
+            let (frame_index, frame_result) = done_rx
+                .recv()
+                .map_err(|_| "composition worker stopped unexpectedly".to_string())?;
+            *in_flight = in_flight.saturating_sub(1);
+            let buffer = frame_result?;
+            ready.insert(frame_index, buffer);
+            while let Some(ordered) = ready.remove(next_to_write) {
+                let recycled = write_bgra(ordered)?;
+                if !recycled.is_empty() {
+                    spares
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(recycled);
+                }
+                *next_to_write += 1;
+                progress(*next_to_write as f32 / total_frames as f32);
+            }
+            Ok(())
+        };
+
+        let mut outcome: Result<(), String> = Ok(());
+        for index in 0..total_frames {
+            if should_cancel() {
+                outcome = Err("the export was cancelled".to_string());
+                break;
+            }
+            while in_flight >= max_in_flight {
+                if should_cancel() {
+                    outcome = Err("the export was cancelled".to_string());
+                    break;
+                }
+                if let Err(error) = drain_one(
+                    &mut ready,
+                    &mut next_to_write,
+                    &mut in_flight,
+                    write_bgra,
+                    progress,
+                ) {
+                    outcome = Err(error);
+                    break;
+                }
+            }
+            if outcome.is_err() {
+                break;
+            }
+
+            let current = pending.take().unwrap_or_else(|| {
+                let timeline_time = index as f64 / session.fps as f64;
+                session.start_decode_for_time(
+                    first_frame_duration,
+                    timeline_time,
+                    session.last_video_time,
+                    session.last_camera_time,
+                )
+            });
+            let video_time = current.video_time;
+            if let Err(error) = session.finish_decode(current) {
+                outcome = Err(error);
+                break;
+            }
+
+            let timeline_time = index as f64 / session.fps as f64;
+            if index + 1 < total_frames {
+                let next_time = (index + 1) as f64 / session.fps as f64;
+                pending = Some(session.start_decode_for_time(
+                    first_frame_duration,
+                    next_time,
+                    session.last_video_time,
+                    session.last_camera_time,
+                ));
+            }
+
+            let Some(video) = session.video_frame.clone() else {
+                outcome = Err(format!(
+                    "the recording could not be decoded at {video_time:.2} seconds"
+                ));
+                break;
+            };
+            let camera = session.camera_frame.clone();
+            {
+                let (lock, cvar) = &*queue;
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.jobs.push_back(ComposeJob {
+                    index,
+                    timeline_time,
+                    video,
+                    camera,
+                });
+                cvar.notify_one();
+            }
+            in_flight += 1;
+        }
+
+        if outcome.is_ok() {
+            while in_flight > 0 {
+                if should_cancel() {
+                    outcome = Err("the export was cancelled".to_string());
+                    break;
+                }
+                if let Err(error) = drain_one(
+                    &mut ready,
+                    &mut next_to_write,
+                    &mut in_flight,
+                    write_bgra,
+                    progress,
+                ) {
+                    outcome = Err(error);
+                    break;
+                }
+            }
+        }
+
+        {
+            let (lock, cvar) = &*queue;
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.closed = true;
+            if outcome.is_err() {
+                guard.jobs.clear();
+            }
+            cvar.notify_all();
+        }
+        drop(pending);
+        outcome
+    });
+
+    result
 }
 
 fn run_overlapped_frames(
@@ -433,18 +693,17 @@ pub(super) fn compose_pixmap(
     session.render_current(timeline_time)
 }
 
-fn store_decoded_frame(frame: Option<DecodedFrame>, scratch: &mut Option<Pixmap>) {
+fn store_decoded_frame(frame: Option<DecodedFrame>, scratch: &mut Option<std::sync::Arc<Pixmap>>) {
     let Some(frame) = frame else {
         *scratch = None;
         return;
     };
-    if scratch
-        .as_mut()
-        .is_some_and(|pixmap| frame.write_to_pixmap(pixmap).is_some())
-    {
-        return;
+    if let Some(existing) = scratch.as_mut().and_then(std::sync::Arc::get_mut) {
+        if frame.write_to_pixmap(existing).is_some() {
+            return;
+        }
     }
-    *scratch = frame.to_pixmap();
+    *scratch = frame.to_pixmap().map(std::sync::Arc::new);
 }
 
 struct ExportAudioMixer {
@@ -800,5 +1059,148 @@ mod tests {
         );
         assert_eq!(result, Err("the export was cancelled".to_string()));
         assert_eq!(written_frames, 1);
+    }
+
+    #[test]
+    fn parallel_export_matches_single_threaded_composition_bit_for_bit() {
+        let decoder = test_decoder(96, 54, 1.0);
+        let state = VideoEditorState {
+            source_duration: Some(1.0),
+            segments: vec![Segment::spanning(1.0)],
+            ..VideoEditorState::default()
+        };
+        let video_segments = segments::to_video_segments(&state.segments);
+        let mut config = Config::new(96.0, 54.0, state.clone());
+        config.fps = 12.0;
+        let mut seq_engine = Engine::new(config);
+        let total_duration = seq_engine.total_duration();
+        let total_frames = export_frame_count(total_duration, 12);
+
+        let mut seq_session = Session {
+            engine: &mut seq_engine,
+            decoder: &decoder,
+            camera: None,
+            video_segments: &video_segments,
+            dimensions: Dimensions {
+                width: 96,
+                height: 54,
+                scale: 1.0,
+            },
+            fps: 12,
+            total_frames,
+            total_duration,
+            source_duration: 1.0,
+            video_frame: None,
+            camera_frame: None,
+            last_video_time: None,
+            last_camera_time: None,
+        };
+        let mut expected = Vec::new();
+        run_overlapped_frames(
+            &mut seq_session,
+            0.0,
+            &mut |pixmap| {
+                let mut buf = Vec::new();
+                bgra_into(&pixmap, &mut buf);
+                expected.push(buf);
+                Ok(())
+            },
+            &mut |_| {},
+            &|| false,
+        )
+        .expect("sequential export");
+
+        let mut par_config = Config::new(96.0, 54.0, state);
+        par_config.fps = 12.0;
+        let mut par_engine = Engine::new(par_config);
+        let mut par_session = Session {
+            engine: &mut par_engine,
+            decoder: &decoder,
+            camera: None,
+            video_segments: &video_segments,
+            dimensions: Dimensions {
+                width: 96,
+                height: 54,
+                scale: 1.0,
+            },
+            fps: 12,
+            total_frames,
+            total_duration,
+            source_duration: 1.0,
+            video_frame: None,
+            camera_frame: None,
+            last_video_time: None,
+            last_camera_time: None,
+        };
+        let mut actual = Vec::new();
+        let mut progress_steps = Vec::new();
+        run_parallel_frames(
+            &mut par_session,
+            0.0,
+            3,
+            &mut |buf| {
+                actual.push(buf);
+                Ok(Vec::new())
+            },
+            &mut |p| progress_steps.push(p),
+            &|| false,
+        )
+        .expect("parallel export");
+
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual, expected);
+        assert_eq!(progress_steps.len(), expected.len());
+        assert!(progress_steps.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn cancelling_parallel_export_stops_cleanly() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let decoder = test_decoder(64, 36, 1.0);
+        let state = VideoEditorState {
+            source_duration: Some(1.0),
+            segments: vec![Segment::spanning(1.0)],
+            ..VideoEditorState::default()
+        };
+        let video_segments = segments::to_video_segments(&state.segments);
+        let mut config = Config::new(64.0, 36.0, state);
+        config.fps = 12.0;
+        let mut engine = Engine::new(config);
+        let total_duration = engine.total_duration();
+        let mut session = Session {
+            engine: &mut engine,
+            decoder: &decoder,
+            camera: None,
+            video_segments: &video_segments,
+            dimensions: Dimensions {
+                width: 64,
+                height: 36,
+                scale: 1.0,
+            },
+            fps: 12,
+            total_frames: export_frame_count(total_duration, 12),
+            total_duration,
+            source_duration: 1.0,
+            video_frame: None,
+            camera_frame: None,
+            last_video_time: None,
+            last_camera_time: None,
+        };
+        let cancelled = AtomicBool::new(false);
+        let mut written = 0_usize;
+        let result = run_parallel_frames(
+            &mut session,
+            0.0,
+            3,
+            &mut |_| {
+                written += 1;
+                cancelled.store(true, Ordering::Release);
+                Ok(Vec::new())
+            },
+            &mut |_| {},
+            &|| cancelled.load(Ordering::Acquire),
+        );
+        assert_eq!(result, Err("the export was cancelled".to_string()));
+        assert!(written >= 1);
     }
 }

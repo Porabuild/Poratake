@@ -773,10 +773,101 @@ mod backend {
 #[cfg(target_os = "macos")]
 mod backend {
     use super::*;
+    use std::collections::VecDeque;
     use std::io::{Read, Write};
     use std::process::{Child, ChildStdin, Stdio};
 
     pub fn run(
+        path: PathBuf,
+        settings: Settings,
+        commands: Receiver<Command>,
+        spare_tx: mpsc::SyncSender<Vec<u8>>,
+        ready: Sender<Result<(), String>>,
+        cancelled: Arc<AtomicBool>,
+        child: ChildSlot,
+    ) {
+        if let Ok(avf) = crate::video::macos_avf::AvfVideoEncoder::create(&path, settings) {
+            let _ = ready.send(Ok(()));
+            run_avf(avf, commands, spare_tx, &cancelled);
+            return;
+        }
+        run_ffmpeg(path, settings, commands, spare_tx, ready, cancelled, child);
+    }
+
+    fn run_avf(
+        mut writer: crate::video::macos_avf::AvfVideoEncoder,
+        commands: Receiver<Command>,
+        spare_tx: mpsc::SyncSender<Vec<u8>>,
+        cancelled: &AtomicBool,
+    ) {
+        let mut audio_queue: VecDeque<(Vec<u8>, i64)> = VecDeque::new();
+        let mut failure = None;
+        let interleave_lead = UNITS_PER_SECOND;
+        while let Ok(command) = commands.recv() {
+            if cancelled.load(Ordering::Acquire) {
+                break;
+            }
+            match command {
+                Command::Audio {
+                    pcm,
+                    time,
+                    duration,
+                } => {
+                    let _ = duration;
+                    if writer.has_audio() && failure.is_none() {
+                        audio_queue.push_back((pcm, time));
+                    }
+                }
+                Command::Video {
+                    bgra,
+                    time,
+                    duration,
+                } => {
+                    let _ = duration;
+                    if failure.is_none() {
+                        while let Some((_, audio_time)) = audio_queue.front() {
+                            if *audio_time > time.saturating_add(interleave_lead) {
+                                break;
+                            }
+                            let Some((pcm, audio_time)) = audio_queue.pop_front() else {
+                                break;
+                            };
+                            if let Err(error) = writer.write_audio(&pcm, audio_time, cancelled) {
+                                failure = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    if failure.is_none() {
+                        failure = writer.write_video(&bgra, time, cancelled).err();
+                    }
+                    let _ = spare_tx.try_send(bgra);
+                }
+                Command::Finish { reply } => {
+                    if failure.is_none() {
+                        while let Some((pcm, audio_time)) = audio_queue.pop_front() {
+                            if let Err(error) = writer.write_audio(&pcm, audio_time, cancelled) {
+                                failure = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    let result = match failure.take() {
+                        Some(error) => {
+                            drop(writer);
+                            Err(error)
+                        }
+                        None => writer.finish(cancelled),
+                    };
+                    let _ = reply.send(result);
+                    return;
+                }
+            }
+        }
+        drop(writer);
+    }
+
+    fn run_ffmpeg(
         path: PathBuf,
         settings: Settings,
         commands: Receiver<Command>,

@@ -38,9 +38,10 @@ use crate::capture::{
 use crate::gtk_runtime::GtkRuntime;
 use crate::pipewire_audio::DirectAudioPipeline;
 use crate::replay_hud::{HudConfig, ReplayHud, format_replay_label, normalize_hex_color};
-use crate::screen_recorder::{
-    MAX_CATCHUP_REPEATS, missed_frame_slots, reply_error, resolve_recording_encoder,
-    resolve_video_rate, should_fallback_video_to_software, x264_encoder,
+use crate::video_pipeline::{
+    MAX_CATCHUP_REPEATS, RepeatOutcome, emit_repeat_frames, missed_frame_slots, reply_error,
+    resolve_recording_encoder, resolve_video_rate, should_fallback_video_to_software,
+    spawn_ffmpeg_piped, x264_encoder,
 };
 
 const FINALIZE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -859,19 +860,8 @@ fn spawn_replay_ffmpeg(
     ring: Arc<Mutex<Fmp4ReplayRing>>,
 ) -> Option<(Child, ChildStdin, JoinHandle<()>)> {
     let args = build_fmp4_replay_args(spec);
-    let mut command = Command::new(binary);
-    command
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = command.spawn().ok()?;
-    let stdin = child.stdin.take()?;
-    let stdout = child.stdout.take()?;
-    let stderr = child.stderr.take()?;
-    ffmpeg::spawn_stderr_tail(stderr, |line| eprintln!("[instant-replay] ffmpeg: {line}"));
-    let reader = spawn_stdout_reader(stdout, ring);
+    let (child, stdin, stdout) = spawn_ffmpeg_piped(binary, &args, None, true, "instant-replay")?;
+    let reader = spawn_stdout_reader(stdout?, ring);
     Some((child, stdin, reader))
 }
 
@@ -1072,7 +1062,49 @@ fn open_capture_source(
                     width: width as i32,
                     height: height as i32,
                 };
-                let grab_frame: FrameGrabber = Box::new(move || source.next_frame());
+                let grab_frame: FrameGrabber = if capture_mode == "active-window" {
+                    let origin_x = selected.map(|(rect, _)| rect.x).unwrap_or(0);
+                    let origin_y = selected.map(|(rect, _)| rect.y).unwrap_or(0);
+                    let excluded = excluded_pids.to_vec();
+                    let mut last_frame: Option<Arc<RgbaImage>> = None;
+                    let mut last_poll: Option<Instant> = None;
+                    let mut cached_bounds: Option<CaptureRect> = None;
+                    Box::new(move || {
+                        let full = source.next_frame()?;
+                        let should_poll =
+                            last_poll.is_none_or(|at| at.elapsed() >= Duration::from_millis(200));
+                        if should_poll {
+                            cached_bounds = crate::wayland_windows::active_window_bounds(&excluded);
+                            last_poll = Some(Instant::now());
+                        }
+                        if let Some(bounds) = cached_bounds {
+                            let rx = (bounds.x - origin_x).max(0) as u32;
+                            let ry = (bounds.y - origin_y).max(0) as u32;
+                            if rx < full.width() && ry < full.height() {
+                                let rw = (bounds.width.max(0) as u32).min(full.width() - rx);
+                                let rh = (bounds.height.max(0) as u32).min(full.height() - ry);
+                                if rw >= 2 && rh >= 2 {
+                                    let cropped = image::imageops::crop_imm(&*full, rx, ry, rw, rh)
+                                        .to_image();
+                                    let fitted = Arc::new(letterbox_rgba_into(
+                                        &cropped,
+                                        full.width(),
+                                        full.height(),
+                                    ));
+                                    last_frame = Some(fitted.clone());
+                                    return Ok(fitted);
+                                }
+                            }
+                        }
+                        if let Some(previous) = last_frame.clone() {
+                            return Ok(previous);
+                        }
+                        last_frame = Some(full.clone());
+                        Ok(full)
+                    })
+                } else {
+                    Box::new(move || source.next_frame())
+                };
                 Ok(OpenedCapture {
                     grab_frame,
                     grab_rect: grab,
@@ -1475,39 +1507,6 @@ fn run_replay_watcher(
     }
 }
 
-enum RepeatWriteOutcome {
-    Continue,
-    Stopped,
-    WriteFailed,
-}
-
-fn emit_repeat_frames(
-    repeats: u64,
-    frame: &RgbaImage,
-    stdin: &Mutex<Option<ChildStdin>>,
-    control: &ReplayPumpControl,
-    frame_interval: Duration,
-) -> RepeatWriteOutcome {
-    for _ in 0..repeats {
-        if control.stop.load(Ordering::Acquire) {
-            return RepeatWriteOutcome::Stopped;
-        }
-        let wrote = {
-            let mut pipe_guard = stdin.lock().unwrap();
-            match pipe_guard.as_mut() {
-                Some(pipe) => pipe.write_all(frame.as_raw()).is_ok(),
-                None => return RepeatWriteOutcome::Stopped,
-            }
-        };
-        if !wrote {
-            return RepeatWriteOutcome::WriteFailed;
-        }
-        control.frames.fetch_add(1, Ordering::SeqCst);
-        *control.pace.lock().unwrap() += frame_interval;
-    }
-    RepeatWriteOutcome::Continue
-}
-
 fn run_replay_pump(
     mut grab_frame: FrameGrabber,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
@@ -1567,10 +1566,19 @@ fn run_replay_pump(
         if missed_repeats > 0
             && let Some(prev) = last_frame.as_ref()
         {
-            match emit_repeat_frames(missed_repeats, prev, &stdin, &control, frame_interval) {
-                RepeatWriteOutcome::Continue => {}
-                RepeatWriteOutcome::Stopped => break,
-                RepeatWriteOutcome::WriteFailed => {
+            match emit_repeat_frames(
+                missed_repeats,
+                prev,
+                &stdin,
+                || control.stop.load(Ordering::Acquire),
+                || {
+                    control.frames.fetch_add(1, Ordering::SeqCst);
+                    *control.pace.lock().unwrap() += frame_interval;
+                },
+            ) {
+                RepeatOutcome::Continue => {}
+                RepeatOutcome::Interrupted | RepeatOutcome::Closed => break,
+                RepeatOutcome::WriteFailed => {
                     if !control.stop.load(Ordering::Acquire) {
                         let _ = fatal.send("the replay encoder stopped unexpectedly".into());
                     }

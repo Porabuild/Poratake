@@ -415,20 +415,49 @@ impl HistoryWindow {
         }
 
         let (cancel, canceled) = smol::channel::bounded(1);
+        let (batch_tx, batch_rx) = smol::channel::unbounded();
         self.media_cancel = Some(cancel);
-        let task = cx
-            .background_executor()
-            .spawn(async move { load_media_batch(pending, canceled) });
+        cx.background_executor()
+            .spawn(async move {
+                const FIRST_BATCH: usize = 24;
+                const SUBSEQUENT_BATCH: usize = 32;
+                let mut iter = pending.into_iter();
+                let mut first = true;
+                while !canceled.is_closed() {
+                    let limit = if first { FIRST_BATCH } else { SUBSEQUENT_BATCH };
+                    first = false;
+                    let chunk: Vec<_> = iter.by_ref().take(limit).collect();
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    let resolved = load_media_batch(chunk, canceled.clone());
+                    if resolved.is_empty() || batch_tx.send(resolved).await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
 
         cx.spawn(async move |entity, cx| {
-            let resolved = task.await;
-            let _ = entity.update(cx, |this, cx| {
-                if this.closing {
-                    return;
+            while let Ok(resolved) = batch_rx.recv().await {
+                let keep_going = entity
+                    .update(cx, |this, cx| {
+                        if this.closing {
+                            return false;
+                        }
+                        this.media.extend(resolved);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
                 }
-                this.media_cancel.take();
-                this.media.extend(resolved);
-                cx.notify();
+            }
+            let _ = entity.update(cx, |this, _| {
+                if !this.closing {
+                    this.media_cancel.take();
+                }
             });
         })
         .detach();

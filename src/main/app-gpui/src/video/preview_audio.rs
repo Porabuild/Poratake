@@ -56,39 +56,77 @@ impl Drop for PagedAudioInner {
     }
 }
 
-impl PagedAudioInner {
-    fn create(samples: &[i16]) -> Option<Self> {
+struct PagedAudioWriter {
+    path: Option<PathBuf>,
+    file: Option<File>,
+    total_samples: usize,
+    bytes: Vec<u8>,
+}
+
+impl Drop for PagedAudioWriter {
+    fn drop(&mut self) {
+        self.file.take();
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl PagedAudioWriter {
+    fn create() -> Option<Self> {
         let id = NEXT_PAGED_ID.fetch_add(1, Ordering::Relaxed);
         let path =
             std::env::temp_dir().join(format!("poratake-audio-{}-{id}.s16le", std::process::id()));
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .create_new(true)
             .read(true)
             .write(true)
             .open(&path)
             .ok()?;
-        let write_result = (|| -> std::io::Result<()> {
-            let mut bytes = Vec::with_capacity(65_536);
-            for chunk in samples.chunks(32_768) {
-                bytes.clear();
-                for &sample in chunk {
-                    bytes.extend_from_slice(&sample.to_le_bytes());
-                }
-                file.write_all(&bytes)?;
+        Some(Self {
+            path: Some(path),
+            file: Some(file),
+            total_samples: 0,
+            bytes: Vec::with_capacity(65_536),
+        })
+    }
+
+    fn write_samples(&mut self, samples: &[i16]) -> std::io::Result<()> {
+        let Some(file) = self.file.as_mut() else {
+            return Err(std::io::Error::other("paged writer already finalized"));
+        };
+        for chunk in samples.chunks(32_768) {
+            self.bytes.clear();
+            for &sample in chunk {
+                self.bytes.extend_from_slice(&sample.to_le_bytes());
             }
-            file.flush()
-        })();
-        if write_result.is_err() {
-            drop(file);
-            let _ = std::fs::remove_file(&path);
+            file.write_all(&self.bytes)?;
+        }
+        self.total_samples = self.total_samples.saturating_add(samples.len());
+        Ok(())
+    }
+
+    fn finish(mut self) -> Option<PagedAudioInner> {
+        let mut file = self.file.take()?;
+        if file.flush().is_err() {
             return None;
         }
-        Some(Self {
+        let path = self.path.take()?;
+        let total_samples = self.total_samples;
+        Some(PagedAudioInner {
             path,
-            total_samples: samples.len(),
+            total_samples,
             file: Mutex::new(file),
             chunks: Mutex::new(VecDeque::with_capacity(PAGED_MAX_CHUNKS)),
         })
+    }
+}
+
+impl PagedAudioInner {
+    fn create(samples: &[i16]) -> Option<Self> {
+        let mut writer = PagedAudioWriter::create()?;
+        writer.write_samples(samples).ok()?;
+        writer.finish()
     }
 
     fn load_chunk(&self, chunk_index: usize) -> Arc<[i16]> {
@@ -199,6 +237,48 @@ impl AudioBuffer {
             }
         }
         Self::InMemory(Arc::new(samples))
+    }
+
+    pub fn decode_from_path(path: &Path) -> Option<Self> {
+        Self::decode_from_path_with_limit(path, IN_MEMORY_MAX_SAMPLES)
+    }
+
+    pub(crate) fn decode_from_path_with_limit(path: &Path, in_memory_limit: usize) -> Option<Self> {
+        let mut memory: Vec<i16> = Vec::new();
+        let mut writer: Option<PagedAudioWriter> = None;
+        let mut failed = false;
+        let ok = audio::decode_streaming(path, &mut |chunk| {
+            if let Some(paged) = writer.as_mut() {
+                if paged.write_samples(chunk).is_err() {
+                    failed = true;
+                    return false;
+                }
+                return true;
+            }
+            if memory.len().saturating_add(chunk.len()) > in_memory_limit {
+                if let Some(mut paged) = PagedAudioWriter::create() {
+                    if (!memory.is_empty() && paged.write_samples(&memory).is_err())
+                        || paged.write_samples(chunk).is_err()
+                    {
+                        failed = true;
+                        return false;
+                    }
+                    memory = Vec::new();
+                    writer = Some(paged);
+                    return true;
+                }
+            }
+            memory.extend_from_slice(chunk);
+            true
+        });
+        if !ok || failed {
+            return None;
+        }
+        if let Some(paged) = writer {
+            let inner = paged.finish()?;
+            return (inner.total_samples > 0).then(|| Self::Paged(Arc::new(inner)));
+        }
+        (!memory.is_empty()).then(|| Self::InMemory(Arc::new(memory)))
     }
 
     #[cfg(test)]
@@ -1140,7 +1220,7 @@ fn decode_cached(path: &Path, cache: &mut HashMap<PathBuf, AudioBuffer>) -> Opti
     if let Some(samples) = cache.get(path) {
         return Some(samples.clone());
     }
-    let samples = AudioBuffer::from_pcm(audio::decode(path)?);
+    let samples = AudioBuffer::decode_from_path(path)?;
     cache.insert(path.to_path_buf(), samples.clone());
     Some(samples)
 }
@@ -1928,6 +2008,46 @@ mod tests {
 
         drop(paged);
         assert!(!paged_path.exists());
+    }
+
+    #[test]
+    fn streaming_audio_buffer_spills_to_paged_and_cleans_up_temp_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let wav_path = dir.path().join("stream.wav");
+        let samples: audio::Pcm = (0..40_000_usize)
+            .map(|index| ((index as i64 * 23 - 10_000) & 0x7fff) as i16)
+            .collect();
+        let mut wav = Vec::with_capacity(44 + samples.len() * 2);
+        let data_len = (samples.len() * 2) as u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&(AUDIO_CHANNELS as u16).to_le_bytes());
+        wav.extend_from_slice(&AUDIO_SAMPLE_RATE.to_le_bytes());
+        let byte_rate = AUDIO_SAMPLE_RATE * AUDIO_CHANNELS * 2;
+        wav.extend_from_slice(&byte_rate.to_le_bytes());
+        wav.extend_from_slice(&((AUDIO_CHANNELS * 2) as u16).to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend_from_slice(&audio::to_bytes(&samples));
+        std::fs::write(&wav_path, wav).expect("write wav");
+
+        let spilled =
+            AudioBuffer::decode_from_path_with_limit(&wav_path, 16_000).expect("spilled buffer");
+        let temp_path = match &spilled {
+            AudioBuffer::Paged(inner) => inner.path.clone(),
+            AudioBuffer::InMemory(_) => panic!("expected spilled paged buffer"),
+        };
+        assert!(temp_path.is_file());
+        assert_eq!(spilled.len(), samples.len());
+        let mut round_trip = vec![0_i16; samples.len()];
+        spilled.read_range(0, &mut round_trip);
+        assert_eq!(round_trip, samples);
+        drop(spilled);
+        assert!(!temp_path.exists());
     }
 
     #[test]
