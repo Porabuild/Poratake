@@ -251,6 +251,7 @@ class ScreenRecorderModule: Module {
             container: params["container"]?.string(),
             codec: params["codec"]?.string(),
             rateControl: params["rateControl"]?.string(),
+            qualityPreset: params["qualityPreset"]?.string(),
             bitrateKbps: params["bitrateKbps"]?.int(),
             qualityLevel: params["qualityLevel"]?.int(),
             outputWidth: params["outputWidth"]?.int(),
@@ -326,6 +327,7 @@ class ScreenRecorderModule: Module {
             ("container", ["mp4", "mkv", "mov"]),
             ("codec", ["auto", "h264", "hevc", "av1", "prores"]),
             ("rateControl", ["vbr", "cbr", "cq"]),
+            ("qualityPreset", ["low", "medium", "high", "custom"]),
         ]
         for (field, allowed) in allowedEnums {
             guard let value = params[field], !(value.value is NSNull) else { continue }

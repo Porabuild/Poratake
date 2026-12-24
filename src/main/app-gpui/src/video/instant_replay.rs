@@ -194,11 +194,23 @@ pub(crate) fn build_start_request(
         .saturating_mul(1_000);
     let container =
         crate::video::recorder::resolved_direct_container(&recording.container, supports_mkv);
+    let source_mode = if is_supported(Feature::InstantReplayActiveWindow) {
+        poratake_daemon_common::contract::normalize_replay_source_mode(
+            &recording.instant_replay.source_mode,
+        )
+    } else {
+        "display"
+    };
+    let excluded_pids = (source_mode == "active-window").then(|| vec![std::process::id()]);
+    let quality_preset = Some(recording.quality_preset.clone());
     InstantReplayStartRequest {
         display_id: None,
+        source_mode: Some(source_mode.to_string()),
+        excluded_pids,
         frame_rate: Some(recording.frame_rate.clamp(1, 240)),
         codec: Some(resolve_replay_codec(&recording.codec)),
         container: Some(container),
+        quality_preset,
         bitrate_kbps: Some(bitrate_kbps),
         quality_level: None,
         output_width,
@@ -250,9 +262,11 @@ fn capture_pipeline_changed(
 ) -> bool {
     let added_audio_stream = !request_has_audio(previous) && request_has_audio(next);
     added_audio_stream
+        || previous.source_mode != next.source_mode
         || previous.frame_rate != next.frame_rate
         || previous.codec != next.codec
         || previous.container != next.container
+        || previous.quality_preset != next.quality_preset
         || previous.bitrate_kbps != next.bitrate_kbps
         || previous.output_width != next.output_width
         || previous.output_height != next.output_height
@@ -889,6 +903,16 @@ mod tests {
 
         let mkv_request = build_start_request(&config, true, false, "#112233".into());
         assert_eq!(mkv_request.container.as_deref(), Some("mkv"));
+
+        config.recording.instant_replay.source_mode = "active-window".into();
+        let active_req = build_start_request(&config, false, true, "#3b82f6".into());
+        assert!(active_req.validate().is_ok());
+        assert_eq!(active_req.source_mode.as_deref(), Some("active-window"));
+        assert!(active_req
+            .excluded_pids
+            .as_deref()
+            .is_some_and(|pids| pids.contains(&std::process::id())));
+        assert_eq!(active_req.quality_preset.as_deref(), Some("custom"));
     }
 
     #[test]
@@ -937,6 +961,16 @@ mod tests {
         let mic_only = build_start_request(&mic_only_config, true, true, "#3b82f6".into());
         assert!(capture_pipeline_changed(&muted, &mic_only));
         assert!(!capture_pipeline_changed(&mic_only, &base));
+
+        let mut source_mode_config = config.clone();
+        source_mode_config.recording.instant_replay.source_mode = "active-window".into();
+        let active_mode = build_start_request(&source_mode_config, true, true, "#3b82f6".into());
+        assert!(capture_pipeline_changed(&base, &active_mode));
+
+        let mut preset_config = config.clone();
+        preset_config.recording.quality_preset = "high".into();
+        let high_preset = build_start_request(&preset_config, true, true, "#3b82f6".into());
+        assert!(capture_pipeline_changed(&base, &high_preset));
 
         let mut restart_config = config;
         restart_config.recording.frame_rate = 120;

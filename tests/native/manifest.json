@@ -1,6 +1,7 @@
 {
   "ci": [
     "display-coordinates.swift",
+    "instant-replay-active-window.swift",
     "instant-replay-recovery.swift",
     "instant-replay-ring.swift",
     "ocr-bounding-boxes.swift",

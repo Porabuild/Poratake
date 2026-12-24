@@ -126,9 +126,12 @@ describe('native daemon contract', () => {
       ],
       fields: [
         'displayId',
+        'sourceMode',
+        'excludedPids',
         'frameRate',
         'codec',
         'container',
+        'qualityPreset',
         'bitrateKbps',
         'qualityLevel',
         'outputWidth',
@@ -147,6 +150,9 @@ describe('native daemon contract', () => {
         'accentColor',
       ],
       types: expect.objectContaining({
+        sourceMode: 'optional-display-or-active-window',
+        excludedPids: 'optional-unsigned-integer-array',
+        qualityPreset: 'optional-low-or-medium-or-high-or-custom',
         bufferDurationSeconds: 'optional-integer-15-through-1200',
         maxRamMb: 'optional-integer-128-through-8192',
         hudMode: 'optional-pill-and-toast-or-toast-only-or-sound-only-or-off',

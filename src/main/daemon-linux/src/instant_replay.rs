@@ -598,6 +598,10 @@ fn validate_start_request(
             "CONFIGURATION_ERROR",
             "instant replay needs an X11 or Wayland graphical session",
         )),
+        Backend::Wayland if wire.source_mode.as_deref() == Some("active-window") => Err((
+            "UNSUPPORTED",
+            "active-window instant replay is not supported on Wayland",
+        )),
         #[cfg(not(feature = "wayland"))]
         Backend::Wayland => Err((
             "CONFIGURATION_ERROR",
@@ -605,6 +609,88 @@ fn validate_start_request(
         )),
         _ => Ok(()),
     }
+}
+
+fn is_excluded_replay_pid(pid: u32, excluded_pids: &[u32]) -> bool {
+    pid == 0 || pid == std::process::id() || excluded_pids.contains(&pid)
+}
+
+fn letterbox_rgba_into(source: &RgbaImage, target_width: u32, target_height: u32) -> RgbaImage {
+    let target_width = target_width.max(2);
+    let target_height = target_height.max(2);
+    if source.width() == target_width && source.height() == target_height {
+        return source.clone();
+    }
+    let scale = (f64::from(target_width) / f64::from(source.width().max(1)))
+        .min(f64::from(target_height) / f64::from(source.height().max(1)));
+    let fit_w = (f64::from(source.width()) * scale)
+        .round()
+        .clamp(1.0, f64::from(target_width)) as u32;
+    let fit_h = (f64::from(source.height()) * scale)
+        .round()
+        .clamp(1.0, f64::from(target_height)) as u32;
+    let offset_x = (target_width - fit_w) / 2;
+    let offset_y = (target_height - fit_h) / 2;
+    let mut canvas =
+        RgbaImage::from_pixel(target_width, target_height, image::Rgba([0, 0, 0, 255]));
+    let src_w = source.width().max(1);
+    let src_h = source.height().max(1);
+    let src_bytes = source.as_raw();
+    let dst_bytes = canvas.as_mut();
+    let src_stride = (src_w as usize) * 4;
+    let dst_stride = (target_width as usize) * 4;
+    let x_lut: Vec<usize> = (0..fit_w)
+        .map(|dx| {
+            (((u64::from(dx) * u64::from(src_w)) / u64::from(fit_w.max(1)))
+                .min(u64::from(src_w - 1)) as usize)
+                * 4
+        })
+        .collect();
+    for dy in 0..fit_h {
+        let sy = ((u64::from(dy) * u64::from(src_h)) / u64::from(fit_h.max(1)))
+            .min(u64::from(src_h - 1)) as usize;
+        let src_row = &src_bytes[sy * src_stride..(sy + 1) * src_stride];
+        let dst_row_start = ((offset_y + dy) as usize) * dst_stride + (offset_x as usize) * 4;
+        for (dx, &sx_off) in x_lut.iter().enumerate() {
+            let dst_off = dst_row_start + dx * 4;
+            dst_bytes[dst_off..dst_off + 4].copy_from_slice(&src_row[sx_off..sx_off + 4]);
+        }
+    }
+    canvas
+}
+
+fn active_x11_window(
+    connection: &xcb::Connection,
+    root: xcb::x::Window,
+    active_atom: xcb::x::Atom,
+    pid_atom: xcb::x::Atom,
+    excluded_pids: &[u32],
+) -> Option<(xcb::x::Window, u16, u16)> {
+    let active_reply = crate::capture::x11_property(connection, root, active_atom).ok()?;
+    if active_reply.format() != 32 {
+        return None;
+    }
+    let window = active_reply.value::<xcb::x::Window>().first().copied()?;
+    if xcb::Xid::resource_id(&window) == 0 || window == root {
+        return None;
+    }
+    let pid = crate::capture::x11_property(connection, window, pid_atom)
+        .ok()
+        .filter(|reply| reply.format() == 32)
+        .and_then(|reply| reply.value::<u32>().first().copied())
+        .unwrap_or(0);
+    if is_excluded_replay_pid(pid, excluded_pids) {
+        return None;
+    }
+    let geometry = connection
+        .wait_for_reply(connection.send_request(&xcb::x::GetGeometry {
+            drawable: xcb::x::Drawable::Window(window),
+        }))
+        .ok()?;
+    if geometry.width() < 2 || geometry.height() < 2 {
+        return None;
+    }
+    Some((window, geometry.width(), geometry.height()))
 }
 
 pub(crate) fn select_display_rect(
@@ -867,6 +953,8 @@ fn empty_rect() -> CaptureRect {
 fn open_capture_source(
     backend: Backend,
     display_id: Option<u32>,
+    source_mode: &str,
+    excluded_pids: &[u32],
     frame_rate: u32,
     capture_cursor: bool,
 ) -> Result<OpenedCapture, (&'static str, String)> {
@@ -890,19 +978,71 @@ fn open_capture_source(
                     height: i32::from(region.crtc_height),
                 }
             };
-            let grab_frame: FrameGrabber = Box::new(move || {
-                let screen = region.screen()?;
-                capture_x11_drawable(
-                    &region.connection,
-                    screen,
-                    xcb::x::Drawable::Window(screen.root()),
-                    grab.x as i16,
-                    grab.y as i16,
-                    grab.width as u16,
-                    grab.height as u16,
-                )
-                .map(Arc::new)
-            });
+            let grab_frame: FrameGrabber = if source_mode == "active-window" {
+                let target_w = grab.width.max(2) as u32;
+                let target_h = grab.height.max(2) as u32;
+                let active_atom =
+                    crate::capture::x11_atom(&region.connection, "_NET_ACTIVE_WINDOW")
+                        .map_err(|error| ("CAPTURE_ERROR", format!("{error:#}")))?;
+                let pid_atom = crate::capture::x11_atom(&region.connection, "_NET_WM_PID")
+                    .map_err(|error| ("CAPTURE_ERROR", format!("{error:#}")))?;
+                let excluded = excluded_pids.to_vec();
+                let mut last_frame: Option<Arc<RgbaImage>> = None;
+                Box::new(move || {
+                    let screen = region.screen()?;
+                    if let Some((window, width, height)) = active_x11_window(
+                        &region.connection,
+                        screen.root(),
+                        active_atom,
+                        pid_atom,
+                        &excluded,
+                    ) {
+                        if let Ok(captured) = capture_x11_drawable(
+                            &region.connection,
+                            screen,
+                            xcb::x::Drawable::Window(window),
+                            0,
+                            0,
+                            width,
+                            height,
+                        ) {
+                            let fitted =
+                                Arc::new(letterbox_rgba_into(&captured, target_w, target_h));
+                            last_frame = Some(fitted.clone());
+                            return Ok(fitted);
+                        }
+                    }
+                    if let Some(previous) = last_frame.clone() {
+                        return Ok(previous);
+                    }
+                    let fallback = capture_x11_drawable(
+                        &region.connection,
+                        screen,
+                        xcb::x::Drawable::Window(screen.root()),
+                        grab.x as i16,
+                        grab.y as i16,
+                        grab.width as u16,
+                        grab.height as u16,
+                    )
+                    .map(Arc::new)?;
+                    last_frame = Some(fallback.clone());
+                    Ok(fallback)
+                })
+            } else {
+                Box::new(move || {
+                    let screen = region.screen()?;
+                    capture_x11_drawable(
+                        &region.connection,
+                        screen,
+                        xcb::x::Drawable::Window(screen.root()),
+                        grab.x as i16,
+                        grab.y as i16,
+                        grab.width as u16,
+                        grab.height as u16,
+                    )
+                    .map(Arc::new)
+                })
+            };
             Ok(OpenedCapture {
                 grab_frame,
                 grab_rect: grab,
@@ -977,7 +1117,16 @@ fn run_replay_session(
 ) {
     let frame_rate = wire.resolved_frame_rate();
     let capture_cursor = wire.capture_cursor.unwrap_or(true);
-    let opened = match open_capture_source(backend, wire.display_id, frame_rate, capture_cursor) {
+    let source_mode = wire.source_mode.as_deref().unwrap_or("display");
+    let excluded_pids = wire.excluded_pids.as_deref().unwrap_or(&[]);
+    let opened = match open_capture_source(
+        backend,
+        wire.display_id,
+        source_mode,
+        excluded_pids,
+        frame_rate,
+        capture_cursor,
+    ) {
         Ok(opened) => opened,
         Err((code, message)) => {
             clear_setup_pending(&setup_pending, generation);
@@ -1022,7 +1171,17 @@ fn run_replay_session(
     let x264_available = ffmpeg::probe_linux_video_capabilities(&ffmpeg_binary)
         .iter()
         .any(|cap| cap.backend == "libx264");
-    let rate = resolve_video_rate(None, wire.bitrate_kbps, wire.quality_level);
+    let effective_bitrate_kbps = Some(
+        poratake_daemon_common::contract::effective_video_bitrate_kbps(
+            output_size.0,
+            output_size.1,
+            frame_rate,
+            wire.quality_preset.as_deref(),
+            selected_encoder.codec.as_str(),
+            wire.bitrate_kbps,
+        ),
+    );
+    let rate = resolve_video_rate(None, effective_bitrate_kbps, wire.quality_level);
 
     let include_audio = wire.include_audio.unwrap_or(true);
     let mic_enabled = wire.mic_enabled.unwrap_or(false);
@@ -2154,5 +2313,30 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("pump should wake and exit immediately");
         join.join().expect("pump thread join");
+    }
+
+    #[test]
+    fn active_window_rejects_wayland_and_excludes_configured_pids() {
+        let request = InstantReplayStartRequest {
+            source_mode: Some("active-window".into()),
+            excluded_pids: Some(vec![777]),
+            ..Default::default()
+        };
+        let err = validate_start_request(Backend::Wayland, &request).unwrap_err();
+        assert_eq!(err.0, "UNSUPPORTED");
+        assert!(is_excluded_replay_pid(0, &[777]));
+        assert!(is_excluded_replay_pid(std::process::id(), &[777]));
+        assert!(is_excluded_replay_pid(777, &[777]));
+        assert!(!is_excluded_replay_pid(1234, &[777]));
+    }
+
+    #[test]
+    fn letterbox_rgba_into_preserves_aspect_ratio_and_centers_content() {
+        let source = RgbaImage::from_pixel(100, 100, image::Rgba([20, 120, 220, 255]));
+        let fitted = letterbox_rgba_into(&source, 200, 100);
+        assert_eq!(fitted.dimensions(), (200, 100));
+        assert_eq!(*fitted.get_pixel(10, 50), image::Rgba([0, 0, 0, 255]));
+        assert_eq!(*fitted.get_pixel(100, 50), image::Rgba([20, 120, 220, 255]));
+        assert_eq!(*fitted.get_pixel(190, 50), image::Rgba([0, 0, 0, 255]));
     }
 }

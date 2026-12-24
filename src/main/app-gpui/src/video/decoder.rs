@@ -34,7 +34,6 @@ impl VideoInfo {
     }
 }
 
-#[cfg(any(windows, test))]
 fn force_opaque_bgra(bytes: &mut [u8]) {
     for pixel in bytes.as_chunks_mut::<4>().0 {
         pixel[3] = 255;
@@ -47,6 +46,17 @@ fn align_even_capped(value: u32, cap: u32) -> u32 {
         return capped.max(1);
     }
     (capped & !1).max(2)
+}
+
+fn preview_decode_size(
+    src_w: u32,
+    src_h: u32,
+    max_decode_size: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    max_decode_size.and_then(|limit| {
+        let resolved = resolve_decode_dimensions(src_w, src_h, Some(limit));
+        (resolved != (src_w, src_h)).then_some(resolved)
+    })
 }
 
 pub fn resolve_decode_dimensions(
@@ -251,6 +261,7 @@ enum Command {
     Frame(FrameCommand),
     ReleaseFrames,
     SetMaxDecodeSize(Option<(u32, u32)>),
+    SetPlaybackActive(bool),
 }
 
 struct FrameCommand {
@@ -279,13 +290,13 @@ impl FrameReply {
     }
 }
 
-struct PendingFrame {
+pub(crate) struct PendingFrame {
     reply: Receiver<Option<DecodedFrame>>,
     _waiting: smol::channel::Sender<()>,
 }
 
 impl PendingFrame {
-    fn wait(self) -> Option<DecodedFrame> {
+    pub(crate) fn wait(self) -> Option<DecodedFrame> {
         self.reply.recv_timeout(FRAME_RESPONSE_TIMEOUT).ok()?
     }
 }
@@ -353,6 +364,34 @@ impl VideoDecoder {
         Self::begin_open_with_max_size(path, max_decode_size)?.finish()
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_frame_fn_for_test(
+        info: VideoInfo,
+        render: impl Fn(f64) -> Vec<u8> + Send + 'static,
+    ) -> Self {
+        let (commands, rx) = mpsc::channel::<Command>();
+        let _ = std::thread::Builder::new()
+            .name("test-video-decoder".into())
+            .spawn(move || {
+                while let Ok(command) = rx.recv() {
+                    if let Command::Frame(frame) = command {
+                        let time = match frame.position {
+                            FramePosition::First => 0.0,
+                            FramePosition::Time(time, _) => time,
+                        };
+                        let bgra = render(time);
+                        let result = Some(DecodedFrame {
+                            width: info.width,
+                            height: info.height,
+                            bgra: crate::video::frame_pool::FrameBytes::from(bgra),
+                        });
+                        frame.reply.send(result);
+                    }
+                }
+            });
+        Self { commands, info }
+    }
+
     pub(crate) fn begin_open(path: &Path) -> Option<DecoderOpening> {
         Self::begin_open_with_max_size(path, None)
     }
@@ -377,6 +416,27 @@ impl VideoDecoder {
         let _ = self
             .commands
             .send(Command::SetMaxDecodeSize(max_decode_size));
+    }
+
+    pub(crate) fn set_playback_active(&self, active: bool) {
+        let _ = self.commands.send(Command::SetPlaybackActive(active));
+    }
+
+    pub(crate) fn begin_frame_at(&self, time: f64) -> Option<PendingFrame> {
+        self.begin_frame_at_size(time, None, None)
+    }
+
+    pub(crate) fn begin_frame_at_size(
+        &self,
+        time: f64,
+        size: Option<(u32, u32)>,
+        cancelled: Option<&FrameCancellation>,
+    ) -> Option<PendingFrame> {
+        request_frame(
+            &self.commands,
+            FramePosition::Time(time.max(0.0), size),
+            cancelled.cloned(),
+        )
     }
 
     pub fn info(&self) -> VideoInfo {
@@ -541,7 +601,7 @@ mod backend {
                 return;
             }
 
-            let pool = crate::video::frame_pool::FramePool::new(2);
+            let pool = crate::video::frame_pool::FramePool::new(5);
             let Some((mut reader, info, initial_frame)) = open_reader_with_fallback(&path, &pool)
             else {
                 let _ = info_tx.try_send(None);
@@ -561,10 +621,30 @@ mod backend {
             let mut cursor = DecodeCursor {
                 current: initial_frame,
                 next: None,
+                prefetch: std::collections::VecDeque::new(),
+                eof: false,
             };
             let preview_pool = crate::video::frame_pool::FramePool::new(2);
             let mut max_decode_size = initial_max_decode_size;
-            while let Ok(command) = commands.recv() {
+            let mut playback_active = false;
+            const PREFETCH_DEPTH: usize = 3;
+            loop {
+                let command =
+                    if playback_active && !cursor.eof && cursor.prefetch.len() < PREFETCH_DEPTH {
+                        match commands.try_recv() {
+                            Ok(command) => command,
+                            Err(mpsc::TryRecvError::Empty) => {
+                                prefetch_next_frame(&reader.source, info, &mut cursor, &pool);
+                                continue;
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => break,
+                        }
+                    } else {
+                        match commands.recv() {
+                            Ok(command) => command,
+                            Err(_) => break,
+                        }
+                    };
                 let FrameCommand {
                     position,
                     reply,
@@ -584,6 +664,13 @@ mod backend {
                         preview_pool.clear();
                         continue;
                     }
+                    Command::SetPlaybackActive(active) => {
+                        playback_active = active;
+                        if !active {
+                            cursor.prefetch.clear();
+                        }
+                        continue;
+                    }
                 };
                 if abandoned.is_closed()
                     || cancelled.as_ref().is_some_and(FrameCancellation::is_closed)
@@ -601,11 +688,7 @@ mod backend {
                 let target_size = match explicit_size {
                     Some((width, height)) if width > 0 && height > 0 => Some((width, height)),
                     Some(_) => None,
-                    None => max_decode_size.and_then(|limit| {
-                        let resolved =
-                            resolve_decode_dimensions(info.width, info.height, Some(limit));
-                        (resolved != (info.width, info.height)).then_some(resolved)
-                    }),
+                    None => preview_decode_size(info.width, info.height, max_decode_size),
                 };
                 let frame = reader
                     .read_frame(&path, time, info, &mut cursor, &pool)
@@ -820,6 +903,8 @@ mod backend {
     struct DecodeCursor {
         current: Option<TimedFrame>,
         next: Option<TimedFrame>,
+        prefetch: std::collections::VecDeque<TimedFrame>,
+        eof: bool,
     }
 
     impl DecodeCursor {
@@ -848,6 +933,41 @@ mod backend {
         fn clear(&mut self) {
             self.replace_current(None);
             self.replace_next(None);
+            self.prefetch.clear();
+            self.eof = false;
+        }
+    }
+
+    unsafe fn prefetch_next_frame(
+        reader: &IMFSourceReader,
+        info: VideoInfo,
+        cursor: &mut DecodeCursor,
+        pool: &crate::video::frame_pool::FramePool,
+    ) {
+        let mut stream_flags = 0u32;
+        let mut timestamp = 0i64;
+        let mut sample: Option<IMFSample> = None;
+        if reader
+            .ReadSample(
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                0,
+                None,
+                Some(&mut stream_flags),
+                Some(&mut timestamp),
+                Some(&mut sample),
+            )
+            .is_err()
+            || stream_flags
+                & (MF_SOURCE_READERF_ERROR.0 as u32 | MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)
+                != 0
+        {
+            cursor.eof = true;
+            return;
+        }
+        if let Some(sample) = sample {
+            if let Some(frame) = copy_sample(&sample, info, pool) {
+                cursor.prefetch.push_back(TimedFrame { timestamp, frame });
+            }
         }
     }
 
@@ -873,6 +993,20 @@ mod backend {
         if cursor.needs_seek(position) {
             set_reader_position(reader, position)?;
             cursor.clear();
+        }
+
+        while let Some(front) = cursor.prefetch.front() {
+            if front.timestamp <= position.saturating_add(TIMESTAMP_TOLERANCE) {
+                let frame = cursor.prefetch.pop_front();
+                cursor.replace_current(frame);
+                cursor.replace_next(None);
+                continue;
+            }
+            if cursor.next.is_none() {
+                let next = cursor.prefetch.pop_front();
+                cursor.replace_next(next);
+            }
+            break;
         }
 
         if cursor
@@ -1080,6 +1214,8 @@ mod backend {
             let cursor = DecodeCursor {
                 current: Some(timed_frame(28_000_000, 1)),
                 next: Some(timed_frame(30_000_000, 2)),
+                prefetch: std::collections::VecDeque::new(),
+                eof: false,
             };
             assert!(!cursor.needs_seek(29_000_000));
             assert_eq!(cursor.frame().expect("frame").bgra[0], 1);
@@ -1090,6 +1226,8 @@ mod backend {
             let cursor = DecodeCursor {
                 current: Some(timed_frame(10_000_000, 1)),
                 next: None,
+                prefetch: std::collections::VecDeque::new(),
+                eof: false,
             };
             assert!(cursor.needs_seek(9_000_000));
             assert!(cursor.needs_seek(16_000_000));
@@ -1150,6 +1288,8 @@ mod backend {
                 let mut cursor = DecodeCursor {
                     current: None,
                     next: None,
+                    prefetch: std::collections::VecDeque::new(),
+                    eof: false,
                 };
                 let mut media_source = std::ptr::null_mut();
                 reader
@@ -1223,6 +1363,156 @@ mod backend {
         fallback_seek_start: Option<f64>,
         current: Option<TimedFrame>,
         next: Option<TimedFrame>,
+        prefetch: std::collections::VecDeque<TimedFrame>,
+        eof: bool,
+    }
+
+    const RECENT_CACHE_FRAMES: usize = 6;
+    const RECENT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+    const PREFETCH_DEPTH: usize = 3;
+
+    #[derive(Default)]
+    struct RecentFrameCache {
+        frames: std::collections::VecDeque<TimedFrame>,
+        bytes: usize,
+    }
+
+    impl RecentFrameCache {
+        fn clear(&mut self) {
+            self.frames.clear();
+            self.bytes = 0;
+        }
+
+        fn record(&mut self, frame: &TimedFrame) {
+            let byte_len = frame.frame.bgra.len();
+            if byte_len > RECENT_CACHE_BYTES {
+                return;
+            }
+            if self
+                .frames
+                .back()
+                .is_some_and(|back| (back.timestamp - frame.timestamp).abs() < 1e-6)
+            {
+                return;
+            }
+            while self.frames.len() >= RECENT_CACHE_FRAMES
+                || self.bytes.saturating_add(byte_len) > RECENT_CACHE_BYTES
+            {
+                let Some(evicted) = self.frames.pop_front() else {
+                    break;
+                };
+                self.bytes = self.bytes.saturating_sub(evicted.frame.bgra.len());
+            }
+            self.bytes = self.bytes.saturating_add(byte_len);
+            self.frames.push_back(TimedFrame {
+                timestamp: frame.timestamp,
+                frame: frame.frame.clone(),
+            });
+        }
+
+        fn lookup(&self, time: f64, frame_rate: f64, expected: (u32, u32)) -> Option<DecodedFrame> {
+            let half_frame = 0.5 / frame_rate.max(1.0);
+            let mut best: Option<&TimedFrame> = None;
+            for entry in &self.frames {
+                if (entry.frame.width, entry.frame.height) != expected {
+                    continue;
+                }
+                if entry.timestamp <= time {
+                    match best {
+                        Some(prev) if entry.timestamp <= prev.timestamp => {}
+                        _ => best = Some(entry),
+                    }
+                }
+            }
+            let candidate = best?;
+            let next_exists = self.frames.iter().any(|entry| {
+                (entry.frame.width, entry.frame.height) == expected
+                    && entry.timestamp > candidate.timestamp
+                    && entry.timestamp <= candidate.timestamp + half_frame * 3.0
+            });
+            if time - candidate.timestamp <= half_frame * 2.0 || next_exists {
+                return Some(candidate.frame.clone());
+            }
+            None
+        }
+    }
+
+    fn probe_hwaccel(ffmpeg: &Path) -> Option<&'static str> {
+        #[cfg(target_os = "macos")]
+        let candidate = "videotoolbox";
+        #[cfg(target_os = "linux")]
+        let candidate = {
+            let entries = std::fs::read_dir("/dev/dri").ok()?;
+            let mut found = false;
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("renderD")
+                    && std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(entry.path())
+                        .is_ok()
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return None;
+            }
+            "vaapi"
+        };
+        let output = crate::video::command_output(
+            crate::util::process::command(ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-hwaccels"])
+                .stdin(Stdio::null()),
+            Duration::from_secs(5),
+        )
+        .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        stdout
+            .lines()
+            .any(|line| line.trim() == candidate)
+            .then_some(candidate)
+    }
+
+    fn disabled_hwaccels() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+        static DISABLED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+            std::sync::OnceLock::new();
+        DISABLED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+    }
+
+    fn disable_hwaccel(ffmpeg: &Path) {
+        if let Ok(mut guard) = disabled_hwaccels().lock() {
+            guard.insert(ffmpeg.to_path_buf());
+        }
+    }
+
+    fn preferred_hwaccel(ffmpeg: &Path) -> Option<&'static str> {
+        if disabled_hwaccels()
+            .lock()
+            .is_ok_and(|guard| guard.contains(ffmpeg))
+        {
+            return None;
+        }
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<PathBuf, Option<&'static str>>>,
+        > = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(&cached) = guard.get(ffmpeg) {
+                return cached;
+            }
+        }
+        let detected = probe_hwaccel(ffmpeg);
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(ffmpeg.to_path_buf(), detected);
+        }
+        detected
     }
 
     impl DecoderProcess {
@@ -1239,22 +1529,36 @@ mod backend {
         }
     }
 
-    pub fn run(
-        path: PathBuf,
+    #[cfg(target_os = "macos")]
+    fn run_avf(
+        mut avf: crate::video::macos_avf::AvfVideoDecoder,
         initial_max_decode_size: Option<(u32, u32)>,
         commands: Receiver<Command>,
         info_tx: smol::channel::Sender<Option<VideoInfo>>,
     ) {
-        let ffmpeg = crate::video::ffmpeg_path();
-        let Some(media) = describe(&ffmpeg, &path) else {
-            let _ = info_tx.try_send(None);
-            return;
-        };
-        let _ = info_tx.try_send(Some(media.video));
-        let mut decoder = None;
-        let mut decoder_size = None;
+        let info = avf.info();
+        let _ = info_tx.try_send(Some(info));
         let mut max_decode_size = initial_max_decode_size;
-        while let Ok(command) = commands.recv() {
+        let mut playback_active = false;
+        loop {
+            let command =
+                if playback_active && avf.can_prefetch() && avf.prefetch_len() < PREFETCH_DEPTH {
+                    match commands.try_recv() {
+                        Ok(command) => command,
+                        Err(mpsc::TryRecvError::Empty) => {
+                            let target_size =
+                                preview_decode_size(info.width, info.height, max_decode_size);
+                            avf.prefetch_one(target_size);
+                            continue;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => break,
+                    }
+                } else {
+                    match commands.recv() {
+                        Ok(command) => command,
+                        Err(_) => break,
+                    }
+                };
             let FrameCommand {
                 position,
                 reply,
@@ -1264,11 +1568,18 @@ mod backend {
             } = match command {
                 Command::Frame(frame) => frame,
                 Command::ReleaseFrames => {
-                    drop(decoder.take());
+                    avf.clear_frames();
                     continue;
                 }
                 Command::SetMaxDecodeSize(next) => {
                     max_decode_size = next;
+                    continue;
+                }
+                Command::SetPlaybackActive(active) => {
+                    playback_active = active;
+                    if !active {
+                        avf.clear_prefetch();
+                    }
                     continue;
                 }
             };
@@ -1285,34 +1596,179 @@ mod backend {
                 FramePosition::First => None,
                 FramePosition::Time(_, size) => size,
             };
-            let size = explicit_size.or_else(|| {
-                max_decode_size.and_then(|limit| {
-                    let resolved = resolve_decode_dimensions(
-                        media.video.width,
-                        media.video.height,
-                        Some(limit),
-                    );
-                    (resolved != (media.video.width, media.video.height)).then_some(resolved)
-                })
-            });
-            if size != decoder_size {
-                drop(decoder.take());
-                decoder_size = size;
-            }
-            let mut media = media;
-            if let Some((width, height)) = size {
-                media.video.width = width;
-                media.video.height = height;
-                media.scaling = Scaling::Preview;
-            }
+            let target_size = explicit_size
+                .or_else(|| preview_decode_size(info.width, info.height, max_decode_size));
             let frame = match position {
-                FramePosition::First => read_first_frame(&ffmpeg, &path, media, &mut decoder, wait),
+                FramePosition::First => avf.read_first(target_size),
                 FramePosition::Time(time, _) => {
-                    read_frame(&ffmpeg, &path, time, media, &mut decoder, wait)
+                    avf.read_frame(time, target_size, || wait.is_interrupted())
                 }
             };
             reply.send(frame);
         }
+    }
+
+    pub fn run(
+        path: PathBuf,
+        initial_max_decode_size: Option<(u32, u32)>,
+        commands: Receiver<Command>,
+        info_tx: smol::channel::Sender<Option<VideoInfo>>,
+    ) {
+        #[cfg(target_os = "macos")]
+        if let Some(avf) = crate::video::macos_avf::AvfVideoDecoder::open(&path) {
+            run_avf(avf, initial_max_decode_size, commands, info_tx);
+            return;
+        }
+        let ffmpeg = crate::video::ffmpeg_path();
+        let Some(media) = describe(&ffmpeg, &path) else {
+            let _ = info_tx.try_send(None);
+            return;
+        };
+        let _ = info_tx.try_send(Some(media.video));
+        let mut decoder: Option<DecoderProcess> = None;
+        let mut recent = RecentFrameCache::default();
+        let mut decoder_size = None;
+        let mut max_decode_size = initial_max_decode_size;
+        let mut playback_active = false;
+        loop {
+            let command = if playback_active
+                && decoder
+                    .as_ref()
+                    .is_some_and(|proc| !proc.eof && proc.prefetch.len() < PREFETCH_DEPTH)
+            {
+                match commands.try_recv() {
+                    Ok(command) => command,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        if let Some(proc) = decoder.as_mut() {
+                            match proc.frames.try_recv() {
+                                Ok(Some(frame)) => {
+                                    recent.record(&frame);
+                                    proc.prefetch.push_back(frame);
+                                    continue;
+                                }
+                                Ok(None) | Err(smol::channel::TryRecvError::Closed) => {
+                                    proc.eof = true;
+                                    continue;
+                                }
+                                Err(smol::channel::TryRecvError::Empty) => match commands.recv() {
+                                    Ok(command) => command,
+                                    Err(_) => break,
+                                },
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            } else {
+                match commands.recv() {
+                    Ok(command) => command,
+                    Err(_) => break,
+                }
+            };
+            let FrameCommand {
+                position,
+                reply,
+                cancelled,
+                superseded,
+                abandoned,
+            } = match command {
+                Command::Frame(frame) => frame,
+                Command::ReleaseFrames => {
+                    drop(decoder.take());
+                    recent.clear();
+                    continue;
+                }
+                Command::SetMaxDecodeSize(next) => {
+                    max_decode_size = next;
+                    continue;
+                }
+                Command::SetPlaybackActive(active) => {
+                    playback_active = active;
+                    if !active {
+                        if let Some(proc) = decoder.as_mut() {
+                            proc.prefetch.clear();
+                        }
+                    }
+                    continue;
+                }
+            };
+            handle_ffmpeg_frame(
+                &ffmpeg,
+                &path,
+                media,
+                &mut decoder,
+                &mut recent,
+                &mut decoder_size,
+                max_decode_size,
+                position,
+                reply,
+                cancelled,
+                superseded,
+                abandoned,
+            );
+        }
+    }
+
+    fn handle_ffmpeg_frame(
+        ffmpeg: &Path,
+        path: &Path,
+        media: MediaInfo,
+        decoder: &mut Option<DecoderProcess>,
+        recent: &mut RecentFrameCache,
+        decoder_size: &mut Option<(u32, u32)>,
+        max_decode_size: Option<(u32, u32)>,
+        position: FramePosition,
+        reply: FrameReply,
+        cancelled: Option<FrameCancellation>,
+        superseded: Option<FrameCancellation>,
+        abandoned: FrameCancellation,
+    ) {
+        let wait = FrameWait {
+            cancelled: cancelled.as_ref(),
+            superseded: superseded.as_ref(),
+            abandoned: Some(&abandoned),
+        };
+        if wait.is_interrupted() {
+            reply.send(None);
+            return;
+        }
+        let explicit_size = match position {
+            FramePosition::First => None,
+            FramePosition::Time(_, size) => size,
+        };
+        let size = explicit_size.or_else(|| {
+            preview_decode_size(media.video.width, media.video.height, max_decode_size)
+        });
+        if size != *decoder_size {
+            drop(decoder.take());
+            *decoder_size = size;
+        }
+        let mut media = media;
+        if let Some((width, height)) = size {
+            media.video.width = width;
+            media.video.height = height;
+            media.scaling = Scaling::Preview;
+        }
+        let frame = match position {
+            FramePosition::First => {
+                read_first_frame_with_cache(ffmpeg, path, media, decoder, recent, wait)
+            }
+            FramePosition::Time(time, _) => {
+                let bounded = bounded_time(time, media.video).next_up();
+                if let Some(cached) = recent.lookup(
+                    bounded,
+                    media.video.frame_rate(),
+                    (media.video.width, media.video.height),
+                ) {
+                    Some(cached)
+                } else {
+                    read_frame_with_cache(ffmpeg, path, time, media, decoder, recent, wait)
+                }
+            }
+        };
+        reply.send(frame);
     }
 
     fn describe(ffmpeg: &Path, path: &Path) -> Option<MediaInfo> {
@@ -1470,25 +1926,51 @@ mod backend {
         }
     }
 
-    fn read_first_frame(
+    fn read_first_frame_with_cache(
         ffmpeg: &Path,
         path: &Path,
         media: MediaInfo,
         decoder: &mut Option<DecoderProcess>,
+        recent: &mut RecentFrameCache,
         wait: FrameWait<'_>,
     ) -> Option<DecodedFrame> {
         if wait.is_interrupted() {
             return None;
         }
         drop(decoder.take());
-        let mut process = start(ffmpeg, path, media, 0.0, None)?;
-        let frame = smol::block_on(wait_for_first_frame(&mut process, wait))?;
+        let hwaccel = preferred_hwaccel(ffmpeg);
+        let mut process = start_with_hwaccel(ffmpeg, path, media, 0.0, None, hwaccel)?;
+        let mut frame = smol::block_on(wait_for_first_frame_with_cache(
+            &mut process,
+            Some(recent),
+            wait,
+        ));
+        if frame.is_none() && hwaccel.is_some() && !wait.is_interrupted() {
+            disable_hwaccel(ffmpeg);
+            drop(process);
+            process = start_with_hwaccel(ffmpeg, path, media, 0.0, None, None)?;
+            frame = smol::block_on(wait_for_first_frame_with_cache(
+                &mut process,
+                Some(recent),
+                wait,
+            ));
+        }
+        let frame = frame?;
         *decoder = Some(process);
         Some(frame)
     }
 
+    #[cfg(test)]
     async fn wait_for_first_frame(
         decoder: &mut DecoderProcess,
+        wait: FrameWait<'_>,
+    ) -> Option<DecodedFrame> {
+        wait_for_first_frame_with_cache(decoder, None, wait).await
+    }
+
+    async fn wait_for_first_frame_with_cache(
+        decoder: &mut DecoderProcess,
+        recent: Option<&mut RecentFrameCache>,
         wait: FrameWait<'_>,
     ) -> Option<DecodedFrame> {
         let frame = smol::future::or(
@@ -1499,10 +1981,14 @@ mod backend {
             async { decoder.frames.recv().await.ok().flatten() },
         )
         .await?;
+        if let Some(recent) = recent {
+            recent.record(&frame);
+        }
         decoder.next = Some(frame);
         selected_frame(decoder)
     }
 
+    #[cfg(test)]
     fn read_frame(
         ffmpeg: &Path,
         path: &Path,
@@ -1511,11 +1997,36 @@ mod backend {
         decoder: &mut Option<DecoderProcess>,
         wait: FrameWait<'_>,
     ) -> Option<DecodedFrame> {
+        let mut recent = RecentFrameCache::default();
+        read_frame_with_cache(ffmpeg, path, time, media, decoder, &mut recent, wait)
+    }
+
+    fn read_frame_with_cache(
+        ffmpeg: &Path,
+        path: &Path,
+        time: f64,
+        media: MediaInfo,
+        decoder: &mut Option<DecoderProcess>,
+        recent: &mut RecentFrameCache,
+        wait: FrameWait<'_>,
+    ) -> Option<DecodedFrame> {
         if wait.is_interrupted() {
             return None;
         }
         let time = bounded_time(time, media.video).next_up();
         if let Some(decoder) = decoder.as_mut() {
+            while let Some(front) = decoder.prefetch.front() {
+                if front.timestamp <= time {
+                    let frame = decoder.prefetch.pop_front().unwrap();
+                    decoder.advance(frame);
+                    decoder.next = None;
+                    continue;
+                }
+                if decoder.next.is_none() {
+                    decoder.next = decoder.prefetch.pop_front();
+                }
+                break;
+            }
             if let Some(next) = decoder.next.take_if(|next| next.timestamp <= time) {
                 decoder.advance(next);
             }
@@ -1535,7 +2046,9 @@ mod backend {
                 .map_or(decoder.seek_start, |frame| frame.timestamp);
             !bracketed && needs_stream_seek(position, time)
         });
-        let mut process = if restart {
+        let hwaccel = preferred_hwaccel(ffmpeg);
+        let used_hwaccel = restart && hwaccel.is_some();
+        let (mut process, used_trim) = if restart {
             drop(decoder.take());
             let preroll_start = (time - STREAM_SEEK_PREROLL).max(0.0);
             let seek_start = if preroll_start > 0.0 { time } else { 0.0 };
@@ -1543,21 +2056,46 @@ mod backend {
             let trim_start = (lookbehind > 0.0)
                 .then_some(lookbehind + media.start_time)
                 .filter(|start| start.is_finite() && *start > 0.0);
-            let mut process = start(ffmpeg, path, media, seek_start, trim_start)?;
+            let mut process =
+                start_with_hwaccel(ffmpeg, path, media, seek_start, trim_start, hwaccel)?;
             process.fallback_seek_start =
                 (preroll_start > 0.0 || trim_start.is_some()).then_some(preroll_start);
-            process
+            (process, trim_start)
         } else {
-            decoder.take()?
+            (decoder.take()?, None)
         };
-        let mut frame = smol::block_on(wait_for_frame(&mut process, time, wait));
+        let mut frame = smol::block_on(wait_for_frame_with_cache(
+            &mut process,
+            Some(recent),
+            time,
+            wait,
+        ));
+        if matches!(frame, Ok(None)) && used_hwaccel && !wait.is_interrupted() {
+            disable_hwaccel(ffmpeg);
+            let seek_start = process.seek_start;
+            let fallback = process.fallback_seek_start;
+            drop(process);
+            process = start_with_hwaccel(ffmpeg, path, media, seek_start, used_trim, None)?;
+            process.fallback_seek_start = fallback;
+            frame = smol::block_on(wait_for_frame_with_cache(
+                &mut process,
+                Some(recent),
+                time,
+                wait,
+            ));
+        }
         if process.current.is_some() {
             process.fallback_seek_start = None;
         }
         if let Some(preroll_start) = process.fallback_seek_start.filter(|_| frame.is_ok()) {
             drop(process);
-            process = start(ffmpeg, path, media, preroll_start, None)?;
-            frame = smol::block_on(wait_for_frame(&mut process, time, wait));
+            process = start_with_hwaccel(ffmpeg, path, media, preroll_start, None, None)?;
+            frame = smol::block_on(wait_for_frame_with_cache(
+                &mut process,
+                Some(recent),
+                time,
+                wait,
+            ));
         }
         if matches!(frame, Ok(Some(_)) | Err(FrameReadError::Cancelled)) {
             *decoder = Some(process);
@@ -1571,8 +2109,18 @@ mod backend {
         TimedOut,
     }
 
+    #[cfg(test)]
     async fn wait_for_frame(
         decoder: &mut DecoderProcess,
+        time: f64,
+        wait: FrameWait<'_>,
+    ) -> Result<Option<DecodedFrame>, FrameReadError> {
+        wait_for_frame_with_cache(decoder, None, time, wait).await
+    }
+
+    async fn wait_for_frame_with_cache(
+        decoder: &mut DecoderProcess,
+        mut recent: Option<&mut RecentFrameCache>,
         time: f64,
         wait: FrameWait<'_>,
     ) -> Result<Option<DecodedFrame>, FrameReadError> {
@@ -1593,6 +2141,9 @@ mod backend {
         })
         .await?
         {
+            if let Some(recent) = recent.as_deref_mut() {
+                recent.record(&frame);
+            }
             if frame.timestamp <= time {
                 decoder.advance(frame);
                 continue;
@@ -1666,12 +2217,13 @@ mod backend {
         None
     }
 
-    fn start(
+    fn start_with_hwaccel(
         ffmpeg: &Path,
         path: &Path,
         media: MediaInfo,
         seek_start: f64,
         trim_start: Option<f64>,
+        hwaccel: Option<&str>,
     ) -> Option<DecoderProcess> {
         let MediaInfo {
             video: info,
@@ -1701,11 +2253,14 @@ mod backend {
         let seek_start = seek_start.max(0.0);
         let mut command = crate::util::process::command(ffmpeg);
         command.args(["-hide_banner", "-loglevel", "info", "-copyts"]);
+        if let Some(hwaccel) = hwaccel {
+            command.args(["-hwaccel", hwaccel]);
+        }
         if seek_start > 0.0 {
             command.args(["-ss", &format!("{seek_start:.6}"), "-noaccurate_seek"]);
         }
         command
-            .args(["-threads", "2"])
+            .args(["-threads", "0"])
             .arg("-i")
             .arg(path)
             .args([
@@ -1717,7 +2272,7 @@ mod backend {
                 "-fps_mode",
                 "passthrough",
                 "-threads:v",
-                "4",
+                "0",
                 "-thread_queue_size",
                 "1",
                 "-f",
@@ -1761,8 +2316,8 @@ mod backend {
         #[cfg(all(feature = "parity", target_os = "macos"))]
         let trace_pid =
             std::env::var_os("PORATAKE_NATIVE_SMOKE_VIDEO_PLAYBACK").map(|_| child.id());
-        let (frame_tx, frames) = smol::channel::bounded(1);
-        let pool = crate::video::frame_pool::FramePool::new(3);
+        let (frame_tx, frames) = smol::channel::bounded(3);
+        let pool = crate::video::frame_pool::FramePool::new(5);
         let reader_pool = pool.clone();
         if std::thread::Builder::new()
             .name("ffmpeg-frame-reader".into())
@@ -1796,6 +2351,7 @@ mod backend {
                     if output.read_exact(payload).is_err() {
                         break;
                     }
+                    force_opaque_bgra(bytes.as_mut_slice());
                     #[cfg(all(feature = "parity", target_os = "macos"))]
                     if let (
                         Some(pid),
@@ -1849,6 +2405,8 @@ mod backend {
             fallback_seek_start: None,
             current: None,
             next: None,
+            prefetch: std::collections::VecDeque::new(),
+            eof: false,
         })
     }
 
@@ -1934,6 +2492,8 @@ esac
                 fallback_seek_start: None,
                 current: None,
                 next: None,
+                prefetch: std::collections::VecDeque::new(),
+                eof: false,
             };
             let (cancel, cancelled) = smol::channel::bounded(1);
             smol::block_on(async {
@@ -1993,6 +2553,8 @@ esac
                 fallback_seek_start: None,
                 current: None,
                 next: None,
+                prefetch: std::collections::VecDeque::new(),
+                eof: false,
             };
             frames_tx
                 .send_blocking(Some(TimedFrame {
@@ -2036,6 +2598,8 @@ esac
                 fallback_seek_start: None,
                 current: None,
                 next: None,
+                prefetch: std::collections::VecDeque::new(),
+                eof: false,
             };
             let frame = |timestamp, byte| TimedFrame {
                 timestamp,
@@ -2318,6 +2882,8 @@ esac
                         },
                     }),
                     next: None,
+                    prefetch: std::collections::VecDeque::new(),
+                    eof: false,
                 });
                 let old_pid = decoder.as_ref().unwrap().child.id();
                 std::fs::write(
@@ -2348,6 +2914,9 @@ esac
                 &ffmpeg,
                 r#"#!/bin/sh
 case "$*" in
+  *'-hwaccels'*)
+    exit 0
+    ;;
   *'trim=start=5.650000000,showinfo=checksum=0'*)
     printf t >> "$0.calls"
     ;;
@@ -2470,6 +3039,11 @@ printf '\042\000\000\377'
             std::fs::write(
                 &ffmpeg,
                 r#"#!/bin/sh
+case "$*" in
+  *'-hwaccels'*)
+    exit 0
+    ;;
+esac
 printf x >> "$0.calls"
 case "$*" in
   *'-ss 10.000000'*)
@@ -2740,7 +3314,9 @@ mod tests {
     fn expect_frame(command: Command) -> FrameCommand {
         match command {
             Command::Frame(command) => command,
-            Command::ReleaseFrames | Command::SetMaxDecodeSize(_) => {
+            Command::ReleaseFrames
+            | Command::SetMaxDecodeSize(_)
+            | Command::SetPlaybackActive(_) => {
                 panic!("expected a frame request")
             }
         }

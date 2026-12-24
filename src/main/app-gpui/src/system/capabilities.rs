@@ -65,7 +65,7 @@ fn runtime_dependency(
     feature: Feature,
 ) -> Option<fn(&crate::system::linux_session::LinuxCapabilities) -> bool> {
     match feature {
-        Feature::Recording | Feature::InstantReplay => {
+        Feature::Recording | Feature::InstantReplay | Feature::InstantReplayActiveWindow => {
             Some(|capabilities| capabilities.ffmpeg_encoder)
         }
         Feature::Ocr => Some(|capabilities| capabilities.ocr_engine),
@@ -253,6 +253,17 @@ mod tests {
         assert!(!wayland_supported(
             Feature::InstantReplay,
             probes(false, false, false)
+        ));
+        assert!(LINUX_X11_FEATURES.contains(&Feature::InstantReplayActiveWindow));
+        assert!(!LINUX_WAYLAND_FEATURES.contains(&Feature::InstantReplayActiveWindow));
+        assert!(!HEADLESS_FEATURES.contains(&Feature::InstantReplayActiveWindow));
+        assert!(x11_supported(
+            Feature::InstantReplayActiveWindow,
+            probes(false, true, false)
+        ));
+        assert!(!x11_supported(
+            Feature::InstantReplayActiveWindow,
+            probes(true, false, true)
         ));
     }
 }

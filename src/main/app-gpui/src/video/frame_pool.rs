@@ -12,7 +12,6 @@ impl FramePool {
         Self { tx, rx }
     }
 
-    #[cfg(any(not(all(feature = "parity", target_os = "macos")), test))]
     pub fn take(&self, byte_len: usize) -> Vec<u8> {
         match self.try_take_inner(byte_len) {
             Ok(buffer) | Err(buffer) => buffer,
@@ -124,6 +123,12 @@ impl std::ops::Deref for FrameBytes {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for FrameBytes {
+    fn as_ref(&self) -> &[u8] {
         self.as_slice()
     }
 }

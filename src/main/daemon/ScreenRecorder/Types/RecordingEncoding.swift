@@ -175,11 +175,79 @@ enum RecordingEncoding {
     }
 
     static func defaultVideoBitrate(width: Int, height: Int, frameRate: Int) -> Int {
+        recordingBitrateKbps(
+            width: width,
+            height: height,
+            fps: frameRate,
+            qualityPreset: "medium",
+            codec: "h264"
+        ) * 1000
+    }
+
+    static func recordingBitrateKbps(
+        width: Int,
+        height: Int,
+        fps: Int,
+        qualityPreset: String,
+        codec: String
+    ) -> Int {
         let pixels = Double(max(1, width)) * Double(max(1, height))
-        let fps = Double(max(1, frameRate))
-        let rawBitrate = pixels * 3.9 * pow(fps / 30.0, 0.6)
-        guard rawBitrate.isFinite else { return 50_000_000 }
-        return Int(min(max(rawBitrate.rounded(), 4_000_000), 50_000_000))
+        let fpsWeight = Double(min(max(fps, 1), 240)) + 30.0
+        let baseKbps = (pixels * fpsWeight) / 12_500.0
+        let presetMultiplier: Double
+        switch qualityPreset {
+        case "low":
+            presetMultiplier = 0.55
+        case "high":
+            presetMultiplier = 1.60
+        default:
+            presetMultiplier = 1.0
+        }
+        let codecMultiplier: Double
+        switch codec {
+        case "av1":
+            codecMultiplier = 0.60
+        case "hevc":
+            codecMultiplier = 0.72
+        case "prores":
+            codecMultiplier = 4.0
+        default:
+            codecMultiplier = 1.0
+        }
+        let kbps = (baseKbps * presetMultiplier * codecMultiplier).rounded()
+        guard kbps.isFinite else { return 100_000 }
+        return Int(min(max(kbps, 2_000), 100_000))
+    }
+
+    static func effectiveVideoBitrateKbps(
+        width: Int,
+        height: Int,
+        fps: Int,
+        qualityPreset: String?,
+        codec: String,
+        bitrateKbps: Int?
+    ) -> Int {
+        if let bitrateKbps {
+            return min(max(bitrateKbps, 500), 200_000)
+        }
+        return recordingBitrateKbps(
+            width: width,
+            height: height,
+            fps: fps,
+            qualityPreset: qualityPreset ?? "medium",
+            codec: codec
+        )
+    }
+
+    private static func codecName(for codec: AVVideoCodecType) -> String {
+        switch codec {
+        case .hevc:
+            return "hevc"
+        case .proRes422:
+            return "prores"
+        default:
+            return "h264"
+        }
     }
 
     static func videoOutputSettings(
@@ -187,7 +255,9 @@ enum RecordingEncoding {
         width: Int,
         height: Int,
         frameRate: Int,
-        bitrateKbps: Int?
+        bitrateKbps: Int?,
+        qualityPreset: String? = nil,
+        codecName overrideCodecName: String? = nil
     ) -> [String: Any] {
         if codec == .proRes422 {
             return [
@@ -196,8 +266,15 @@ enum RecordingEncoding {
                 AVVideoHeightKey: height,
             ]
         }
-        let bitrate = bitrateKbps.map { $0 * 1000 }
-            ?? defaultVideoBitrate(width: width, height: height, frameRate: frameRate)
+        let resolvedCodec = overrideCodecName ?? codecName(for: codec)
+        let bitrate = effectiveVideoBitrateKbps(
+            width: width,
+            height: height,
+            fps: frameRate,
+            qualityPreset: qualityPreset,
+            codec: resolvedCodec,
+            bitrateKbps: bitrateKbps
+        ) * 1000
         var compression: [String: Any] = [
             AVVideoAverageBitRateKey: bitrate,
             AVVideoMaxKeyFrameIntervalKey: frameRate,

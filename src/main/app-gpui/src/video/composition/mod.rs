@@ -250,6 +250,78 @@ impl Engine {
             )
     }
 
+    pub fn can_passthrough_video(&mut self, timeline_time: f64) -> bool {
+        let first_frame_duration = self.first_frame_duration();
+        if first_frame_duration > 0.0 && timeline_time < first_frame_duration {
+            return false;
+        }
+        let wallpaper = &self.config.state.wallpaper;
+        if wallpaper.enabled
+            && (wallpaper.device_frame
+                || wallpaper.padding != 0.0
+                || wallpaper.corners != 0.0
+                || wallpaper.shadow != 0.0
+                || wallpaper::aspect_ratio(wallpaper).is_some()
+                || wallpaper::has_backdrop(Some(wallpaper), self.config.background_image.is_some()))
+        {
+            return false;
+        }
+        if self.camera_visible_at(timeline_time) {
+            return false;
+        }
+        if self.config.state.cursor_style.enabled
+            && self
+                .config
+                .cursor_data
+                .as_ref()
+                .is_some_and(|data| !data.is_empty())
+        {
+            return false;
+        }
+        if self.config.state.subtitle_style.visible
+            && self
+                .config
+                .subtitle_data
+                .as_ref()
+                .is_some_and(|data| !data.segments.is_empty())
+        {
+            return false;
+        }
+        if self.config.state.keyboard_style.visible
+            && self
+                .config
+                .keyboard_data
+                .as_ref()
+                .is_some_and(|data| !data.events.is_empty())
+        {
+            return false;
+        }
+        if self.config.state.drawing_segments.iter().any(|segment| {
+            !segment.annotations.is_empty()
+                && timeline_time >= segment.start_time
+                && timeline_time <= segment.end_time
+        }) {
+            return false;
+        }
+        let adjusted_time = (timeline_time - first_frame_duration).max(0.0);
+        let transform = zoom::calculate_transform(
+            &mut self.zoom_cache,
+            &self.config.state.zoom_segments,
+            Some(&self.config.state.zoom_settings),
+            self.config.cursor_data.as_ref(),
+            &self.video_segments,
+            adjusted_time,
+            self.config.video_width,
+            self.config.video_height,
+        );
+        if !transform.is_identity() {
+            return false;
+        }
+        let (width, height) = self.dimensions();
+        width == self.config.video_width.round().max(1.0) as u32
+            && height == self.config.video_height.round().max(1.0) as u32
+    }
+
     /// Composes a frame at `timeline_time` onto a fresh surface.
     pub fn render_frame(&mut self, timeline_time: f64, frames: Frames<'_>) -> Option<Pixmap> {
         let (width, height) = self.dimensions();

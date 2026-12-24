@@ -295,6 +295,7 @@ const REPLAY_INDICATOR_HIDDEN: &str = "off";
 #[serde(rename_all = "camelCase", default)]
 pub struct InstantReplaySettings {
     pub enabled: bool,
+    pub source_mode: String,
     pub duration_seconds: u32,
     pub max_ram_mb: u32,
     pub disk_spill_enabled: bool,
@@ -307,6 +308,7 @@ impl Default for InstantReplaySettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            source_mode: "display".into(),
             duration_seconds:
                 poratake_daemon_common::contract::INSTANT_REPLAY_DEFAULT_DURATION_SECS,
             max_ram_mb: poratake_daemon_common::contract::INSTANT_REPLAY_DEFAULT_RAM_MB,
@@ -333,6 +335,9 @@ impl InstantReplaySettings {
     }
 
     pub fn normalize(&mut self) {
+        self.source_mode =
+            poratake_daemon_common::contract::normalize_replay_source_mode(&self.source_mode)
+                .into();
         self.duration_seconds = poratake_daemon_common::contract::normalize_replay_duration_seconds(
             self.duration_seconds,
         );
@@ -902,6 +907,7 @@ mod tests {
         let mut settings = RecordingSettings {
             instant_replay: InstantReplaySettings {
                 enabled: true,
+                source_mode: "display".into(),
                 duration_seconds: 5,
                 max_ram_mb: 32,
                 disk_spill_enabled: false,

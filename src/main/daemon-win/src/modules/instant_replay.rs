@@ -6,11 +6,13 @@ use super::recording_codecs::{
 use super::replay_hevc::{HevcMuxer, create_frame_sink};
 use super::replay_hud::{self, HudCorner, HudUpdate, indicator_visible};
 use super::screen_capture::{
-    BoundedViewCache, CaptureTarget, ENCODER_BACKPRESSURE_TIMEOUT, ENCODER_TEXTURE_COUNT,
-    FIRST_FRAME_TIMEOUT, FRAME_WAIT, FrameMessage, LatestFrameReceiver, MAX_SOURCE_VIEWS,
-    MonitorTarget, RecordingApartment, TextureReleaseCallback, TextureSlotPool, VideoTimeline,
-    WindowsCapture, create_d3d_device, effective_frame_rate, effective_video_bitrate,
-    enumerate_monitors, frame_time, h264_level_override, mf_attribute_error,
+    CaptureTarget, FIRST_FRAME_TIMEOUT, FRAME_WAIT, FrameMessage, LatestFrameReceiver,
+    MonitorTarget, RecordingApartment, WindowsCapture, effective_frame_rate, enumerate_monitors,
+    frame_time,
+};
+use super::video_pipeline::{
+    VideoFrameSurfacePool, VideoTimeline, apply_h264_profile_and_level, codec_api_for_stream,
+    create_d3d_device, create_dxgi_device_manager, effective_video_bitrate, mf_attribute_error,
 };
 use crate::display_color::DisplayTransfer;
 use crate::encoder_writer::EncoderWriter;
@@ -19,7 +21,6 @@ use crate::protocol::{
     Request, params as parse_params, respond_error, respond_success, send_event,
 };
 use crate::router::{Module, Reply, method_not_found};
-use crate::tone_map::{FitStage, ToneMapStage, source_view, target_view};
 use poratake_daemon_common::contract::{
     INSTANT_REPLAY_DEFAULT_DURATION_SECS, INSTANT_REPLAY_ERROR_EVENT, INSTANT_REPLAY_MODULE,
     INSTANT_REPLAY_SAVED_EVENT, INSTANT_REPLAY_STATE_EVENT, InstantReplayConfigureRequest,
@@ -38,35 +39,27 @@ use std::time::{Duration, Instant};
 use windows::Graphics::Capture::Direct3D11CaptureFrame;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, E_POINTER, POINT};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Resource,
-    ID3D11ShaderResourceView, ID3D11Texture2D,
-};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Device, ID3D11DeviceContext};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMF2DBuffer, IMFAsyncCallback, IMFAsyncResult,
-    IMFAttributes, IMFByteStream, IMFByteStream_Impl, IMFDXGIDeviceManager, IMFMediaSink,
-    IMFMediaType, IMFSample, IMFSinkWriter, MF_MPEG4SINK_MIN_FRAGMENT_DURATION,
-    MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
-    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
-    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_FIXED_SIZE_SAMPLES, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_LEVEL,
-    MF_MT_MPEG2_PROFILE, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SINK_WRITER_D3D_MANAGER, MFAudioFormat_AAC, MFAudioFormat_PCM, MFBYTESTREAM_IS_WRITABLE,
-    MFBYTESTREAM_SEEK_ORIGIN, MFCreateAsyncResult, MFCreateDXGIDeviceManager,
-    MFCreateDXGISurfaceBuffer, MFCreateFMPEG4MediaSink, MFCreateMediaType,
-    MFCreateSinkWriterFromMediaSink, MFCreateTrackedSample, MFGetSystemTime, MFInvokeCallback,
-    MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_ARGB32,
+    CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMFAsyncCallback, IMFAsyncResult, IMFAttributes,
+    IMFByteStream, IMFByteStream_Impl, IMFDXGIDeviceManager, IMFMediaSink, IMFMediaType, IMFSample,
+    IMFSinkWriter, MF_MPEG4SINK_MIN_FRAGMENT_DURATION, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
+    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_FIXED_SIZE_SAMPLES, MF_MT_MAJOR_TYPE,
+    MF_MT_MAX_KEYFRAME_SPACING, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER, MFAudioFormat_AAC,
+    MFAudioFormat_PCM, MFBYTESTREAM_IS_WRITABLE, MFBYTESTREAM_SEEK_ORIGIN, MFCreateAsyncResult,
+    MFCreateFMPEG4MediaSink, MFCreateMediaType, MFCreateSinkWriterFromMediaSink, MFGetSystemTime,
+    MFInvokeCallback, MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_ARGB32,
     eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR, msoBegin,
     msoCurrent,
 };
 use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
-use windows::core::{BOOL, GUID, IUnknown, Interface, Ref, implement};
+use windows::core::{BOOL, IUnknown, Interface, Ref, implement};
 
 const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
@@ -76,7 +69,7 @@ const AAC_BIT_RATE: u32 = 192_000;
 const AAC_BITS_PER_SAMPLE: u32 = 16;
 const AAC_BLOCK_ALIGN: u32 = AAC_CHANNELS * AAC_BITS_PER_SAMPLE / 8;
 const REPLAY_GOP_SECONDS: u32 = 2;
-const HNS_PER_SECOND: i64 = 10_000_000;
+use super::video_pipeline::HNS_PER_SECOND_I64 as HNS_PER_SECOND;
 const KEYFRAME_INTERVAL_HNS: i64 = REPLAY_GOP_SECONDS as i64 * HNS_PER_SECOND;
 const IDLE_FRAME_INTERVAL_HNS: i64 = HNS_PER_SECOND / 2;
 const LATE_FRAME_ALLOWANCE_HNS: i64 = HNS_PER_SECOND / 10;
@@ -215,8 +208,11 @@ struct SaveContext {
 #[derive(Clone, Debug)]
 struct ReplayConfig {
     display_id: Option<i32>,
+    source_mode: String,
+    excluded_pids: Vec<u32>,
     frame_rate: u32,
     codec: String,
+    quality_preset: Option<String>,
     bitrate_kbps: Option<u32>,
     quality_level: Option<u32>,
     output_width: Option<u32>,
@@ -253,8 +249,11 @@ impl ReplayConfig {
         };
         Ok(Self {
             display_id,
+            source_mode: wire.source_mode.unwrap_or_else(|| "display".to_string()),
+            excluded_pids: wire.excluded_pids.unwrap_or_default(),
             frame_rate,
             codec: wire.codec.unwrap_or_else(|| "auto".to_string()),
+            quality_preset: wire.quality_preset,
             bitrate_kbps: wire.bitrate_kbps,
             quality_level: wire.quality_level,
             output_width: wire.output_width,
@@ -953,6 +952,9 @@ fn run_replay_worker(
                 .recv_timeout(FRAME_WAIT)
                 .map(FrameMessage::Frame),
         };
+        if start_sender.is_none() {
+            runtime.refresh_active_window_target();
+        }
 
         match frame_message {
             Ok(FrameMessage::Frame(frame)) => {
@@ -1145,10 +1147,18 @@ struct ReplayRuntime {
     capture: Option<WindowsCapture>,
     encoder: Option<ReplayEncoder>,
     audio: Option<AudioCaptureSet>,
+    winrt_device: windows::Graphics::DirectX::Direct3D11::IDirect3DDevice,
     frames: LatestFrameReceiver<Direct3D11CaptureFrame>,
     capture_controls: Receiver<FrameMessage>,
     timeline: VideoTimeline,
     last_frame_source: i64,
+    active_window_mode: bool,
+    active_window_handle: Option<isize>,
+    excluded_pids: Vec<u32>,
+    output_width: Option<u32>,
+    output_height: Option<u32>,
+    capture_cursor: bool,
+    frame_rate: u32,
     include_audio: bool,
     mic_enabled: bool,
     mic_device_id: Option<String>,
@@ -1159,18 +1169,94 @@ struct ReplayRuntime {
     hud: HudSettings,
 }
 
+fn is_excluded_pid(pid: u32, excluded_pids: &[u32]) -> bool {
+    pid == 0 || pid == std::process::id() || excluded_pids.contains(&pid)
+}
+
+fn foreground_eligible_window(excluded_pids: &[u32]) -> Option<isize> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    };
+
+    let hwnd: HWND = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+        return None;
+    }
+    let mut cloaked = 0u32;
+    let _ = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            std::ptr::from_mut(&mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    if cloaked != 0 {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if is_excluded_pid(pid, excluded_pids) {
+        return None;
+    }
+    Some(hwnd.0 as isize)
+}
+
+fn resolve_active_window_target(hwnd: isize) -> Result<CaptureTarget, RecorderError> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+
+    let monitors = enumerate_monitors()?;
+    if monitors.is_empty() {
+        return Err(RecorderError::configuration("No display was found"));
+    }
+    let monitor_handle =
+        unsafe { MonitorFromWindow(HWND(hwnd as *mut c_void), MONITOR_DEFAULTTONEAREST) };
+    let monitor = monitors
+        .iter()
+        .find(|candidate| candidate.handle == monitor_handle.0 as isize)
+        .or_else(|| monitors.iter().find(|candidate| candidate.primary))
+        .cloned()
+        .unwrap_or_else(|| monitors[0].clone());
+    Ok(CaptureTarget {
+        monitor,
+        requested_area: None,
+        window: Some(hwnd),
+    })
+}
+
 impl ReplayRuntime {
     fn prepare(
         config: &ReplayConfig,
         ring: Arc<Mutex<Fmp4ReplayRing>>,
     ) -> Result<Self, RecorderError> {
-        let target = resolve_display_target(config.display_id)?;
+        let active_window_mode = config.source_mode == "active-window";
+        let mut excluded_pids = config.excluded_pids.clone();
+        if !excluded_pids.contains(&std::process::id()) {
+            excluded_pids.push(std::process::id());
+        }
+        let initial_window = if active_window_mode {
+            foreground_eligible_window(&excluded_pids)
+        } else {
+            None
+        };
+        let target = match initial_window {
+            Some(hwnd) => resolve_active_window_target(hwnd)
+                .or_else(|_| resolve_display_target(config.display_id))?,
+            None => resolve_display_target(config.display_id)?,
+        };
+        let active_window_handle = target.window;
         let frame_rate = effective_frame_rate(config.frame_rate, target.monitor.refresh_rate);
         let target_monitor = HMONITOR(target.monitor.handle as *mut c_void);
         let anchor_point = monitor_anchor_point(&target.monitor);
         let (device, context, winrt_device) = create_d3d_device(Some(target_monitor))?;
         let (capture, frames, capture_controls, layout) = WindowsCapture::prepare(
-            winrt_device,
+            winrt_device.clone(),
             target,
             config.output_width,
             config.output_height,
@@ -1178,12 +1264,22 @@ impl ReplayRuntime {
             frame_rate,
         )?;
         let mux_audio = config.include_audio || config.mic_enabled;
+        let resolved_bitrate_kbps = config.bitrate_kbps.unwrap_or_else(|| {
+            poratake_daemon_common::contract::effective_video_bitrate_kbps(
+                layout.width,
+                layout.height,
+                frame_rate,
+                config.quality_preset.as_deref(),
+                &config.codec,
+                None,
+            )
+        });
         let encoder_config = ReplayEncoderConfig {
             width: layout.width,
             height: layout.height,
             frame_rate,
             codec: config.codec.clone(),
-            bitrate_kbps: config.bitrate_kbps,
+            bitrate_kbps: Some(resolved_bitrate_kbps),
             quality_level: config.quality_level,
             mux_audio,
         };
@@ -1194,7 +1290,8 @@ impl ReplayRuntime {
             context,
             layout.crop,
             layout.transfer,
-            layout.scaled_crop,
+            active_window_mode || layout.scaled_crop,
+            active_window_mode,
         ) {
             Ok(encoder) => encoder,
             Err(error) => {
@@ -1218,10 +1315,18 @@ impl ReplayRuntime {
             capture: Some(capture),
             encoder: Some(encoder),
             audio: Some(audio),
+            winrt_device,
             frames,
             capture_controls,
             timeline: VideoTimeline::new(frame_rate),
             last_frame_source: 0,
+            active_window_mode,
+            active_window_handle,
+            excluded_pids,
+            output_width: config.output_width,
+            output_height: config.output_height,
+            capture_cursor: config.capture_cursor,
+            frame_rate,
             include_audio: config.include_audio,
             mic_enabled: config.mic_enabled,
             mic_device_id: config.mic_device_id.clone(),
@@ -1231,6 +1336,54 @@ impl ReplayRuntime {
             disk_spill_enabled: config.disk_spill_enabled,
             hud,
         })
+    }
+
+    fn refresh_active_window_target(&mut self) {
+        if !self.active_window_mode {
+            return;
+        }
+        let Some(hwnd) = foreground_eligible_window(&self.excluded_pids) else {
+            return;
+        };
+        if self.active_window_handle == Some(hwnd) {
+            return;
+        }
+        let Ok(target) = resolve_active_window_target(hwnd) else {
+            return;
+        };
+        let Ok((next_capture, next_frames, next_controls, next_layout)) = WindowsCapture::prepare(
+            self.winrt_device.clone(),
+            target,
+            self.output_width,
+            self.output_height,
+            self.capture_cursor,
+            self.frame_rate,
+        ) else {
+            return;
+        };
+        if next_capture.start().is_err() {
+            next_capture.close();
+            return;
+        }
+        if let Some(previous) = self.capture.replace(next_capture) {
+            previous.close();
+        }
+        if let Some(encoder) = self.encoder.as_mut() {
+            if let Err(error) = encoder
+                .surfaces
+                .set_follows_target(true, next_layout.transfer)
+            {
+                eprintln!(
+                    "[instant-replay] failed to update target fit stage: {}",
+                    error.message
+                );
+                return;
+            }
+            encoder.surfaces.forget_source_views();
+        }
+        self.frames = next_frames;
+        self.capture_controls = next_controls;
+        self.active_window_handle = Some(hwnd);
     }
 
     fn start(&self) -> Result<(), RecorderError> {
@@ -1618,19 +1771,7 @@ struct ReplayEncoder {
     audio_stream_index: Option<u32>,
     active_codec: WindowsVideoCodec,
     hardware: bool,
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    tone_map: Option<ToneMapStage>,
-    fit: Option<FitStage>,
-    scaled_crop: bool,
-    frame_size: (u32, u32),
-    target_views: Vec<ID3D11RenderTargetView>,
-    source_views: BoundedViewCache<ID3D11Texture2D, ID3D11ShaderResourceView>,
-    textures: Vec<ID3D11Texture2D>,
-    texture_slots: TextureSlotPool,
-    texture_releases: Receiver<usize>,
-    release_callbacks: Vec<IMFAsyncCallback>,
-    crop: D3D11_BOX,
+    surfaces: VideoFrameSurfacePool,
 }
 
 impl ReplayEncoder {
@@ -1642,11 +1783,21 @@ impl ReplayEncoder {
         crop: D3D11_BOX,
         transfer: Option<Arc<DisplayTransfer>>,
         scaled_crop: bool,
+        follows_target: bool,
     ) -> Result<Self, RecorderError> {
         retain_media_foundation().map_err(|error| {
             RecorderError::capture(format!("Failed to start Media Foundation: {error}"))
         })?;
-        Self::create(ring, config, device, context, crop, transfer, scaled_crop)
+        Self::create(
+            ring,
+            config,
+            device,
+            context,
+            crop,
+            transfer,
+            scaled_crop,
+            follows_target,
+        )
     }
 
     fn create(
@@ -1657,6 +1808,7 @@ impl ReplayEncoder {
         crop: D3D11_BOX,
         transfer: Option<Arc<DisplayTransfer>>,
         scaled_crop: bool,
+        follows_target: bool,
     ) -> Result<Self, RecorderError> {
         let bitrate = effective_video_bitrate(
             config.width,
@@ -1667,24 +1819,7 @@ impl ReplayEncoder {
         let capabilities = probe_encoders_in_mf();
         let candidates =
             resolve_codec_candidates(&config.codec, &capabilities, (config.width, config.height));
-
-        let mut manager = None;
-        let mut reset_token = 0;
-        unsafe {
-            MFCreateDXGIDeviceManager(&mut reset_token, &mut manager).map_err(|error| {
-                RecorderError::capture(format!(
-                    "Failed to create Media Foundation device manager: {error}"
-                ))
-            })?;
-        }
-        let manager: IMFDXGIDeviceManager = manager.ok_or_else(|| {
-            RecorderError::capture("Media Foundation device manager was not created")
-        })?;
-        unsafe {
-            manager.ResetDevice(&device, reset_token).map_err(|error| {
-                RecorderError::capture(format!("Failed to attach D3D11 replay device: {error}"))
-            })?;
-        }
+        let manager = create_dxgi_device_manager(&device)?;
 
         let mut opened = None;
         let mut last_error = None;
@@ -1712,64 +1847,16 @@ impl ReplayEncoder {
             .iter()
             .any(|cap| cap.codec == active_codec.as_str() && cap.hardware);
 
-        let descriptor = D3D11_TEXTURE2D_DESC {
-            Width: config.width,
-            Height: config.height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let mut textures = Vec::with_capacity(ENCODER_TEXTURE_COUNT);
-        for _ in 0..ENCODER_TEXTURE_COUNT {
-            let mut texture = None;
-            unsafe {
-                device
-                    .CreateTexture2D(&descriptor, None, Some(&mut texture))
-                    .map_err(|error| {
-                        RecorderError::capture(format!("Failed to create encoder texture: {error}"))
-                    })?;
-            }
-            textures.push(
-                texture.ok_or_else(|| RecorderError::capture("Encoder texture was not created"))?,
-            );
-        }
-        let (release_sender, texture_releases) = std::sync::mpsc::channel();
-        let release_callbacks = (0..ENCODER_TEXTURE_COUNT)
-            .map(|slot| {
-                let callback: IMFAsyncCallback = TextureReleaseCallback {
-                    slot,
-                    releases: release_sender.clone(),
-                }
-                .into();
-                callback
-            })
-            .collect();
-
-        let fit = if scaled_crop {
-            Some(FitStage::new(&device, transfer.as_deref()).map_err(RecorderError::capture)?)
-        } else {
-            None
-        };
-        let tone_map = match (scaled_crop, transfer.as_deref()) {
-            (false, Some(transfer)) => {
-                Some(ToneMapStage::new(&device, transfer).map_err(RecorderError::capture)?)
-            }
-            _ => None,
-        };
-        let mut target_views = Vec::new();
-        if tone_map.is_some() || fit.is_some() {
-            for texture in &textures {
-                target_views.push(target_view(&device, texture).map_err(RecorderError::capture)?);
-            }
-        }
+        let surfaces = VideoFrameSurfacePool::new(
+            device,
+            context,
+            config.width,
+            config.height,
+            crop,
+            transfer,
+            follows_target,
+            scaled_crop,
+        )?;
 
         let codec_api = codec_api_for_stream(&opened.writer, opened.video_stream_index);
         Ok(Self {
@@ -1785,19 +1872,7 @@ impl ReplayEncoder {
             audio_stream_index: opened.audio_stream_index,
             active_codec,
             hardware,
-            device,
-            context,
-            tone_map,
-            fit,
-            scaled_crop,
-            frame_size: (config.width, config.height),
-            target_views,
-            source_views: BoundedViewCache::new(MAX_SOURCE_VIEWS),
-            textures,
-            texture_slots: TextureSlotPool::new(ENCODER_TEXTURE_COUNT),
-            texture_releases,
-            release_callbacks,
-            crop,
+            surfaces,
         })
     }
 
@@ -1826,76 +1901,6 @@ impl ReplayEncoder {
         write_pcm16_audio_sample(writer, stream_index, data, frames, timestamp)
     }
 
-    fn cached_source_view(
-        &mut self,
-        source: &ID3D11Texture2D,
-    ) -> Result<ID3D11ShaderResourceView, RecorderError> {
-        self.source_views.get_or_insert_with(source, || {
-            source_view(&self.device, source).map_err(RecorderError::capture)
-        })
-    }
-
-    fn shaded_target_view(&self, slot: usize) -> Result<ID3D11RenderTargetView, RecorderError> {
-        self.target_views
-            .get(slot)
-            .cloned()
-            .ok_or_else(|| RecorderError::capture("Encoder texture view is missing"))
-    }
-
-    fn tone_map_frame(
-        &mut self,
-        source: &ID3D11Texture2D,
-        slot: usize,
-    ) -> Result<(), RecorderError> {
-        let view = self.cached_source_view(source)?;
-        let target = self.shaded_target_view(slot)?;
-        let stage = self
-            .tone_map
-            .as_ref()
-            .ok_or_else(|| RecorderError::capture("Tone mapping is not enabled"))?;
-        stage
-            .run(
-                &self.context,
-                &view,
-                &target,
-                (self.crop.left, self.crop.top),
-                (
-                    self.crop.right - self.crop.left,
-                    self.crop.bottom - self.crop.top,
-                ),
-            )
-            .map_err(RecorderError::capture)
-    }
-
-    fn fit_crop_frame(
-        &mut self,
-        source: &ID3D11Texture2D,
-        slot: usize,
-    ) -> Result<(), RecorderError> {
-        let mut descriptor = D3D11_TEXTURE2D_DESC::default();
-        unsafe { source.GetDesc(&mut descriptor) };
-        let view = self.cached_source_view(source)?;
-        let target = self.shaded_target_view(slot)?;
-        let stage = self
-            .fit
-            .as_ref()
-            .ok_or_else(|| RecorderError::capture("Output scaling is not enabled"))?;
-        stage
-            .run_region(
-                &self.context,
-                &view,
-                &target,
-                (self.crop.left, self.crop.top),
-                (
-                    self.crop.right - self.crop.left,
-                    self.crop.bottom - self.crop.top,
-                ),
-                (descriptor.Width, descriptor.Height),
-                self.frame_size,
-            )
-            .map_err(RecorderError::capture)
-    }
-
     fn write(
         &mut self,
         frame: &Direct3D11CaptureFrame,
@@ -1903,106 +1908,24 @@ impl ReplayEncoder {
         timestamp: i64,
         duration: i64,
     ) -> Result<(), RecorderError> {
-        if content.Width < self.crop.right as i32 || content.Height < self.crop.bottom as i32 {
-            return Err(RecorderError::capture(
-                "Captured display size changed during instant replay",
-            ));
-        }
-
-        let slot = self.acquire_texture()?;
-        let surface = frame.Surface().map_err(|error| {
-            RecorderError::capture(format!("Failed to access captured surface: {error}"))
-        })?;
-        let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|error| {
-            RecorderError::capture(format!("Failed to access captured DXGI surface: {error}"))
-        })?;
-        let source: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(|error| {
-            RecorderError::capture(format!("Failed to access captured D3D11 texture: {error}"))
-        })?;
-
-        match (self.scaled_crop, self.tone_map.is_some()) {
-            (true, _) => self.fit_crop_frame(&source, slot)?,
-            (false, true) => self.tone_map_frame(&source, slot)?,
-            (false, false) => {
-                let source_resource = texture_resource(&source)?;
-                let target_resource = texture_resource(&self.textures[slot])?;
-                unsafe {
-                    self.context.CopySubresourceRegion(
-                        &target_resource,
-                        0,
-                        0,
-                        0,
-                        0,
-                        &source_resource,
-                        0,
-                        Some(&self.crop),
-                    );
-                }
-            }
-        }
-
-        self.queue_texture(slot, timestamp, duration)
+        let (slot, sample) = self.surfaces.sample_capture_frame(
+            frame,
+            content,
+            timestamp,
+            duration,
+            "Captured display size changed during instant replay",
+        )?;
+        self.write_pending_sample(timestamp)?;
+        self.pending_sample = Some(sample);
+        self.last_slot = Some(slot);
+        Ok(())
     }
 
     fn repeat_last(&mut self, timestamp: i64, duration: i64) -> Result<(), RecorderError> {
         let Some(last_slot) = self.last_slot else {
             return Ok(());
         };
-        let slot = self.acquire_texture()?;
-        let source = texture_resource(&self.textures[last_slot])?;
-        let target = texture_resource(&self.textures[slot])?;
-        unsafe { self.context.CopyResource(&target, &source) };
-        self.queue_texture(slot, timestamp, duration)
-    }
-
-    fn queue_texture(
-        &mut self,
-        slot: usize,
-        timestamp: i64,
-        duration: i64,
-    ) -> Result<(), RecorderError> {
-        let texture = &self.textures[slot];
-        let buffer = unsafe { MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false) }
-            .map_err(|error| {
-                RecorderError::capture(format!("Failed to wrap encoder texture: {error}"))
-            })?;
-        let plane: IMF2DBuffer = buffer.cast().map_err(|error| {
-            RecorderError::capture(format!("Failed to access encoder texture planes: {error}"))
-        })?;
-        let length = unsafe { plane.GetContiguousLength() }.map_err(|error| {
-            RecorderError::capture(format!("Failed to measure the encoder texture: {error}"))
-        })?;
-        unsafe {
-            buffer.SetCurrentLength(length).map_err(|error| {
-                RecorderError::capture(format!("Failed to size the encoder buffer: {error}"))
-            })?;
-        }
-        let tracked = unsafe { MFCreateTrackedSample() }.map_err(|error| {
-            RecorderError::capture(format!("Failed to create tracked video sample: {error}"))
-        })?;
-        unsafe {
-            tracked
-                .SetAllocator(&self.release_callbacks[slot], None::<&IUnknown>)
-                .map_err(|error| {
-                    RecorderError::capture(format!(
-                        "Failed to track encoder texture ownership: {error}"
-                    ))
-                })?;
-        }
-        let sample: IMFSample = tracked.cast().map_err(|error| {
-            RecorderError::capture(format!("Failed to access tracked video sample: {error}"))
-        })?;
-        unsafe {
-            sample.AddBuffer(&buffer).map_err(|error| {
-                RecorderError::capture(format!("Failed to attach video buffer: {error}"))
-            })?;
-            sample.SetSampleTime(timestamp).map_err(|error| {
-                RecorderError::capture(format!("Failed to set video timestamp: {error}"))
-            })?;
-            sample.SetSampleDuration(duration).map_err(|error| {
-                RecorderError::capture(format!("Failed to set frame duration: {error}"))
-            })?;
-        }
+        let (slot, sample) = self.surfaces.repeat_slot(last_slot, timestamp, duration)?;
         self.write_pending_sample(timestamp)?;
         self.pending_sample = Some(sample);
         self.last_slot = Some(slot);
@@ -2045,26 +1968,6 @@ impl ReplayEncoder {
             .map_or(Ok(()), HevcMuxer::write_encoded_frames)
     }
 
-    fn acquire_texture(&mut self) -> Result<usize, RecorderError> {
-        loop {
-            while let Ok(slot) = self.texture_releases.try_recv() {
-                self.texture_slots.release(slot);
-            }
-            if let Some(slot) = self.texture_slots.acquire() {
-                return Ok(slot);
-            }
-            let slot = self
-                .texture_releases
-                .recv_timeout(ENCODER_BACKPRESSURE_TIMEOUT)
-                .map_err(|_| {
-                    RecorderError::capture(
-                        "Timed out waiting for Media Foundation to release an encoder texture",
-                    )
-                })?;
-            self.texture_slots.release(slot);
-        }
-    }
-
     fn finish(mut self, end_timestamp: i64) {
         let _ = self.write_pending_sample(end_timestamp);
         if let Some(writer) = self.writer.take() {
@@ -2094,34 +1997,13 @@ impl ReplayEncoder {
             }
         }
         self.byte_stream.take();
-        self.release_callbacks.clear();
-        self.source_views = BoundedViewCache::new(MAX_SOURCE_VIEWS);
-        self.target_views.clear();
-        self.textures.clear();
-        self.fit.take();
-        self.tone_map.take();
+        self.surfaces.release_media_resources();
     }
 }
 
 impl Drop for ReplayEncoder {
     fn drop(&mut self) {
         self.release_media_resources();
-    }
-}
-
-fn texture_resource(texture: &ID3D11Texture2D) -> Result<ID3D11Resource, RecorderError> {
-    texture.cast().map_err(|error| {
-        RecorderError::capture(format!("Failed to access texture resource: {error}"))
-    })
-}
-
-fn codec_api_for_stream(writer: &IMFSinkWriter, stream_index: u32) -> Option<ICodecAPI> {
-    let mut service = std::ptr::null_mut();
-    unsafe {
-        writer
-            .GetServiceForStream(stream_index, &GUID::zeroed(), &ICodecAPI::IID, &mut service)
-            .ok()?;
-        (!service.is_null()).then(|| ICodecAPI::from_raw(service))
     }
 }
 
@@ -2147,17 +2029,13 @@ fn open_fmp4_sink_writer(
             .map_err(mf_attribute_error)?;
     }
     if codec == WindowsVideoCodec::H264 {
-        let level = h264_level_override(config.width, config.height, config.frame_rate, bitrate)?;
-        unsafe {
-            video_output_type
-                .SetUINT32(&MF_MT_MPEG2_PROFILE, 100)
-                .map_err(mf_attribute_error)?;
-            if let Some(level) = level {
-                video_output_type
-                    .SetUINT32(&MF_MT_MPEG2_LEVEL, level)
-                    .map_err(mf_attribute_error)?;
-            }
-        }
+        apply_h264_profile_and_level(
+            &video_output_type,
+            config.width,
+            config.height,
+            config.frame_rate,
+            bitrate,
+        )?;
     }
 
     let audio_output_type = if config.mux_audio {
@@ -2580,6 +2458,10 @@ mod tests {
             serde_json::from_value(status_json).expect("deserialize idle status");
         assert!(!status.active);
         assert_eq!(status.ram_bytes, 0);
+        assert!(is_excluded_pid(0, &[4242]));
+        assert!(is_excluded_pid(std::process::id(), &[4242]));
+        assert!(is_excluded_pid(4242, &[4242]));
+        assert!(!is_excluded_pid(1234, &[4242]));
 
         let Reply::Now(Err((code, _))) = module.handle(&make_request("stop", None)) else {
             panic!("stop while idle should fail immediately");

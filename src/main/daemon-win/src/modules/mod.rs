@@ -23,4 +23,5 @@ pub mod screen_recorder;
 pub mod screenshot;
 pub mod scroll_capture;
 pub mod timer_control;
+pub mod video_pipeline;
 pub mod window_selector;

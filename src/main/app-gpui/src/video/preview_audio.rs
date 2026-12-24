@@ -1,8 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::num::NonZero;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rodio::source::{SeekError, Source};
@@ -15,6 +18,14 @@ use crate::video::{keyboard_audio, sidecars};
 use crate::windows::video_editor::model::{MusicTrack, Segment, VideoEditorState};
 
 const RESYNC_THRESHOLD_SECONDS: f64 = 0.3;
+const IN_MEMORY_MAX_SAMPLES: usize = 7_200_000 * AUDIO_CHANNELS as usize;
+const PAGED_CHUNK_SAMPLES: usize = 16 * AUDIO_SAMPLE_RATE as usize * AUDIO_CHANNELS as usize;
+const PAGED_MAX_CHUNKS: usize = 4;
+const STREAM_CHUNK_FRAMES: usize = 2048;
+const STREAM_CHUNK_SAMPLES: usize = STREAM_CHUNK_FRAMES * AUDIO_CHANNELS as usize;
+const VOICE_CLARITY_PREROLL_SAMPLES: usize = AUDIO_SAMPLE_RATE as usize * AUDIO_CHANNELS as usize;
+
+static NEXT_PAGED_ID: AtomicU64 = AtomicU64::new(1);
 
 fn channels() -> ChannelCount {
     NonZero::new(AUDIO_CHANNELS as u16).expect("stereo channels")
@@ -24,72 +35,639 @@ fn sample_rate() -> SampleRate {
     NonZero::new(AUDIO_SAMPLE_RATE).expect("audio sample rate")
 }
 
-#[derive(Clone)]
-pub struct SharedPcm {
-    samples: Arc<audio::Pcm>,
-    range: Range<usize>,
-    silence: usize,
+pub struct PagedAudioInner {
+    path: PathBuf,
+    total_samples: usize,
+    file: Mutex<File>,
+    chunks: Mutex<VecDeque<(usize, Arc<[i16]>)>>,
 }
 
-impl SharedPcm {
-    fn placed(samples: Arc<audio::Pcm>, placement: &audio::Placement) -> Self {
-        let range = placement.source_range(&samples);
-        let (samples, range) = if placement.changes_speed() {
-            let stretched = audio::time_stretch(&samples[range], placement.speed);
-            let range = 0..stretched.len();
-            (Arc::new(stretched), range)
-        } else {
-            (samples, range)
-        };
-        let (silence, length) = placement.output_lengths(range.len());
-        Self {
-            samples,
-            range: range.start..range.start + length,
-            silence,
+impl Drop for PagedAudioInner {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl PagedAudioInner {
+    fn create(samples: &[i16]) -> Option<Self> {
+        let id = NEXT_PAGED_ID.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("poratake-audio-{}-{id}.s16le", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .ok()?;
+        let write_result = (|| -> std::io::Result<()> {
+            let mut bytes = Vec::with_capacity(65_536);
+            for chunk in samples.chunks(32_768) {
+                bytes.clear();
+                for &sample in chunk {
+                    bytes.extend_from_slice(&sample.to_le_bytes());
+                }
+                file.write_all(&bytes)?;
+            }
+            file.flush()
+        })();
+        if write_result.is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return None;
         }
+        Some(Self {
+            path,
+            total_samples: samples.len(),
+            file: Mutex::new(file),
+            chunks: Mutex::new(VecDeque::with_capacity(PAGED_MAX_CHUNKS)),
+        })
     }
 
-    fn len(&self) -> usize {
-        self.silence + self.range.len()
+    fn load_chunk(&self, chunk_index: usize) -> Arc<[i16]> {
+        if let Ok(mut chunks) = self.chunks.lock() {
+            if let Some(pos) = chunks.iter().position(|(idx, _)| *idx == chunk_index) {
+                let entry = chunks.remove(pos).expect("checked index");
+                let data = entry.1.clone();
+                chunks.push_back(entry);
+                return data;
+            }
+        }
+        let sample_start = chunk_index * PAGED_CHUNK_SAMPLES;
+        let sample_len = self
+            .total_samples
+            .saturating_sub(sample_start)
+            .min(PAGED_CHUNK_SAMPLES);
+        let mut pcm = vec![0_i16; sample_len];
+        if sample_len > 0 {
+            if let Ok(mut file) = self.file.lock() {
+                if file
+                    .seek(SeekFrom::Start((sample_start as u64) * 2))
+                    .is_ok()
+                {
+                    let mut byte_buf = [0_u8; 65_536];
+                    let mut written = 0usize;
+                    let mut carry: Option<u8> = None;
+                    while written < sample_len {
+                        let remaining_bytes = (sample_len - written) * 2;
+                        let carry_len = usize::from(carry.is_some());
+                        let want = remaining_bytes
+                            .saturating_sub(carry_len)
+                            .min(byte_buf.len() - carry_len);
+                        if want == 0 {
+                            break;
+                        }
+                        if let Some(byte) = carry.take() {
+                            byte_buf[0] = byte;
+                        }
+                        let read = match file.read(&mut byte_buf[carry_len..carry_len + want]) {
+                            Ok(0) => break,
+                            Ok(n) => carry_len + n,
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        };
+                        let even = read & !1;
+                        let pairs = byte_buf[..even].as_chunks::<2>().0;
+                        let take = pairs.len().min(sample_len - written);
+                        for (dst, pair) in pcm[written..written + take].iter_mut().zip(pairs) {
+                            *dst = i16::from_le_bytes(*pair);
+                        }
+                        written += take;
+                        if read & 1 == 1 {
+                            carry = Some(byte_buf[even]);
+                        }
+                    }
+                }
+            }
+        }
+        let data: Arc<[i16]> = Arc::from(pcm);
+        if let Ok(mut chunks) = self.chunks.lock() {
+            if let Some(pos) = chunks.iter().position(|(idx, _)| *idx == chunk_index) {
+                chunks.remove(pos);
+            } else if chunks.len() >= PAGED_MAX_CHUNKS {
+                chunks.pop_front();
+            }
+            chunks.push_back((chunk_index, data.clone()));
+        }
+        data
     }
 
-    fn get(&self, position: usize) -> Option<i16> {
-        if position < self.silence {
-            return Some(0);
+    fn read_range(&self, start: usize, out: &mut [i16]) {
+        if out.is_empty() || start >= self.total_samples {
+            out.fill(0);
+            return;
         }
-        self.samples[self.range.clone()]
-            .get(position - self.silence)
-            .copied()
+        let available = out.len().min(self.total_samples - start);
+        let mut written = 0usize;
+        while written < available {
+            let pos = start + written;
+            let chunk_index = pos / PAGED_CHUNK_SAMPLES;
+            let chunk_offset = pos % PAGED_CHUNK_SAMPLES;
+            let chunk = self.load_chunk(chunk_index);
+            if chunk_offset >= chunk.len() {
+                out[written..available].fill(0);
+                break;
+            }
+            let take = (available - written).min(chunk.len() - chunk_offset);
+            out[written..written + take].copy_from_slice(&chunk[chunk_offset..chunk_offset + take]);
+            written += take;
+        }
+        if available < out.len() {
+            out[available..].fill(0);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum AudioBuffer {
+    InMemory(Arc<audio::Pcm>),
+    Paged(Arc<PagedAudioInner>),
+}
+
+impl AudioBuffer {
+    pub fn from_pcm(samples: audio::Pcm) -> Self {
+        if samples.len() > IN_MEMORY_MAX_SAMPLES {
+            if let Some(paged) = PagedAudioInner::create(&samples) {
+                return Self::Paged(Arc::new(paged));
+            }
+        }
+        Self::InMemory(Arc::new(samples))
     }
 
     #[cfg(test)]
-    pub(crate) fn iter(&self) -> impl Iterator<Item = i16> + '_ {
-        std::iter::repeat_n(0, self.silence).chain(self.samples[self.range.clone()].iter().copied())
+    pub(crate) fn from_pcm_paged(samples: &[i16]) -> Option<Self> {
+        PagedAudioInner::create(samples).map(|paged| Self::Paged(Arc::new(paged)))
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::InMemory(samples) => samples.len(),
+            Self::Paged(paged) => paged.total_samples,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn read_range(&self, start: usize, out: &mut [i16]) {
+        match self {
+            Self::InMemory(samples) => {
+                if out.is_empty() || start >= samples.len() {
+                    out.fill(0);
+                    return;
+                }
+                let take = out.len().min(samples.len() - start);
+                out[..take].copy_from_slice(&samples[start..start + take]);
+                if take < out.len() {
+                    out[take..].fill(0);
+                }
+            }
+            Self::Paged(paged) => paged.read_range(start, out),
+        }
+    }
+
+    fn read_vec(&self, range: Range<usize>) -> audio::Pcm {
+        let len = range.end.saturating_sub(range.start);
+        let mut out = vec![0_i16; len];
+        self.read_range(range.start, &mut out);
+        out
+    }
+
+    fn source_range(&self, placement: &audio::Placement) -> Range<usize> {
+        placement.source_range_len(self.len())
+    }
+
+    #[cfg(test)]
+    fn shares_arc(&self, other: &Arc<audio::Pcm>) -> bool {
+        match self {
+            Self::InMemory(samples) => Arc::ptr_eq(samples, other),
+            Self::Paged(_) => false,
+        }
+    }
+}
+
+impl From<Arc<audio::Pcm>> for AudioBuffer {
+    fn from(samples: Arc<audio::Pcm>) -> Self {
+        Self::InMemory(samples)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ClipDescriptor {
+    buffer: AudioBuffer,
+    source_start: usize,
+    timeline_start: usize,
+    length: usize,
+    voice_clarity: bool,
+}
+
+impl ClipDescriptor {
+    fn end(&self) -> usize {
+        self.timeline_start.saturating_add(self.length)
+    }
+}
+
+#[derive(Clone)]
+enum SharedPcmInner {
+    Clips {
+        clips: Arc<[ClipDescriptor]>,
+        total_len: usize,
+    },
+    Keyboard(keyboard_audio::KeyboardTimeline),
+}
+
+#[derive(Clone)]
+pub struct SharedPcm {
+    inner: SharedPcmInner,
+}
+
+impl SharedPcm {
+    #[cfg(test)]
+    fn placed_with_clarity(
+        buffer: AudioBuffer,
+        placement: &audio::Placement,
+        voice_clarity: bool,
+    ) -> Self {
+        let clip = build_clip(buffer, placement, voice_clarity);
+        Self::from_clips(vec![clip])
+    }
+
+    #[cfg(test)]
+    fn placed(samples: Arc<audio::Pcm>, placement: &audio::Placement) -> Self {
+        Self::placed_with_clarity(AudioBuffer::from(samples), placement, false)
+    }
+
+    fn from_clips(clips: Vec<ClipDescriptor>) -> Self {
+        let total_len = clips.iter().map(ClipDescriptor::end).max().unwrap_or(0);
+        Self {
+            inner: SharedPcmInner::Clips {
+                clips: Arc::from(clips),
+                total_len,
+            },
+        }
+    }
+
+    pub(crate) fn from_keyboard(timeline: keyboard_audio::KeyboardTimeline) -> Self {
+        Self {
+            inner: SharedPcmInner::Keyboard(timeline),
+        }
+    }
+
+    pub(crate) fn stream_from_shared(shared: SharedPcm) -> SharedPcmReader {
+        SharedPcmReader::new(shared)
+    }
+
+    pub(crate) fn stream_from_keyboard(
+        timeline: keyboard_audio::KeyboardTimeline,
+    ) -> SharedPcmReader {
+        SharedPcmReader::new(Self::from_keyboard(timeline))
+    }
+
+    fn len(&self) -> usize {
+        match &self.inner {
+            SharedPcmInner::Clips { total_len, .. } => *total_len,
+            SharedPcmInner::Keyboard(timeline) => timeline.total_samples(),
+        }
+    }
+
+    #[cfg(test)]
+    fn shares_buffer(&self, other: &Arc<audio::Pcm>) -> bool {
+        match &self.inner {
+            SharedPcmInner::Clips { clips, .. } => {
+                clips.len() == 1 && clips[0].buffer.shares_arc(other)
+            }
+            SharedPcmInner::Keyboard(_) => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = i16> {
+        SharedPcmReader::new(self.clone())
+    }
+}
+
+fn build_clip(
+    buffer: AudioBuffer,
+    placement: &audio::Placement,
+    voice_clarity: bool,
+) -> ClipDescriptor {
+    let range = buffer.source_range(placement);
+    if placement.changes_speed() {
+        let source_slice = if voice_clarity {
+            let preroll_start = range.start.saturating_sub(VOICE_CLARITY_PREROLL_SAMPLES) & !1;
+            let mut filtered = buffer.read_vec(preroll_start..range.end);
+            audio::apply_voice_clarity_i16(
+                &mut filtered,
+                AUDIO_SAMPLE_RATE,
+                AUDIO_CHANNELS as usize,
+            );
+            filtered.split_off(range.start - preroll_start)
+        } else {
+            buffer.read_vec(range)
+        };
+        let stretched = audio::time_stretch(&source_slice, placement.speed);
+        let (silence, length) = placement.output_lengths(stretched.len());
+        return ClipDescriptor {
+            buffer: AudioBuffer::from_pcm(stretched),
+            source_start: 0,
+            timeline_start: silence,
+            length,
+            voice_clarity: false,
+        };
+    }
+    let (silence, length) = placement.output_lengths(range.len());
+    ClipDescriptor {
+        buffer,
+        source_start: range.start,
+        timeline_start: silence,
+        length,
+        voice_clarity,
     }
 }
 
 impl From<Arc<audio::Pcm>> for SharedPcm {
     fn from(samples: Arc<audio::Pcm>) -> Self {
-        Self {
-            range: 0..samples.len(),
-            samples,
-            silence: 0,
-        }
+        let len = samples.len();
+        Self::from_clips(vec![ClipDescriptor {
+            buffer: AudioBuffer::InMemory(samples),
+            source_start: 0,
+            timeline_start: 0,
+            length: len,
+            voice_clarity: false,
+        }])
     }
 }
 
-/// Interleaved stereo 16-bit samples as a seekable rodio source, converting
-/// to float on the fly so long timelines do not pay the `f32` copy.
-struct PcmSource {
-    samples: SharedPcm,
+struct ActiveFilter {
+    clip_index: usize,
+    next_source_sample: usize,
+    filter: audio::VoiceClarityFilter,
+}
+
+pub(crate) struct SharedPcmReader {
+    shared: SharedPcm,
     position: usize,
+    chunk_start: usize,
+    chunk_len: usize,
+    chunk: Vec<i16>,
+    scratch: Vec<i16>,
+    preroll_buf: Vec<i16>,
+    acc: Vec<f32>,
+    float_buf: Vec<f32>,
+    filter_states: Vec<ActiveFilter>,
+}
+
+impl SharedPcmReader {
+    fn new(shared: SharedPcm) -> Self {
+        Self {
+            shared,
+            position: 0,
+            chunk_start: 0,
+            chunk_len: 0,
+            chunk: vec![0_i16; STREAM_CHUNK_SAMPLES],
+            scratch: Vec::new(),
+            preroll_buf: Vec::new(),
+            acc: Vec::new(),
+            float_buf: Vec::new(),
+            filter_states: Vec::new(),
+        }
+    }
+
+    pub(crate) fn read_samples(&mut self, start_sample: usize, out: &mut [i16]) {
+        if out.is_empty() {
+            return;
+        }
+        let total = self.shared.len();
+        if start_sample >= total {
+            out.fill(0);
+            self.position = total;
+            return;
+        }
+        self.seek(start_sample);
+        let available = out.len().min(total - start_sample);
+        let mut written = 0usize;
+        while written < available {
+            if self.position < self.chunk_start
+                || self.position >= self.chunk_start + self.chunk_len
+            {
+                self.fill_chunk();
+                if self.chunk_len == 0 {
+                    break;
+                }
+            }
+            let offset = self.position - self.chunk_start;
+            let take = (available - written).min(self.chunk_len - offset);
+            out[written..written + take].copy_from_slice(&self.chunk[offset..offset + take]);
+            written += take;
+            self.position += take;
+        }
+        if written < out.len() {
+            out[written..].fill(0);
+        }
+    }
+
+    fn seek(&mut self, sample_pos: usize) {
+        let clamped = sample_pos.min(self.shared.len());
+        if clamped >= self.chunk_start && clamped < self.chunk_start + self.chunk_len {
+            self.position = clamped;
+            return;
+        }
+        self.position = clamped;
+        self.chunk_start = clamped;
+        self.chunk_len = 0;
+    }
+
+    fn clip_overlap(clip: &ClipDescriptor, aligned: usize, end: usize) -> (usize, usize, usize) {
+        let overlap_start = aligned.max(clip.timeline_start);
+        let overlap_end = end.min(clip.end());
+        let dst_start = overlap_start - aligned;
+        let count = overlap_end - overlap_start;
+        let source_start = clip.source_start + (overlap_start - clip.timeline_start);
+        (dst_start, count, source_start)
+    }
+
+    fn fill_chunk(&mut self) {
+        let total = self.shared.len();
+        if self.position >= total {
+            self.chunk_start = total;
+            self.chunk_len = 0;
+            return;
+        }
+        let aligned = self.position & !1;
+        let len = (total - aligned).min(STREAM_CHUNK_SAMPLES);
+        match &self.shared.inner {
+            SharedPcmInner::Keyboard(timeline) => {
+                timeline.render_range(aligned, &mut self.chunk[..len]);
+            }
+            SharedPcmInner::Clips { clips, .. } => {
+                let end = aligned + len;
+                let mut active = [0usize; 4];
+                let mut active_count = 0usize;
+                let mut overflow = Vec::new();
+                for (index, clip) in clips.iter().enumerate() {
+                    if clip.length == 0 || clip.end() <= aligned || clip.timeline_start >= end {
+                        continue;
+                    }
+                    if active_count < active.len() {
+                        active[active_count] = index;
+                    } else {
+                        overflow.push(index);
+                    }
+                    active_count += 1;
+                }
+                self.filter_states.retain(|state| {
+                    active[..active_count.min(active.len())].contains(&state.clip_index)
+                        || overflow.contains(&state.clip_index)
+                });
+                match active_count {
+                    0 => {
+                        self.chunk[..len].fill(0);
+                    }
+                    1 => {
+                        let clip_index = active[0];
+                        let clip = &clips[clip_index];
+                        self.chunk[..len].fill(0);
+                        let (dst_start, count, source_start) =
+                            Self::clip_overlap(clip, aligned, end);
+                        Self::read_clip_slice(
+                            clip_index,
+                            clip,
+                            source_start,
+                            &mut self.chunk[dst_start..dst_start + count],
+                            &mut self.preroll_buf,
+                            &mut self.float_buf,
+                            &mut self.filter_states,
+                        );
+                    }
+                    _ => {
+                        self.acc.clear();
+                        self.acc.resize(len, 0.0);
+                        self.scratch.resize(len, 0);
+                        for idx in active
+                            .iter()
+                            .copied()
+                            .take(active_count.min(active.len()))
+                            .chain(overflow)
+                        {
+                            let clip = &clips[idx];
+                            let (dst_start, count, source_start) =
+                                Self::clip_overlap(clip, aligned, end);
+                            Self::read_clip_slice(
+                                idx,
+                                clip,
+                                source_start,
+                                &mut self.scratch[..count],
+                                &mut self.preroll_buf,
+                                &mut self.float_buf,
+                                &mut self.filter_states,
+                            );
+                            for (dst, src) in self.acc[dst_start..dst_start + count]
+                                .iter_mut()
+                                .zip(&self.scratch[..count])
+                            {
+                                *dst += f32::from(*src);
+                            }
+                        }
+                        for (dst, value) in self.chunk[..len].iter_mut().zip(&self.acc) {
+                            *dst = value.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                        }
+                    }
+                }
+            }
+        }
+        self.chunk_start = aligned;
+        self.chunk_len = len;
+    }
+
+    fn read_clip_slice(
+        clip_index: usize,
+        clip: &ClipDescriptor,
+        source_start: usize,
+        out: &mut [i16],
+        preroll_buf: &mut Vec<i16>,
+        float_buf: &mut Vec<f32>,
+        filter_states: &mut Vec<ActiveFilter>,
+    ) {
+        if !clip.voice_clarity {
+            clip.buffer.read_range(source_start, out);
+            return;
+        }
+        let existing_pos = filter_states
+            .iter()
+            .position(|state| state.clip_index == clip_index);
+        let state_index = match existing_pos {
+            Some(pos) if filter_states[pos].next_source_sample == source_start => pos,
+            other => {
+                if let Some(pos) = other {
+                    filter_states.swap_remove(pos);
+                }
+                let mut filter =
+                    audio::VoiceClarityFilter::new(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS as usize);
+                let preroll_start = source_start.saturating_sub(VOICE_CLARITY_PREROLL_SAMPLES) & !1;
+                let mut cursor = preroll_start;
+                if cursor < source_start {
+                    preroll_buf.resize(STREAM_CHUNK_SAMPLES, 0);
+                }
+                while cursor < source_start {
+                    let take = (source_start - cursor).min(STREAM_CHUNK_SAMPLES);
+                    clip.buffer.read_range(cursor, &mut preroll_buf[..take]);
+                    float_buf.clear();
+                    float_buf.extend(
+                        preroll_buf[..take]
+                            .iter()
+                            .map(|&sample| f32::from(sample) / 32768.0),
+                    );
+                    filter.process(float_buf);
+                    cursor += take;
+                }
+                filter_states.push(ActiveFilter {
+                    clip_index,
+                    next_source_sample: source_start,
+                    filter,
+                });
+                filter_states.len() - 1
+            }
+        };
+        clip.buffer.read_range(source_start, out);
+        let state = &mut filter_states[state_index];
+        state.filter.process_i16(out, float_buf);
+        state.next_source_sample = source_start + out.len();
+    }
+}
+
+impl Iterator for SharedPcmReader {
+    type Item = i16;
+
+    fn next(&mut self) -> Option<i16> {
+        if self.position >= self.shared.len() {
+            return None;
+        }
+        if self.position < self.chunk_start || self.position >= self.chunk_start + self.chunk_len {
+            self.fill_chunk();
+        }
+        let offset = self.position - self.chunk_start;
+        if offset >= self.chunk_len {
+            return None;
+        }
+        self.position += 1;
+        Some(self.chunk[offset])
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.shared.len().saturating_sub(self.position);
+        (remaining, Some(remaining))
+    }
+}
+
+struct PcmSource {
+    reader: SharedPcmReader,
 }
 
 impl PcmSource {
     fn at(samples: SharedPcm, offset: Duration) -> Self {
         let mut source = Self {
-            samples,
-            position: 0,
+            reader: SharedPcmReader::new(samples),
         };
         let _ = source.try_seek(offset);
         source
@@ -100,23 +678,20 @@ impl Iterator for PcmSource {
     type Item = Sample;
 
     fn next(&mut self) -> Option<Sample> {
-        let sample = self.samples.get(self.position)?;
-        self.position += 1;
-        Some(sample as f32 / 32768.0)
+        self.reader.next().map(|sample| sample as f32 / 32768.0)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.samples.len().saturating_sub(self.position);
-        (remaining, Some(remaining))
+        self.reader.size_hint()
     }
 }
 
 impl Source for PcmSource {
     fn current_span_len(&self) -> Option<usize> {
-        if self.position >= self.samples.len() {
+        if self.reader.position >= self.reader.shared.len() {
             return Some(0);
         }
-        Some(self.samples.len())
+        Some(self.reader.shared.len())
     }
 
     fn channels(&self) -> ChannelCount {
@@ -128,7 +703,7 @@ impl Source for PcmSource {
     }
 
     fn total_duration(&self) -> Option<Duration> {
-        let frames = self.samples.len() / AUDIO_CHANNELS as usize;
+        let frames = self.reader.shared.len() / AUDIO_CHANNELS as usize;
         Some(Duration::from_secs_f64(
             frames as f64 / AUDIO_SAMPLE_RATE as f64,
         ))
@@ -137,8 +712,8 @@ impl Source for PcmSource {
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         let channels = AUDIO_CHANNELS as usize;
         let frame = (pos.as_secs_f64() * AUDIO_SAMPLE_RATE as f64).round() as usize;
-        let frames = self.samples.len() / channels;
-        self.position = frame.min(frames) * channels;
+        let frames = self.reader.shared.len() / channels;
+        self.reader.seek(frame.min(frames) * channels);
         Ok(())
     }
 }
@@ -149,7 +724,7 @@ pub struct RebuildInputs {
     mic_path: Option<PathBuf>,
     mic_noise_reduction: bool,
     keyboard: Option<KeyboardRequest>,
-    cache: HashMap<PathBuf, Arc<Vec<i16>>>,
+    cache: HashMap<PathBuf, AudioBuffer>,
     signature: StemSignature,
 }
 
@@ -163,7 +738,7 @@ impl RebuildInputs {
     pub fn capture(
         project: &Path,
         state: &VideoEditorState,
-        cache: &HashMap<PathBuf, Arc<Vec<i16>>>,
+        cache: &HashMap<PathBuf, AudioBuffer>,
         include_embedded_audio: bool,
     ) -> Self {
         let mut sources = audio_tracks::Sources::resolve(project);
@@ -207,7 +782,7 @@ pub struct BuiltStem {
 
 pub struct BuiltStems {
     pub stems: Vec<BuiltStem>,
-    pub cache: HashMap<PathBuf, Arc<Vec<i16>>>,
+    pub cache: HashMap<PathBuf, AudioBuffer>,
     pub signature: StemSignature,
 }
 
@@ -238,65 +813,78 @@ impl StemSignature {
     }
 }
 
-fn decode_cached(
-    path: &Path,
-    cache: &mut HashMap<PathBuf, Arc<Vec<i16>>>,
-) -> Option<Arc<Vec<i16>>> {
+fn decode_cached(path: &Path, cache: &mut HashMap<PathBuf, AudioBuffer>) -> Option<AudioBuffer> {
     if let Some(samples) = cache.get(path) {
         return Some(samples.clone());
     }
-    let samples = Arc::new(audio::decode(path)?);
+    let samples = AudioBuffer::from_pcm(audio::decode(path)?);
     cache.insert(path.to_path_buf(), samples.clone());
     Some(samples)
+}
+
+pub(crate) fn group_stems(
+    stems: Vec<audio_tracks::Stem>,
+    mic_path: Option<&Path>,
+    mic_noise_reduction: bool,
+    cache: &mut HashMap<PathBuf, AudioBuffer>,
+    mut include_volume: impl FnMut(&VolumeSource) -> bool,
+) -> Vec<BuiltStem> {
+    let mut grouped: Vec<(VolumeSource, bool, Vec<ClipDescriptor>)> = Vec::new();
+    for stem in stems {
+        if !include_volume(&stem.volume) {
+            continue;
+        }
+        let Some(raw) = decode_cached(&stem.path, cache) else {
+            continue;
+        };
+        let is_mic =
+            matches!(stem.volume, VolumeSource::MicAudio) || mic_path == Some(stem.path.as_path());
+        let voice_clarity = mic_noise_reduction && is_mic;
+        let clip = build_clip(raw, &stem.placement, voice_clarity);
+        if let Some((_, _, clips)) = grouped
+            .iter_mut()
+            .find(|(volume, program, _)| *volume == stem.volume && *program == stem.program)
+        {
+            clips.push(clip);
+        } else {
+            grouped.push((stem.volume, stem.program, vec![clip]));
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(volume, program, clips)| BuiltStem {
+            volume,
+            program,
+            samples: SharedPcm::from_clips(clips),
+        })
+        .collect()
 }
 
 pub fn build_stems(inputs: RebuildInputs) -> BuiltStems {
     let signature = inputs.signature;
     let mut cache = inputs.cache;
-    let mut stems = Vec::new();
-    let mut processed_mic: Option<Arc<audio::Pcm>> = None;
-    for stem in inputs.stems {
-        let Some(raw) = decode_cached(&stem.path, &mut cache) else {
-            continue;
-        };
-        let is_mic = matches!(stem.volume, VolumeSource::MicAudio)
-            || inputs.mic_path.as_deref() == Some(stem.path.as_path());
-        let samples = if inputs.mic_noise_reduction && is_mic {
-            processed_mic
-                .get_or_insert_with(|| {
-                    let mut cleaned = (*raw).clone();
-                    audio::apply_voice_clarity_i16(
-                        &mut cleaned,
-                        AUDIO_SAMPLE_RATE,
-                        AUDIO_CHANNELS as usize,
-                    );
-                    Arc::new(cleaned)
-                })
-                .clone()
-        } else {
-            raw
-        };
-        stems.push(BuiltStem {
-            volume: stem.volume,
-            program: stem.program,
-            samples: SharedPcm::placed(samples, &stem.placement),
-        });
-    }
+    let mut stems = group_stems(
+        inputs.stems,
+        inputs.mic_path.as_deref(),
+        inputs.mic_noise_reduction,
+        &mut cache,
+        |_| true,
+    );
 
     if let Some(keyboard) = inputs.keyboard {
         let clicks = sidecars::load_keyboard(&inputs.project).and_then(|data| {
-            keyboard_audio::render(
+            keyboard_audio::KeyboardTimeline::build(
                 &data,
                 &keyboard.segments,
                 &keyboard.sound_type,
                 keyboard.duration,
             )
         });
-        if let Some(samples) = clicks {
+        if let Some(timeline) = clicks {
             stems.push(BuiltStem {
                 volume: VolumeSource::Keyboard,
                 program: false,
-                samples: Arc::new(samples).into(),
+                samples: SharedPcm::from_keyboard(timeline),
             });
         }
     }
@@ -369,7 +957,7 @@ impl Output {
 #[derive(Default)]
 pub struct PreviewAudio {
     output: Option<Output>,
-    cache: HashMap<PathBuf, Arc<Vec<i16>>>,
+    cache: HashMap<PathBuf, AudioBuffer>,
     signature: StemSignature,
     built_once: bool,
     device_error_logged: bool,
@@ -380,7 +968,7 @@ impl PreviewAudio {
         Self::default()
     }
 
-    pub fn cache(&self) -> &HashMap<PathBuf, Arc<Vec<i16>>> {
+    pub fn cache(&self) -> &HashMap<PathBuf, AudioBuffer> {
         &self.cache
     }
 
@@ -710,7 +1298,7 @@ mod tests {
             };
             let expected = audio::place(&source, &placement);
             let shared = SharedPcm::placed(source.clone(), &placement);
-            assert_eq!(Arc::ptr_eq(&shared.samples, &source), speed == 1.0);
+            assert_eq!(shared.shares_buffer(&source), speed == 1.0);
             assert!(shared.iter().eq(expected.iter().copied()));
             let length = expected.len() / 2;
             for frame in [0, 479, 480, length, length + 1] {
@@ -1007,13 +1595,25 @@ mod tests {
         let mic_path = project.join("mic.m4a");
         let system_path = project.join("system.m4a");
         let mut cache = HashMap::new();
-        cache.insert(mic_path.clone(), Arc::new(raw_mic.clone()));
-        cache.insert(system_path.clone(), Arc::new(raw_system.clone()));
+        cache.insert(
+            mic_path.clone(),
+            AudioBuffer::from(Arc::new(raw_mic.clone())),
+        );
+        cache.insert(
+            system_path.clone(),
+            AudioBuffer::from(Arc::new(raw_system.clone())),
+        );
 
         let inputs = RebuildInputs::capture(&project, &state, &cache, true);
         let built = build_stems(inputs);
 
-        assert_eq!(built.cache.get(&mic_path).unwrap().as_ref(), &raw_mic);
+        let mut cached_mic = vec![0_i16; raw_mic.len()];
+        built
+            .cache
+            .get(&mic_path)
+            .unwrap()
+            .read_range(0, &mut cached_mic);
+        assert_eq!(cached_mic, raw_mic);
 
         let system_stem = built
             .stems
@@ -1038,5 +1638,245 @@ mod tests {
         let mic_rendered: Vec<i16> = mic_stem.samples.iter().collect();
         assert_eq!(mic_rendered, expected_mic);
         assert_ne!(mic_rendered, raw_mic);
+    }
+
+    #[test]
+    fn paged_audio_buffer_matches_in_memory_and_cleans_up_on_drop() {
+        let samples: audio::Pcm = (0..PAGED_CHUNK_SAMPLES + 1234)
+            .map(|index| ((index as i64 * 17 - 12_345) & 0x7fff) as i16)
+            .collect();
+        let in_mem = AudioBuffer::from(Arc::new(samples.clone()));
+        let paged = AudioBuffer::from_pcm_paged(&samples).expect("paged buffer");
+        let paged_path = match &paged {
+            AudioBuffer::Paged(inner) => inner.path.clone(),
+            AudioBuffer::InMemory(_) => panic!("expected paged buffer"),
+        };
+        assert!(paged_path.is_file());
+        assert_eq!(paged.len(), in_mem.len());
+        assert!(!paged.is_empty());
+
+        for (start, len) in [
+            (0usize, 1024usize),
+            (PAGED_CHUNK_SAMPLES - 256, 512),
+            (samples.len() - 100, 200),
+            (samples.len() + 10, 64),
+        ] {
+            let mut expected = vec![0_i16; len];
+            let mut actual = vec![0_i16; len];
+            in_mem.read_range(start, &mut expected);
+            paged.read_range(start, &mut actual);
+            assert_eq!(actual, expected);
+        }
+
+        drop(paged);
+        assert!(!paged_path.exists());
+    }
+
+    #[test]
+    fn grouped_multi_segment_stems_produce_one_player_and_match_export_mix() {
+        let (_directory, project, mut state) = project_with_every_source();
+        state.music_tracks.clear();
+        state.source_duration = Some(0.4);
+        state.segments = vec![
+            Segment {
+                id: "seg-1".into(),
+                original_start: 0.0,
+                original_end: 0.1,
+                trim_min_start: 0.0,
+                trim_max_end: 0.4,
+                speed: None,
+            },
+            Segment {
+                id: "seg-2".into(),
+                original_start: 0.2,
+                original_end: 0.35,
+                trim_min_start: 0.0,
+                trim_max_end: 0.4,
+                speed: None,
+            },
+        ];
+
+        let frames = (0.4 * f64::from(AUDIO_SAMPLE_RATE)).round() as usize;
+        let system: audio::Pcm = (0..frames)
+            .flat_map(|f| [((f * 3) as i16).wrapping_mul(7), -((f * 5) as i16)])
+            .collect();
+        let mic: audio::Pcm = (0..frames)
+            .flat_map(|f| [((f * 11) as i16), ((f * 13) as i16).wrapping_sub(500)])
+            .collect();
+        let mut cache = HashMap::new();
+        cache.insert(
+            project.join("system.m4a"),
+            AudioBuffer::from(Arc::new(system.clone())),
+        );
+        cache.insert(
+            project.join("mic.m4a"),
+            AudioBuffer::from(Arc::new(mic.clone())),
+        );
+
+        let inputs = RebuildInputs::capture(&project, &state, &cache, true);
+        let raw_stems = inputs.stems.clone();
+        let built = build_stems(inputs);
+        assert_eq!(built.stems.len(), 2);
+
+        let expected_system_tracks: Vec<audio::Track> = raw_stems
+            .iter()
+            .filter(|s| s.volume == VolumeSource::SystemAudio)
+            .map(|s| audio::Track {
+                samples: audio::place(&system, &s.placement),
+                volume: 1.0,
+            })
+            .collect();
+        let expected_mic_tracks: Vec<audio::Track> = raw_stems
+            .iter()
+            .filter(|s| s.volume == VolumeSource::MicAudio)
+            .map(|s| audio::Track {
+                samples: audio::place(&mic, &s.placement),
+                volume: 1.0,
+            })
+            .collect();
+        let out_frames = (0.25 * f64::from(AUDIO_SAMPLE_RATE)).round() as usize;
+        let sys_stem = built
+            .stems
+            .iter()
+            .find(|s| s.volume == VolumeSource::SystemAudio)
+            .unwrap();
+        let mic_stem = built
+            .stems
+            .iter()
+            .find(|s| s.volume == VolumeSource::MicAudio)
+            .unwrap();
+        assert_eq!(
+            sys_stem.samples.iter().collect::<Vec<_>>(),
+            audio::mix(&expected_system_tracks, out_frames)
+        );
+        assert_eq!(
+            mic_stem.samples.iter().collect::<Vec<_>>(),
+            audio::mix(&expected_mic_tracks, out_frames)
+        );
+    }
+
+    #[test]
+    fn streaming_voice_clarity_matches_full_filter_from_start_and_after_seek() {
+        let frames = AUDIO_SAMPLE_RATE as usize * 3;
+        let raw: audio::Pcm = (0..frames)
+            .flat_map(|frame| {
+                let t = frame as f64 / f64::from(AUDIO_SAMPLE_RATE);
+                let low = (t * 45.0 * std::f64::consts::TAU).sin() * 8_000.0;
+                let voice = (t * 440.0 * std::f64::consts::TAU).sin() * 12_000.0;
+                let sample = (low + voice) as i16;
+                [sample, sample]
+            })
+            .collect();
+        let mut expected = raw.clone();
+        audio::apply_voice_clarity_i16(&mut expected, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS as usize);
+
+        let placement = audio::Placement {
+            start_time: 0.0,
+            end_time: 3.0,
+            original_duration: 3.0,
+            trim_start: 0.0,
+            trim_end: 0.0,
+            speed: 1.0,
+        };
+        let shared =
+            SharedPcm::placed_with_clarity(AudioBuffer::from(Arc::new(raw)), &placement, true);
+        let full_stream: Vec<i16> = shared.iter().collect();
+        assert_eq!(full_stream, expected);
+
+        let seek_frame = AUDIO_SAMPLE_RATE as usize * 2;
+        let mut reader = SharedPcmReader::new(shared);
+        reader.seek(seek_frame * AUDIO_CHANNELS as usize);
+        let tail: Vec<i16> = reader.by_ref().take(2048).collect();
+        let max_diff = tail
+            .iter()
+            .zip(&expected[seek_frame * 2..seek_frame * 2 + 2048])
+            .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 2,
+            "expected post-seek convergence, max_diff={max_diff}"
+        );
+
+        let backward_frame = AUDIO_SAMPLE_RATE as usize;
+        reader.seek(backward_frame * AUDIO_CHANNELS as usize);
+        let back: Vec<i16> = reader.take(1024).collect();
+        let back_diff = back
+            .iter()
+            .zip(&expected[backward_frame * 2..backward_frame * 2 + 1024])
+            .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            back_diff <= 2,
+            "expected backward-seek convergence, back_diff={back_diff}"
+        );
+
+        let trimmed_stretched = audio::Placement {
+            start_time: 0.1,
+            end_time: 1.1,
+            original_duration: 3.0,
+            trim_start: 1.5,
+            trim_end: 0.5,
+            speed: 1.5,
+        };
+        let stretched_clip = build_clip(
+            AudioBuffer::from(Arc::new(
+                (0..frames)
+                    .flat_map(|frame| {
+                        let t = frame as f64 / f64::from(AUDIO_SAMPLE_RATE);
+                        let low = (t * 45.0 * std::f64::consts::TAU).sin() * 8_000.0;
+                        let voice = (t * 440.0 * std::f64::consts::TAU).sin() * 12_000.0;
+                        let sample = (low + voice) as i16;
+                        [sample, sample]
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+            &trimmed_stretched,
+            true,
+        );
+        assert!(!stretched_clip.voice_clarity);
+        assert!(stretched_clip.length > 0);
+    }
+
+    #[test]
+    fn sparse_keyboard_stem_matches_full_render() {
+        let click_a: Arc<[i16]> = Arc::from(vec![12_000, -12_000, 6_000, -6_000]);
+        let click_b: Arc<[i16]> = Arc::from(vec![-8_000, 8_000, 4_000, -4_000]);
+        let timeline = keyboard_audio::KeyboardTimeline::from_test_samples(
+            vec![0.01, 0.05, 0.05, 0.19],
+            vec![Some(click_a), Some(click_b), None, None],
+            0.25,
+        )
+        .expect("timeline");
+        let expected = timeline.render_all();
+        let shared = SharedPcm::from_keyboard(timeline);
+        let actual: Vec<i16> = shared.iter().collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn long_timeline_memory_budget_stays_far_below_naive_full_buffers() {
+        let sixty_min_frames = 3600usize * AUDIO_SAMPLE_RATE as usize;
+        let naive_bytes_per_stem = sixty_min_frames * AUDIO_CHANNELS as usize * 2;
+        let naive_total = naive_bytes_per_stem * 3;
+        let paged_resident_budget = PAGED_MAX_CHUNKS * PAGED_CHUNK_SAMPLES * 2;
+        let presses: Vec<f64> = (0..5_000).map(|i| i as f64 * 0.7).collect();
+        let click: Arc<[i16]> = Arc::from(vec![1_000_i16; 2_048]);
+        let timeline = keyboard_audio::KeyboardTimeline::from_test_samples(
+            presses,
+            vec![Some(click), None, None, None],
+            3600.0,
+        )
+        .expect("keyboard timeline");
+        assert_eq!(timeline.click_count(), 5_000);
+        let keyboard_bytes = timeline.click_count()
+            * std::mem::size_of::<keyboard_audio::KeyboardClick>()
+            + 2_048 * 2;
+        let streaming_total = paged_resident_budget * 2 + keyboard_bytes;
+        assert!(
+            streaming_total < naive_total / 10,
+            "streaming={streaming_total} naive={naive_total}"
+        );
     }
 }

@@ -9,6 +9,7 @@ pub type Pcm = Vec<i16>;
 const FRAME_SIZE: usize = AUDIO_CHANNELS as usize;
 
 /// One decoded source and how loudly it should sit in the mix.
+#[cfg(test)]
 pub struct Track {
     pub samples: Pcm,
     pub volume: f64,
@@ -33,6 +34,7 @@ fn frames_for(seconds: f64) -> usize {
 
 /// Sums tracks, scaling each by its volume and clipping at the 16-bit range.
 /// The result is `length_frames` long, padded with silence.
+#[cfg(test)]
 pub fn mix(tracks: &[Track], length_frames: usize) -> Pcm {
     let mut accumulator = vec![0.0_f32; length_frames * FRAME_SIZE];
     for track in tracks {
@@ -82,8 +84,13 @@ impl Placement {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn source_range(&self, samples: &[i16]) -> Range<usize> {
-        let available = frames(samples);
+        self.source_range_len(samples.len())
+    }
+
+    pub(super) fn source_range_len(&self, sample_count: usize) -> Range<usize> {
+        let available = sample_count / FRAME_SIZE;
         let start = frames_for(self.trim_start).min(available);
         let end =
             frames_for(self.original_duration.max(0.0) - self.trim_end).clamp(start, available);
@@ -105,6 +112,7 @@ impl Placement {
     }
 }
 
+#[cfg(test)]
 pub fn place(samples: &[i16], placement: &Placement) -> Pcm {
     let source = &samples[placement.source_range(samples)];
     let stretched;
@@ -519,8 +527,24 @@ impl VoiceClarityFilter {
             }
         }
     }
+
+    pub fn process_i16(&mut self, samples: &mut [i16], scratch: &mut Vec<f32>) {
+        if samples.is_empty() || self.channels == 0 {
+            return;
+        }
+        scratch.clear();
+        scratch.extend(samples.iter().map(|&sample| f32::from(sample) / 32768.0));
+        self.process(scratch);
+        for (target, sample) in samples.iter_mut().zip(scratch.iter()) {
+            let clamped = (sample * 32767.0)
+                .round()
+                .clamp(f32::from(i16::MIN), f32::from(i16::MAX));
+            *target = clamped as i16;
+        }
+    }
 }
 
+#[cfg(test)]
 pub fn apply_voice_clarity_pcm(samples: &mut [f32], sample_rate: u32, channels: usize) {
     if samples.is_empty() || sample_rate == 0 || channels == 0 {
         return;
@@ -533,16 +557,12 @@ pub fn apply_voice_clarity_i16(samples: &mut [i16], sample_rate: u32, channels: 
     if samples.is_empty() || sample_rate == 0 || channels == 0 {
         return;
     }
-    let mut buffer: Vec<f32> = samples
-        .iter()
-        .map(|&sample| f32::from(sample) / 32768.0)
-        .collect();
-    apply_voice_clarity_pcm(&mut buffer, sample_rate, channels);
-    for (target, sample) in samples.iter_mut().zip(buffer) {
-        let clamped = (sample * 32767.0)
-            .round()
-            .clamp(f32::from(i16::MIN), f32::from(i16::MAX));
-        *target = clamped as i16;
+    const CHUNK_FRAMES: usize = 2048;
+    let chunk_samples = CHUNK_FRAMES * channels;
+    let mut filter = VoiceClarityFilter::new(sample_rate, channels);
+    let mut buffer = Vec::with_capacity(chunk_samples.min(samples.len()));
+    for chunk in samples.chunks_mut(chunk_samples) {
+        filter.process_i16(chunk, &mut buffer);
     }
 }
 
@@ -676,7 +696,64 @@ mod backend {
     const PCM_READ_CHUNK_BYTES: usize = 64 * 1024;
 
     pub fn decode(path: &Path) -> Option<Pcm> {
+        if let Some(samples) = decode_wav_pcm_s16le(path) {
+            return Some(samples);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(samples) = crate::video::macos_avf::decode_audio(path) {
+            return Some(samples);
+        }
         decode_with_ffmpeg(&crate::video::ffmpeg_path(), path)
+    }
+
+    fn decode_wav_pcm_s16le(path: &Path) -> Option<Pcm> {
+        use std::io::{Seek, SeekFrom};
+
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut header = [0u8; 12];
+        file.read_exact(&mut header).ok()?;
+        if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+            return None;
+        }
+        let mut chunk_header = [0u8; 8];
+        let mut format_ok = false;
+        while file.read_exact(&mut chunk_header).is_ok() {
+            let id = &chunk_header[0..4];
+            let size = u32::from_le_bytes(chunk_header[4..8].try_into().ok()?) as u64;
+            match id {
+                b"fmt " if size >= 16 => {
+                    let mut fmt = [0u8; 16];
+                    file.read_exact(&mut fmt).ok()?;
+                    let audio_format = u16::from_le_bytes([fmt[0], fmt[1]]);
+                    let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+                    let sample_rate = u32::from_le_bytes(fmt[4..8].try_into().ok()?);
+                    let bits_per_sample = u16::from_le_bytes([fmt[14], fmt[15]]);
+                    if audio_format != 1
+                        || u32::from(channels) != crate::video::encoder::AUDIO_CHANNELS
+                        || sample_rate != crate::video::encoder::AUDIO_SAMPLE_RATE
+                        || u32::from(bits_per_sample)
+                            != crate::video::encoder::AUDIO_BITS_PER_SAMPLE
+                    {
+                        return None;
+                    }
+                    let remaining = (size - 16).saturating_add(size & 1);
+                    if remaining > 0 {
+                        file.seek(SeekFrom::Current(remaining as i64)).ok()?;
+                    }
+                    format_ok = true;
+                }
+                b"data" if format_ok => {
+                    let mut limited = file.take(size);
+                    let samples = read_pcm_s16le(&mut limited).ok()?;
+                    return (!samples.is_empty()).then_some(samples);
+                }
+                _ => {
+                    let skip = size.saturating_add(size & 1);
+                    file.seek(SeekFrom::Current(skip as i64)).ok()?;
+                }
+            }
+        }
+        None
     }
 
     fn read_pcm_s16le(reader: &mut impl Read) -> io::Result<Pcm> {
@@ -710,10 +787,12 @@ mod backend {
     fn decode_with_ffmpeg(ffmpeg: &Path, path: &Path) -> Option<Pcm> {
         let output = crate::video::command_stdout(
             crate::util::process::command(ffmpeg)
-                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .args(["-hide_banner", "-loglevel", "error", "-threads", "0", "-i"])
                 .arg(path)
                 .args([
                     "-vn",
+                    "-sn",
+                    "-dn",
                     "-f",
                     "s16le",
                     "-acodec",

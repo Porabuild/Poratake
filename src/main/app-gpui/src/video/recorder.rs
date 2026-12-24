@@ -214,6 +214,7 @@ fn start_request(config: &RecordingConfig) -> ScreenRecorderStartRequest {
         container: Some(container),
         codec: Some(settings.codec),
         rate_control: Some("vbr".to_string()),
+        quality_preset: Some(settings.quality_preset),
         bitrate_kbps: Some(bitrate_mbps.saturating_mul(1_000)),
         quality_level: None,
         output_width,

@@ -321,6 +321,8 @@ pub struct ScreenRecorderStartRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_control: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate_kbps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality_level: Option<u32>,
@@ -364,6 +366,7 @@ impl Default for ScreenRecorderStartRequest {
             container: None,
             codec: None,
             rate_control: None,
+            quality_preset: None,
             bitrate_kbps: None,
             quality_level: None,
             output_width: None,
@@ -410,6 +413,11 @@ impl ScreenRecorderStartRequest {
             && !matches!(rate_control, "vbr" | "cbr" | "cq")
         {
             return Err("rateControl must be vbr, cbr, or cq");
+        }
+        if let Some(preset) = self.quality_preset.as_deref()
+            && !matches!(preset, "low" | "medium" | "high" | "custom")
+        {
+            return Err("qualityPreset must be low, medium, high, or custom");
         }
         if let Some(bitrate_kbps) = self.bitrate_kbps
             && !(500..=200_000).contains(&bitrate_kbps)
@@ -542,6 +550,33 @@ pub fn recording_bitrate_kbps(
     };
     let kbps = (base_kbps * preset_multiplier * codec_multiplier).round();
     (kbps as u64).clamp(2_000, 100_000) as u32
+}
+
+pub fn effective_video_bitrate_kbps(
+    width: u32,
+    height: u32,
+    fps: u32,
+    quality_preset: Option<&str>,
+    codec: &str,
+    bitrate_kbps: Option<u32>,
+) -> u32 {
+    match bitrate_kbps {
+        Some(kbps) => kbps.clamp(500, 200_000),
+        None => recording_bitrate_kbps(
+            width,
+            height,
+            fps,
+            quality_preset.unwrap_or("medium"),
+            codec,
+        ),
+    }
+}
+
+pub fn normalize_replay_source_mode(mode: &str) -> &'static str {
+    match mode {
+        "active-window" => "active-window",
+        _ => "display",
+    }
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -785,11 +820,17 @@ pub struct InstantReplayStartRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_pids: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_rate: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codec: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_preset: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate_kbps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -826,6 +867,16 @@ pub struct InstantReplayStartRequest {
 
 impl InstantReplayStartRequest {
     pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(source_mode) = self.source_mode.as_deref()
+            && !matches!(source_mode, "display" | "active-window")
+        {
+            return Err("sourceMode must be display or active-window");
+        }
+        if let Some(preset) = self.quality_preset.as_deref()
+            && !matches!(preset, "low" | "medium" | "high" | "custom")
+        {
+            return Err("qualityPreset must be low, medium, high, or custom");
+        }
         if let Some(frame_rate) = self.frame_rate
             && !(1..=240).contains(&frame_rate)
         {
@@ -1893,9 +1944,12 @@ mod tests {
 
         let full = InstantReplayStartRequest {
             display_id: Some(2),
+            source_mode: Some("active-window".into()),
+            excluded_pids: Some(vec![42]),
             frame_rate: Some(120),
             codec: Some("hevc".into()),
             container: Some("mp4".into()),
+            quality_preset: Some("high".into()),
             bitrate_kbps: Some(18_000),
             quality_level: Some(20),
             output_width: Some(1920),
@@ -2130,5 +2184,45 @@ mod tests {
         assert_eq!(spilled.ram_bytes, ram_256_mb);
         assert_eq!(spilled.disk_spill_bytes, spilled.total_bytes - ram_256_mb);
         assert!(!spilled.clipped_by_ram_cap);
+    }
+
+    #[test]
+    fn effective_video_bitrate_kbps_honors_override_and_scales_by_preset_and_codec() {
+        assert_eq!(
+            effective_video_bitrate_kbps(1920, 1080, 60, Some("high"), "h264", Some(12_345)),
+            12_345
+        );
+        assert_eq!(
+            effective_video_bitrate_kbps(1920, 1080, 60, None, "h264", None),
+            recording_bitrate_kbps(1920, 1080, 60, "medium", "h264")
+        );
+        let low_h264 = effective_video_bitrate_kbps(1920, 1080, 60, Some("low"), "h264", None);
+        let med_h264 = effective_video_bitrate_kbps(1920, 1080, 60, Some("medium"), "h264", None);
+        let high_h264 = effective_video_bitrate_kbps(1920, 1080, 60, Some("high"), "h264", None);
+        let med_hevc = effective_video_bitrate_kbps(1920, 1080, 60, Some("medium"), "hevc", None);
+        let med_av1 = effective_video_bitrate_kbps(1920, 1080, 60, Some("medium"), "av1", None);
+        assert!(low_h264 < med_h264 && med_h264 < high_h264);
+        assert!(med_av1 < med_hevc && med_hevc < med_h264);
+    }
+
+    #[test]
+    fn replay_and_recorder_validate_source_mode_and_quality_preset() {
+        let mut replay = InstantReplayStartRequest {
+            source_mode: Some("active-window".into()),
+            excluded_pids: Some(vec![100, 200]),
+            quality_preset: Some("high".into()),
+            ..Default::default()
+        };
+        assert!(replay.validate().is_ok());
+        replay.source_mode = Some("invalid".into());
+        assert!(replay.validate().is_err());
+        replay.source_mode = Some("display".into());
+        replay.quality_preset = Some("ultra".into());
+        assert!(replay.validate().is_err());
+        assert_eq!(
+            normalize_replay_source_mode("active-window"),
+            "active-window"
+        );
+        assert_eq!(normalize_replay_source_mode("unknown"), "display");
     }
 }

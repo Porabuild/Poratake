@@ -494,6 +494,7 @@ struct RecordingConfig {
     var container: String? = nil
     var codec: String? = nil
     var rateControl: String? = nil
+    var qualityPreset: String? = nil
     var bitrateKbps: Int? = nil
     var qualityLevel: Int? = nil
     var outputWidth: Int? = nil
