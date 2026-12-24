@@ -618,10 +618,7 @@ mod backend {
         let mut params: Option<IMFAttributes> = None;
         let _ = MFCreateAttributes(&mut params, 2);
         let configured = params.as_ref().and_then(|attrs| {
-            let _ = attrs.SetUINT32(
-                &CODECAPI_AVEncCommonRateControlMode,
-                eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
-            );
+            let _ = attrs.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0);
             let _ = attrs.SetUINT32(&CODECAPI_AVEncMPVGOPSize, settings.frame_rate.max(1) * 2);
             writer.SetInputMediaType(stream, &input, attrs).ok()
         });
