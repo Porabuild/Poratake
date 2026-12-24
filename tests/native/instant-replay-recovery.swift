@@ -1,3 +1,6 @@
+#if canImport(PoratakeDaemonTimelineTest)
+@testable import PoratakeDaemonTimelineTest
+#endif
 import AVFoundation
 import AppKit
 import CoreVideo

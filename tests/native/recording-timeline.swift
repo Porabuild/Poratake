@@ -1,3 +1,6 @@
+#if canImport(PoratakeDaemonTimelineTest)
+@testable import PoratakeDaemonTimelineTest
+#endif
 import CoreMedia
 import CoreVideo
 import AudioToolbox
