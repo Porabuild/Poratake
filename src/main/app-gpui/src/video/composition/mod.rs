@@ -13,7 +13,7 @@ pub mod zoom;
 
 use tiny_skia::{BlendMode, Color, FillRule, Pixmap, PixmapRef};
 
-use crate::render::canvas::{rounded_rect_path, Canvas, PathShadowCache};
+use crate::render::canvas::{rounded_rect_path, Canvas, ShadowCache};
 use crate::video::sidecars::{CursorData, KeyboardData, SubtitleData};
 use crate::windows::video_editor::model::VideoEditorState;
 use crate::windows::video_editor::styles::CursorStyle;
@@ -158,8 +158,9 @@ struct CachedClipMask {
 pub struct Engine {
     config: std::sync::Arc<Config>,
     zoom_cache: ZoomCache,
-    video_shadows: PathShadowCache,
-    camera_shadows: PathShadowCache,
+    video_shadows: ShadowCache,
+    camera_shadows: ShadowCache,
+    device_frame: device_frame::Renderer,
     wallpaper_cache: Option<CachedWallpaper>,
     clip_mask_cache: Option<CachedClipMask>,
     video_segments: Vec<VideoSegment>,
@@ -179,8 +180,9 @@ impl Engine {
         Self {
             config: std::sync::Arc::new(config),
             zoom_cache: ZoomCache::default(),
-            video_shadows: PathShadowCache::default(),
-            camera_shadows: PathShadowCache::default(),
+            video_shadows: ShadowCache::default(),
+            camera_shadows: ShadowCache::default(),
+            device_frame: device_frame::Renderer::default(),
             wallpaper_cache: None,
             clip_mask_cache: None,
             video_segments,
@@ -192,8 +194,9 @@ impl Engine {
         Self {
             config: self.config.clone(),
             zoom_cache: ZoomCache::default(),
-            video_shadows: PathShadowCache::default(),
-            camera_shadows: PathShadowCache::default(),
+            video_shadows: ShadowCache::default(),
+            camera_shadows: ShadowCache::default(),
+            device_frame: device_frame::Renderer::default(),
             wallpaper_cache: self.wallpaper_cache.clone(),
             clip_mask_cache: self.clip_mask_cache.clone(),
             video_segments: self.video_segments.clone(),
@@ -862,7 +865,7 @@ impl Engine {
 
     /// `renderVideoWithDeviceFrame`.
     fn render_video_with_device_frame(
-        &self,
+        &mut self,
         canvas: &mut Canvas,
         video: PixmapRef<'_>,
         layout: &wallpaper::Layout,
@@ -878,7 +881,8 @@ impl Engine {
                 (transform.translate_y / transform.scale) as f32,
             );
             self.draw_screen(canvas, video, device.screen_x, device.screen_y, device);
-            device_frame::render(canvas, device, 0.0, 0.0, layout.shadow);
+            self.device_frame
+                .render(canvas, device, 0.0, 0.0, layout.shadow);
         } else {
             self.draw_screen(
                 canvas,
@@ -887,7 +891,7 @@ impl Engine {
                 layout.video_y + device.screen_y,
                 device,
             );
-            device_frame::render(
+            self.device_frame.render(
                 canvas,
                 device,
                 layout.video_x,

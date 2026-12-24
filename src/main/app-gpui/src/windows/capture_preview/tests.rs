@@ -1994,11 +1994,69 @@ fn export_progress_reads_back_as_a_clamped_fraction() {
 }
 
 #[test]
+fn copying_an_unpolished_srgb_png_keeps_the_file_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let image = image::RgbaImage::from_fn(12, 8, |x, y| {
+        image::Rgba([(x * 20) as u8, (y * 30) as u8, 120, 255])
+    });
+    let plain = directory.path().join("plain.png");
+    let bytes = crate::render::images::encode_srgb_png(&image).unwrap();
+    std::fs::write(&plain, &bytes).unwrap();
+    assert_eq!(prepare_screenshot_copy(&plain, None, 1.0).unwrap(), bytes);
+
+    let untagged = directory.path().join("untagged.png");
+    image.save(&untagged).unwrap();
+    assert_eq!(
+        prepare_screenshot_copy(&untagged, None, 1.0).unwrap(),
+        bytes
+    );
+}
+
+#[test]
+fn export_progress_reports_only_visible_steps() {
+    let progress = AtomicU32::new(0);
+    let changes = (0..=10_000)
+        .filter(|frame| super::store_export_progress(&progress, *frame as f32 / 10_000.0))
+        .count();
+    assert_eq!(changes, 200);
+    assert_eq!(progress.load(Ordering::Relaxed), 1000);
+    assert!(!super::store_export_progress(&progress, 2.0));
+}
+
+#[test]
 fn the_video_playhead_loops_over_the_duration() {
     assert_eq!(super::looped_playhead(1.0, 10.0), 1.0);
     assert_eq!(super::looped_playhead(12.5, 10.0), 2.5);
     assert_eq!(super::looped_playhead(5.0, 0.0), 0.0);
     assert_eq!(super::looped_playhead(5.0, f64::NAN), 0.0);
+}
+
+#[test]
+fn video_thumbnail_decodes_cover_the_card_at_every_aspect_ratio() {
+    let decode_size = |width, height| {
+        super::video_thumbnail_decode_size(crate::video::decoder::VideoInfo {
+            width,
+            height,
+            ..Default::default()
+        })
+    };
+    for (width, height) in [
+        (1920, 1080),
+        (3840, 2160),
+        (1080, 1920),
+        (3840, 600),
+        (900, 3840),
+    ] {
+        let limit = decode_size(width, height).unwrap();
+        let (decoded_width, decoded_height) =
+            crate::video::decoder::resolve_decode_dimensions(width, height, Some(limit));
+        assert!(decoded_width < width && decoded_height < height);
+        assert!(f64::from(decoded_width) >= f64::from(PREVIEW_WIDTH) * 2.9);
+        assert!(f64::from(decoded_height) >= f64::from(PREVIEW_HEIGHT) * 2.9);
+    }
+    for (width, height) in [(320, 180), (3840, 400), (0, 0)] {
+        assert_eq!(decode_size(width, height), None);
+    }
 }
 
 #[test]

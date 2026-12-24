@@ -9,7 +9,7 @@ use tiny_skia::{
 use crate::render::blur;
 
 pub const MAX_SHADOW_SURFACE_SIZE: u32 = 16_384;
-const MAX_CACHED_SHADOW_PIXELS: u64 = 1024 * 1024;
+const MAX_CACHED_SHADOW_PIXELS: u64 = 4096 * 2560;
 const SHADOW_CACHE_CAPACITY: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,42 +29,66 @@ struct ShadowRaster {
     color: Color,
 }
 
-struct CachedPathShadow {
+impl ShadowRaster {
+    fn pixel_count(self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+}
+
+#[derive(PartialEq)]
+enum ShadowShape {
+    Path(Path, FillRule),
+    Pixmap(Transform),
+}
+
+struct CachedShadow {
     raster: ShadowRaster,
-    path: Path,
-    fill_rule: FillRule,
+    shape: ShadowShape,
     pixels: Pixmap,
 }
 
 #[derive(Default)]
-pub(crate) struct PathShadowCache {
-    entries: VecDeque<CachedPathShadow>,
+pub(crate) struct ShadowCache {
+    entries: VecDeque<CachedShadow>,
 }
 
-impl PathShadowCache {
+impl ShadowCache {
     fn pixels(
         &mut self,
         raster: ShadowRaster,
-        path: &Path,
-        fill_rule: FillRule,
+        shape: ShadowShape,
         render: impl FnOnce() -> Option<Pixmap>,
     ) -> Option<&Pixmap> {
-        if let Some(index) = self.entries.iter().position(|entry| {
-            entry.raster == raster && &entry.path == path && entry.fill_rule == fill_rule
-        }) {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.raster == raster && entry.shape == shape)
+        {
             return Some(&self.entries[index].pixels);
         }
+        self.make_room(raster.pixel_count());
         let pixels = render()?;
-        if self.entries.len() == SHADOW_CACHE_CAPACITY {
-            self.entries.pop_back();
-        }
-        self.entries.push_front(CachedPathShadow {
+        self.entries.push_front(CachedShadow {
             raster,
-            path: path.clone(),
-            fill_rule,
+            shape,
             pixels,
         });
         Some(&self.entries[0].pixels)
+    }
+
+    fn make_room(&mut self, incoming: u64) {
+        while self.entries.len() == SHADOW_CACHE_CAPACITY
+            || !self.entries.is_empty() && self.pixel_count() + incoming > MAX_CACHED_SHADOW_PIXELS
+        {
+            self.entries.pop_back();
+        }
+    }
+
+    fn pixel_count(&self) -> u64 {
+        self.entries
+            .iter()
+            .map(|entry| entry.raster.pixel_count())
+            .sum()
     }
 }
 
@@ -286,13 +310,13 @@ impl Canvas {
         color: Color,
         fill_rule: FillRule,
         blend: BlendMode,
-        cache: Option<&mut PathShadowCache>,
+        cache: Option<&mut ShadowCache>,
     ) {
         if let Some(shadow) = self.state.shadow {
             self.draw_shadow_of(
                 path_device_bounds(path, self.state.transform),
                 shadow,
-                cache.map(|cache| (cache, path, fill_rule)),
+                cache.map(|cache| (cache, ShadowShape::Path(path.clone(), fill_rule))),
                 |canvas| {
                     canvas.fill_path_raw(
                         path,
@@ -453,13 +477,28 @@ impl Canvas {
                 return;
             }
         }
-        self.draw_pixmap_transformed_with_quality(source, placement, quality);
+        self.draw_pixmap_transformed_with_quality(source, placement, quality, None);
+    }
+
+    pub(crate) fn draw_pixmap_with_shadow_cache(
+        &mut self,
+        source: PixmapRef<'_>,
+        x: f32,
+        y: f32,
+        cache: &mut ShadowCache,
+    ) {
+        self.draw_pixmap_transformed_with_quality(
+            source,
+            Transform::from_translate(x, y),
+            FilterQuality::Bilinear,
+            Some(cache),
+        );
     }
 
     /// Draws `source` under `placement`, which maps source pixels into the
     /// current user space.
     pub fn draw_pixmap_transformed(&mut self, source: PixmapRef<'_>, placement: Transform) {
-        self.draw_pixmap_transformed_with_quality(source, placement, FilterQuality::Bilinear);
+        self.draw_pixmap_transformed_with_quality(source, placement, FilterQuality::Bilinear, None);
     }
 
     fn draw_pixmap_transformed_with_quality(
@@ -467,6 +506,7 @@ impl Canvas {
         source: PixmapRef<'_>,
         placement: Transform,
         quality: FilterQuality,
+        cache: Option<&mut ShadowCache>,
     ) {
         let combined = self.state.transform.pre_concat(placement);
         if let Some(shadow) = self.state.shadow {
@@ -474,7 +514,8 @@ impl Canvas {
                 Rect::from_xywh(0.0, 0.0, source.width() as f32, source.height() as f32),
                 combined,
             );
-            self.draw_shadow_of(bounds, shadow, None, |canvas| {
+            let cache = cache.map(|cache| (cache, ShadowShape::Pixmap(placement)));
+            self.draw_shadow_of(bounds, shadow, cache, |canvas| {
                 canvas.draw_pixmap_raw(source, placement, 1.0, quality);
             });
         }
@@ -797,7 +838,7 @@ impl Canvas {
         &mut self,
         bounds: Option<Rect>,
         shadow: Shadow,
-        cache: Option<(&mut PathShadowCache, &Path, FillRule)>,
+        cache: Option<(&mut ShadowCache, ShadowShape)>,
         draw: impl FnOnce(&mut Canvas),
     ) {
         let Some(bounds) = bounds else {
@@ -819,6 +860,16 @@ impl Canvas {
         {
             return;
         }
+        let offset_x = shadow.offset_x * self.shadow_scale;
+        let offset_y = shadow.offset_y * self.shadow_scale;
+        let Some((left, width)) = visible_span(left, width, offset_x, self.pixmap.width(), pad)
+        else {
+            return;
+        };
+        let Some((top, height)) = visible_span(top, height, offset_y, self.pixmap.height(), pad)
+        else {
+            return;
+        };
 
         let raster = ShadowRaster {
             width,
@@ -837,10 +888,10 @@ impl Canvas {
             Some(mask)
         };
         let uncached;
-        let mask = if let Some((cache, path, fill_rule)) =
-            cache.filter(|_| u64::from(width) * u64::from(height) <= MAX_CACHED_SHADOW_PIXELS)
+        let mask = if let Some((cache, shape)) =
+            cache.filter(|_| raster.pixel_count() <= MAX_CACHED_SHADOW_PIXELS)
         {
-            let Some(mask) = cache.pixels(raster, path, fill_rule, render) else {
+            let Some(mask) = cache.pixels(raster, shape, render) else {
                 return;
             };
             mask
@@ -857,15 +908,11 @@ impl Canvas {
             blend_mode: BlendMode::SourceOver,
             quality: FilterQuality::Nearest,
         };
-        self.pixmap.draw_pixmap(
-            0,
-            0,
+        draw_pixmap_parallel(
+            &mut self.pixmap,
             mask.as_ref(),
             &paint,
-            Transform::from_translate(
-                left + shadow.offset_x * self.shadow_scale,
-                top + shadow.offset_y * self.shadow_scale,
-            ),
+            Transform::from_translate(left + offset_x, top + offset_y),
             self.state.clip.as_deref(),
         );
     }
@@ -1008,6 +1055,18 @@ fn tint(pixmap: &mut Pixmap, color: tiny_skia::Color) {
         pixel[2] = (b * coverage / 255) as u8;
         pixel[3] = coverage as u8;
     }
+}
+
+fn visible_span(
+    start: f32,
+    length: u32,
+    offset: f32,
+    canvas_length: u32,
+    pad: f32,
+) -> Option<(f32, u32)> {
+    let visible_start = start.max((-offset - pad).floor());
+    let visible_end = (start + length as f32).min((canvas_length as f32 - offset + pad).ceil());
+    (visible_end > visible_start).then_some((visible_start, (visible_end - visible_start) as u32))
 }
 
 fn path_device_bounds(path: &Path, transform: Transform) -> Option<Rect> {
@@ -1402,7 +1461,7 @@ mod tests {
 
     #[test]
     fn cached_path_shadows_match_uncached_shadows_across_view_changes() {
-        let mut cache = PathShadowCache::default();
+        let mut cache = ShadowCache::default();
         for (scale, alpha, clip_width, offset_y, radius) in [
             (1.0, 1.0, 320.0, 6.0, 42.0),
             (0.5, 0.9, 220.0, 6.0, 42.0),
@@ -1440,6 +1499,72 @@ mod tests {
             assert_eq!(actual.pixmap().data(), expected.pixmap().data());
         }
         assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn shadows_cropped_to_the_canvas_match_the_full_shadow() {
+        const FULL: u32 = 900;
+        const VIEW: u32 = 200;
+        let shadow = Shadow {
+            color: Color::from_rgba8(0, 0, 0, 128),
+            blur: 25.0,
+            offset_x: 4.0,
+            offset_y: 9.0,
+        };
+        let path = rounded_rect_path(150.25, 130.75, 560.5, 610.25, 42.0).unwrap();
+        let mut full = Canvas::new(FULL, FULL).unwrap();
+        full.set_shadow(Some(shadow));
+        full.fill_path(&path, Color::TRANSPARENT, FillRule::Winding);
+        for (x, y) in [
+            (0, 0),
+            (60, 90),
+            (110, 300),
+            (350, 350),
+            (600, 640),
+            (700, 700),
+        ] {
+            let mut view = Canvas::new(VIEW, VIEW).unwrap();
+            view.translate(-(x as f32), -(y as f32));
+            view.set_shadow(Some(shadow));
+            view.fill_path(&path, Color::TRANSPARENT, FillRule::Winding);
+            let expected = full.read_region(x, y, VIEW, VIEW).unwrap();
+            assert_eq!(view.pixmap().data(), expected.data(), "{x},{y}");
+        }
+    }
+
+    #[test]
+    fn shadows_outside_the_canvas_are_skipped() {
+        assert_eq!(visible_span(500.0, 100, 0.0, 200, 20.0), None);
+        assert_eq!(visible_span(-300.0, 100, 0.0, 200, 20.0), None);
+        assert_eq!(
+            visible_span(-300.0, 1000, 5.0, 200, 20.0),
+            Some((-25.0, 240))
+        );
+        assert_eq!(visible_span(10.0, 50, 5.0, 200, 20.0), Some((10.0, 50)));
+    }
+
+    #[test]
+    fn cached_path_shadows_stay_inside_the_pixel_budget() {
+        let mut cache = ShadowCache::default();
+        let path = rounded_rect_path(0.0, 0.0, 10.0, 10.0, 2.0).unwrap();
+        let raster = |width| ShadowRaster {
+            width,
+            height: 2560,
+            transform: Transform::identity(),
+            sigma: 1.0,
+            color: Color::BLACK,
+        };
+        for (width, entries) in [(2048, 1), (2047, 2), (4096, 1), (16, 1)] {
+            cache
+                .pixels(
+                    raster(width),
+                    ShadowShape::Path(path.clone(), FillRule::Winding),
+                    || Pixmap::new(1, 1),
+                )
+                .unwrap();
+            assert_eq!(cache.entries.len(), entries, "{width}");
+            assert!(cache.pixel_count() <= MAX_CACHED_SHADOW_PIXELS);
+        }
     }
 
     #[test]

@@ -602,19 +602,12 @@ pub fn transcribe(
     }
 
     on_progress(5);
-    let samples = audio_for(project).ok_or_else(|| "Audio file not found".to_string())?;
-    let mono = to_whisper_pcm(&samples, crate::video::encoder::AUDIO_SAMPLE_RATE);
-    if mono.is_empty() {
-        return Err("The recording has no audio to transcribe".to_string());
-    }
-
     let folder = crate::video::project::project_folder(project).unwrap_or_else(std::env::temp_dir);
     let wav_path = folder.join("temp_transcribe.wav");
     let json_stem = folder.join("temp_transcribe");
     let json_path = folder.join("temp_transcribe.json");
 
-    std::fs::write(&wav_path, wav_bytes(&mono, WHISPER_SAMPLE_RATE))
-        .map_err(|error| format!("could not write the audio: {error}"))?;
+    write_whisper_audio(project, &wav_path)?;
 
     on_progress(15);
     let result = run_whisper_with_fallback(
@@ -661,6 +654,17 @@ pub fn transcribe(
 
     on_progress(100);
     Ok(data)
+}
+
+fn write_whisper_audio(project: &Path, wav_path: &Path) -> Result<(), String> {
+    let samples = audio_for(project).ok_or_else(|| "Audio file not found".to_string())?;
+    let mono = to_whisper_pcm(&samples, crate::video::encoder::AUDIO_SAMPLE_RATE);
+    drop(samples);
+    if mono.is_empty() {
+        return Err("The recording has no audio to transcribe".to_string());
+    }
+    std::fs::write(wav_path, wav_bytes(&mono, WHISPER_SAMPLE_RATE))
+        .map_err(|error| format!("could not write the audio: {error}"))
 }
 
 /// The microphone track is the one worth transcribing; system audio is the

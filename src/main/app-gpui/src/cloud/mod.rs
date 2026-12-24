@@ -76,7 +76,11 @@ pub fn upload(config: &CloudConfig, path: &Path) -> anyhow::Result<String> {
 
     match config.active_provider.as_str() {
         "s3" => s3::upload_file(&config.s3, filename, content_type, path),
-        _ => rest::upload(&config.rest, filename, content_type, std::fs::read(path)?),
+        _ => {
+            let file = std::fs::File::open(path)?;
+            let length = file.metadata()?.len();
+            rest::upload(&config.rest, filename, content_type, file, length)
+        }
     }
 }
 
@@ -96,7 +100,13 @@ pub(crate) fn upload_bytes(
 
     match config.active_provider.as_str() {
         "s3" => s3::upload(&config.s3, filename, content_type, bytes),
-        _ => rest::upload(&config.rest, filename, content_type, bytes),
+        _ => rest::upload(
+            &config.rest,
+            filename,
+            content_type,
+            &bytes[..],
+            bytes.len() as u64,
+        ),
     }
 }
 

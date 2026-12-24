@@ -590,6 +590,7 @@ fn draw_spotlights(
             0,
             (dim_alpha * 255.0).round() as u8,
         )),
+        blend_mode: BlendMode::Source,
         anti_alias: image_corners > 0.0,
         ..Paint::default()
     };
