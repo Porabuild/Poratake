@@ -13,9 +13,9 @@ use poratake_daemon_common::contract::{
     INSTANT_REPLAY_ERROR_EVENT, INSTANT_REPLAY_MODULE, INSTANT_REPLAY_SAVED_EVENT,
     INSTANT_REPLAY_STATE_EVENT, InstantReplayConfigureRequest, InstantReplayHudRequest,
     InstantReplayMethod, InstantReplaySaveRequest, InstantReplaySaveResult,
-    InstantReplayStartRequest, InstantReplayStatus, normalize_replay_duration_seconds,
-    normalize_replay_hud_corner, normalize_replay_hud_mode, normalize_replay_max_ram_mb,
-    resolve_scaled_dimensions,
+    InstantReplayStartRequest, InstantReplayStatus, effective_video_bitrate_kbps,
+    normalize_replay_duration_seconds, normalize_replay_hud_corner, normalize_replay_hud_mode,
+    normalize_replay_max_ram_mb, resolve_scaled_dimensions,
 };
 use poratake_daemon_common::ffmpeg::{
     self, DEFAULT_REPLAY_GOP_SECONDS, LinuxVideoCodec, ReplayAudioPipe, ReplayEncoderArgs,
@@ -1022,7 +1022,20 @@ fn run_replay_session(
     let x264_available = ffmpeg::probe_linux_video_capabilities(&ffmpeg_binary)
         .iter()
         .any(|cap| cap.backend == "libx264");
-    let rate = resolve_video_rate(None, wire.bitrate_kbps, wire.quality_level);
+    let effective_bitrate_kbps = if wire.bitrate_kbps.is_some() || wire.quality_preset.is_some() {
+        Some(effective_video_bitrate_kbps(
+            output_size.0,
+            output_size.1,
+            frame_rate,
+            requested_codec,
+            selected_encoder.codec.as_str(),
+            wire.quality_preset.as_deref(),
+            wire.bitrate_kbps,
+        ))
+    } else {
+        None
+    };
+    let rate = resolve_video_rate(None, effective_bitrate_kbps, wire.quality_level);
 
     let include_audio = wire.include_audio.unwrap_or(true);
     let mic_enabled = wire.mic_enabled.unwrap_or(false);

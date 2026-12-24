@@ -139,22 +139,21 @@ fn cached_icon_svg(
     stroke_width: f32,
 ) -> (gpui::SharedString, std::sync::Arc<[u8]>) {
     use std::collections::HashMap;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, LazyLock};
 
-    static CACHE: OnceLock<
-        parking_lot::Mutex<HashMap<(usize, u32), (gpui::SharedString, Arc<[u8]>)>>,
-    > = OnceLock::new();
+    static CACHE: LazyLock<
+        parking_lot::RwLock<HashMap<(usize, u32), (gpui::SharedString, Arc<[u8]>)>>,
+    > = LazyLock::new(|| parking_lot::RwLock::new(HashMap::new()));
 
     let cache_key = (path_data.as_ptr() as usize, stroke_width.to_bits());
-    let mut cache = CACHE
-        .get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
-        .lock();
-    if let Some((key, bytes)) = cache.get(&cache_key) {
+    if let Some((key, bytes)) = CACHE.read().get(&cache_key) {
         return (key.clone(), Arc::clone(bytes));
     }
     let key = icon_svg_key(path_data, stroke_width);
     let bytes: Arc<[u8]> = Arc::from(icon_svg_document(path_data, stroke_width).into_bytes());
-    cache.insert(cache_key, (key.clone(), Arc::clone(&bytes)));
+    CACHE
+        .write()
+        .insert(cache_key, (key.clone(), Arc::clone(&bytes)));
     (key, bytes)
 }
 

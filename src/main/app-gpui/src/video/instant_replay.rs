@@ -194,13 +194,25 @@ pub(crate) fn build_start_request(
         .saturating_mul(1_000);
     let container =
         crate::video::recorder::resolved_direct_container(&recording.container, supports_mkv);
+    let quality_preset =
+        (recording.quality_preset != "custom").then(|| recording.quality_preset.clone());
+    let capture_mode = if crate::system::capabilities::is_supported(
+        crate::system::capabilities::Feature::InstantReplayActiveWindow,
+    ) {
+        recording.instant_replay.capture_mode.clone()
+    } else {
+        poratake_daemon_common::contract::INSTANT_REPLAY_DEFAULT_CAPTURE_MODE.to_string()
+    };
     InstantReplayStartRequest {
         display_id: None,
+        capture_mode: Some(capture_mode),
+        excluded_pids: Some(vec![std::process::id()]),
         frame_rate: Some(recording.frame_rate.clamp(1, 240)),
         codec: Some(resolve_replay_codec(&recording.codec)),
         container: Some(container),
         bitrate_kbps: Some(bitrate_kbps),
         quality_level: None,
+        quality_preset,
         output_width,
         output_height,
         include_audio: Some(recording.system_audio),
@@ -250,10 +262,12 @@ fn capture_pipeline_changed(
 ) -> bool {
     let added_audio_stream = !request_has_audio(previous) && request_has_audio(next);
     added_audio_stream
+        || previous.capture_mode != next.capture_mode
         || previous.frame_rate != next.frame_rate
         || previous.codec != next.codec
         || previous.container != next.container
         || previous.bitrate_kbps != next.bitrate_kbps
+        || previous.quality_preset != next.quality_preset
         || previous.output_width != next.output_width
         || previous.output_height != next.output_height
         || previous.capture_cursor != next.capture_cursor

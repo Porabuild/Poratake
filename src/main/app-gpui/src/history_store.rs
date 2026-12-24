@@ -590,13 +590,31 @@ fn delete_files_on_evict_from(path: &Path) -> bool {
 
 pub fn enforce_limit(items: &mut Vec<HistoryItem>, max_items: usize) -> Vec<HistoryItem> {
     let limit = max_items.max(1);
-    let mut evicted = Vec::new();
-    while items.len() > limit {
-        let Some(offset) = items.iter().skip(1).rposition(|item| !item.pinned) else {
-            break;
-        };
-        evicted.push(items.remove(offset + 1));
+    if items.len() <= limit {
+        return Vec::new();
     }
+    let mut excess = items.len() - limit;
+    let mut evict_flags = vec![false; items.len()];
+    for index in (1..items.len()).rev() {
+        if excess == 0 {
+            break;
+        }
+        if !items[index].pinned {
+            evict_flags[index] = true;
+            excess -= 1;
+        }
+    }
+    let mut kept = Vec::with_capacity(items.len());
+    let mut evicted = Vec::new();
+    for (item, drop_it) in items.drain(..).zip(evict_flags) {
+        if drop_it {
+            evicted.push(item);
+        } else {
+            kept.push(item);
+        }
+    }
+    *items = kept;
+    evicted.reverse();
     evicted
 }
 
@@ -2086,5 +2104,27 @@ mod tests {
         assert!(!source.exists());
         assert_eq!(fs::read(&history_path).unwrap(), original);
         assert_eq!(load_history_from(&history_path).unwrap(), previous);
+    }
+
+    #[test]
+    fn enforce_limit_returns_evicted_items_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |id: &str, pinned: bool| {
+            let mut entry = item(id, &dir.path().join(format!("{id}.png")));
+            entry.pinned = pinned;
+            entry
+        };
+        let mut items = vec![
+            make("newest", false),
+            make("second", false),
+            make("pinned", true),
+            make("third", false),
+            make("oldest", false),
+        ];
+        let evicted = enforce_limit(&mut items, 3);
+        let evicted_ids: Vec<&str> = evicted.iter().map(|i| i.id.as_str()).collect();
+        let kept_ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(evicted_ids, vec!["oldest", "third"]);
+        assert_eq!(kept_ids, vec!["newest", "second", "pinned"]);
     }
 }

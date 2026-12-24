@@ -9,11 +9,14 @@ import UniformTypeIdentifiers
 
 struct InstantReplayConfig: Sendable {
     var displayID: CGDirectDisplayID? = nil
+    var captureMode: String = "display"
+    var excludedPids: [UInt32] = []
     var frameRate: Int = 60
     var codec: String? = nil
     var container: String? = nil
     var bitrateKbps: Int? = nil
     var qualityLevel: Int? = nil
+    var qualityPreset: String? = nil
     var outputWidth: Int? = nil
     var outputHeight: Int? = nil
     var includeAudio: Bool = true

@@ -1,3 +1,4 @@
+pub mod audio_dsp;
 pub mod contract;
 pub mod executable;
 pub mod ffmpeg;

@@ -1,25 +1,34 @@
 use std::collections::HashMap;
+#[cfg(test)]
 use std::num::NonZero;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use parking_lot::RwLock;
+use poratake_daemon_common::audio_dsp::{soft_limit, StereoResampler};
 use rodio::source::{SeekError, Source};
-use rodio::{ChannelCount, MixerDeviceSink, Player, Sample, SampleRate};
+use rodio::{ChannelCount, MixerDeviceSink, Sample, SampleRate};
 
 use crate::video::audio;
 use crate::video::audio_tracks::{self, VolumeSource};
 use crate::video::encoder::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use crate::video::{keyboard_audio, sidecars};
-use crate::windows::video_editor::model::{MusicTrack, Segment, VideoEditorState};
+use crate::windows::video_editor::model::{Segment, VideoEditorState};
 
 const RESYNC_THRESHOLD_SECONDS: f64 = 0.3;
+const DECLICK_FRAMES: usize = 240;
+const GAIN_SMOOTH_STEP: f32 = 1.0 / 240.0;
+const RESAMPLE_CHUNK_FRAMES: usize = 256;
 
+#[cfg(test)]
 fn channels() -> ChannelCount {
     NonZero::new(AUDIO_CHANNELS as u16).expect("stereo channels")
 }
 
+#[cfg(test)]
 fn sample_rate() -> SampleRate {
     NonZero::new(AUDIO_SAMPLE_RATE).expect("audio sample rate")
 }
@@ -53,13 +62,23 @@ impl SharedPcm {
         self.silence + self.range.len()
     }
 
-    fn get(&self, position: usize) -> Option<i16> {
-        if position < self.silence {
-            return Some(0);
+    fn frames(&self) -> usize {
+        self.len() / AUDIO_CHANNELS as usize
+    }
+
+    fn sample_pair(&self, frame: usize) -> (f32, f32) {
+        let position = frame * AUDIO_CHANNELS as usize;
+        if position + 1 >= self.len() {
+            return (0.0, 0.0);
         }
-        self.samples[self.range.clone()]
-            .get(position - self.silence)
-            .copied()
+        if position < self.silence {
+            return (0.0, 0.0);
+        }
+        let slice = &self.samples[self.range.clone()];
+        let offset = position - self.silence;
+        let left = slice.get(offset).copied().unwrap_or(0) as f32 / 32_768.0;
+        let right = slice.get(offset + 1).copied().unwrap_or(0) as f32 / 32_768.0;
+        (left, right)
     }
 
     #[cfg(test)]
@@ -78,67 +97,281 @@ impl From<Arc<audio::Pcm>> for SharedPcm {
     }
 }
 
-/// Interleaved stereo 16-bit samples as a seekable rodio source, converting
-/// to float on the fly so long timelines do not pay the `f32` copy.
-struct PcmSource {
+struct LiveStem {
+    volume: VolumeSource,
+    program: bool,
     samples: SharedPcm,
-    position: usize,
+    target_gain: AtomicU32,
 }
 
-impl PcmSource {
-    fn at(samples: SharedPcm, offset: Duration) -> Self {
-        let mut source = Self {
-            samples,
-            position: 0,
-        };
-        let _ = source.try_seek(offset);
-        source
+impl LiveStem {
+    fn gain(&self) -> f32 {
+        f32::from_bits(self.target_gain.load(Ordering::Acquire))
+    }
+
+    fn set_gain(&self, value: f32) {
+        self.target_gain.store(value.to_bits(), Ordering::Release);
     }
 }
 
-impl Iterator for PcmSource {
+struct AudioTransport {
+    playing: AtomicBool,
+    scrub_only: AtomicBool,
+    frame_cursor: AtomicU64,
+    seek_generation: AtomicU64,
+    stems: RwLock<Vec<LiveStem>>,
+}
+
+impl AudioTransport {
+    fn new(stems: Vec<LiveStem>) -> Self {
+        Self {
+            playing: AtomicBool::new(false),
+            scrub_only: AtomicBool::new(false),
+            frame_cursor: AtomicU64::new(0),
+            seek_generation: AtomicU64::new(0),
+            stems: RwLock::new(stems),
+        }
+    }
+
+    fn seek_to(&self, offset: f64) {
+        let frame = (offset.max(0.0) * f64::from(AUDIO_SAMPLE_RATE)).round() as u64;
+        self.frame_cursor.store(frame, Ordering::Release);
+        self.seek_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn set_mode(&self, playing: bool, scrub_only: bool) {
+        let was_playing = self.playing.swap(playing, Ordering::AcqRel);
+        let was_scrub = self.scrub_only.swap(scrub_only, Ordering::AcqRel);
+        if (playing && !was_playing) || (scrub_only && !was_scrub) {
+            self.seek_generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn current_seconds(&self) -> f64 {
+        self.frame_cursor.load(Ordering::Acquire) as f64 / f64::from(AUDIO_SAMPLE_RATE)
+    }
+
+    fn has_samples(&self) -> bool {
+        !self.stems.read().is_empty()
+    }
+
+    fn has_program(&self) -> bool {
+        self.stems.read().iter().any(|stem| stem.program)
+    }
+
+    fn set_stems(&self, stems: Vec<LiveStem>) {
+        *self.stems.write() = stems;
+        self.seek_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn apply_volumes(&self, state: &VideoEditorState) {
+        let stems = self.stems.read();
+        for stem in stems.iter() {
+            stem.set_gain(stem.volume.resolve(state).clamp(0.0, 4.0) as f32);
+        }
+    }
+}
+
+struct TimelineAudioSource {
+    transport: Arc<AudioTransport>,
+    output_rate: SampleRate,
+    output_channels: ChannelCount,
+    channel_index: u16,
+    current_frame: (f32, f32),
+    last_seek_generation: u64,
+    transport_gain: f32,
+    fade_in_remaining: usize,
+    stem_gains: Vec<f32>,
+    resampler: StereoResampler,
+    raw_chunk: Vec<(f32, f32)>,
+    resampled_chunk: Vec<(f32, f32)>,
+    resampled_index: usize,
+}
+
+fn ramp_towards(value: &mut f32, target: f32, step: f32) {
+    if *value < target {
+        *value = (*value + step).min(target);
+    } else if *value > target {
+        *value = (*value - step).max(target);
+    }
+}
+
+impl TimelineAudioSource {
+    fn new(
+        transport: Arc<AudioTransport>,
+        output_rate: SampleRate,
+        output_channels: ChannelCount,
+    ) -> Self {
+        let last_seek_generation = transport.seek_generation.load(Ordering::Acquire);
+        Self {
+            transport,
+            output_rate,
+            output_channels,
+            channel_index: 0,
+            current_frame: (0.0, 0.0),
+            last_seek_generation,
+            transport_gain: 0.0,
+            fade_in_remaining: 0,
+            stem_gains: Vec::new(),
+            resampler: StereoResampler::new(AUDIO_SAMPLE_RATE, output_rate.get()),
+            raw_chunk: Vec::with_capacity(RESAMPLE_CHUNK_FRAMES),
+            resampled_chunk: Vec::with_capacity(RESAMPLE_CHUNK_FRAMES * 2),
+            resampled_index: 0,
+        }
+    }
+
+    fn mix_one_48k_frame(
+        frame_cursor: &AtomicU64,
+        transport_gain: &mut f32,
+        fade_in_remaining: &mut usize,
+        stem_gains: &mut Vec<f32>,
+        stems: &[LiveStem],
+        active: bool,
+        scrub_only: bool,
+    ) -> (f32, f32) {
+        let target_transport = if active { 1.0 } else { 0.0 };
+        ramp_towards(transport_gain, target_transport, GAIN_SMOOTH_STEP);
+
+        if !active && *transport_gain <= 0.0 {
+            return (0.0, 0.0);
+        }
+
+        if stem_gains.len() != stems.len() {
+            stem_gains.resize(stems.len(), 0.0);
+            for (current, stem) in stem_gains.iter_mut().zip(stems.iter()) {
+                *current = stem.gain();
+            }
+        }
+
+        let frame = frame_cursor.fetch_add(1, Ordering::AcqRel) as usize;
+        let mut left = 0.0_f32;
+        let mut right = 0.0_f32;
+        for (stem, gain) in stems.iter().zip(stem_gains.iter_mut()) {
+            if scrub_only && !stem.program {
+                continue;
+            }
+            if frame >= stem.samples.frames() {
+                continue;
+            }
+            let target = stem.gain();
+            ramp_towards(gain, target, GAIN_SMOOTH_STEP);
+            if *gain == 0.0 {
+                continue;
+            }
+            let (sl, sr) = stem.samples.sample_pair(frame);
+            left += sl * *gain;
+            right += sr * *gain;
+        }
+
+        let mut env = *transport_gain;
+        if *fade_in_remaining > 0 {
+            let done = DECLICK_FRAMES - *fade_in_remaining + 1;
+            env *= done as f32 / DECLICK_FRAMES as f32;
+            *fade_in_remaining -= 1;
+        }
+        (soft_limit(left * env), soft_limit(right * env))
+    }
+
+    fn next_stereo_frame(&mut self) -> (f32, f32) {
+        let generation = self.transport.seek_generation.load(Ordering::Acquire);
+        if generation != self.last_seek_generation {
+            self.last_seek_generation = generation;
+            self.resampler.reset();
+            self.resampled_chunk.clear();
+            self.resampled_index = 0;
+            self.fade_in_remaining = DECLICK_FRAMES;
+        }
+
+        let playing = self.transport.playing.load(Ordering::Acquire);
+        let scrub_only = self.transport.scrub_only.load(Ordering::Acquire);
+        let active = playing || scrub_only;
+        if !active
+            && self.transport_gain <= 0.0
+            && self.resampled_index >= self.resampled_chunk.len()
+        {
+            return (0.0, 0.0);
+        }
+
+        let Some(stems) = self.transport.stems.try_read() else {
+            return (0.0, 0.0);
+        };
+
+        if self.resampler.is_passthrough() {
+            return Self::mix_one_48k_frame(
+                &self.transport.frame_cursor,
+                &mut self.transport_gain,
+                &mut self.fade_in_remaining,
+                &mut self.stem_gains,
+                &stems,
+                active,
+                scrub_only,
+            );
+        }
+
+        while self.resampled_index >= self.resampled_chunk.len() {
+            self.raw_chunk.clear();
+            for _ in 0..RESAMPLE_CHUNK_FRAMES {
+                self.raw_chunk.push(Self::mix_one_48k_frame(
+                    &self.transport.frame_cursor,
+                    &mut self.transport_gain,
+                    &mut self.fade_in_remaining,
+                    &mut self.stem_gains,
+                    &stems,
+                    active,
+                    scrub_only,
+                ));
+            }
+            self.resampler
+                .process(&self.raw_chunk, &mut self.resampled_chunk);
+            self.resampled_index = 0;
+            if !active && self.transport_gain <= 0.0 && self.resampled_chunk.is_empty() {
+                return (0.0, 0.0);
+            }
+        }
+        let frame = self.resampled_chunk[self.resampled_index];
+        self.resampled_index += 1;
+        frame
+    }
+}
+
+impl Iterator for TimelineAudioSource {
     type Item = Sample;
 
     fn next(&mut self) -> Option<Sample> {
-        let sample = self.samples.get(self.position)?;
-        self.position += 1;
-        Some(sample as f32 / 32768.0)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.samples.len().saturating_sub(self.position);
-        (remaining, Some(remaining))
+        let total_channels = self.output_channels.get();
+        if self.channel_index == 0 {
+            self.current_frame = self.next_stereo_frame();
+        }
+        let sample = match (total_channels, self.channel_index) {
+            (1, _) => (self.current_frame.0 + self.current_frame.1) * 0.5,
+            (_, 0) => self.current_frame.0,
+            (_, 1) => self.current_frame.1,
+            _ => 0.0,
+        };
+        self.channel_index = (self.channel_index + 1) % total_channels;
+        Some(sample)
     }
 }
 
-impl Source for PcmSource {
+impl Source for TimelineAudioSource {
     fn current_span_len(&self) -> Option<usize> {
-        if self.position >= self.samples.len() {
-            return Some(0);
-        }
-        Some(self.samples.len())
+        None
     }
 
     fn channels(&self) -> ChannelCount {
-        channels()
+        self.output_channels
     }
 
     fn sample_rate(&self) -> SampleRate {
-        sample_rate()
+        self.output_rate
     }
 
     fn total_duration(&self) -> Option<Duration> {
-        let frames = self.samples.len() / AUDIO_CHANNELS as usize;
-        Some(Duration::from_secs_f64(
-            frames as f64 / AUDIO_SAMPLE_RATE as f64,
-        ))
+        None
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-        let channels = AUDIO_CHANNELS as usize;
-        let frame = (pos.as_secs_f64() * AUDIO_SAMPLE_RATE as f64).round() as usize;
-        let frames = self.samples.len() / channels;
-        self.position = frame.min(frames) * channels;
+        self.transport.seek_to(pos.as_secs_f64());
         Ok(())
     }
 }
@@ -151,6 +384,7 @@ pub struct RebuildInputs {
     keyboard: Option<KeyboardRequest>,
     cache: HashMap<PathBuf, Arc<Vec<i16>>>,
     signature: StemSignature,
+    open_device: bool,
 }
 
 struct KeyboardRequest {
@@ -188,7 +422,13 @@ impl RebuildInputs {
             keyboard,
             cache: cache.clone(),
             signature: StemSignature::capture(state),
+            open_device: false,
         }
+    }
+
+    pub fn with_open_device(mut self, open_device: bool) -> Self {
+        self.open_device = open_device;
+        self
     }
 }
 
@@ -209,12 +449,28 @@ pub struct BuiltStems {
     pub stems: Vec<BuiltStem>,
     pub cache: HashMap<PathBuf, Arc<Vec<i16>>>,
     pub signature: StemSignature,
+    device: Option<MixerDeviceSink>,
+    device_failed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TrackSignature {
+    id: String,
+    source: String,
+    file_name: String,
+    enabled: bool,
+    start_time_bits: u64,
+    end_time_bits: u64,
+    original_duration_bits: u64,
+    trim_start_bits: u64,
+    trim_end_bits: u64,
+    speed_bits: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StemSignature {
     segments: Vec<Segment>,
-    music_tracks: Vec<MusicTrack>,
+    tracks: Vec<TrackSignature>,
     source_duration: Option<f64>,
     system_audio_enabled: bool,
     mic_audio_enabled: bool,
@@ -225,9 +481,25 @@ pub struct StemSignature {
 
 impl StemSignature {
     pub fn capture(state: &VideoEditorState) -> Self {
+        let tracks = state
+            .music_tracks
+            .iter()
+            .map(|track| TrackSignature {
+                id: track.id.clone(),
+                source: track.source.clone(),
+                file_name: track.file_name.clone(),
+                enabled: track.enabled,
+                start_time_bits: track.start_time.to_bits(),
+                end_time_bits: track.end_time.to_bits(),
+                original_duration_bits: track.original_duration.to_bits(),
+                trim_start_bits: track.trim_start.to_bits(),
+                trim_end_bits: track.trim_end.to_bits(),
+                speed_bits: track.speed.to_bits(),
+            })
+            .collect();
         Self {
             segments: state.segments.clone(),
-            music_tracks: state.music_tracks.clone(),
+            tracks,
             source_duration: state.source_duration,
             system_audio_enabled: state.audio_style.system_audio_enabled,
             mic_audio_enabled: state.audio_style.mic_audio_enabled,
@@ -301,40 +573,28 @@ pub fn build_stems(inputs: RebuildInputs) -> BuiltStems {
         }
     }
 
+    let (device, device_failed) = if inputs.open_device && !stems.is_empty() {
+        match rodio::DeviceSinkBuilder::open_default_sink() {
+            Ok(mut device) => {
+                device.log_on_drop(false);
+                (Some(device), false)
+            }
+            Err(error) => {
+                eprintln!("[preview-audio] no audio device: {error}");
+                (None, true)
+            }
+        }
+    } else {
+        (None, false)
+    };
+
     BuiltStems {
         stems,
         cache,
         signature,
+        device,
+        device_failed,
     }
-}
-
-struct Stem {
-    player: Player,
-    samples: SharedPcm,
-}
-
-impl Stem {
-    fn seek(&self, offset: f64) {
-        let position = Duration::from_secs_f64(offset.max(0.0));
-        if !self.player.empty() {
-            let _ = self.player.try_seek(position);
-        }
-        if self.player.empty() {
-            self.player
-                .append(PcmSource::at(self.samples.clone(), position));
-        }
-    }
-
-    fn play_from(&self, offset: f64) {
-        self.seek(offset);
-        self.player.play();
-    }
-}
-
-struct Playing {
-    volume: VolumeSource,
-    program: bool,
-    stem: Stem,
 }
 
 enum OutputDevice {
@@ -351,19 +611,23 @@ impl OutputDevice {
             Self::Software(mixer) => mixer,
         }
     }
+
+    fn format(&self) -> (SampleRate, ChannelCount) {
+        match self {
+            Self::Native(device) => (
+                device.config().sample_rate(),
+                device.config().channel_count(),
+            ),
+            #[cfg(test)]
+            Self::Software(_) => (sample_rate(), channels()),
+        }
+    }
 }
 
 struct Output {
-    stems: Vec<Playing>,
-    anchor: Option<(Instant, f64)>,
+    transport: Arc<AudioTransport>,
     playing: bool,
-    device: OutputDevice,
-}
-
-impl Output {
-    fn program(&self) -> impl Iterator<Item = &Playing> {
-        self.stems.iter().filter(|stem| stem.program)
-    }
+    _device: OutputDevice,
 }
 
 #[derive(Default)]
@@ -384,6 +648,10 @@ impl PreviewAudio {
         &self.cache
     }
 
+    pub fn has_device(&self) -> bool {
+        self.output.is_some()
+    }
+
     pub fn invalidate(&mut self, path: &Path) {
         self.cache.remove(path);
         self.built_once = false;
@@ -393,22 +661,13 @@ impl PreviewAudio {
         !self.built_once || self.signature != StemSignature::capture(state)
     }
 
-    /// `element.volume = enabled ? volume : 0` on the same state changes.
     pub fn apply_volumes(&self, state: &VideoEditorState) {
         let Some(output) = &self.output else {
             return;
         };
-        for stem in &output.stems {
-            stem.stem
-                .player
-                .set_volume(stem.volume.resolve(state).clamp(0.0, 4.0) as f32);
-        }
+        output.transport.apply_volumes(state);
     }
 
-    /// Installs freshly rendered stems, replacing the players. Keeps the
-    /// previous transport state so a rebuild mid-playback resumes in place.
-    /// A stem-less project records the build and stays silent without holding
-    /// an audio device.
     pub fn install(&mut self, built: BuiltStems, state: &VideoEditorState, offset: f64) {
         if built.stems.is_empty() {
             self.cache = built.cache;
@@ -417,43 +676,76 @@ impl PreviewAudio {
             self.output = None;
             return;
         }
-        let playing = self.output.as_ref().is_some_and(|output| output.playing);
-        let device = match self.take_or_open_device() {
-            Some(device) => device,
-            None => {
+        let live_stems: Vec<LiveStem> = built
+            .stems
+            .into_iter()
+            .map(|stem| {
+                let gain = stem.volume.resolve(state).clamp(0.0, 4.0) as f32;
+                LiveStem {
+                    volume: stem.volume,
+                    program: stem.program,
+                    samples: stem.samples,
+                    target_gain: AtomicU32::new(gain.to_bits()),
+                }
+            })
+            .collect();
+
+        if let Some(output) = self.output.as_mut() {
+            let playing = output.playing;
+            output.transport.set_stems(live_stems);
+            if playing {
+                output.transport.seek_to(offset);
+                output.transport.set_mode(true, false);
+            } else {
+                output.transport.set_mode(false, false);
+            }
+            self.cache = built.cache;
+            self.signature = built.signature;
+            self.built_once = true;
+            return;
+        }
+
+        let device = match built.device {
+            Some(device) => OutputDevice::Native(device),
+            None if built.device_failed => {
+                self.device_error_logged = true;
                 self.cache = built.cache;
                 return;
             }
+            None => match rodio::DeviceSinkBuilder::open_default_sink() {
+                Ok(mut device) => {
+                    device.log_on_drop(false);
+                    OutputDevice::Native(device)
+                }
+                Err(error) => {
+                    if !self.device_error_logged {
+                        self.device_error_logged = true;
+                        eprintln!("[preview-audio] no audio device: {error}");
+                    }
+                    self.cache = built.cache;
+                    return;
+                }
+            },
         };
+
+        let (rate, channel_count) = device.format();
+        let transport = Arc::new(AudioTransport::new(live_stems));
+        let source = TimelineAudioSource::new(transport.clone(), rate, channel_count);
+        device.mixer().add(source);
+
+        transport.seek_to(offset);
+        transport.set_mode(false, false);
+
         self.cache = built.cache;
         self.signature = built.signature;
         self.built_once = true;
-        let mut output = Output {
-            stems: Vec::new(),
-            anchor: None,
-            playing,
-            device,
-        };
-        for stem in built.stems {
-            let player = connect(&output.device, stem.samples);
-            output.stems.push(Playing {
-                volume: stem.volume,
-                program: stem.program,
-                stem: player,
-            });
-        }
-        self.output = Some(output);
-        self.apply_volumes(state);
-        if playing {
-            self.seek_all(offset);
-            self.set_playing(true);
-        } else {
-            self.pause_all();
-        }
+        self.output = Some(Output {
+            transport,
+            playing: false,
+            _device: device,
+        });
     }
 
-    /// Follows the playhead while playing: starts, pauses through the silent
-    /// first-frame section, and re-anchors on jumps or drift.
     pub fn transport(&mut self, playing: bool, offset: f64) {
         if !playing || offset < 0.0 || !self.has_samples() {
             self.pause_all();
@@ -462,24 +754,18 @@ impl PreviewAudio {
         let Some(output) = self.output.as_mut() else {
             return;
         };
-        match output.anchor {
-            None => {
-                self.seek_all(offset);
-                self.set_playing(true);
-            }
-            Some((at, anchor)) => {
-                let drift = (offset - anchor) - at.elapsed().as_secs_f64();
-                if drift.abs() > RESYNC_THRESHOLD_SECONDS {
-                    self.seek_all(offset);
-                    self.set_playing(true);
-                }
-            }
+        if !output.playing {
+            output.playing = true;
+            output.transport.seek_to(offset);
+            output.transport.set_mode(true, false);
+            return;
+        }
+        let drift = offset - output.transport.current_seconds();
+        if drift.abs() > RESYNC_THRESHOLD_SECONDS {
+            output.transport.seek_to(offset);
         }
     }
 
-    /// Plays the program stems at the scrub position while paused. Music
-    /// stays silent, matching `useMusicPlayback`, which only syncs while
-    /// playing.
     pub fn scrub_to(&mut self, offset: f64) {
         if !self.has_program() {
             return;
@@ -487,11 +773,9 @@ impl PreviewAudio {
         let Some(output) = self.output.as_mut() else {
             return;
         };
-        output.anchor = None;
         output.playing = false;
-        for stem in output.stems.iter().filter(|stem| stem.program) {
-            stem.stem.play_from(offset);
-        }
+        output.transport.seek_to(offset);
+        output.transport.set_mode(false, true);
     }
 
     pub fn stop_scrub(&mut self) {
@@ -501,123 +785,75 @@ impl PreviewAudio {
         if output.playing {
             return;
         }
-        for stem in output.stems.iter().filter(|stem| stem.program) {
-            stem.stem.player.pause();
-        }
+        output.transport.set_mode(false, false);
     }
 
     pub fn pause_all(&mut self) {
         let Some(output) = self.output.as_mut() else {
             return;
         };
-        output.anchor = None;
         output.playing = false;
-        self.pause_players();
-    }
-
-    fn pause_players(&self) {
-        let Some(output) = &self.output else {
-            return;
-        };
-        for stem in &output.stems {
-            stem.stem.player.pause();
-        }
-    }
-
-    fn seek_all(&mut self, offset: f64) {
-        let Some(output) = self.output.as_mut() else {
-            return;
-        };
-        output.anchor = Some((Instant::now(), offset.max(0.0)));
-        for stem in &output.stems {
-            stem.stem.seek(offset);
-        }
-    }
-
-    fn set_playing(&mut self, playing: bool) {
-        let Some(output) = self.output.as_mut() else {
-            return;
-        };
-        output.playing = playing;
-        if !playing {
-            self.pause_players();
-            return;
-        }
-        for stem in &output.stems {
-            stem.stem.player.play();
-        }
+        output.transport.set_mode(false, false);
     }
 
     pub(crate) fn has_samples(&self) -> bool {
         self.output
             .as_ref()
-            .is_some_and(|output| !output.stems.is_empty())
+            .is_some_and(|output| output.transport.has_samples())
     }
 
     fn has_program(&self) -> bool {
         self.output
             .as_ref()
-            .is_some_and(|output| output.program().next().is_some())
+            .is_some_and(|output| output.transport.has_program())
     }
-
-    fn take_or_open_device(&mut self) -> Option<OutputDevice> {
-        if let Some(output) = self.output.take() {
-            return Some(output.device);
-        }
-        match rodio::DeviceSinkBuilder::open_default_sink() {
-            Ok(device) => Some(OutputDevice::Native(device)),
-            Err(error) => {
-                if !self.device_error_logged {
-                    self.device_error_logged = true;
-                    eprintln!("[preview-audio] no audio device: {error}");
-                }
-                None
-            }
-        }
-    }
-}
-
-fn connect(device: &OutputDevice, samples: SharedPcm) -> Stem {
-    let player = Player::connect_new(device.mixer());
-    player.append(PcmSource::at(samples.clone(), Duration::ZERO));
-    player.pause();
-    Stem { player, samples }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows::video_editor::model::MusicTrack;
+
+    fn software_preview(
+        stems: Vec<LiveStem>,
+        playing: bool,
+    ) -> (PreviewAudio, rodio::mixer::MixerSource) {
+        let (mixer, output) = rodio::mixer::mixer(channels(), sample_rate());
+        let transport = Arc::new(AudioTransport::new(stems));
+        transport.set_mode(playing, false);
+        let source = TimelineAudioSource::new(transport.clone(), sample_rate(), channels());
+        mixer.add(source);
+        let preview = PreviewAudio {
+            output: Some(Output {
+                transport,
+                playing,
+                _device: OutputDevice::Software(mixer),
+            }),
+            ..PreviewAudio::default()
+        };
+        (preview, output)
+    }
+
+    fn live_stem(volume: VolumeSource, program: bool, samples: SharedPcm, gain: f32) -> LiveStem {
+        LiveStem {
+            volume,
+            program,
+            samples,
+            target_gain: AtomicU32::new(gain.to_bits()),
+        }
+    }
+
+    #[test]
+    fn timeline_source_reports_no_span_limit() {
+        let transport = Arc::new(AudioTransport::new(Vec::new()));
+        let source = TimelineAudioSource::new(transport, sample_rate(), channels());
+        assert_eq!(source.current_span_len(), None);
+        assert_eq!(source.channels(), channels());
+        assert_eq!(source.sample_rate(), sample_rate());
+    }
 
     #[test]
     fn installing_new_stems_preserves_playing_and_paused_transport() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        struct MixerThread {
-            stop: Arc<AtomicBool>,
-            worker: Option<std::thread::JoinHandle<()>>,
-        }
-
-        impl Drop for MixerThread {
-            fn drop(&mut self) {
-                self.stop.store(true, Ordering::Release);
-                if let Some(worker) = self.worker.take() {
-                    worker.join().unwrap();
-                }
-            }
-        }
-
-        let (mixer, mut source) = rodio::mixer::mixer(channels(), sample_rate());
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = stop.clone();
-        let _worker = MixerThread {
-            stop,
-            worker: Some(std::thread::spawn(move || {
-                while !worker_stop.load(Ordering::Acquire) {
-                    let _ = source.next();
-                    std::thread::yield_now();
-                }
-            })),
-        };
         let state = VideoEditorState::default();
         let build = || BuiltStems {
             stems: vec![BuiltStem {
@@ -627,39 +863,28 @@ mod tests {
             }],
             cache: HashMap::new(),
             signature: StemSignature::capture(&state),
+            device: None,
+            device_failed: false,
         };
-        let device = OutputDevice::Software(mixer);
-        let original = connect(
-            &device,
+        let initial = live_stem(
+            VolumeSource::SystemAudio,
+            true,
             Arc::new(vec![0; AUDIO_SAMPLE_RATE as usize * 2]).into(),
+            1.0,
         );
-        original.player.play();
-        let mut preview = PreviewAudio {
-            output: Some(Output {
-                stems: vec![Playing {
-                    volume: VolumeSource::SystemAudio,
-                    program: true,
-                    stem: original,
-                }],
-                anchor: None,
-                playing: true,
-                device,
-            }),
-            ..PreviewAudio::default()
-        };
+        let (mut preview, _output) = software_preview(vec![initial], true);
 
         preview.install(build(), &state, 0.25);
         let output = preview.output.as_ref().unwrap();
         assert!(output.playing);
-        assert_eq!(output.anchor.unwrap().1, 0.25);
-        assert!(!output.stems[0].stem.player.is_paused());
+        assert!(output.transport.playing.load(Ordering::Acquire));
+        assert!((output.transport.current_seconds() - 0.25).abs() < 1e-4);
 
         preview.pause_all();
         preview.install(build(), &state, 0.5);
         let output = preview.output.as_ref().unwrap();
         assert!(!output.playing);
-        assert!(output.anchor.is_none());
-        assert!(output.stems[0].stem.player.is_paused());
+        assert!(!output.transport.playing.load(Ordering::Acquire));
     }
 
     #[test]
@@ -672,19 +897,74 @@ mod tests {
     }
 
     #[test]
-    fn pcm_source_converts_and_seeks_on_frame_boundaries() {
-        let samples = Arc::new(vec![0i16, 32767, -32768, 16384]);
-        let mut source = PcmSource::at(samples.into(), Duration::ZERO);
-        assert_eq!(source.channels(), channels());
-        assert_eq!(source.sample_rate(), sample_rate());
-        assert_eq!(source.next(), Some(0.0));
-        assert!((source.next().expect("sample") - 0.9999695).abs() < 1e-6);
-        source
-            .try_seek(Duration::from_secs_f64(1.0 / AUDIO_SAMPLE_RATE as f64))
-            .expect("seek");
-        assert_eq!(source.next(), Some(-1.0));
-        assert_eq!(source.next(), Some(0.5));
-        assert_eq!(source.next(), None);
+    fn seek_applies_declick_ramp_and_soft_limits_summed_stems() {
+        let frames = 2_000;
+        let full_scale: audio::Pcm = vec![i16::MAX; frames * 2];
+        let stem_a = live_stem(
+            VolumeSource::SystemAudio,
+            true,
+            Arc::new(full_scale.clone()).into(),
+            1.0,
+        );
+        let stem_b = live_stem(
+            VolumeSource::MicAudio,
+            true,
+            Arc::new(full_scale).into(),
+            1.0,
+        );
+        let transport = Arc::new(AudioTransport::new(vec![stem_a, stem_b]));
+        transport.set_mode(true, false);
+        let mut source = TimelineAudioSource::new(transport.clone(), sample_rate(), channels());
+
+        let first = source.next().expect("first sample");
+        assert!(first.abs() < 0.05);
+
+        let mut peak = 0.0_f32;
+        for _ in 0..1_199 {
+            peak = peak.max(source.next().expect("sample").abs());
+        }
+        assert!(peak > 0.85 && peak < 1.0, "peak={peak}");
+
+        transport.seek_to(0.0);
+        let after_seek = source.next().expect("sample after seek");
+        assert!(after_seek.abs() < 0.05, "after_seek={after_seek}");
+    }
+
+    #[test]
+    fn seek_mid_frame_preserves_channel_alignment_for_stereo_and_surround() {
+        for channel_count in [2u16, 6u16] {
+            let frames = 1_000;
+            let mut pcm: Vec<i16> = Vec::with_capacity(frames * 2);
+            for _ in 0..frames {
+                pcm.push(24_000);
+                pcm.push(-12_000);
+            }
+            let stem = live_stem(VolumeSource::SystemAudio, true, Arc::new(pcm).into(), 1.0);
+            let transport = Arc::new(AudioTransport::new(vec![stem]));
+            transport.set_mode(true, false);
+            let channels = NonZero::new(channel_count).expect("channels");
+            let mut source = TimelineAudioSource::new(transport.clone(), sample_rate(), channels);
+
+            let _ = source.next().expect("odd first sample");
+            transport.seek_to(0.0);
+
+            let remaining = (channel_count - 1) as usize;
+            for _ in 0..remaining {
+                let _ = source.next().expect("finish pre-seek frame");
+            }
+
+            let aligned_left = source.next().expect("post-seek left");
+            let aligned_right = source.next().expect("post-seek right");
+            assert!(aligned_left > 0.0, "ch={channel_count} left={aligned_left}");
+            assert!(
+                aligned_right < 0.0,
+                "ch={channel_count} right={aligned_right}"
+            );
+            for ch in 2..channel_count {
+                let extra = source.next().expect("surround extra channel");
+                assert_eq!(extra, 0.0, "ch={channel_count} idx={ch}");
+            }
+        }
     }
 
     #[test]
@@ -712,120 +992,40 @@ mod tests {
             let shared = SharedPcm::placed(source.clone(), &placement);
             assert_eq!(Arc::ptr_eq(&shared.samples, &source), speed == 1.0);
             assert!(shared.iter().eq(expected.iter().copied()));
-            let length = expected.len() / 2;
-            for frame in [0, 479, 480, length, length + 1] {
-                let offset = Duration::from_secs_f64(frame as f64 / f64::from(AUDIO_SAMPLE_RATE));
-                let preview = PcmSource::at(shared.clone(), offset);
-                let first = frame.min(length) * 2;
-                assert!(preview.eq(expected[first..]
-                    .iter()
-                    .map(|&sample| sample as f32 / 32768.0)));
-            }
         }
     }
 
     #[test]
-    fn an_ended_stem_can_play_again_from_a_seek() {
-        let (mixer, mut output) = rodio::mixer::mixer(channels(), sample_rate());
-        let device = OutputDevice::Software(mixer);
-        let stem = connect(&device, Arc::new(vec![16384; 4800]).into());
-        stem.player.play();
-        let mut heard_initial = false;
-        for _ in 0..100_000 {
-            heard_initial |= output.next().is_some_and(|sample| sample > 0.1);
-            if stem.player.empty() {
-                break;
-            }
-        }
-        assert!(heard_initial && stem.player.empty());
-        stem.play_from(0.0);
-        assert!(!stem.player.empty(), "a finished stem must be requeued");
-        assert!((0..100_000).any(|_| output.next().is_some_and(|sample| sample > 0.1)));
-    }
-
-    #[test]
-    fn scrubbing_and_replay_restore_ended_program_and_music_stems() {
-        let (mixer, mut output) = rodio::mixer::mixer(channels(), sample_rate());
-        let device = OutputDevice::Software(mixer);
+    fn scrubbing_and_replay_play_program_only_then_both() {
         let mut samples = vec![8192; 2400];
         samples.extend(vec![24576; 2400]);
         let samples = Arc::new(samples);
-        let program = connect(&device, samples.clone().into());
-        let music = connect(&device, samples.into());
-        program.player.play();
-        music.player.play();
-        let mut preview = PreviewAudio {
-            output: Some(Output {
-                stems: vec![
-                    Playing {
-                        volume: VolumeSource::SystemAudio,
-                        program: true,
-                        stem: program,
-                    },
-                    Playing {
-                        volume: VolumeSource::Track("music".into()),
-                        program: false,
-                        stem: music,
-                    },
-                ],
-                anchor: None,
-                playing: false,
-                device,
-            }),
-            ..PreviewAudio::default()
-        };
-        for _ in 0..100_000 {
-            let _ = output.next();
-            if preview
-                .output
-                .as_ref()
-                .unwrap()
-                .stems
-                .iter()
-                .all(|stem| stem.stem.player.empty())
-            {
-                break;
-            }
-        }
-        assert!(preview
-            .output
-            .as_ref()
-            .unwrap()
-            .stems
-            .iter()
-            .all(|stem| stem.stem.player.empty()));
-        for _ in 0..100 {
-            let _ = output.next();
-        }
+        let program = live_stem(VolumeSource::SystemAudio, true, samples.clone().into(), 1.0);
+        let music = live_stem(
+            VolumeSource::Track("music".into()),
+            false,
+            samples.into(),
+            1.0,
+        );
+        let (mut preview, mut output) = software_preview(vec![program, music], false);
+
         preview.scrub_to(0.025);
-        let stems = &preview.output.as_ref().unwrap().stems;
-        assert!(!stems[0].stem.player.empty());
-        assert!(stems[1].stem.player.empty());
-        assert!((0..100_000).any(|_| output.next().is_some_and(|sample| sample > 0.7)));
-        for _ in 0..100_000 {
-            let _ = output.next();
-            if preview.output.as_ref().unwrap().stems[0]
-                .stem
-                .player
-                .empty()
-            {
-                break;
-            }
+        let mut scrub_peak = 0.0_f32;
+        for _ in 0..1_200 {
+            scrub_peak = scrub_peak.max(output.next().unwrap_or(0.0));
         }
-        assert!(preview.output.as_ref().unwrap().stems[0]
-            .stem
-            .player
-            .empty());
+        assert!(
+            scrub_peak > 0.6 && scrub_peak < 0.85,
+            "scrub_peak={scrub_peak}"
+        );
+
         preview.stop_scrub();
         preview.transport(true, 0.025);
-        assert!(preview
-            .output
-            .as_ref()
-            .unwrap()
-            .stems
-            .iter()
-            .all(|stem| !stem.stem.player.empty()));
-        assert!((0..100_000).any(|_| output.next().is_some_and(|sample| sample > 1.0)));
+        let mut play_peak = 0.0_f32;
+        for _ in 0..1_200 {
+            play_peak = play_peak.max(output.next().unwrap_or(0.0));
+        }
+        assert!(play_peak > 0.85 && play_peak < 1.0, "play_peak={play_peak}");
     }
 
     fn project_with_every_source() -> (tempfile::TempDir, PathBuf, VideoEditorState) {
@@ -946,13 +1146,20 @@ mod tests {
     }
 
     #[test]
-    fn stem_signature_ignores_volumes() {
+    fn stem_signature_ignores_all_track_and_style_volumes() {
         let first = VideoEditorState {
             segments: vec![Segment::spanning(4.0)],
+            music_tracks: vec![MusicTrack {
+                id: "track-1".into(),
+                volume: 1.0,
+                ..MusicTrack::default()
+            }],
             ..VideoEditorState::default()
         };
         let mut second = first.clone();
         second.audio_style.system_audio_volume = 0.25;
+        second.audio_style.mic_audio_volume = 0.5;
+        second.music_tracks[0].volume = 0.1;
         assert_eq!(
             StemSignature::capture(&first),
             StemSignature::capture(&second)

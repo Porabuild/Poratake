@@ -1015,10 +1015,10 @@ struct LinuxVideoProbeEntry {
 #[cfg(any(target_os = "linux", test))]
 fn linux_video_probe_cache()
 -> &'static Mutex<std::collections::HashMap<PathBuf, LinuxVideoProbeEntry>> {
-    static CACHE: std::sync::OnceLock<
+    static CACHE: std::sync::LazyLock<
         Mutex<std::collections::HashMap<PathBuf, LinuxVideoProbeEntry>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+    > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+    &CACHE
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1083,8 +1083,10 @@ fn probe_linux_video_encoder_hardware(binary: &Path, encoder: &LinuxVideoEncoder
         return false;
     };
     if let Some(mut stdin) = child.stdin.take() {
-        let frame = vec![0_u8; (PROBE_FRAME_SIZE * PROBE_FRAME_SIZE * 4) as usize];
-        let _ = stdin.write_all(&frame);
+        static PROBE_FRAME: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+            vec![0_u8; (PROBE_FRAME_SIZE * PROBE_FRAME_SIZE * 4) as usize]
+        });
+        let _ = stdin.write_all(&PROBE_FRAME);
     }
     wait_for_exit(&mut child, PROBE_TIMEOUT)
 }
@@ -1122,9 +1124,9 @@ pub fn resolve_linux_video_encoder(
 
 #[cfg(target_os = "linux")]
 fn linux_encoder_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, LinuxH264Encoder>> {
-    static CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, LinuxH264Encoder>>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+    static CACHE: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, LinuxH264Encoder>>> =
+        std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+    &CACHE
 }
 
 #[cfg(target_os = "linux")]
@@ -1187,16 +1189,31 @@ pub fn supports_h264(binary: &Path) -> bool {
 /// `PORATAKE_FFMPEG_PATH` pointing at a build without libx264 must not
 /// disable recording when the distro ships a working encoder.
 pub fn resolve_h264() -> Option<PathBuf> {
+    type CacheKey = (Option<OsString>, Option<OsString>);
+    static CACHE: std::sync::LazyLock<Mutex<Option<(CacheKey, Option<PathBuf>)>>> =
+        std::sync::LazyLock::new(|| Mutex::new(None));
+
+    let override_path = std::env::var_os("PORATAKE_FFMPEG_PATH");
+    let path_var = std::env::var_os("PATH");
+    let key = (override_path.clone(), path_var.clone());
+    if let Some((cached_key, cached_value)) = CACHE.lock().unwrap().as_ref()
+        && *cached_key == key
+    {
+        return cached_value.clone();
+    }
+
     let mut candidates = Vec::new();
-    if let Some(path) = std::env::var_os("PORATAKE_FFMPEG_PATH") {
+    if let Some(path) = override_path {
         candidates.push(PathBuf::from(path));
     }
-    let path_var = std::env::var_os("PATH")?;
-    candidates
-        .extend(std::env::split_paths(&path_var).map(|directory| directory.join(BINARY_NAME)));
-    candidates
-        .into_iter()
-        .find(|candidate| candidate.is_file() && supports_h264(candidate))
+    let resolved = path_var.and_then(|pv| {
+        candidates.extend(std::env::split_paths(&pv).map(|directory| directory.join(BINARY_NAME)));
+        candidates
+            .into_iter()
+            .find(|candidate| candidate.is_file() && supports_h264(candidate))
+    });
+    *CACHE.lock().unwrap() = Some((key, resolved.clone()));
+    resolved
 }
 
 /// Whether recording can encode H.264 right now.

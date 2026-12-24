@@ -1486,14 +1486,28 @@ fn video_thumbnails(
     if frame.width == 0 || frame.height == 0 {
         return None;
     }
-    let decoded = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra.to_vec())?;
-    let mut buffer = image::DynamicImage::ImageRgba8(decoded)
-        .resize_to_fill(
-            PREVIEW_WIDTH as u32,
-            PREVIEW_HEIGHT as u32,
-            image::imageops::FilterType::Triangle,
-        )
-        .into_rgba8();
+    let decoded = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+        frame.width,
+        frame.height,
+        &frame.bgra,
+    )?;
+    let target_w = PREVIEW_WIDTH as u32;
+    let target_h = PREVIEW_HEIGHT as u32;
+    let wratio = target_w as f64 / frame.width as f64;
+    let hratio = target_h as f64 / frame.height as f64;
+    let ratio = f64::max(wratio, hratio);
+    let inter_w = (frame.width as f64 * ratio).round().max(1.0) as u32;
+    let inter_h = (frame.height as f64 * ratio).round().max(1.0) as u32;
+    let resized = image::imageops::resize(
+        &decoded,
+        inter_w,
+        inter_h,
+        image::imageops::FilterType::Triangle,
+    );
+    let crop_x = inter_w.saturating_sub(target_w) / 2;
+    let crop_y = inter_h.saturating_sub(target_h) / 2;
+    let mut buffer =
+        image::imageops::crop_imm(&resized, crop_x, crop_y, target_w, target_h).to_image();
     if !blur {
         return Some((render_bgra_thumbnail(buffer), None));
     }
@@ -1634,28 +1648,52 @@ fn copy_direct_video(
     window: &Window,
     cx: &mut App,
 ) {
-    let allowed = preview_entity
-        .update(cx, |view, _| {
-            view.previews.iter().any(|preview| {
-                preview.id == id
-                    && is_direct_video_preview(preview.kind, &preview.path)
-                    && !preview.finalizing
-                    && !preview.is_busy()
-                    && preview.completed.is_none()
-                    && preview.dismiss_animation.is_none()
-            })
+    let dismiss_token = preview_entity
+        .update(cx, |view, cx| {
+            let preview = view.previews.iter_mut().find(|preview| preview.id == id)?;
+            if !is_direct_video_preview(preview.kind, &preview.path)
+                || preview.finalizing
+                || preview.is_busy()
+                || preview.completed.is_some()
+                || preview.dismiss_animation.is_some()
+            {
+                return None;
+            }
+            preview.busy = true;
+            preview.dismiss_token.fetch_add(1, Ordering::Relaxed);
+            cx.notify();
+            Some(preview.dismiss_token.clone())
         })
-        .unwrap_or(false);
-    if !allowed {
+        .ok()
+        .flatten();
+    let Some(dismiss_token) = dismiss_token else {
         return;
-    }
-    if !crate::system::clipboard::ClipboardService::write_file(path) {
-        report_copy_failure(cx, "could not put the recording on the clipboard");
-        return;
-    }
+    };
     let handle = window.window_handle();
-    mark_completed(handle, id, cx);
-    hold_then_dismiss(handle, id, cx);
+    let task_entity = preview_entity.clone();
+    let path = path.to_path_buf();
+    cx.spawn(async move |cx| {
+        let written = cx
+            .background_executor()
+            .spawn(async move { crate::system::clipboard::ClipboardService::write_file(&path) })
+            .await;
+        cx.update(|cx| {
+            let _ = task_entity.update(cx, |view, cx| {
+                if let Some(preview) = view.previews.iter_mut().find(|preview| preview.id == id) {
+                    preview.busy = false;
+                    cx.notify();
+                }
+            });
+            if !written {
+                report_copy_failure(cx, "could not put the recording on the clipboard");
+                schedule_auto_dismiss(handle, id, cx, dismiss_token);
+                return;
+            }
+            mark_completed(handle, id, cx);
+            hold_then_dismiss(handle, id, cx);
+        });
+    })
+    .detach();
 }
 
 fn upload_preview_to_cloud(

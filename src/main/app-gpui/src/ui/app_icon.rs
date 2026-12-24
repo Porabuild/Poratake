@@ -1,4 +1,4 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use gpui::{img, prelude::*, AnyElement, Pixels, RenderImage};
 use herogpui::gpui;
@@ -15,16 +15,14 @@ fn decode_icon(bytes: &[u8]) -> image::ImageResult<image::RgbaImage> {
 
 /// Decoded once. A 1024x1024 PNG is not something to re-decode per frame.
 fn image() -> Option<Arc<RenderImage>> {
-    static CACHE: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            let decoded = decode_icon(ICON_PNG)
-                .inspect_err(|error| eprintln!("[icon] failed to decode the app icon: {error}"))
-                .ok()?;
-            let frame = image::Frame::new(decoded);
-            Some(Arc::new(RenderImage::new(vec![frame])))
-        })
-        .clone()
+    static CACHE: LazyLock<Option<Arc<RenderImage>>> = LazyLock::new(|| {
+        let decoded = decode_icon(ICON_PNG)
+            .inspect_err(|error| eprintln!("[icon] failed to decode the app icon: {error}"))
+            .ok()?;
+        let frame = image::Frame::new(decoded);
+        Some(Arc::new(RenderImage::new(vec![frame])))
+    });
+    CACHE.clone()
 }
 
 /// A square of `size` with corner `radius`, or `None` if the icon could not be

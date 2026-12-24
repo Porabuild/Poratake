@@ -3427,7 +3427,7 @@ fn active_preview_quality_tracks_the_frame_budget() {
 }
 
 #[test]
-fn a_slow_decode_does_not_lower_quality_when_composition_fits() {
+fn a_severe_decode_stall_lowers_quality_while_mild_decode_preserves_it() {
     let budget = active_preview_budget(60.0);
     let slow_decode = Duration::from_millis(1500);
     let sub_budget_decode = budget.mul_f32(0.7);
@@ -3440,7 +3440,7 @@ fn a_slow_decode_does_not_lower_quality_when_composition_fits() {
             slow_decode,
             budget
         ),
-        (INITIAL_PREVIEW_QUALITY, 0)
+        (INITIAL_PREVIEW_QUALITY - 2, 0)
     );
     assert_eq!(
         adjust_preview_quality(

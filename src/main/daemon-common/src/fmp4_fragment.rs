@@ -218,8 +218,20 @@ impl FragmentSamples {
             .iter()
             .filter(|track| !track.samples.is_empty())
             .collect();
-        let moof_len = write_moof(&tracks, 0).len();
+        let moof_len = 8
+            + 16
+            + tracks
+                .iter()
+                .map(|track| 8 + 16 + 20 + 20 + 16 * track.samples.len())
+                .sum::<usize>();
+        let mdat_len: usize = tracks
+            .iter()
+            .flat_map(|track| &track.samples)
+            .map(|sample| sample.size as usize)
+            .sum();
         let mut output = write_moof(&tracks, moof_len + 8);
+        debug_assert_eq!(output.len(), moof_len);
+        output.reserve(8 + mdat_len);
         let mdat = output.len();
         output.extend_from_slice(&[0; 4]);
         output.extend_from_slice(b"mdat");

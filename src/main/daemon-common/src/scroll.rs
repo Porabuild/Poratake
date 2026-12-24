@@ -1,7 +1,6 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::contract::ScrollSpeed;
@@ -1191,23 +1190,26 @@ fn crc32_start() -> u32 {
     u32::MAX
 }
 
-fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
-    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        let mut table = [0_u32; 256];
-        for (index, entry) in table.iter_mut().enumerate() {
-            let mut value = index as u32;
-            for _ in 0..8 {
-                let mask = 0_u32.wrapping_sub(value & 1);
-                value = (value >> 1) ^ (0xedb88320 & mask);
-            }
-            *entry = value;
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0_u32; 256];
+    let mut index = 0_usize;
+    while index < 256 {
+        let mut value = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = 0_u32.wrapping_sub(value & 1);
+            value = (value >> 1) ^ (0xedb88320 & mask);
+            bit += 1;
         }
-        table
-    });
+        table[index] = value;
+        index += 1;
+    }
+    table
+};
 
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for byte in bytes {
-        crc = table[((crc ^ *byte as u32) & 0xff) as usize] ^ (crc >> 8);
+        crc = CRC32_TABLE[((crc ^ *byte as u32) & 0xff) as usize] ^ (crc >> 8);
     }
     crc
 }

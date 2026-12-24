@@ -14,7 +14,7 @@ use poratake_daemon_common::contract::{
 use serde_json::json;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -103,12 +103,11 @@ pub(crate) struct RecordingPreview {
     post_pending: Arc<AtomicBool>,
 }
 
-static SHARED_RUNTIME: OnceLock<Arc<CameraRuntime>> = OnceLock::new();
+static SHARED_RUNTIME: std::sync::LazyLock<Arc<CameraRuntime>> =
+    std::sync::LazyLock::new(|| Arc::new(CameraRuntime::new()));
 
 pub(crate) fn shared_runtime() -> Arc<CameraRuntime> {
-    SHARED_RUNTIME
-        .get_or_init(|| Arc::new(CameraRuntime::new()))
-        .clone()
+    SHARED_RUNTIME.clone()
 }
 
 #[derive(Clone, Copy)]

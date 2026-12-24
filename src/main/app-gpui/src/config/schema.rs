@@ -295,6 +295,7 @@ const REPLAY_INDICATOR_HIDDEN: &str = "off";
 #[serde(rename_all = "camelCase", default)]
 pub struct InstantReplaySettings {
     pub enabled: bool,
+    pub capture_mode: String,
     pub duration_seconds: u32,
     pub max_ram_mb: u32,
     pub disk_spill_enabled: bool,
@@ -307,6 +308,8 @@ impl Default for InstantReplaySettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            capture_mode: poratake_daemon_common::contract::INSTANT_REPLAY_DEFAULT_CAPTURE_MODE
+                .into(),
             duration_seconds:
                 poratake_daemon_common::contract::INSTANT_REPLAY_DEFAULT_DURATION_SECS,
             max_ram_mb: poratake_daemon_common::contract::INSTANT_REPLAY_DEFAULT_RAM_MB,
@@ -333,6 +336,9 @@ impl InstantReplaySettings {
     }
 
     pub fn normalize(&mut self) {
+        self.capture_mode =
+            poratake_daemon_common::contract::normalize_replay_capture_mode(&self.capture_mode)
+                .into();
         self.duration_seconds = poratake_daemon_common::contract::normalize_replay_duration_seconds(
             self.duration_seconds,
         );
@@ -390,7 +396,7 @@ impl Default for RecordingSettings {
             resolution: "native".into(),
             codec: "auto".into(),
             container: "mp4".into(),
-            bitrate_mbps: 15,
+            bitrate_mbps: 12,
             capture_cursor: true,
             post_stop_action: "preview".into(),
             instant_replay: InstantReplaySettings::default(),
@@ -777,7 +783,7 @@ mod tests {
         assert_eq!(json["recording"]["resolution"], "native");
         assert_eq!(json["recording"]["codec"], "auto");
         assert_eq!(json["recording"]["container"], "mp4");
-        assert_eq!(json["recording"]["bitrateMbps"], 15);
+        assert_eq!(json["recording"]["bitrateMbps"], 12);
         assert_eq!(json["recording"]["captureCursor"], true);
         assert_eq!(json["recording"]["postStopAction"], "preview");
         assert_eq!(json["recording"]["showPreview"], true);
@@ -878,7 +884,7 @@ mod tests {
         const RETINA: (u32, u32) = (3456, 2234);
         let preset = RecordingSettings::preset_bitrate_mbps;
         let default_mbps = preset("medium", FULL_HD, "native", 60, "auto");
-        assert_eq!(default_mbps, 15);
+        assert_eq!(default_mbps, 12);
 
         let low = preset("low", FULL_HD, "1080p", 60, "h264");
         let high = preset("high", FULL_HD, "1080p", 60, "h264");
@@ -902,6 +908,7 @@ mod tests {
         let mut settings = RecordingSettings {
             instant_replay: InstantReplaySettings {
                 enabled: true,
+                capture_mode: "display".into(),
                 duration_seconds: 5,
                 max_ram_mb: 32,
                 disk_spill_enabled: false,

@@ -881,12 +881,12 @@ fn oversized_compositions_are_clamped_into_h264_limits() {
 #[test]
 fn bitrates_stay_inside_each_preset_band() {
     let studio = bitrate(1920, 1080, 60, "studio", false);
-    assert!((12_000_000..=100_000_000).contains(&studio), "{studio}");
+    assert!((12_000_000..=80_000_000).contains(&studio), "{studio}");
 
     let web_low = bitrate(1920, 1080, 60, "web-low", false);
-    assert!((600_000..=1_500_000).contains(&web_low), "{web_low}");
+    assert!((600_000..=5_000_000).contains(&web_low), "{web_low}");
 
-    assert_eq!(bitrate(160, 90, 24, "social", false), 8_000_000);
+    assert_eq!(bitrate(160, 90, 24, "social", false), 4_000_000);
 }
 
 #[test]

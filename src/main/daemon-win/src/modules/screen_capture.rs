@@ -52,13 +52,16 @@ use windows::Win32::Graphics::Gdi::{
     HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode, IMF2DBuffer,
-    IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes, IMFByteStream,
-    IMFDXGIDeviceManager, IMFSample, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_FIXED_SIZE_SAMPLES,
-    MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_SAMPLE_SIZE,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER, MFCreateDXGIDeviceManager,
-    MFCreateDXGISurfaceBuffer, MFCreateSinkWriterFromURL, MFCreateTrackedSample, MFGetSystemTime,
-    MFVideoFormat_ARGB32, eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality,
+    CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize,
+    IMF2DBuffer, IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes,
+    IMFByteStream, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
+    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_FIXED_SIZE_SAMPLES, MF_MT_MAX_KEYFRAME_SPACING,
+    MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_SAMPLE_SIZE, MF_MT_TRANSFER_FUNCTION,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SINK_WRITER_D3D_MANAGER, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
+    MFCreateSinkWriterFromURL, MFCreateTrackedSample, MFGetSystemTime, MFVideoFormat_ARGB32,
+    MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality,
     eAVEncCommonRateControlMode_UnconstrainedVBR,
 };
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -79,8 +82,6 @@ pub(super) const MAX_SOURCE_VIEWS: usize = 8;
 const HNS_PER_SECOND: f64 = 10_000_000.0;
 const HNS_PER_SECOND_I64: i64 = 10_000_000;
 const UNPACED_UPDATES_PER_FRAME: i64 = 4;
-const MIN_VIDEO_BITRATE: u64 = 4_000_000;
-const MAX_VIDEO_BITRATE: u64 = 50_000_000;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ControllerPhase {
@@ -682,12 +683,6 @@ fn fail_worker(
     failure_sender: &mut Option<Sender<RecorderError>>,
     generation: u64,
 ) {
-    if start_sender.is_some() {
-        runtime.abort();
-        set_idle(shared, generation);
-        report_worker_failure(error, start_sender, failure_sender);
-        return;
-    }
     runtime.abort();
     set_idle(shared, generation);
     report_worker_failure(error, start_sender, failure_sender);
@@ -1021,6 +1016,7 @@ impl RecordingRuntime {
             rate_control: config.rate_control.clone(),
             bitrate_kbps: config.bitrate_kbps,
             quality_level: config.quality_level,
+            quality_preset: config.quality_preset.clone(),
             mux_audio: mux_audio_stream,
         };
         let encoder = match MediaFoundationEncoder::new(
@@ -1242,7 +1238,12 @@ impl RecordingRuntime {
         }
         let chunks = audio.drain_muxed_chunks(self.timeline.end_timestamp(), false);
         for chunk in chunks {
-            encoder.write_audio(&chunk.pcm16, chunk.frames, chunk.timestamp_hns)?;
+            encoder.write_audio(
+                &chunk.pcm16,
+                chunk.frames,
+                chunk.timestamp_hns,
+                chunk.duration_hns,
+            )?;
         }
         Ok(())
     }
@@ -1332,9 +1333,12 @@ impl RecordingRuntime {
                 let codec = encoder.active_codec().as_str().to_string();
                 if failure.is_none() && encoder.has_audio_stream() {
                     for chunk in final_muxed_chunks {
-                        if let Err(error) =
-                            encoder.write_audio(&chunk.pcm16, chunk.frames, chunk.timestamp_hns)
-                        {
+                        if let Err(error) = encoder.write_audio(
+                            &chunk.pcm16,
+                            chunk.frames,
+                            chunk.timestamp_hns,
+                            chunk.duration_hns,
+                        ) {
                             failure = Some(error);
                             break;
                         }
@@ -1650,6 +1654,7 @@ pub(super) struct MonitorTarget {
     pub(super) refresh_rate: u32,
 }
 
+#[derive(Clone)]
 pub(super) struct CaptureTarget {
     pub(super) monitor: MonitorTarget,
     pub(super) requested_area: Option<CaptureRect>,
@@ -1713,7 +1718,10 @@ impl CaptureTarget {
         })
     }
 
-    fn for_window(handle: isize, monitors: &[MonitorTarget]) -> Result<Self, RecorderError> {
+    pub(super) fn for_window(
+        handle: isize,
+        monitors: &[MonitorTarget],
+    ) -> Result<Self, RecorderError> {
         let window = HWND(handle as *mut c_void);
         if !unsafe { IsWindow(Some(window)) }.as_bool() {
             return Err(RecorderError::configuration(
@@ -1866,7 +1874,7 @@ pub(super) struct CaptureLayout {
     pub(super) crop: D3D11_BOX,
     tracker_bounds: CaptureRect,
     pub(super) transfer: Option<Arc<DisplayTransfer>>,
-    follows_target: bool,
+    pub(super) follows_target: bool,
     pub(super) scaled_crop: bool,
 }
 
@@ -2105,7 +2113,7 @@ impl WindowsCapture {
         })
     }
 
-    fn refresh_window_pool(
+    pub(super) fn refresh_window_pool(
         &mut self,
         content: SizeInt32,
     ) -> Result<WindowPoolRefresh, RecorderError> {
@@ -2173,10 +2181,10 @@ impl WindowsCapture {
     }
 }
 
-struct WindowPoolRefresh {
-    recreated: bool,
-    transfer: Option<Arc<DisplayTransfer>>,
-    transfer_changed: bool,
+pub(super) struct WindowPoolRefresh {
+    pub(super) recreated: bool,
+    pub(super) transfer: Option<Arc<DisplayTransfer>>,
+    pub(super) transfer_changed: bool,
 }
 
 impl WindowPoolRefresh {
@@ -2319,7 +2327,7 @@ impl<K: Clone + Eq, V: Clone> BoundedViewCache<K, V> {
         }
     }
 
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.entries.clear();
     }
 
@@ -2354,6 +2362,7 @@ struct VideoEncoderConfig {
     rate_control: Option<String>,
     bitrate_kbps: Option<u32>,
     quality_level: Option<u32>,
+    quality_preset: Option<String>,
     mux_audio: bool,
 }
 
@@ -2373,6 +2382,7 @@ struct MediaFoundationEncoder {
     target_views: Vec<ID3D11RenderTargetView>,
     source_views: BoundedViewCache<ID3D11Texture2D, ID3D11ShaderResourceView>,
     textures: Vec<ID3D11Texture2D>,
+    texture_lengths: Vec<Option<u32>>,
     texture_slots: TextureSlotPool,
     texture_releases: Receiver<usize>,
     release_callbacks: Vec<IMFAsyncCallback>,
@@ -2485,12 +2495,6 @@ impl MediaFoundationEncoder {
         follows_target: bool,
         scaled_crop: bool,
     ) -> Result<Self, RecorderError> {
-        let bitrate = effective_video_bitrate(
-            config.width,
-            config.height,
-            config.frame_rate,
-            config.bitrate_kbps,
-        );
         let capabilities = probe_encoders_in_mf();
         let candidates =
             resolve_codec_candidates(&config.codec, &capabilities, (config.width, config.height));
@@ -2519,6 +2523,15 @@ impl MediaFoundationEncoder {
             if temporary_path.exists() {
                 let _ = std::fs::remove_file(&temporary_path);
             }
+            let bitrate = effective_video_bitrate_for_codec(
+                config.width,
+                config.height,
+                config.frame_rate,
+                &config.codec,
+                candidate.as_str(),
+                config.quality_preset.as_deref(),
+                config.bitrate_kbps,
+            );
             match open_sink_writer_for_codec(&temporary_path, &manager, candidate, config, bitrate)
             {
                 Ok((writer, stream_index, audio_stream_index)) => {
@@ -2612,6 +2625,7 @@ impl MediaFoundationEncoder {
             frame_size: (config.width, config.height),
             target_views,
             source_views: BoundedViewCache::new(MAX_SOURCE_VIEWS),
+            texture_lengths: vec![None; textures.len()],
             textures,
             texture_slots: TextureSlotPool::new(ENCODER_TEXTURE_COUNT),
             texture_releases,
@@ -2631,7 +2645,13 @@ impl MediaFoundationEncoder {
         self.active_codec
     }
 
-    fn write_audio(&self, data: &[u8], frames: u32, timestamp: i64) -> Result<(), RecorderError> {
+    fn write_audio(
+        &self,
+        data: &[u8],
+        frames: u32,
+        timestamp: i64,
+        duration_hns: i64,
+    ) -> Result<(), RecorderError> {
         let Some(stream_index) = self.audio_stream_index else {
             return Ok(());
         };
@@ -2639,7 +2659,14 @@ impl MediaFoundationEncoder {
             .writer
             .as_ref()
             .ok_or_else(|| RecorderError::capture("Video sink writer is unavailable"))?;
-        write_pcm16_audio_sample(writer, stream_index, data, frames, timestamp)
+        write_pcm16_audio_sample(
+            writer,
+            stream_index,
+            data,
+            frames,
+            timestamp,
+            Some(duration_hns),
+        )
     }
 
     fn forget_source_views(&mut self) {
@@ -2825,12 +2852,7 @@ impl MediaFoundationEncoder {
                 .map_err(|error| {
                     RecorderError::capture(format!("Failed to wrap encoder texture: {error}"))
                 })?;
-        let plane: IMF2DBuffer = buffer.cast().map_err(|error| {
-            RecorderError::capture(format!("Failed to access encoder texture planes: {error}"))
-        })?;
-        let length = unsafe { plane.GetContiguousLength() }.map_err(|error| {
-            RecorderError::capture(format!("Failed to measure the encoder texture: {error}"))
-        })?;
+        let length = cached_texture_length(&mut self.texture_lengths, slot, &buffer)?;
         unsafe {
             buffer.SetCurrentLength(length).map_err(|error| {
                 RecorderError::capture(format!("Failed to size the encoder buffer: {error}"))
@@ -2995,6 +3017,7 @@ fn open_sink_writer_for_codec(
         ))
     })?;
 
+    let gop_frames = config.frame_rate.saturating_mul(2).max(1);
     let output_type = create_video_type(
         codec.subtype(),
         config.width,
@@ -3003,6 +3026,10 @@ fn open_sink_writer_for_codec(
         1,
         Some(bitrate),
     )?;
+    unsafe {
+        let _ = output_type.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, gop_frames);
+        apply_bt709_colorimetry(&output_type);
+    }
     if codec == WindowsVideoCodec::H264 {
         let level = h264_level_override(config.width, config.height, config.frame_rate, bitrate)?;
         unsafe {
@@ -3045,17 +3072,17 @@ fn open_sink_writer_for_codec(
             )
             .map_err(mf_attribute_error)?;
     }
-    let encoding_params =
-        build_encoding_parameters(config.rate_control.as_deref(), config.quality_level)?;
-    let input_result = match encoding_params.as_ref() {
-        Some(params) => unsafe { writer.SetInputMediaType(stream_index, &input_type, params) }
-            .or_else(|_| unsafe {
+    let encoding_params = build_encoding_parameters(
+        config.rate_control.as_deref(),
+        config.quality_level,
+        gop_frames,
+    )?;
+    let input_result =
+        unsafe { writer.SetInputMediaType(stream_index, &input_type, &encoding_params) }.or_else(
+            |_| unsafe {
                 writer.SetInputMediaType(stream_index, &input_type, None::<&IMFAttributes>)
-            }),
-        None => unsafe {
-            writer.SetInputMediaType(stream_index, &input_type, None::<&IMFAttributes>)
-        },
-    };
+            },
+        );
     input_result.map_err(|error| {
         RecorderError::capture(format!("Failed to configure BGRA video input: {error}"))
     })?;
@@ -3085,30 +3112,62 @@ fn open_sink_writer_for_codec(
 fn build_encoding_parameters(
     rate_control: Option<&str>,
     quality_level: Option<u32>,
-) -> Result<Option<IMFAttributes>, RecorderError> {
-    let mode = match rate_control {
-        Some("cbr") => eAVEncCommonRateControlMode_CBR.0 as u32,
-        Some("vbr") => eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
-        Some("cq") => eAVEncCommonRateControlMode_Quality.0 as u32,
-        _ => return Ok(None),
-    };
-    let attributes = create_attributes(2)?;
+    gop_frames: u32,
+) -> Result<IMFAttributes, RecorderError> {
+    let attributes = create_attributes(3)?;
     unsafe {
-        attributes
-            .SetUINT32(&CODECAPI_AVEncCommonRateControlMode, mode)
-            .map_err(mf_attribute_error)?;
-        if rate_control == Some("cq")
-            && let Some(level) = quality_level
-        {
+        let _ = attributes.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop_frames);
+        let mode = match rate_control {
+            Some("cbr") => Some(eAVEncCommonRateControlMode_CBR.0 as u32),
+            Some("vbr") => Some(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
+            Some("cq") => Some(eAVEncCommonRateControlMode_Quality.0 as u32),
+            _ => None,
+        };
+        if let Some(mode) = mode {
             attributes
-                .SetUINT32(
-                    &CODECAPI_AVEncCommonQuality,
-                    quality_level_to_mf_quality(level),
-                )
+                .SetUINT32(&CODECAPI_AVEncCommonRateControlMode, mode)
                 .map_err(mf_attribute_error)?;
+            if rate_control == Some("cq")
+                && let Some(level) = quality_level
+            {
+                attributes
+                    .SetUINT32(
+                        &CODECAPI_AVEncCommonQuality,
+                        quality_level_to_mf_quality(level),
+                    )
+                    .map_err(mf_attribute_error)?;
+            }
         }
     }
-    Ok(Some(attributes))
+    Ok(attributes)
+}
+
+pub(super) fn apply_bt709_colorimetry(media_type: &IMFMediaType) {
+    unsafe {
+        let _ = media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let _ = media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+    }
+}
+
+pub(super) fn cached_texture_length(
+    lengths: &mut [Option<u32>],
+    slot: usize,
+    buffer: &IMFMediaBuffer,
+) -> Result<u32, RecorderError> {
+    if let Some(cached) = lengths.get(slot).copied().flatten() {
+        return Ok(cached);
+    }
+    let plane: IMF2DBuffer = buffer.cast().map_err(|error| {
+        RecorderError::capture(format!("Failed to access encoder texture planes: {error}"))
+    })?;
+    let measured = unsafe { plane.GetContiguousLength() }.map_err(|error| {
+        RecorderError::capture(format!("Failed to measure the encoder texture: {error}"))
+    })?;
+    if let Some(entry) = lengths.get_mut(slot) {
+        *entry = Some(measured);
+    }
+    Ok(measured)
 }
 
 pub(super) fn mf_attribute_error(error: windows::core::Error) -> RecorderError {
@@ -3117,23 +3176,43 @@ pub(super) fn mf_attribute_error(error: windows::core::Error) -> RecorderError {
     ))
 }
 
+pub(super) fn effective_video_bitrate_for_codec(
+    width: u32,
+    height: u32,
+    frame_rate: u32,
+    requested_codec: &str,
+    active_codec: &str,
+    quality_preset: Option<&str>,
+    bitrate_kbps: Option<u32>,
+) -> u32 {
+    poratake_daemon_common::contract::effective_video_bitrate_kbps(
+        width,
+        height,
+        frame_rate,
+        requested_codec,
+        active_codec,
+        quality_preset,
+        bitrate_kbps,
+    )
+    .saturating_mul(1_000)
+}
+
+#[cfg(test)]
 pub(super) fn effective_video_bitrate(
     width: u32,
     height: u32,
     frame_rate: u32,
     bitrate_kbps: Option<u32>,
 ) -> u32 {
-    match bitrate_kbps {
-        Some(kbps) => kbps.saturating_mul(1_000),
-        None => video_bitrate(width, height, frame_rate),
-    }
-}
-
-fn video_bitrate(width: u32, height: u32, frame_rate: u32) -> u32 {
-    let pixels = u64::from(width).saturating_mul(u64::from(height));
-    let rate_weight = u64::from(frame_rate).saturating_add(30);
-    let raw = pixels.saturating_mul(rate_weight) / 15;
-    raw.clamp(MIN_VIDEO_BITRATE, MAX_VIDEO_BITRATE) as u32
+    effective_video_bitrate_for_codec(
+        width,
+        height,
+        frame_rate,
+        "h264",
+        "h264",
+        None,
+        bitrate_kbps,
+    )
 }
 
 struct H264LevelLimits {
@@ -3272,20 +3351,21 @@ mod tests {
 
     #[test]
     fn video_bitrate_scales_realistically_and_clamps() {
-        assert_eq!(video_bitrate(640, 480, 30), 4_000_000);
-        assert_eq!(video_bitrate(1280, 720, 30), 4_000_000);
+        let bitrate = |w, h, fps| effective_video_bitrate(w, h, fps, None);
+        assert_eq!(bitrate(640, 480, 30), 2_000_000);
+        assert!((3_500_000..=7_000_000).contains(&bitrate(1280, 720, 30)));
 
-        let fhd_30 = video_bitrate(1920, 1080, 30);
-        assert!((8_000_000..=16_000_000).contains(&fhd_30));
+        let fhd_30 = bitrate(1920, 1080, 30);
+        assert!((6_000_000..=14_000_000).contains(&fhd_30));
 
-        let fhd_60 = video_bitrate(1920, 1080, 60);
-        assert!((8_000_000..=16_000_000).contains(&fhd_60));
+        let fhd_60 = bitrate(1920, 1080, 60);
+        assert!((9_000_000..=16_000_000).contains(&fhd_60));
         assert!(fhd_60 > fhd_30);
 
-        let uhd_60 = video_bitrate(3840, 2160, 60);
-        assert!((35_000_000..=50_000_000).contains(&uhd_60));
+        let uhd_60 = bitrate(3840, 2160, 60);
+        assert!((28_000_000..=50_000_000).contains(&uhd_60));
 
-        assert_eq!(video_bitrate(7680, 4320, 60), 50_000_000);
+        assert!(bitrate(7680, 4320, 60) >= uhd_60);
     }
 
     #[test]
@@ -3296,7 +3376,7 @@ mod tests {
         );
         assert_eq!(
             effective_video_bitrate(1920, 1080, 60, None),
-            video_bitrate(1920, 1080, 60)
+            effective_video_bitrate_for_codec(1920, 1080, 60, "h264", "h264", None, None)
         );
     }
 
@@ -3330,7 +3410,7 @@ mod tests {
             width,
             height,
             frame_rate,
-            video_bitrate(width, height, frame_rate),
+            effective_video_bitrate(width, height, frame_rate, None),
         )
         .unwrap()
     }
@@ -3365,16 +3445,26 @@ mod tests {
 
     #[test]
     fn h264_level_rejects_streams_beyond_level_62() {
-        let rate_driven =
-            h264_level_override(7680, 4320, 240, video_bitrate(7680, 4320, 240)).unwrap_err();
+        let rate_driven = h264_level_override(
+            7680,
+            4320,
+            240,
+            effective_video_bitrate(7680, 4320, 240, None),
+        )
+        .unwrap_err();
         assert!(
             rate_driven
                 .message
                 .contains("exceeds H.264 encoding limits")
         );
 
-        let size_driven =
-            h264_level_override(11520, 4320, 1, video_bitrate(11520, 4320, 1)).unwrap_err();
+        let size_driven = h264_level_override(
+            11520,
+            4320,
+            1,
+            effective_video_bitrate(11520, 4320, 1, None),
+        )
+        .unwrap_err();
         assert!(
             size_driven
                 .message

@@ -251,6 +251,13 @@ impl Canvas {
         self.state.clip = Some(Arc::new(mask));
     }
 
+    pub fn clip_mask(&mut self, mask: Arc<Mask>) {
+        if self.state.clip.is_some() {
+            return;
+        }
+        self.state.clip = Some(mask);
+    }
+
     pub fn clip_rect(&mut self, rect: Rect) {
         let mut builder = PathBuilder::new();
         builder.push_rect(rect);
@@ -801,9 +808,7 @@ pub(crate) fn strip_workers(width: u32, height: u32) -> usize {
     if pixels < PARALLEL_DRAW_MIN_PIXELS || height < 64 {
         return 1;
     }
-    let available = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1);
+    let available = crate::render::blur::pool_worker_count();
     (height as usize / 32).clamp(1, available)
 }
 
@@ -860,40 +865,49 @@ fn draw_band_parallel(
     let mask_row_bytes = width as usize;
     let rows_per = (height as usize).div_ceil(workers);
     let mask_data = clip.map(Mask::data);
-    std::thread::scope(|scope| {
-        for (index, chunk) in data.chunks_mut(rows_per * row_bytes).enumerate() {
-            let strip_y = y_offset + (index * rows_per) as u32;
-            let strip_height = (chunk.len() / row_bytes) as u32;
-            let mask_slice = mask_data.map(|mask_data| {
-                let start = strip_y as usize * mask_row_bytes;
-                &mask_data[start..start + strip_height as usize * mask_row_bytes]
-            });
-            scope.spawn(move || {
-                let Some(mut strip) = tiny_skia::PixmapMut::from_bytes(chunk, width, strip_height)
-                else {
+    let data_ptr = data.as_mut_ptr() as usize;
+    let data_len = data.len();
+    let strip_count = data_len.div_ceil(rows_per * row_bytes);
+    crate::render::blur::run_parallel(strip_count, |index| {
+        let start = index * rows_per * row_bytes;
+        let end = (start + rows_per * row_bytes).min(data_len);
+        let chunk =
+            unsafe { std::slice::from_raw_parts_mut((data_ptr + start) as *mut u8, end - start) };
+        let strip_y = y_offset + (index * rows_per) as u32;
+        let strip_height = (chunk.len() / row_bytes) as u32;
+        let Some(mut strip) = tiny_skia::PixmapMut::from_bytes(chunk, width, strip_height) else {
+            return;
+        };
+        let strip_transform = transform.post_translate(0.0, -(strip_y as f32));
+        match mask_data {
+            Some(mask_data) => {
+                let mask_start = strip_y as usize * mask_row_bytes;
+                let mask_len = strip_height as usize * mask_row_bytes;
+                let slice = &mask_data[mask_start..mask_start + mask_len];
+                let Some(size) = IntSize::from_wh(width, strip_height) else {
                     return;
                 };
-                let strip_mask = match mask_slice {
-                    Some(slice) => {
-                        let Some(size) = IntSize::from_wh(width, strip_height) else {
-                            return;
-                        };
-                        let Some(mask) = Mask::from_vec(slice.to_vec(), size) else {
-                            return;
-                        };
-                        Some(mask)
+                thread_local! {
+                    static STRIP_MASK: std::cell::RefCell<(u64, Vec<u8>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+                }
+                let generation = crate::render::blur::scratch_generation();
+                STRIP_MASK.with_borrow_mut(|(cached_gen, scratch)| {
+                    if *cached_gen != generation {
+                        *cached_gen = generation;
+                        *scratch = Vec::new();
                     }
-                    None => None,
-                };
-                strip.draw_pixmap(
-                    0,
-                    0,
-                    source,
-                    paint,
-                    transform.post_translate(0.0, -(strip_y as f32)),
-                    strip_mask.as_ref(),
-                );
-            });
+                    scratch.clear();
+                    scratch.extend_from_slice(slice);
+                    let owned = std::mem::take(scratch);
+                    if let Some(mask) = Mask::from_vec(owned, size) {
+                        strip.draw_pixmap(0, 0, source, paint, strip_transform, Some(&mask));
+                        *scratch = mask.take();
+                    }
+                });
+            }
+            None => {
+                strip.draw_pixmap(0, 0, source, paint, strip_transform, None);
+            }
         }
     });
 }

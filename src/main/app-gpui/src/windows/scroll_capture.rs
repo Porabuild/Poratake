@@ -177,7 +177,9 @@ impl ScrollCaptureUi {
                     else {
                         return;
                     };
-                    view.preview = Some(image);
+                    if let Some(previous) = view.preview.replace(image) {
+                        cx.drop_image(previous.image, None);
+                    }
                     cx.notify();
                 });
             }
@@ -1324,26 +1326,26 @@ fn decode_preview(encoded: &str, preview_width: f32, max_height: f32) -> Option<
     let target_height = (panel_height * PREVIEW_SCALE as f32).round().max(1.0);
     let target_aspect = target_width / target_height;
     let source_aspect = width as f32 / height as f32;
-    let cropped = if source_aspect > target_aspect {
+    let target_w = target_width as u32;
+    let target_h = target_height as u32;
+    let (crop_x, crop_y, crop_w, crop_h) = if source_aspect > target_aspect {
         let crop_width = (height as f32 * target_aspect)
             .round()
             .clamp(1.0, width as f32) as u32;
-        let x = (width - crop_width) / 2;
-        image::imageops::crop_imm(&decoded, x, 0, crop_width, height).to_image()
+        ((width - crop_width) / 2, 0, crop_width, height)
     } else {
         let crop_height = (width as f32 / target_aspect)
             .round()
             .clamp(1.0, height as f32) as u32;
-        let y = height.saturating_sub(crop_height);
-        image::imageops::crop_imm(&decoded, 0, y, width, crop_height).to_image()
+        (0, height.saturating_sub(crop_height), width, crop_height)
     };
-    let mut buffer = image::DynamicImage::ImageRgba8(cropped)
-        .resize_exact(
-            target_width as u32,
-            target_height as u32,
-            image::imageops::FilterType::Triangle,
-        )
-        .to_rgba8();
+    let cropped = image::imageops::crop_imm(&decoded, crop_x, crop_y, crop_w, crop_h);
+    let mut buffer = image::imageops::resize(
+        &*cropped,
+        target_w,
+        target_h,
+        image::imageops::FilterType::Triangle,
+    );
     for pixel in buffer.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }

@@ -70,56 +70,81 @@ pub struct MouseState {
 
 /// `getMouseState`.
 pub fn mouse_state(events: &[CursorEvent], timestamp: f64) -> MouseState {
-    let mut is_down = false;
-    let mut button: Option<String> = None;
-    let mut cursor_type = "arrow".to_string();
-    let mut last_click: Option<f64> = None;
-    let mut sequence_start = 0.0;
-
-    for event in events {
-        if event.timestamp > timestamp {
-            break;
-        }
-        if let Some(cursor) = &event.cursor {
-            cursor_type.clone_from(cursor);
-        }
-        if event.kind == "down" {
-            is_down = true;
-            sequence_start = match last_click {
-                Some(previous) if event.timestamp - previous < CLICK_MERGE_THRESHOLD => {
-                    sequence_start
-                }
-                _ => event.timestamp,
-            };
-            last_click = Some(event.timestamp);
-            button = event.button.clone();
-        } else if event.kind == "up" {
-            is_down = false;
-            button = None;
-        }
-    }
-
-    if last_click.is_none() {
+    let end = events.partition_point(|event| event.timestamp <= timestamp);
+    if end == 0 {
         return MouseState {
-            is_down,
+            is_down: false,
             click_progress: 0.0,
-            button,
-            cursor_type,
+            button: None,
+            cursor_type: "arrow".to_string(),
         };
     }
 
-    let elapsed = timestamp - sequence_start;
-    let click_progress = if elapsed > CLICK_ANIMATION_DURATION {
-        0.0
-    } else {
-        1.0 - elapsed / CLICK_ANIMATION_DURATION
+    let mut cursor_type: Option<&str> = None;
+    let mut is_down: Option<bool> = None;
+    let mut button: Option<&str> = None;
+    let mut last_click: Option<f64> = None;
+    let mut sequence_start = 0.0;
+
+    for event in events[..end].iter().rev() {
+        if cursor_type.is_none() {
+            if let Some(cursor) = event.cursor.as_deref() {
+                cursor_type = Some(cursor);
+            }
+        }
+        match event.kind.as_str() {
+            "down" => {
+                if is_down.is_none() {
+                    is_down = Some(true);
+                    button = event.button.as_deref();
+                }
+                match last_click {
+                    None => {
+                        last_click = Some(event.timestamp);
+                        sequence_start = event.timestamp;
+                    }
+                    Some(prev) if prev - event.timestamp < CLICK_MERGE_THRESHOLD => {
+                        last_click = Some(event.timestamp);
+                        sequence_start = event.timestamp;
+                    }
+                    Some(_) => {
+                        if cursor_type.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+            "up" if is_down.is_none() => {
+                is_down = Some(false);
+            }
+            _ => {}
+        }
+        if cursor_type.is_some() && is_down.is_some() {
+            if let Some(prev) = last_click {
+                if prev - event.timestamp >= CLICK_MERGE_THRESHOLD {
+                    break;
+                }
+            }
+        }
+    }
+
+    let click_progress = match last_click {
+        None => 0.0,
+        Some(_) => {
+            let elapsed = timestamp - sequence_start;
+            if elapsed > CLICK_ANIMATION_DURATION {
+                0.0
+            } else {
+                1.0 - elapsed / CLICK_ANIMATION_DURATION
+            }
+        }
     };
 
     MouseState {
-        is_down,
+        is_down: is_down.unwrap_or(false),
         click_progress,
-        button,
-        cursor_type,
+        button: button.map(str::to_string),
+        cursor_type: cursor_type.unwrap_or("arrow").to_string(),
     }
 }
 
@@ -210,31 +235,28 @@ pub fn idle_opacity(events: &[CursorEvent], video_time: f64, timeout: f64) -> f6
     const FADE_DURATION: f64 = 0.5;
     const MOVEMENT_THRESHOLD: f64 = 0.002;
 
-    let mut last_move_time = 0.0;
-    for event in events {
-        if event.timestamp > video_time {
-            break;
-        }
-        if matches!(event.kind.as_str(), "move" | "down" | "up") {
-            last_move_time = event.timestamp;
-        }
-    }
+    let end = events.partition_point(|event| event.timestamp <= video_time);
+    let window_start = video_time - timeout - FADE_DURATION;
+    let start = events[..end].partition_point(|event| event.timestamp < window_start);
 
+    let mut last_moved_time: Option<f64> = None;
     let mut has_moved = false;
-    for index in 1..events.len() {
-        if events[index].timestamp > video_time {
-            break;
-        }
-        if events[index].timestamp < video_time - timeout - FADE_DURATION {
-            continue;
-        }
+    let scan_from = start.max(1);
+    for index in scan_from..end {
         let dx = events[index].x - events[index - 1].x;
         let dy = events[index].y - events[index - 1].y;
         if (dx * dx + dy * dy).sqrt() > MOVEMENT_THRESHOLD {
-            last_move_time = events[index].timestamp;
+            last_moved_time = Some(events[index].timestamp);
             has_moved = true;
         }
     }
+    let last_move_time = last_moved_time.unwrap_or_else(|| {
+        events[..end]
+            .iter()
+            .rev()
+            .find(|event| matches!(event.kind.as_str(), "move" | "down" | "up"))
+            .map_or(0.0, |event| event.timestamp)
+    });
 
     if !has_moved && video_time > timeout {
         return 0.0;
@@ -566,5 +588,33 @@ mod tests {
             .filter(|pixel| pixel[3] > 0)
             .count();
         assert!(covered > 50, "{covered}");
+    }
+
+    #[test]
+    fn stationary_events_after_movement_do_not_keep_idle_cursor_visible() {
+        let events = [
+            CursorEvent {
+                timestamp: 1.0,
+                x: 0.0,
+                y: 0.0,
+                kind: "move".into(),
+                ..CursorEvent::default()
+            },
+            CursorEvent {
+                timestamp: 2.0,
+                x: 0.5,
+                y: 0.5,
+                kind: "move".into(),
+                ..CursorEvent::default()
+            },
+            CursorEvent {
+                timestamp: 3.5,
+                x: 0.5,
+                y: 0.5,
+                kind: "move".into(),
+                ..CursorEvent::default()
+            },
+        ];
+        assert_eq!(idle_opacity(&events, 4.0, 1.5), 0.0);
     }
 }

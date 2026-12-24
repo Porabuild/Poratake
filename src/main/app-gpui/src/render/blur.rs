@@ -1,8 +1,8 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use parking_lot::{Condvar, Mutex};
 use smallvec::SmallVec;
@@ -46,8 +46,11 @@ fn box_kernel(sigma: f32) -> BoxKernel {
 const PARALLEL_BLUR_MIN_PIXELS: usize = 65_536;
 const MAX_POOL_WORKERS: usize = 7;
 
+static SCRATCH_RECLAIM_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Default)]
 struct BlurScratch {
+    generation: u64,
     data: Vec<u8>,
     scratch: Vec<u8>,
     transposed: Vec<u8>,
@@ -55,15 +58,69 @@ struct BlurScratch {
     sums_alpha: Vec<u32>,
 }
 
+impl BlurScratch {
+    fn sync_generation(&mut self) {
+        let current = SCRATCH_RECLAIM_GENERATION.load(Ordering::Acquire);
+        if self.generation != current {
+            self.generation = current;
+            self.data = Vec::new();
+            self.scratch = Vec::new();
+            self.transposed = Vec::new();
+            self.sums_rgba = Vec::new();
+            self.sums_alpha = Vec::new();
+        }
+    }
+}
+
 #[derive(Default)]
 struct LineScratch {
+    generation: u64,
     first: Vec<u8>,
     second: Vec<u8>,
+}
+
+impl LineScratch {
+    fn sync_generation(&mut self) {
+        let current = SCRATCH_RECLAIM_GENERATION.load(Ordering::Acquire);
+        if self.generation != current {
+            self.generation = current;
+            self.first = Vec::new();
+            self.second = Vec::new();
+        }
+    }
 }
 
 thread_local! {
     static BLUR_SCRATCH: RefCell<BlurScratch> = RefCell::new(BlurScratch::default());
     static LINE_SCRATCH: RefCell<LineScratch> = RefCell::new(LineScratch::default());
+}
+
+pub(crate) fn scratch_generation() -> u64 {
+    SCRATCH_RECLAIM_GENERATION.load(Ordering::Acquire)
+}
+
+pub(crate) fn reclaim_scratch() {
+    SCRATCH_RECLAIM_GENERATION.fetch_add(1, Ordering::AcqRel);
+    BLUR_SCRATCH.with(|scratch| scratch.borrow_mut().sync_generation());
+    LINE_SCRATCH.with(|scratch| scratch.borrow_mut().sync_generation());
+    if let Some(pool) = BlurPool::get_initialized() {
+        let workers = pool.workers + 1;
+        pool.run(workers, |_| {
+            BLUR_SCRATCH.with(|scratch| scratch.borrow_mut().sync_generation());
+            LINE_SCRATCH.with(|scratch| scratch.borrow_mut().sync_generation());
+        });
+    }
+}
+
+pub(crate) fn pool_worker_count() -> usize {
+    BlurPool::global().workers + 1
+}
+
+pub(crate) fn run_parallel<F>(total: usize, work: F)
+where
+    F: Fn(usize) + Sync,
+{
+    BlurPool::global().run(total, work);
 }
 
 struct TaskBatch {
@@ -145,10 +202,15 @@ struct BlurPool {
     workers: usize,
 }
 
+static BLUR_POOL: std::sync::OnceLock<BlurPool> = std::sync::OnceLock::new();
+
 impl BlurPool {
+    fn get_initialized() -> Option<&'static Self> {
+        BLUR_POOL.get()
+    }
+
     fn global() -> &'static Self {
-        static POOL: OnceLock<BlurPool> = OnceLock::new();
-        POOL.get_or_init(Self::new)
+        BLUR_POOL.get_or_init(BlurPool::new)
     }
 
     fn new() -> Self {
@@ -296,6 +358,7 @@ pub fn blur(pixmap: &mut Pixmap, sigma: f32) {
     let byte_len = width * height * 4;
     let kernel = box_kernel(sigma);
     BLUR_SCRATCH.with_borrow_mut(|bufs| {
+        bufs.sync_generation();
         bufs.data.clear();
         bufs.data.extend_from_slice(pixmap.data());
         bufs.scratch.resize(byte_len, 0);
@@ -326,6 +389,7 @@ pub fn blur(pixmap: &mut Pixmap, sigma: f32) {
                     let x_start = chunk_idx * cols_per;
                     let chunk_cols = dst_chunk.len() / col_bytes;
                     LINE_SCRATCH.with_borrow_mut(|line| {
+                        line.sync_generation();
                         line.first.resize(col_bytes, 0);
                         line.second.resize(col_bytes, 0);
                         let col_in = &mut line.first[..col_bytes];
@@ -379,6 +443,7 @@ pub fn blur_transparent(pixmap: &mut Pixmap, sigma: f32) {
     let byte_len = width * height * 4;
 
     BLUR_SCRATCH.with_borrow_mut(|bufs| {
+        bufs.sync_generation();
         if width * height >= PARALLEL_BLUR_MIN_PIXELS {
             bufs.scratch.resize(byte_len, 0);
             bufs.transposed.resize(byte_len, 0);
@@ -394,6 +459,7 @@ pub fn blur_transparent(pixmap: &mut Pixmap, sigma: f32) {
                 let src_chunk = &src_data[start..start + dst_chunk.len()];
                 let chunk_rows = src_chunk.len() / row_bytes;
                 LINE_SCRATCH.with_borrow_mut(|line| {
+                    line.sync_generation();
                     line.first.resize(padded_row_bytes, 0);
                     line.second.resize(padded_row_bytes, 0);
                     for y in 0..chunk_rows {
@@ -430,6 +496,7 @@ pub fn blur_transparent(pixmap: &mut Pixmap, sigma: f32) {
                     let x_start = chunk_idx * cols_per;
                     let chunk_cols = dst_chunk.len() / col_bytes;
                     LINE_SCRATCH.with_borrow_mut(|line| {
+                        line.sync_generation();
                         line.first.resize(padded_col_bytes, 0);
                         line.second.resize(padded_col_bytes, 0);
                         for dx in 0..chunk_cols {
@@ -478,6 +545,7 @@ pub fn blur_transparent(pixmap: &mut Pixmap, sigma: f32) {
         bufs.sums_rgba.resize(width, [0u32; 4]);
 
         LINE_SCRATCH.with_borrow_mut(|line| {
+            line.sync_generation();
             line.first.resize(padded_row_bytes, 0);
             line.second.resize(padded_row_bytes, 0);
             for y in 0..height {
@@ -533,6 +601,7 @@ pub fn blur_alpha(pixmap: &mut Pixmap, sigma: f32) {
     let radius = kernel.radius;
 
     BLUR_SCRATCH.with_borrow_mut(|bufs| {
+        bufs.sync_generation();
         bufs.data.clear();
         bufs.data.extend(
             pixmap

@@ -25,11 +25,7 @@ pub fn thumbnail_path(original: &Path) -> PathBuf {
     let mut hasher = Md5::new();
     hasher.update(original.to_string_lossy().as_bytes());
     let digest = hasher.finalize();
-    let hex = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    thumbnails_dir().join(format!("{hex}.jpg"))
+    thumbnails_dir().join(format!("{}.jpg", crate::cloud::sigv4::hex(&digest)))
 }
 
 pub(crate) fn screenshot_thumbnail_path(original: &Path) -> PathBuf {
@@ -672,15 +668,22 @@ pub fn remove(original: &Path) {
 }
 
 pub fn rekey(old: &Path, new: &Path) {
-    let old_thumbnail = thumbnail_path(old);
-    if !old_thumbnail.is_file() {
-        return;
+    let pairs = [
+        (thumbnail_path(old), thumbnail_path(new)),
+        (
+            screenshot_thumbnail_path(old),
+            screenshot_thumbnail_path(new),
+        ),
+    ];
+    for (old_thumbnail, new_thumbnail) in pairs {
+        if !old_thumbnail.is_file() {
+            continue;
+        }
+        if let Some(parent) = new_thumbnail.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::rename(old_thumbnail, new_thumbnail);
     }
-    let new_thumbnail = thumbnail_path(new);
-    if let Some(parent) = new_thumbnail.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::rename(old_thumbnail, new_thumbnail);
 }
 
 #[cfg(test)]

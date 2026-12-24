@@ -294,13 +294,13 @@ impl VideoEditorWindow {
         self.compose_in_flight = true;
         self.queued_frame = None;
         let generation = self.preview_frame_generation;
-        let park_after_first_preview = self.preview_image.is_none() && !active_motion;
         let release_at_end = !active_motion
             && self.preview_playhead.is_none()
             && time > 0.0
             && time >= self.total_duration();
 
         let executor = cx.background_executor().clone();
+        let is_playing = self.is_playing;
         cx.spawn(async move |entity, cx| {
             let (composed, elapsed, decode_wait) = cx
                 .background_executor()
@@ -308,34 +308,22 @@ impl VideoEditorWindow {
                     let started = std::time::Instant::now();
                     let mut decode_wait = Duration::ZERO;
                     let mut guard = source.lock();
+                    guard.set_playback_active(is_playing);
                     if let Some(ceiling) = preview_decode_ceiling {
                         guard.set_preview_max_size(Some(ceiling));
                     }
-                    let image = guard
-                        .compose_measured(
-                            time,
-                            max_dimensions,
-                            viewport_physical,
-                            &mut decode_wait,
-                            Some(&cancelled),
-                            camera_wait_superseded
-                                .as_ref()
-                                .map(|wait| (wait, &executor)),
-                        )
-                        .and_then(|pixmap| {
-                            let image = preview::to_render_image_opaque(&pixmap);
-                            crate::video::composition::recycle_scratch_pixmap(pixmap);
-                            image
-                        });
+                    let image = guard.compose_render_image(
+                        time,
+                        max_dimensions,
+                        viewport_physical,
+                        &mut decode_wait,
+                        Some(&cancelled),
+                        camera_wait_superseded
+                            .as_ref()
+                            .map(|wait| (wait, &executor)),
+                    );
                     if release_at_end && !cancelled.is_closed() {
                         guard.release_buffered_frames();
-                    }
-                    if park_after_first_preview
-                        && !release_at_end
-                        && image.is_some()
-                        && !cancelled.is_closed()
-                    {
-                        guard.park_decoders();
                     }
                     (image, started.elapsed(), decode_wait)
                 })
@@ -505,6 +493,9 @@ impl VideoEditorWindow {
                 .min(self.total_duration());
         }
         self.is_playing = !self.is_playing;
+        if let Some(mut source) = self.source.as_ref().and_then(|source| source.try_lock()) {
+            source.set_playback_active(self.is_playing);
+        }
         if self.is_playing {
             self.playhead = self.preview_playhead.take().unwrap_or(self.playhead);
             if self.playhead >= self.total_duration() {
@@ -512,6 +503,7 @@ impl VideoEditorWindow {
             }
             self.scrub_audio_generation += 1;
             self.sync_audio_transport();
+            self.request_frame(cx);
             self.drive_playback(cx);
         } else {
             self.playback_clock = None;
@@ -606,12 +598,14 @@ impl VideoEditorWindow {
             return;
         }
         let generation = self.audio_generation;
+        let open_device = !self.preview_audio.has_device();
         let inputs = crate::video::preview_audio::RebuildInputs::capture(
             &project,
             &self.state,
             self.preview_audio.cache(),
             self.has_system_audio != Some(false),
-        );
+        )
+        .with_open_device(open_device);
         let task = cx
             .background_executor()
             .spawn(async move { crate::video::preview_audio::build_stems(inputs) });
@@ -624,6 +618,9 @@ impl VideoEditorWindow {
                 let deferred = this.defer_covered_playback();
                 let offset = this.playhead - first_frame_duration(&this.state);
                 this.preview_audio.install(built, &this.state, offset);
+                if this.is_playing {
+                    this.sync_audio_transport();
+                }
                 if deferred != this.defer_covered_playback() {
                     this.advance_playback(cx);
                     this.schedule_playback(cx);

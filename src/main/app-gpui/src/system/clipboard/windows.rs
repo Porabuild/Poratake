@@ -1,7 +1,7 @@
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
@@ -20,14 +20,19 @@ pub fn write_file(path: &Path) -> bool {
             return false;
         };
         if !fill_drop_files(memory, header, &wide) {
+            let _ = GlobalFree(Some(memory));
             return false;
         }
         if OpenClipboard(None).is_err() {
+            let _ = GlobalFree(Some(memory));
             return false;
         }
         let written = EmptyClipboard().is_ok()
             && SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(memory.0))).is_ok();
         let _ = CloseClipboard();
+        if !written {
+            let _ = GlobalFree(Some(memory));
+        }
         written
     }
 }

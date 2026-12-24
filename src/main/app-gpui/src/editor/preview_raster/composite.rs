@@ -494,31 +494,41 @@ fn resolve_over_image(
     let mut output = image::RgbaImage::new(pixmap.width(), pixmap.height());
     let workers = crate::render::canvas::strip_workers(pixmap.width(), pixmap.height()).max(1);
     let strip = height.div_ceil(workers);
-    let resolved = std::thread::scope(|scope| {
-        let strips: Vec<_> = pixmap
-            .data()
-            .as_chunks::<4>()
-            .0
-            .chunks(strip * width)
-            .zip(output.as_chunks_mut::<4>().0.chunks_mut(strip * width))
-            .zip(source[top * stride..].chunks(strip * stride))
-            .map(|((layer, output), source)| {
-                scope.spawn(move || {
-                    layer
-                        .chunks_exact(width)
-                        .zip(output.chunks_exact_mut(width))
-                        .zip(source.chunks_exact(stride))
-                        .all(|((layer, output), source)| {
-                            resolve_row(layer, &source[left..left + width], output, surface.matte)
-                        })
-                })
-            })
-            .collect();
-        strips
-            .into_iter()
-            .all(|strip| strip.join().unwrap_or(false))
+    let strip_count = height.div_ceil(strip);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let layer_all = pixmap.data().as_chunks::<4>().0;
+    let out_ptr = output.as_mut_ptr() as usize;
+    let out_len = output.len();
+    let matte = surface.matte;
+    crate::render::blur::run_parallel(strip_count, |index| {
+        let row_start = index * strip;
+        let row_end = (row_start + strip).min(height);
+        let pixel_start = row_start * width;
+        let pixel_end = row_end * width;
+        let layer_slice = &layer_all[pixel_start..pixel_end];
+        let out_slice = unsafe {
+            let bytes = std::slice::from_raw_parts_mut(
+                (out_ptr + pixel_start * 4) as *mut u8,
+                (pixel_end - pixel_start) * 4,
+            );
+            debug_assert!(pixel_end * 4 <= out_len);
+            bytes.as_chunks_mut::<4>().0
+        };
+        let src_start = (top + row_start) * stride;
+        let src_end = (top + row_end) * stride;
+        let src_slice = &source[src_start..src_end];
+        let ok = layer_slice
+            .chunks_exact(width)
+            .zip(out_slice.chunks_exact_mut(width))
+            .zip(src_slice.chunks_exact(stride))
+            .all(|((layer, output), source)| {
+                resolve_row(layer, &source[left..left + width], output, matte)
+            });
+        if !ok {
+            failed.store(true, std::sync::atomic::Ordering::Release);
+        }
     });
-    if !resolved {
+    if failed.load(std::sync::atomic::Ordering::Acquire) {
         return None;
     }
     Some(Arc::new(RenderImage::new(smallvec::smallvec![

@@ -494,6 +494,7 @@ fn zoom_backdrop_replacement_drops_previous_atlas_image(cx: &mut gpui::TestAppCo
         window.refresh();
         window.draw(cx).clear(cx);
     });
+    cx.run_until_parked();
     let first_image = cx.update(|window, cx| {
         window.refresh();
         window.draw(cx).clear(cx);
@@ -501,13 +502,16 @@ fn zoom_backdrop_replacement_drops_previous_atlas_image(cx: &mut gpui::TestAppCo
         assert!(window.has_image_atlas_entry(&image));
         image
     });
-    let second_image = cx.update(|window, cx| {
+    cx.update(|window, cx| {
         editor.update(cx, |editor, cx| {
             editor.set_zoom(2.5, cx);
             cx.notify();
         });
         window.refresh();
         window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    let second_image = cx.update(|window, cx| {
         window.refresh();
         window.draw(cx).clear(cx);
         assert!(!window.has_image_atlas_entry(&first_image));

@@ -127,6 +127,7 @@ pub struct EditorWindow {
     /// The blurred crop behind the zoom control, rebuilt only when the sampled
     /// region moves.
     zoom_backdrop: Option<crate::editor::zoom_backdrop::ZoomBackdrop>,
+    zoom_backdrop_requested: Option<crate::editor::zoom_backdrop::BackdropKey>,
     fit_for: Option<(gpui::Size<Pixels>, bool, (f32, f32))>,
     pub wallpaper: crate::editor::wallpaper::WallpaperSettings,
     native_scale: f64,
@@ -328,6 +329,7 @@ impl EditorWindow {
             zoom_bar_bounds: Rc::new(RefCell::new(None)),
             fit_for: None,
             zoom_backdrop: None,
+            zoom_backdrop_requested: None,
             wallpaper: persisted.wallpaper,
             native_scale: crate::editor::wallpaper::native_scale(
                 f64::from(width),

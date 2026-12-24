@@ -302,6 +302,11 @@ class ScreenRecorderModule: Module {
                 return "qualityLevel"
             }
         }
+        if let value = params["qualityPreset"], !(value.value is NSNull) {
+            guard let preset = value.string(), ["low", "medium", "high"].contains(preset) else {
+                return "qualityPreset"
+            }
+        }
         for field in ["includeAudio", "micEnabled", "cameraEnabled", "keyboardEnabled"] {
             if let value = params[field], !(value.value is Bool) {
                 return field

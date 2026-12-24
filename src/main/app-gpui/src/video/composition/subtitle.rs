@@ -426,4 +426,45 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn overlapping_and_out_of_order_cues_remain_discoverable() {
+        let make_seg = |start: f64, end: f64, text: &str| crate::video::sidecars::SubtitleSegment {
+            start,
+            end,
+            text: text.into(),
+            words: None,
+        };
+        let segments = vec![VideoSegment {
+            start_time: 0.0,
+            end_time: 12.0,
+            timeline_start: 0.0,
+            speed: 1.0,
+        }];
+        let overlapping = SubtitleData {
+            segments: vec![
+                make_seg(1.0, 5.0, "A"),
+                make_seg(2.0, 3.0, "B"),
+                make_seg(6.0, 7.0, "C"),
+            ],
+            ..SubtitleData::default()
+        };
+        assert_eq!(
+            active_subtitle(&overlapping, &segments, 3.5)
+                .expect("overlapping cue A")
+                .words,
+            vec!["A".to_string()]
+        );
+
+        let reordered = SubtitleData {
+            segments: vec![make_seg(8.0, 10.0, "Late"), make_seg(3.0, 5.0, "Early")],
+            ..SubtitleData::default()
+        };
+        assert_eq!(
+            active_subtitle(&reordered, &segments, 4.0)
+                .expect("out-of-order cue Early")
+                .words,
+            vec!["Early".to_string()]
+        );
+    }
 }

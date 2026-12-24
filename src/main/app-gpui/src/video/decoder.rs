@@ -69,8 +69,7 @@ pub fn resolve_decode_dimensions(
     (target_w, target_h)
 }
 
-#[cfg(any(windows, test))]
-fn downscale_bgra_frame(
+pub(crate) fn downscale_bgra_frame(
     frame: &DecodedFrame,
     target_width: u32,
     target_height: u32,
@@ -96,42 +95,62 @@ fn downscale_bgra_frame(
     let src = frame.bgra.as_slice();
     let x_coords: Vec<(usize, usize, u32)> = (0..dst_w)
         .map(|x| {
-            let mapped = ((x as f64 + 0.5) * src_w as f64 / dst_w as f64 - 0.5)
-                .clamp(0.0, (src_w - 1) as f64);
-            let x0 = mapped.floor() as usize;
+            let num = (2 * x + 1) * src_w;
+            let mapped_256 = (num * 128 / dst_w).saturating_sub(128);
+            let max_256 = (src_w - 1) * 256;
+            let clamped = mapped_256.min(max_256);
+            let x0 = clamped >> 8;
             let x1 = (x0 + 1).min(src_w - 1);
-            let frac = ((mapped - x0 as f64) * 256.0).round() as u32;
+            let frac = (clamped & 0xFF) as u32;
             (x0 * 4, x1 * 4, frac)
         })
         .collect();
-    for y in 0..dst_h {
-        let mapped_y =
-            ((y as f64 + 0.5) * src_h as f64 / dst_h as f64 - 0.5).clamp(0.0, (src_h - 1) as f64);
-        let y0 = mapped_y.floor() as usize;
-        let y1 = (y0 + 1).min(src_h - 1);
-        let wy = ((mapped_y - y0 as f64) * 256.0).round() as u32;
-        let wy_inv = 256 - wy;
-        let row0 = y0 * src_w * 4;
-        let row1 = y1 * src_w * 4;
-        let dst_row = y * dst_w * 4;
-        for (x, &(x0, x1, wx)) in x_coords.iter().enumerate() {
-            let wx_inv = 256 - wx;
-            let p00 = row0 + x0;
-            let p10 = row0 + x1;
-            let p01 = row1 + x0;
-            let p11 = row1 + x1;
-            let dst_offset = dst_row + x * 4;
-            for channel in 0..3 {
-                let top =
-                    u32::from(src[p00 + channel]) * wx_inv + u32::from(src[p10 + channel]) * wx;
-                let bottom =
-                    u32::from(src[p01 + channel]) * wx_inv + u32::from(src[p11 + channel]) * wx;
-                let value = (top * wy_inv + bottom * wy + 32_768) >> 16;
-                out[dst_offset + channel] = value.min(255) as u8;
+    let max_y_256 = (src_h - 1) * 256;
+    let dst_row_bytes = dst_w * 4;
+    let out_ptr = out.as_mut_ptr() as usize;
+    let rows_per_band = if dst_w * dst_h >= 262_144 && dst_h >= 64 {
+        dst_h.div_ceil(crate::render::blur::pool_worker_count().max(1))
+    } else {
+        dst_h
+    };
+    let bands = dst_h.div_ceil(rows_per_band);
+    crate::render::blur::run_parallel(bands, |band| {
+        let y_start = band * rows_per_band;
+        let y_end = (y_start + rows_per_band).min(dst_h);
+        let band_len = (y_end - y_start) * dst_row_bytes;
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut((out_ptr + y_start * dst_row_bytes) as *mut u8, band_len)
+        };
+        for y in y_start..y_end {
+            let num = (2 * y + 1) * src_h;
+            let clamped_y = (num * 128 / dst_h).saturating_sub(128).min(max_y_256);
+            let y0 = clamped_y >> 8;
+            let y1 = (y0 + 1).min(src_h - 1);
+            let wy = (clamped_y & 0xFF) as u32;
+            let wy_inv = 256 - wy;
+            let row0 = y0 * src_w * 4;
+            let row1 = y1 * src_w * 4;
+            let dst_row = (y - y_start) * dst_row_bytes;
+            for (x, &(x0, x1, wx)) in x_coords.iter().enumerate() {
+                let wx_inv = 256 - wx;
+                let p00 = row0 + x0;
+                let p10 = row0 + x1;
+                let p01 = row1 + x0;
+                let p11 = row1 + x1;
+                let dst_offset = dst_row + x * 4;
+                let top0 = u32::from(src[p00]) * wx_inv + u32::from(src[p10]) * wx;
+                let bot0 = u32::from(src[p01]) * wx_inv + u32::from(src[p11]) * wx;
+                let top1 = u32::from(src[p00 + 1]) * wx_inv + u32::from(src[p10 + 1]) * wx;
+                let bot1 = u32::from(src[p01 + 1]) * wx_inv + u32::from(src[p11 + 1]) * wx;
+                let top2 = u32::from(src[p00 + 2]) * wx_inv + u32::from(src[p10 + 2]) * wx;
+                let bot2 = u32::from(src[p01 + 2]) * wx_inv + u32::from(src[p11 + 2]) * wx;
+                dst[dst_offset] = ((top0 * wy_inv + bot0 * wy + 32_768) >> 16).min(255) as u8;
+                dst[dst_offset + 1] = ((top1 * wy_inv + bot1 * wy + 32_768) >> 16).min(255) as u8;
+                dst[dst_offset + 2] = ((top2 * wy_inv + bot2 * wy + 32_768) >> 16).min(255) as u8;
+                dst[dst_offset + 3] = 255;
             }
-            out[dst_offset + 3] = 255;
         }
-    }
+    });
     DecodedFrame {
         width: target_width,
         height: target_height,
@@ -251,6 +270,7 @@ enum Command {
     Frame(FrameCommand),
     ReleaseFrames,
     SetMaxDecodeSize(Option<(u32, u32)>),
+    SetPlaybackActive(bool),
 }
 
 struct FrameCommand {
@@ -279,13 +299,13 @@ impl FrameReply {
     }
 }
 
-struct PendingFrame {
+pub(crate) struct PendingFrame {
     reply: Receiver<Option<DecodedFrame>>,
     _waiting: smol::channel::Sender<()>,
 }
 
 impl PendingFrame {
-    fn wait(self) -> Option<DecodedFrame> {
+    pub(crate) fn wait(self) -> Option<DecodedFrame> {
         self.reply.recv_timeout(FRAME_RESPONSE_TIMEOUT).ok()?
     }
 }
@@ -379,6 +399,10 @@ impl VideoDecoder {
             .send(Command::SetMaxDecodeSize(max_decode_size));
     }
 
+    pub fn set_playback_active(&self, active: bool) {
+        let _ = self.commands.send(Command::SetPlaybackActive(active));
+    }
+
     pub fn info(&self) -> VideoInfo {
         self.info
     }
@@ -399,18 +423,26 @@ impl VideoDecoder {
         self.frame_at_size(time, None, cancelled)
     }
 
+    pub(crate) fn begin_frame_at_size(
+        &self,
+        time: f64,
+        size: Option<(u32, u32)>,
+        cancelled: Option<&FrameCancellation>,
+    ) -> Option<PendingFrame> {
+        request_frame(
+            &self.commands,
+            FramePosition::Time(time.max(0.0), size),
+            cancelled.cloned(),
+        )
+    }
+
     pub(crate) fn frame_at_size(
         &self,
         time: f64,
         size: Option<(u32, u32)>,
         cancelled: Option<&FrameCancellation>,
     ) -> Option<DecodedFrame> {
-        request_frame(
-            &self.commands,
-            FramePosition::Time(time.max(0.0), size),
-            cancelled.cloned(),
-        )?
-        .wait()
+        self.begin_frame_at_size(time, size, cancelled)?.wait()
     }
 
     pub(crate) async fn frame_at_supersedable(
@@ -519,13 +551,59 @@ mod backend {
     use super::*;
 
     use windows::core::{Interface, GUID, HSTRING, PCWSTR};
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    };
+    use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+    };
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     use windows::Win32::System::Variant::VT_I8;
 
-    /// `MFTIME` counts 100-nanosecond units.
     const UNITS_PER_SECOND: f64 = 10_000_000.0;
+    const FORWARD_SEEK_THRESHOLD_HNS: i64 = (UNITS_PER_SECOND as i64) * 4;
+    const PREFETCH_QUEUE_CAPACITY: usize = 6;
+    const FRAME_POOL_CAPACITY: usize = 10;
+
+    struct DxvaContext {
+        _device: ID3D11Device,
+        manager: IMFDXGIDeviceManager,
+    }
+
+    unsafe fn create_dxva_context() -> Option<DxvaContext> {
+        let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let mut device = None;
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            windows::Win32::Foundation::HMODULE::default(),
+            flags,
+            Some(&feature_levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+        .ok()?;
+        let device = device?;
+        if let Ok(multithread) = device.cast::<ID3D10Multithread>() {
+            let _ = multithread.SetMultithreadProtected(true);
+        }
+        let mut reset_token = 0u32;
+        let mut manager = None;
+        MFCreateDXGIDeviceManager(&mut reset_token, &mut manager).ok()?;
+        let manager = manager?;
+        manager.ResetDevice(&device, reset_token).ok()?;
+        Some(DxvaContext {
+            _device: device,
+            manager,
+        })
+    }
 
     pub fn run(
         path: PathBuf,
@@ -541,8 +619,9 @@ mod backend {
                 return;
             }
 
-            let pool = crate::video::frame_pool::FramePool::new(2);
-            let Some((mut reader, info, initial_frame)) = open_reader_with_fallback(&path, &pool)
+            let pool = crate::video::frame_pool::FramePool::new(FRAME_POOL_CAPACITY);
+            let Some((mut reader, info, initial_frame)) =
+                open_reader_with_fallback(&path, &pool, initial_max_decode_size)
             else {
                 let _ = info_tx.try_send(None);
                 let _ = MFShutdown();
@@ -561,10 +640,34 @@ mod backend {
             let mut cursor = DecodeCursor {
                 current: initial_frame,
                 next: None,
+                lookahead: std::collections::VecDeque::new(),
             };
-            let preview_pool = crate::video::frame_pool::FramePool::new(2);
+            let preview_pool = crate::video::frame_pool::FramePool::new(FRAME_POOL_CAPACITY);
             let mut max_decode_size = initial_max_decode_size;
-            while let Ok(command) = commands.recv() {
+            let mut playback_active = false;
+            let mut prefetch_eof = false;
+            loop {
+                let command = if playback_active
+                    && !prefetch_eof
+                    && cursor.lookahead.len() < PREFETCH_QUEUE_CAPACITY
+                    && cursor.current.is_some()
+                {
+                    match commands.try_recv() {
+                        Ok(command) => command,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            if !reader.prefetch_next(info, &mut cursor, &pool) {
+                                prefetch_eof = true;
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    match commands.recv() {
+                        Ok(command) => command,
+                        Err(_) => break,
+                    }
+                };
                 let FrameCommand {
                     position,
                     reply,
@@ -577,20 +680,38 @@ mod backend {
                         cursor.clear();
                         pool.clear();
                         preview_pool.clear();
+                        prefetch_eof = false;
                         continue;
                     }
                     Command::SetMaxDecodeSize(next) => {
-                        max_decode_size = next;
-                        preview_pool.clear();
+                        if max_decode_size != next {
+                            max_decode_size = next;
+                            preview_pool.clear();
+                            if reader.output_size != next
+                                && reader.try_reconfigure_output_size(&path, info, next)
+                            {
+                                cursor.clear();
+                                prefetch_eof = false;
+                            }
+                        }
+                        continue;
+                    }
+                    Command::SetPlaybackActive(active) => {
+                        playback_active = active;
+                        if active {
+                            prefetch_eof = false;
+                        }
                         continue;
                     }
                 };
-                if abandoned.is_closed()
-                    || cancelled.as_ref().is_some_and(FrameCancellation::is_closed)
-                    || superseded
-                        .as_ref()
-                        .is_some_and(FrameCancellation::is_closed)
-                {
+                let is_interrupted = || {
+                    abandoned.is_closed()
+                        || cancelled.as_ref().is_some_and(FrameCancellation::is_closed)
+                        || superseded
+                            .as_ref()
+                            .is_some_and(FrameCancellation::is_closed)
+                };
+                if is_interrupted() {
                     reply.send(None);
                     continue;
                 }
@@ -607,14 +728,20 @@ mod backend {
                         (resolved != (info.width, info.height)).then_some(resolved)
                     }),
                 };
+                if target_size != reader.output_size
+                    && reader.try_reconfigure_output_size(&path, info, target_size)
+                {
+                    cursor.clear();
+                }
                 let frame = reader
-                    .read_frame(&path, time, info, &mut cursor, &pool)
+                    .read_frame(&path, time, info, &mut cursor, &pool, &is_interrupted)
                     .map(|frame| match target_size {
                         Some((width, height)) if (width, height) != (frame.width, frame.height) => {
                             downscale_bgra_frame(&frame, width, height, &preview_pool)
                         }
                         _ => frame,
                     });
+                prefetch_eof = false;
                 reply.send(frame);
             }
 
@@ -626,10 +753,87 @@ mod backend {
 
     struct ActiveReader {
         source: IMFSourceReader,
+        _dxva: Option<DxvaContext>,
+        output_size: Option<(u32, u32)>,
+        failed_output_size: Option<(u32, u32)>,
+        frame_info: VideoInfo,
         hardware: bool,
     }
 
     impl ActiveReader {
+        unsafe fn try_reconfigure_output_size(
+            &mut self,
+            path: &Path,
+            info: VideoInfo,
+            target_size: Option<(u32, u32)>,
+        ) -> bool {
+            let resolved = target_size
+                .map(|limit| resolve_decode_dimensions(info.width, info.height, Some(limit)));
+            let requested = resolved.filter(|&size| size != (info.width, info.height));
+            if self.output_size == requested {
+                return false;
+            }
+            if requested.is_some() && self.failed_output_size == requested {
+                return false;
+            }
+            if let Some((source, dxva, frame_info)) =
+                open_reader_with_mode(path, self.hardware, requested)
+            {
+                self.source = source;
+                self._dxva = dxva;
+                self.output_size = requested;
+                self.failed_output_size = None;
+                self.frame_info = frame_info;
+                return true;
+            }
+            self.failed_output_size = requested;
+            false
+        }
+
+        unsafe fn prefetch_next(
+            &mut self,
+            info: VideoInfo,
+            cursor: &mut DecodeCursor,
+            pool: &crate::video::frame_pool::FramePool,
+        ) -> bool {
+            let frame_info = if self.frame_info.is_valid() {
+                self.frame_info
+            } else {
+                info
+            };
+            let mut stream_flags = 0u32;
+            let mut timestamp = 0i64;
+            let mut sample: Option<IMFSample> = None;
+            if self
+                .source
+                .ReadSample(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    0,
+                    None,
+                    Some(&mut stream_flags),
+                    Some(&mut timestamp),
+                    Some(&mut sample),
+                )
+                .is_err()
+            {
+                return false;
+            }
+            if stream_flags
+                & (MF_SOURCE_READERF_ERROR.0 as u32 | MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)
+                != 0
+            {
+                return false;
+            }
+            let Some(sample) = sample else {
+                return true;
+            };
+            let Some(frame) = copy_sample(&sample, frame_info, pool) else {
+                return false;
+            };
+            cursor.lookahead.push_back(TimedFrame { timestamp, frame });
+            true
+        }
+
         unsafe fn read_frame(
             &mut self,
             path: &Path,
@@ -637,49 +841,109 @@ mod backend {
             info: VideoInfo,
             cursor: &mut DecodeCursor,
             pool: &crate::video::frame_pool::FramePool,
+            is_interrupted: &dyn Fn() -> bool,
         ) -> Option<DecodedFrame> {
-            let frame = read_frame(&self.source, time, info, cursor, pool);
-            if frame.is_some() || !self.hardware {
+            let frame_info = if self.frame_info.is_valid() {
+                self.frame_info
+            } else {
+                info
+            };
+            let frame = read_frame(
+                &self.source,
+                time,
+                info,
+                frame_info,
+                cursor,
+                pool,
+                is_interrupted,
+            );
+            if frame.is_some() || is_interrupted() || !self.hardware {
                 return frame;
             }
-            self.source = open_reader_with_mode(path, false)?;
+            let (source, dxva, sw_info) = open_reader_with_mode(path, false, self.output_size)?;
+            self.source = source;
+            self._dxva = dxva;
+            self.frame_info = sw_info;
             self.hardware = false;
             cursor.clear();
-            read_frame(&self.source, time, info, cursor, pool)
+            read_frame(
+                &self.source,
+                time,
+                info,
+                sw_info,
+                cursor,
+                pool,
+                is_interrupted,
+            )
         }
     }
 
     unsafe fn open_reader_with_fallback(
         path: &Path,
         pool: &crate::video::frame_pool::FramePool,
+        initial_max_size: Option<(u32, u32)>,
     ) -> Option<(ActiveReader, VideoInfo, Option<TimedFrame>)> {
-        if let Some(source) = open_reader_with_mode(path, true) {
-            let mut info = describe(&source);
+        if let Some((source, dxva, mut info)) = open_reader_with_mode(path, true, None) {
+            let desired = initial_max_size.and_then(|limit| {
+                let resolved = resolve_decode_dimensions(info.width, info.height, Some(limit));
+                (resolved != (info.width, info.height)).then_some(resolved)
+            });
+            let (source, dxva, output_size, frame_info) = match desired {
+                Some(size) => match open_reader_with_mode(path, true, Some(size)) {
+                    Some((scaled_source, scaled_dxva, scaled_info)) => {
+                        (scaled_source, scaled_dxva, Some(size), scaled_info)
+                    }
+                    None => (source, dxva, None, info),
+                },
+                None => (source, dxva, None, info),
+            };
+            let mut probe_info = frame_info;
             let initial = info
                 .is_valid()
-                .then(|| probe_initial_frame(&source, &mut info, pool))
+                .then(|| probe_initial_frame(&source, &mut probe_info, pool))
                 .flatten();
             if let Some(initial) = initial {
+                if output_size.is_none() && probe_info.is_valid() {
+                    info = probe_info;
+                }
                 let reader = ActiveReader {
                     source,
+                    _dxva: dxva,
+                    output_size,
+                    failed_output_size: (output_size.is_none() && desired.is_some())
+                        .then_some(desired)
+                        .flatten(),
+                    frame_info: probe_info,
                     hardware: true,
                 };
                 return Some((reader, info, Some(initial)));
             }
         }
-        let source = open_reader_with_mode(path, false)?;
-        let info = describe(&source);
+        let (source, dxva, info) = open_reader_with_mode(path, false, None)?;
         let reader = ActiveReader {
             source,
+            _dxva: dxva,
+            output_size: None,
+            failed_output_size: None,
+            frame_info: info,
             hardware: false,
         };
         Some((reader, info, None))
     }
 
-    unsafe fn open_reader_with_mode(path: &Path, hardware: bool) -> Option<IMFSourceReader> {
+    unsafe fn open_reader_with_mode(
+        path: &Path,
+        hardware: bool,
+        scaled_size: Option<(u32, u32)>,
+    ) -> Option<(IMFSourceReader, Option<DxvaContext>, VideoInfo)> {
+        let dxva = if hardware {
+            create_dxva_context()
+        } else {
+            None
+        };
         let attributes = {
             let mut attributes: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut attributes, 3).ok()?;
+            MFCreateAttributes(&mut attributes, 4).ok()?;
             let attributes = attributes?;
             attributes
                 .SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)
@@ -691,6 +955,9 @@ mod backend {
                 attributes
                     .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
                     .ok()?;
+                if let Some(ctx) = dxva.as_ref() {
+                    let _ = attributes.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &ctx.manager);
+                }
             } else {
                 attributes
                     .SetUINT32(&MF_SOURCE_READER_DISABLE_DXVA, 1)
@@ -715,14 +982,18 @@ mod backend {
         let native = reader
             .GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0)
             .ok()?;
-        if let Some(size) = visible_frame_size(&native) {
+        if let Some((width, height)) = scaled_size {
+            let packed = (u64::from(width) << 32) | u64::from(height);
+            output.SetUINT64(&MF_MT_FRAME_SIZE, packed).ok()?;
+        } else if let Some(size) = visible_frame_size(&native) {
             output.SetUINT64(&MF_MT_FRAME_SIZE, size).ok()?;
         }
         reader
             .SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &output)
             .ok()?;
 
-        Some(reader)
+        let info = describe(&reader);
+        Some((reader, dxva, info))
     }
 
     unsafe fn visible_frame_size(media_type: &IMFMediaType) -> Option<u64> {
@@ -820,13 +1091,14 @@ mod backend {
     struct DecodeCursor {
         current: Option<TimedFrame>,
         next: Option<TimedFrame>,
+        lookahead: std::collections::VecDeque<TimedFrame>,
     }
 
     impl DecodeCursor {
         fn needs_seek(&self, position: i64) -> bool {
             self.current.as_ref().is_none_or(|current| {
                 position < current.timestamp
-                    || position.saturating_sub(current.timestamp) > UNITS_PER_SECOND as i64 / 2
+                    || position.saturating_sub(current.timestamp) > FORWARD_SEEK_THRESHOLD_HNS
             })
         }
 
@@ -845,9 +1117,32 @@ mod backend {
             self.next = frame;
         }
 
+        fn drain_lookahead(&mut self, position: i64, tolerance: i64) {
+            let upper = position.saturating_add(tolerance);
+            if self
+                .next
+                .as_ref()
+                .is_some_and(|next| next.timestamp <= upper)
+            {
+                let next = self.next.take();
+                self.current = next;
+            }
+            while let Some(front) = self.lookahead.front() {
+                if front.timestamp <= upper {
+                    self.current = self.lookahead.pop_front();
+                } else {
+                    if self.next.is_none() {
+                        self.next = self.lookahead.pop_front();
+                    }
+                    break;
+                }
+            }
+        }
+
         fn clear(&mut self) {
             self.replace_current(None);
             self.replace_next(None);
+            self.lookahead.clear();
         }
     }
 
@@ -865,8 +1160,10 @@ mod backend {
         reader: &IMFSourceReader,
         time: f64,
         info: VideoInfo,
+        frame_info: VideoInfo,
         cursor: &mut DecodeCursor,
         pool: &crate::video::frame_pool::FramePool,
+        is_interrupted: &dyn Fn() -> bool,
     ) -> Option<DecodedFrame> {
         const TIMESTAMP_TOLERANCE: i64 = 100;
         let position = (bounded_time(time, info) * UNITS_PER_SECOND).round() as i64;
@@ -875,14 +1172,7 @@ mod backend {
             cursor.clear();
         }
 
-        if cursor
-            .next
-            .as_ref()
-            .is_some_and(|next| next.timestamp <= position.saturating_add(TIMESTAMP_TOLERANCE))
-        {
-            let next = cursor.next.take();
-            cursor.replace_current(next);
-        }
+        cursor.drain_lookahead(position, TIMESTAMP_TOLERANCE);
         if cursor
             .next
             .as_ref()
@@ -898,6 +1188,9 @@ mod backend {
         let mut candidate = None;
         let mut retried_tail = false;
         loop {
+            if is_interrupted() {
+                return None;
+            }
             let mut stream_flags = 0u32;
             let mut timestamp = 0i64;
             let mut sample: Option<IMFSample> = None;
@@ -917,7 +1210,7 @@ mod backend {
             }
             if stream_flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 if let Some((timestamp, sample)) = candidate {
-                    let frame = copy_sample(&sample, info, pool)?;
+                    let frame = copy_sample(&sample, frame_info, pool)?;
                     cursor.replace_current(Some(TimedFrame { timestamp, frame }));
                     cursor.replace_next(None);
                 } else if !retried_tail && cursor.frame().is_none() && info.duration > 0.0 {
@@ -936,15 +1229,15 @@ mod backend {
             };
             if timestamp > position.saturating_add(TIMESTAMP_TOLERANCE) {
                 if let Some((timestamp, sample)) = candidate {
-                    let frame = copy_sample(&sample, info, pool)?;
+                    let frame = copy_sample(&sample, frame_info, pool)?;
                     cursor.replace_current(Some(TimedFrame { timestamp, frame }));
                 }
-                let frame = copy_sample(&sample, info, pool)?;
+                let frame = copy_sample(&sample, frame_info, pool)?;
                 cursor.replace_next(Some(TimedFrame { timestamp, frame }));
                 return cursor.frame();
             }
             if timestamp >= position.saturating_sub(TIMESTAMP_TOLERANCE) {
-                let frame = copy_sample(&sample, info, pool)?;
+                let frame = copy_sample(&sample, frame_info, pool)?;
                 cursor.replace_current(Some(TimedFrame { timestamp, frame }));
                 cursor.replace_next(None);
                 return cursor.frame();
@@ -1080,6 +1373,7 @@ mod backend {
             let cursor = DecodeCursor {
                 current: Some(timed_frame(28_000_000, 1)),
                 next: Some(timed_frame(30_000_000, 2)),
+                lookahead: std::collections::VecDeque::new(),
             };
             assert!(!cursor.needs_seek(29_000_000));
             assert_eq!(cursor.frame().expect("frame").bgra[0], 1);
@@ -1090,9 +1384,10 @@ mod backend {
             let cursor = DecodeCursor {
                 current: Some(timed_frame(10_000_000, 1)),
                 next: None,
+                lookahead: std::collections::VecDeque::new(),
             };
             assert!(cursor.needs_seek(9_000_000));
-            assert!(cursor.needs_seek(16_000_000));
+            assert!(cursor.needs_seek(51_000_000));
         }
 
         #[test]
@@ -1142,14 +1437,19 @@ mod backend {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+                let (source, dxva, info) = open_reader_with_mode(&path, false, None).unwrap();
                 let mut reader = ActiveReader {
-                    source: open_reader_with_mode(&path, false).unwrap(),
+                    source,
+                    _dxva: dxva,
+                    output_size: None,
+                    failed_output_size: None,
+                    frame_info: info,
                     hardware: true,
                 };
-                let info = describe(&reader.source);
                 let mut cursor = DecodeCursor {
                     current: None,
                     next: None,
+                    lookahead: std::collections::VecDeque::new(),
                 };
                 let mut media_source = std::ptr::null_mut();
                 reader
@@ -1162,9 +1462,14 @@ mod backend {
                     )
                     .unwrap();
                 IMFMediaSource::from_raw(media_source).Shutdown().unwrap();
-                assert!(read_frame(&reader.source, 0.1, info, &mut cursor, &pool).is_none());
+                assert!(
+                    read_frame(&reader.source, 0.1, info, info, &mut cursor, &pool, &|| {
+                        false
+                    })
+                    .is_none()
+                );
 
-                let frame = reader.read_frame(&path, 0.1, info, &mut cursor, &pool);
+                let frame = reader.read_frame(&path, 0.1, info, &mut cursor, &pool, &|| false);
 
                 assert_eq!(
                     frame.map(|frame| (frame.width, frame.height)),
@@ -1269,6 +1574,9 @@ mod backend {
                 }
                 Command::SetMaxDecodeSize(next) => {
                     max_decode_size = next;
+                    continue;
+                }
+                Command::SetPlaybackActive(_) => {
                     continue;
                 }
             };
@@ -2740,7 +3048,9 @@ mod tests {
     fn expect_frame(command: Command) -> FrameCommand {
         match command {
             Command::Frame(command) => command,
-            Command::ReleaseFrames | Command::SetMaxDecodeSize(_) => {
+            Command::ReleaseFrames
+            | Command::SetMaxDecodeSize(_)
+            | Command::SetPlaybackActive(_) => {
                 panic!("expected a frame request")
             }
         }

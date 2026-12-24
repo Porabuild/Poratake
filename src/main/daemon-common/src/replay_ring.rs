@@ -240,18 +240,80 @@ impl ReplaySaveSnapshot {
                 .as_ref()
                 .map_or(&self.fragments[0].track_tfdts, |(_, tfdts)| tfdts),
         );
+        let mut moof_scratch = Vec::new();
+        let write_patched = |writer: &mut BufWriter<File>,
+                             bytes_written: &mut u64,
+                             raw: &mut [u8],
+                             seq: u32,
+                             tfdt: &mut HashMap<u32, u64>|
+         -> Result<(), String> {
+            patch_fragment_moof(raw, seq, tfdt);
+            writer
+                .write_all(raw)
+                .map_err(|error| format!("failed to write replay fragment: {error}"))?;
+            *bytes_written = bytes_written.saturating_add(raw.len() as u64);
+            Ok(())
+        };
         for (index, fragment) in self.fragments.iter().enumerate() {
             let sequence_number = u32::try_from(index + 1)
                 .map_err(|_| "replay fragment count exceeded u32::MAX".to_string())?;
-            let mut raw = match leading.take() {
-                Some((bytes, _)) => bytes,
-                None => fragment.storage.read_bytes()?,
-            };
-            patch_fragment_moof(&mut raw, sequence_number, &mut base_tfdt);
-            writer
-                .write_all(&raw)
-                .map_err(|error| format!("failed to write replay fragment: {error}"))?;
-            bytes_written = bytes_written.saturating_add(raw.len() as u64);
+            if let Some((mut raw, _)) = leading.take() {
+                write_patched(
+                    &mut writer,
+                    &mut bytes_written,
+                    &mut raw,
+                    sequence_number,
+                    &mut base_tfdt,
+                )?;
+                continue;
+            }
+            match &fragment.storage {
+                FragmentStorage::Ram(bytes) => {
+                    let Some((moof, moof_end)) = next_child_box(bytes, 0) else {
+                        let mut raw = bytes.as_ref().clone();
+                        write_patched(
+                            &mut writer,
+                            &mut bytes_written,
+                            &mut raw,
+                            sequence_number,
+                            &mut base_tfdt,
+                        )?;
+                        continue;
+                    };
+                    if moof.box_type != *b"moof" {
+                        writer
+                            .write_all(bytes)
+                            .map_err(|error| format!("failed to write replay fragment: {error}"))?;
+                        bytes_written = bytes_written.saturating_add(bytes.len() as u64);
+                        continue;
+                    }
+                    moof_scratch.clear();
+                    moof_scratch.extend_from_slice(&bytes[..moof_end]);
+                    patch_fragment_moof(&mut moof_scratch, sequence_number, &mut base_tfdt);
+                    writer
+                        .write_all(&moof_scratch)
+                        .map_err(|error| format!("failed to write replay fragment: {error}"))?;
+                    writer
+                        .write_all(&bytes[moof_end..])
+                        .map_err(|error| format!("failed to write replay fragment: {error}"))?;
+                    bytes_written = bytes_written.saturating_add(bytes.len() as u64);
+                }
+                FragmentStorage::Spilled(spilled) => {
+                    let mut raw = std::fs::read(&spilled.path).map_err(|error| {
+                        format!(
+                            "failed to read spilled replay fragment {}: {error}",
+                            spilled.path.display()
+                        )
+                    })?;
+                    write_patched(
+                        &mut writer,
+                        &mut bytes_written,
+                        &mut raw,
+                        sequence_number,
+                        &mut base_tfdt,
+                    )?;
+                }
+            }
         }
 
         writer
@@ -277,6 +339,7 @@ pub struct Fmp4ReplayRing {
     init_segment: Option<Arc<Vec<u8>>>,
     metadata: TrackMetadata,
     pending: Vec<u8>,
+    pending_offset: usize,
     pending_ftyp: Option<Vec<u8>>,
     pending_moof: Option<(u64, Vec<u8>)>,
     stream_position: u64,
@@ -297,6 +360,7 @@ impl Fmp4ReplayRing {
             init_segment: None,
             metadata: TrackMetadata::default(),
             pending: Vec::new(),
+            pending_offset: 0,
             pending_ftyp: None,
             pending_moof: None,
             stream_position: 0,
@@ -325,6 +389,7 @@ impl Fmp4ReplayRing {
 
     pub fn clear(&mut self) {
         self.pending.clear();
+        self.pending_offset = 0;
         self.pending_ftyp = None;
         self.pending_moof = None;
         self.stream_position = 0;
@@ -358,33 +423,49 @@ impl Fmp4ReplayRing {
         }
         self.pending.extend_from_slice(data);
         loop {
-            match parse_box_header(&self.pending) {
+            let unread = &self.pending[self.pending_offset..];
+            match parse_box_header(unread) {
                 BoxHeaderStatus::Incomplete => break,
                 BoxHeaderStatus::Valid(span) => {
-                    if self.pending.len() < span.total_len {
+                    if unread.len() < span.total_len {
                         break;
                     }
-                    let box_bytes = if span.total_len == self.pending.len() {
+                    let start = self.pending_offset;
+                    let end = start + span.total_len;
+                    let box_bytes = if end == self.pending.len() && start == 0 {
                         std::mem::take(&mut self.pending)
                     } else {
-                        self.pending.drain(..span.total_len).collect()
+                        let bytes = self.pending[start..end].to_vec();
+                        if end == self.pending.len() {
+                            self.pending.clear();
+                            self.pending_offset = 0;
+                        } else {
+                            self.pending_offset = end;
+                        }
+                        bytes
                     };
                     let position = self.stream_position;
                     self.stream_position += span.total_len as u64;
                     self.handle_top_level_box(span.box_type, position, box_bytes);
                 }
                 BoxHeaderStatus::Invalid => {
-                    if let Some(pos) = find_next_known_top_level_box(&self.pending, 1) {
-                        self.pending.drain(..pos);
+                    if let Some(pos) = find_next_known_top_level_box(unread, 1) {
+                        self.pending_offset += pos;
                         self.stream_position += pos as u64;
                         continue;
                     }
-                    let drop_len = self.pending.len().saturating_sub(7);
-                    self.pending.drain(..drop_len);
+                    let drop_len = unread.len().saturating_sub(7);
+                    self.pending_offset += drop_len;
                     self.stream_position += drop_len as u64;
                     break;
                 }
             }
+        }
+        if self.pending_offset > 0
+            && (self.pending_offset == self.pending.len() || self.pending_offset >= 64 * 1024)
+        {
+            self.pending.drain(..self.pending_offset);
+            self.pending_offset = 0;
         }
     }
 

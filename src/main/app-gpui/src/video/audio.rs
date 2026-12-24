@@ -411,17 +411,7 @@ fn smoothing_coeff(time_seconds: f64, sample_rate: f64) -> f64 {
 }
 
 fn soft_limit(sample: f32) -> f32 {
-    if !sample.is_finite() {
-        return 0.0;
-    }
-    let abs = sample.abs();
-    if abs <= VOICE_CLARITY_LIMITER_THRESHOLD {
-        return sample;
-    }
-    let headroom = 1.0 - VOICE_CLARITY_LIMITER_THRESHOLD;
-    let excess = (abs - VOICE_CLARITY_LIMITER_THRESHOLD) / headroom;
-    let limited = VOICE_CLARITY_LIMITER_THRESHOLD + headroom * excess.tanh();
-    sample.signum() * limited.min(1.0)
+    poratake_daemon_common::audio_dsp::soft_limit_with_knee(sample, VOICE_CLARITY_LIMITER_THRESHOLD)
 }
 
 #[derive(Clone, Debug)]
@@ -521,6 +511,7 @@ impl VoiceClarityFilter {
     }
 }
 
+#[cfg(test)]
 pub fn apply_voice_clarity_pcm(samples: &mut [f32], sample_rate: u32, channels: usize) {
     if samples.is_empty() || sample_rate == 0 || channels == 0 {
         return;
@@ -533,16 +524,19 @@ pub fn apply_voice_clarity_i16(samples: &mut [i16], sample_rate: u32, channels: 
     if samples.is_empty() || sample_rate == 0 || channels == 0 {
         return;
     }
-    let mut buffer: Vec<f32> = samples
-        .iter()
-        .map(|&sample| f32::from(sample) / 32768.0)
-        .collect();
-    apply_voice_clarity_pcm(&mut buffer, sample_rate, channels);
-    for (target, sample) in samples.iter_mut().zip(buffer) {
-        let clamped = (sample * 32767.0)
-            .round()
-            .clamp(f32::from(i16::MIN), f32::from(i16::MAX));
-        *target = clamped as i16;
+    let mut filter = VoiceClarityFilter::new(sample_rate, channels);
+    let chunk_len = 4_096 * channels;
+    let mut buffer = Vec::with_capacity(samples.len().min(chunk_len));
+    for chunk in samples.chunks_mut(chunk_len) {
+        buffer.clear();
+        buffer.extend(chunk.iter().map(|&sample| f32::from(sample) / 32768.0));
+        filter.process(&mut buffer);
+        for (target, sample) in chunk.iter_mut().zip(buffer.iter().copied()) {
+            let clamped = (sample * 32767.0)
+                .round()
+                .clamp(f32::from(i16::MIN), f32::from(i16::MAX));
+            *target = clamped as i16;
+        }
     }
 }
 
@@ -600,6 +594,125 @@ mod backend {
     }
 
     unsafe fn read_all(path: &Path) -> Option<Pcm> {
+        use poratake_daemon_common::audio_dsp::StereoResampler;
+
+        struct DecodedFormat {
+            sample_rate: u32,
+            channels: u32,
+            bits_per_sample: u32,
+            floating_point: bool,
+        }
+
+        unsafe fn describe_audio_format(reader: &IMFSourceReader) -> Option<DecodedFormat> {
+            let media_type = reader
+                .GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32)
+                .ok()?;
+            let subtype = media_type.GetGUID(&MF_MT_SUBTYPE).ok()?;
+            let floating_point = subtype == MFAudioFormat_Float;
+            if !floating_point && subtype != MFAudioFormat_PCM {
+                return None;
+            }
+            let sample_rate = media_type
+                .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+                .ok()?
+                .max(1);
+            let channels = media_type.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).ok()?.max(1);
+            let bits_per_sample = media_type
+                .GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)
+                .ok()?
+                .max(8);
+            Some(DecodedFormat {
+                sample_rate,
+                channels,
+                bits_per_sample,
+                floating_point,
+            })
+        }
+
+        fn read_sample_f32(chunk: &[u8], format: &DecodedFormat) -> f32 {
+            if format.floating_point && chunk.len() >= 4 {
+                return f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+            match format.bits_per_sample {
+                8 if !chunk.is_empty() => (f32::from(chunk[0]) - 128.0) / 128.0,
+                16 if chunk.len() >= 2 => {
+                    f32::from(i16::from_le_bytes([chunk[0], chunk[1]])) / 32_768.0
+                }
+                24 if chunk.len() >= 3 => {
+                    let raw = (i32::from(chunk[0])
+                        | (i32::from(chunk[1]) << 8)
+                        | (i32::from(chunk[2]) << 16))
+                        << 8
+                        >> 8;
+                    raw as f32 / 8_388_608.0
+                }
+                32 if chunk.len() >= 4 => {
+                    i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f32
+                        / 2_147_483_648.0
+                }
+                _ => 0.0,
+            }
+        }
+
+        fn decode_chunk_to_stereo(bytes: &[u8], format: &DecodedFormat, out: &mut Vec<(f32, f32)>) {
+            out.clear();
+            let bytes_per_sample = (format.bits_per_sample.div_ceil(8) as usize).max(1);
+            let channels = format.channels as usize;
+            let frame_bytes = bytes_per_sample.saturating_mul(channels);
+            if frame_bytes == 0 {
+                return;
+            }
+            let frames = bytes.len() / frame_bytes;
+            out.reserve(frames);
+            let downmix_scale = if channels > 2 {
+                1.0 / (channels as f32 * 0.5).max(1.0)
+            } else {
+                1.0
+            };
+            for frame_index in 0..frames {
+                let base = frame_index * frame_bytes;
+                let pair = match channels {
+                    1 => {
+                        let sample = read_sample_f32(&bytes[base..base + bytes_per_sample], format);
+                        (sample, sample)
+                    }
+                    2 => {
+                        let left = read_sample_f32(&bytes[base..base + bytes_per_sample], format);
+                        let right_offset = base + bytes_per_sample;
+                        let right = read_sample_f32(
+                            &bytes[right_offset..right_offset + bytes_per_sample],
+                            format,
+                        );
+                        (left, right)
+                    }
+                    _ => {
+                        let mut left =
+                            read_sample_f32(&bytes[base..base + bytes_per_sample], format);
+                        let right_offset = base + bytes_per_sample;
+                        let mut right = read_sample_f32(
+                            &bytes[right_offset..right_offset + bytes_per_sample],
+                            format,
+                        );
+                        for channel in 2..channels {
+                            let offset = base + channel * bytes_per_sample;
+                            let sample =
+                                read_sample_f32(&bytes[offset..offset + bytes_per_sample], format);
+                            match channel {
+                                2 => {
+                                    left += sample * 0.707;
+                                    right += sample * 0.707;
+                                }
+                                c if c % 2 == 0 => left += sample * 0.5,
+                                _ => right += sample * 0.5,
+                            }
+                        }
+                        (left * downmix_scale, right * downmix_scale)
+                    }
+                };
+                out.push(pair);
+            }
+        }
+
         let wide = HSTRING::from(path.as_os_str());
         let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).ok()?;
 
@@ -610,6 +723,7 @@ mod backend {
             .SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, true)
             .ok()?;
 
+        let block_align = AUDIO_CHANNELS * AUDIO_BITS_PER_SAMPLE / 8;
         let output = MFCreateMediaType().ok()?;
         output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).ok()?;
         output.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).ok()?;
@@ -622,11 +736,25 @@ mod backend {
         output
             .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AUDIO_CHANNELS)
             .ok()?;
+        output
+            .SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align)
+            .ok()?;
+        output
+            .SetUINT32(
+                &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                AUDIO_SAMPLE_RATE * block_align,
+            )
+            .ok()?;
         reader
             .SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, None, &output)
             .ok()?;
 
+        let mut format = describe_audio_format(&reader)?;
+        let mut resampler = StereoResampler::new(format.sample_rate, AUDIO_SAMPLE_RATE);
+        let mut stereo_scratch = Vec::new();
+        let mut resampled_scratch = Vec::new();
         let mut samples: Pcm = Vec::new();
+
         loop {
             let mut flags = 0u32;
             let mut sample: Option<IMFSample> = None;
@@ -640,6 +768,15 @@ mod backend {
                     Some(&mut sample),
                 )
                 .ok()?;
+            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                return (!samples.is_empty()).then_some(samples);
+            }
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                if let Some(updated) = describe_audio_format(&reader) {
+                    format = updated;
+                    resampler.reconfigure(format.sample_rate, AUDIO_SAMPLE_RATE);
+                }
+            }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 break;
             }
@@ -651,13 +788,32 @@ mod backend {
             let mut length = 0u32;
             buffer.Lock(&mut data, None, Some(&mut length)).ok()?;
             let bytes = std::slice::from_raw_parts(data, length as usize);
-            samples.extend(
-                bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|pair| i16::from_le_bytes([pair[0], pair[1]])),
-            );
+
+            let fast_pcm16_stereo = !format.floating_point
+                && format.bits_per_sample == 16
+                && format.channels == AUDIO_CHANNELS
+                && format.sample_rate == AUDIO_SAMPLE_RATE;
+            if fast_pcm16_stereo {
+                samples.extend(
+                    bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|pair| i16::from_le_bytes([pair[0], pair[1]])),
+                );
+            } else {
+                decode_chunk_to_stereo(bytes, &format, &mut stereo_scratch);
+                resampler.process(&stereo_scratch, &mut resampled_scratch);
+                samples.reserve(resampled_scratch.len() * 2);
+                for &(left, right) in &resampled_scratch {
+                    samples.push(poratake_daemon_common::audio_dsp::soft_limit_f32_to_i16(
+                        left,
+                    ));
+                    samples.push(poratake_daemon_common::audio_dsp::soft_limit_f32_to_i16(
+                        right,
+                    ));
+                }
+            }
             let _ = buffer.Unlock();
         }
 

@@ -184,10 +184,19 @@ pub(super) fn encode(
     )?;
 
     if let Some(samples) = audio_track {
-        encoder.write_audio(
-            audio::to_bytes(&samples),
-            audio_offset(first_frame_duration),
-        )?;
+        const AUDIO_CHUNK_FRAMES: usize = 45 * 1_024;
+        let channels = AUDIO_CHANNELS as usize;
+        let chunk_samples = AUDIO_CHUNK_FRAMES * channels;
+        let start_offset = audio_offset(first_frame_duration);
+        let mut emitted_frames = 0_u64;
+        for chunk in samples.chunks(chunk_samples) {
+            let offset_hns = start_offset.saturating_add(
+                (u128::from(emitted_frames) * 10_000_000u128 + u128::from(AUDIO_SAMPLE_RATE / 2))
+                    .saturating_div(u128::from(AUDIO_SAMPLE_RATE)) as i64,
+            );
+            encoder.write_audio(audio::to_bytes(chunk), offset_hns)?;
+            emitted_frames = emitted_frames.saturating_add((chunk.len() / channels) as u64);
+        }
     }
 
     for index in 0..session.total_frames {

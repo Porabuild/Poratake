@@ -871,6 +871,21 @@ fn instant_replay_items() -> Vec<Item> {
             |config, value| config.recording.instant_replay.enabled = value,
             feature = Feature::InstantReplay
         ),
+        select!(
+            "recording.instantReplay.captureMode",
+            Category::InstantReplay,
+            "Replay",
+            "Capture source",
+            "Record the full display by default, or follow the active window",
+            "instant replay capture source display fullscreen active window game",
+            OptionSource::Static(video_settings::REPLAY_CAPTURE_MODES),
+            |config| config.recording.instant_replay.capture_mode.clone(),
+            |config, value| {
+                config.recording.instant_replay.capture_mode = value.to_string();
+                config.recording.normalize();
+            },
+            feature = Feature::InstantReplayActiveWindow
+        ),
         Item {
             id: "recording.instantReplay.durationSeconds",
             category: Category::InstantReplay,
@@ -1402,7 +1417,14 @@ mod tests {
             assert_eq!(item.section, section);
             assert_eq!(item.feature, Some(Feature::InstantReplay));
         }
-        assert_eq!(all.len(), 7);
+        let capture_mode_item = find("recording.instantReplay.captureMode");
+        assert_eq!(capture_mode_item.category, Category::InstantReplay);
+        assert_eq!(capture_mode_item.section, "Replay");
+        assert_eq!(
+            capture_mode_item.feature,
+            Some(Feature::InstantReplayActiveWindow)
+        );
+        assert_eq!(all.len(), 8);
 
         let Control::Slider { set: set_len, .. } =
             &find("recording.instantReplay.durationSeconds").control

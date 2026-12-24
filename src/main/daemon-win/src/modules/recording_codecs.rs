@@ -95,7 +95,15 @@ pub fn probe_capabilities() -> ScreenRecorderCapabilities {
     }
 }
 
+static CACHED_ENCODERS: std::sync::Mutex<Option<Vec<EncoderCapability>>> =
+    std::sync::Mutex::new(None);
+
 fn probe_encoders_with_mf() -> Vec<EncoderCapability> {
+    if let Ok(guard) = CACHED_ENCODERS.lock()
+        && let Some(cached) = guard.as_ref()
+    {
+        return cached.clone();
+    }
     let Ok(apartment) = ProbeComApartment::initialize() else {
         return Vec::new();
     };
@@ -110,6 +118,11 @@ fn probe_encoders_with_mf() -> Vec<EncoderCapability> {
 }
 
 pub fn probe_encoders_in_mf() -> Vec<EncoderCapability> {
+    if let Ok(guard) = CACHED_ENCODERS.lock()
+        && let Some(cached) = guard.as_ref()
+    {
+        return cached.clone();
+    }
     let mut encoders = Vec::new();
     for codec in [
         WindowsVideoCodec::Av1,
@@ -140,6 +153,11 @@ pub fn probe_encoders_in_mf() -> Vec<EncoderCapability> {
                 max_fps: None,
             });
         }
+    }
+    if !encoders.is_empty()
+        && let Ok(mut guard) = CACHED_ENCODERS.lock()
+    {
+        *guard = Some(encoders.clone());
     }
     encoders
 }

@@ -406,19 +406,24 @@ impl VideoEditorWindow {
         });
     }
 
+    fn source_dimensions(&self) -> (f64, f64) {
+        self.source
+            .as_ref()
+            .and_then(|source| source.try_lock())
+            .map(|source| {
+                let info = source.info();
+                (info.width as f64, info.height as f64)
+            })
+            .or(self.composition_size)
+            .unwrap_or((1920.0, 1080.0))
+    }
+
     pub fn open_data_editor(&mut self, kind: data_editor::DataKind, cx: &mut Context<Self>) {
         self.flush_pending_state();
         let Some(project) = self.path.clone() else {
             return;
         };
-        let (width, height) = self
-            .source
-            .as_ref()
-            .map(|source| {
-                let info = source.lock().info();
-                (info.width as f64, info.height as f64)
-            })
-            .unwrap_or((1920.0, 1080.0));
+        let (width, height) = self.source_dimensions();
         let duration = self.total_duration();
         self.data_editor = Some(data_editor::DataEditor::open(
             kind, &project, width, height, duration, cx,
@@ -435,14 +440,7 @@ impl VideoEditorWindow {
         let Some(editor) = self.data_editor.as_ref() else {
             return;
         };
-        let (width, height) = self
-            .source
-            .as_ref()
-            .map(|source| {
-                let info = source.lock().info();
-                (info.width as f64, info.height as f64)
-            })
-            .unwrap_or((1920.0, 1080.0));
+        let (width, height) = self.source_dimensions();
         let value = editor.kind.template(width, height, self.total_duration());
         let field = editor.field.clone();
         field.update(cx, |field, cx| {
