@@ -670,7 +670,7 @@ pub fn to_render_image(pixmap: &Pixmap) -> Option<Arc<gpui::RenderImage>> {
     to_render_image_with_alpha(pixmap, true)
 }
 
-#[cfg(any(test, feature = "parity"))]
+#[cfg(any(test, all(feature = "parity", any(windows, target_os = "macos"))))]
 pub fn to_render_image_opaque(pixmap: &Pixmap) -> Option<Arc<gpui::RenderImage>> {
     to_render_image_with_alpha(pixmap, false)
 }
