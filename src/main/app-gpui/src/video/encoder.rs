@@ -459,23 +459,32 @@ mod backend {
         set_frame_size(&input, settings.width, settings.height)?;
         set_ratio(&input, &MF_MT_FRAME_RATE, settings.frame_rate.max(1), 1)?;
         set_ratio(&input, &MF_MT_PIXEL_ASPECT_RATIO, 1, 1)?;
-        let mut params: Option<IMFAttributes> = None;
-        let _ = MFCreateAttributes(&mut params, 2);
-        let configured = params.as_ref().and_then(|attrs| {
-            let _ = attrs.SetUINT32(
-                &CODECAPI_AVEncCommonRateControlMode,
-                eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
-            );
-            let _ = attrs.SetUINT32(&CODECAPI_AVEncMPVGOPSize, settings.frame_rate.max(1) * 2);
-            writer.SetInputMediaType(stream, &input, attrs).ok()
-        });
-        if configured.is_none() {
-            writer
-                .SetInputMediaType(stream, &input, None)
-                .map_err(mf_error)?;
-        }
+        let parameters = encoding_parameters(settings.frame_rate)?;
+        writer
+            .SetInputMediaType(stream, &input, &parameters)
+            .or_else(|_| writer.SetInputMediaType(stream, &input, None))
+            .map_err(mf_error)?;
 
         Ok(stream)
+    }
+
+    unsafe fn encoding_parameters(frame_rate: u32) -> Result<IMFAttributes, String> {
+        let mut parameters: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut parameters, 3).map_err(mf_error)?;
+        let parameters = parameters.ok_or_else(|| "no encoding parameters".to_string())?;
+        parameters
+            .SetUINT32(
+                &CODECAPI_AVEncCommonRateControlMode,
+                eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
+            )
+            .map_err(mf_error)?;
+        parameters
+            .SetUINT32(&CODECAPI_AVEncMPVGOPSize, frame_rate.max(1) * 2)
+            .map_err(mf_error)?;
+        parameters
+            .SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0)
+            .map_err(mf_error)?;
+        Ok(parameters)
     }
 
     unsafe fn add_audio_stream(writer: &IMFSinkWriter) -> Result<u32, String> {
@@ -585,6 +594,25 @@ mod backend {
 
     fn mf_error(error: windows::core::Error) -> String {
         format!("Media Foundation error: {error}")
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn encoding_parameters_disable_b_frames() {
+            unsafe {
+                let parameters = encoding_parameters(30).unwrap();
+                assert_eq!(
+                    parameters
+                        .GetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount)
+                        .unwrap(),
+                    0
+                );
+                assert_eq!(parameters.GetUINT32(&CODECAPI_AVEncMPVGOPSize).unwrap(), 60);
+            }
+        }
     }
 }
 

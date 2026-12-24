@@ -270,6 +270,7 @@ enum Command {
     Frame(FrameCommand),
     ReleaseFrames,
     SetMaxDecodeSize(Option<(u32, u32)>),
+    #[cfg(windows)]
     SetPlaybackActive(bool),
 }
 
@@ -399,9 +400,13 @@ impl VideoDecoder {
             .send(Command::SetMaxDecodeSize(max_decode_size));
     }
 
+    #[cfg(windows)]
     pub fn set_playback_active(&self, active: bool) {
         let _ = self.commands.send(Command::SetPlaybackActive(active));
     }
+
+    #[cfg(not(windows))]
+    pub fn set_playback_active(&self, _active: bool) {}
 
     pub fn info(&self) -> VideoInfo {
         self.info
@@ -1574,9 +1579,6 @@ mod backend {
                 }
                 Command::SetMaxDecodeSize(next) => {
                     max_decode_size = next;
-                    continue;
-                }
-                Command::SetPlaybackActive(_) => {
                     continue;
                 }
             };
@@ -3046,14 +3048,10 @@ mod tests {
     }
 
     fn expect_frame(command: Command) -> FrameCommand {
-        match command {
-            Command::Frame(command) => command,
-            Command::ReleaseFrames
-            | Command::SetMaxDecodeSize(_)
-            | Command::SetPlaybackActive(_) => {
-                panic!("expected a frame request")
-            }
-        }
+        let Command::Frame(command) = command else {
+            panic!("expected a frame request")
+        };
+        command
     }
 
     #[test]
