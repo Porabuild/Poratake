@@ -615,7 +615,7 @@ jobs:
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: bun run drive capture-screen
+        run: bun run drive capture-screen --no-build
 
       - name: Preserve visual evidence
         if: always()
