@@ -11,6 +11,7 @@ use crate::render::blur;
 pub const MAX_SHADOW_SURFACE_SIZE: u32 = 16_384;
 const MAX_CACHED_SHADOW_PIXELS: u64 = 4096 * 2560;
 const SHADOW_CACHE_CAPACITY: usize = 2;
+const NINE_SLICE_SHADOW_CACHE_CAPACITY: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shadow {
@@ -35,21 +36,79 @@ impl ShadowRaster {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 enum ShadowShape {
     Path(Path, FillRule),
     Pixmap(Transform),
 }
 
+#[derive(Clone)]
 struct CachedShadow {
     raster: ShadowRaster,
     shape: ShadowShape,
-    pixels: Pixmap,
+    pixels: Arc<Pixmap>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NineSliceKey {
+    width_bits: u32,
+    height_bits: u32,
+    fraction_x_bits: u32,
+    fraction_y_bits: u32,
+    radius_bits: u32,
+    shadow_color_bits: [u32; 4],
+    shadow_blur_bits: u32,
+    shadow_offset_x_bits: u32,
+    shadow_offset_y_bits: u32,
+}
+
+impl NineSliceKey {
+    fn new(
+        width: f32,
+        height: f32,
+        fraction_x: f32,
+        fraction_y: f32,
+        radius: f32,
+        shadow: Shadow,
+    ) -> Self {
+        Self {
+            width_bits: width.to_bits(),
+            height_bits: height.to_bits(),
+            fraction_x_bits: fraction_x.to_bits(),
+            fraction_y_bits: fraction_y.to_bits(),
+            radius_bits: radius.to_bits(),
+            shadow_color_bits: [
+                shadow.color.red().to_bits(),
+                shadow.color.green().to_bits(),
+                shadow.color.blue().to_bits(),
+                shadow.color.alpha().to_bits(),
+            ],
+            shadow_blur_bits: shadow.blur.to_bits(),
+            shadow_offset_x_bits: shadow.offset_x.to_bits(),
+            shadow_offset_y_bits: shadow.offset_y.to_bits(),
+        }
+    }
+}
+
+struct NineSliceTile {
+    pixels: Pixmap,
+    column: usize,
+    row: usize,
+}
+
+#[derive(Clone)]
+struct CachedNineSliceShadow {
+    key: NineSliceKey,
+    outer: u32,
+    target_x: [u32; 4],
+    target_y: [u32; 4],
+    tiles: Arc<[NineSliceTile]>,
+}
+
+#[derive(Clone, Default)]
 pub(crate) struct ShadowCache {
     entries: VecDeque<CachedShadow>,
+    nine_slice_entries: VecDeque<CachedNineSliceShadow>,
 }
 
 impl ShadowCache {
@@ -64,16 +123,63 @@ impl ShadowCache {
             .iter()
             .position(|entry| entry.raster == raster && entry.shape == shape)
         {
-            return Some(&self.entries[index].pixels);
+            return Some(self.entries[index].pixels.as_ref());
         }
         self.make_room(raster.pixel_count());
-        let pixels = render()?;
+        let pixels = Arc::new(render()?);
         self.entries.push_front(CachedShadow {
             raster,
             shape,
             pixels,
         });
-        Some(&self.entries[0].pixels)
+        Some(self.entries[0].pixels.as_ref())
+    }
+
+    fn nine_slice(
+        &mut self,
+        key: NineSliceKey,
+        render: impl FnOnce() -> Option<CachedNineSliceShadow>,
+    ) -> Option<&CachedNineSliceShadow> {
+        if let Some(index) = self
+            .nine_slice_entries
+            .iter()
+            .position(|entry| entry.key == key)
+        {
+            return Some(&self.nine_slice_entries[index]);
+        }
+        let built = render()?;
+        if self.nine_slice_entries.len() == NINE_SLICE_SHADOW_CACHE_CAPACITY {
+            self.nine_slice_entries.pop_back();
+        }
+        self.nine_slice_entries.push_front(built);
+        Some(&self.nine_slice_entries[0])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nine_slice_entries(&self) -> usize {
+        self.nine_slice_entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn full_entries(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_entries(&self, other: &Self) -> bool {
+        let full_shared = self
+            .entries
+            .iter()
+            .zip(other.entries.iter())
+            .all(|(a, b)| Arc::ptr_eq(&a.pixels, &b.pixels))
+            && self.entries.len() == other.entries.len();
+        let nine_shared = self
+            .nine_slice_entries
+            .iter()
+            .zip(other.nine_slice_entries.iter())
+            .all(|(a, b)| Arc::ptr_eq(&a.tiles, &b.tiles))
+            && self.nine_slice_entries.len() == other.nine_slice_entries.len();
+        full_shared && nine_shared
     }
 
     fn make_room(&mut self, incoming: u64) {
@@ -302,6 +408,17 @@ impl Canvas {
         blend: BlendMode,
     ) {
         self.fill_path_with_shadow_cache(path, color, fill_rule, blend, None);
+    }
+
+    pub(crate) fn paint_rounded_rect_shadow_with_cache(
+        &mut self,
+        rect: (f32, f32, f32, f32),
+        radius: f32,
+        shadow: Shadow,
+        fill: Color,
+        cache: &mut ShadowCache,
+    ) -> Option<()> {
+        paint_rounded_shadow_impl(self, rect, radius, shadow, fill, Some(cache))
     }
 
     pub(crate) fn fill_path_with_shadow_cache(
@@ -1145,19 +1262,32 @@ pub fn rounded_rect_path(x: f32, y: f32, width: f32, height: f32, radius: f32) -
     builder.finish()
 }
 
-pub fn paint_rounded_shadow(
-    canvas: &mut Canvas,
-    rect: (f32, f32, f32, f32),
+struct NineSlicePlan {
+    outer: u32,
+    inner: u32,
+    content_width: f32,
+    content_height: f32,
+    fraction_x: f32,
+    fraction_y: f32,
+    patch_width: u32,
+    patch_height: u32,
+    target_width: u32,
+    target_height: u32,
+    use_nine_slice: bool,
+}
+
+fn plan_nine_slice(
+    canvas: &Canvas,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
     radius: f32,
     shadow: Shadow,
-    fill: Color,
-) -> Option<()> {
-    let (x, y, width, height) = rect;
-    let path = rounded_rect_path(x, y, width, height, radius)?;
+) -> NineSlicePlan {
     let spread = blur::box_radius(blur::sigma_for_shadow_blur(shadow.blur)) as u32 * 3 + 2;
-    let full_shadow_fits = (path.bounds().width() + spread as f32 * 2.0).ceil()
-        <= MAX_SHADOW_SURFACE_SIZE as f32
-        && (path.bounds().height() + spread as f32 * 2.0).ceil() <= MAX_SHADOW_SURFACE_SIZE as f32;
+    let full_shadow_fits = (width + spread as f32 * 2.0).ceil() <= MAX_SHADOW_SURFACE_SIZE as f32
+        && (height + spread as f32 * 2.0).ceil() <= MAX_SHADOW_SURFACE_SIZE as f32;
     let outer = spread + shadow.offset_x.abs().max(shadow.offset_y.abs()).ceil() as u32 + 2;
     let inner = radius.min(width / 2.0).min(height / 2.0).max(0.0).ceil() as u32 + outer;
     let max_content = (inner * 2 + 1) as f32;
@@ -1169,36 +1299,49 @@ pub fn paint_rounded_shadow(
     let patch_height = (fraction_y + content_height).ceil() as u32 + outer * 2;
     let target_width = (fraction_x + width).ceil() as u32 + outer * 2;
     let target_height = (fraction_y + height).ceil() as u32 + outer * 2;
-    if canvas.transform() != Transform::identity()
-        || canvas.shadow_scale != 1.0
-        || (full_shadow_fits
-            && u64::from(patch_width) * u64::from(patch_height) * 2
-                >= u64::from(target_width) * u64::from(target_height))
-    {
-        canvas.save();
-        canvas.set_shadow(Some(shadow));
-        canvas.fill_path(&path, fill, FillRule::Winding);
-        canvas.restore();
-        return Some(());
-    }
-
-    let mut patch = Canvas::new(patch_width, patch_height)?;
-    let patch_path = rounded_rect_path(
-        outer as f32 + fraction_x,
-        outer as f32 + fraction_y,
+    let use_nine_slice = canvas.transform() == Transform::identity()
+        && canvas.shadow_scale == 1.0
+        && (!full_shadow_fits
+            || u64::from(patch_width) * u64::from(patch_height) * 2
+                < u64::from(target_width) * u64::from(target_height));
+    NineSlicePlan {
+        outer,
+        inner,
         content_width,
         content_height,
+        fraction_x,
+        fraction_y,
+        patch_width,
+        patch_height,
+        target_width,
+        target_height,
+        use_nine_slice,
+    }
+}
+
+fn build_nine_slice_shadow(
+    key: NineSliceKey,
+    plan: &NineSlicePlan,
+    radius: f32,
+    shadow: Shadow,
+) -> Option<CachedNineSliceShadow> {
+    let mut patch = Canvas::new(plan.patch_width, plan.patch_height)?;
+    let patch_path = rounded_rect_path(
+        plan.outer as f32 + plan.fraction_x,
+        plan.outer as f32 + plan.fraction_y,
+        plan.content_width,
+        plan.content_height,
         radius,
     )?;
     patch.set_shadow(Some(shadow));
     patch.fill_path(&patch_path, Color::TRANSPARENT, FillRule::Winding);
     let patch = patch.into_pixmap();
-    let cap_x = (outer + inner).min(patch_width / 2);
-    let cap_y = (outer + inner).min(patch_height / 2);
-    let source_x = [0, cap_x, patch_width - cap_x, patch_width];
-    let source_y = [0, cap_y, patch_height - cap_y, patch_height];
-    let target_x = [0, cap_x, target_width - cap_x, target_width];
-    let target_y = [0, cap_y, target_height - cap_y, target_height];
+    let cap_x = (plan.outer + plan.inner).min(plan.patch_width / 2);
+    let cap_y = (plan.outer + plan.inner).min(plan.patch_height / 2);
+    let source_x = [0, cap_x, plan.patch_width - cap_x, plan.patch_width];
+    let source_y = [0, cap_y, plan.patch_height - cap_y, plan.patch_height];
+    let target_x = [0, cap_x, plan.target_width - cap_x, plan.target_width];
+    let target_y = [0, cap_y, plan.target_height - cap_y, plan.target_height];
     let mut tiles = Vec::with_capacity(9);
     for row in 0..3 {
         for column in 0..3 {
@@ -1207,29 +1350,109 @@ pub fn paint_rounded_shadow(
             if tile_width == 0 || tile_height == 0 {
                 continue;
             }
-            let tile = patch.clone_rect(tiny_skia::IntRect::from_xywh(
+            let pixels = patch.clone_rect(tiny_skia::IntRect::from_xywh(
                 source_x[column] as i32,
                 source_y[row] as i32,
                 tile_width,
                 tile_height,
             )?)?;
-            tiles.push((tile, column, row));
+            tiles.push(NineSliceTile {
+                pixels,
+                column,
+                row,
+            });
         }
     }
+    Some(CachedNineSliceShadow {
+        key,
+        outer: plan.outer,
+        target_x,
+        target_y,
+        tiles: Arc::from(tiles),
+    })
+}
+
+fn draw_nine_slice_tiles(canvas: &mut Canvas, x: f32, y: f32, cached: &CachedNineSliceShadow) {
+    let base_x = x.floor() - cached.outer as f32;
+    let base_y = y.floor() - cached.outer as f32;
     canvas.save();
     canvas.set_shadow(None);
-    for (tile, column, row) in tiles {
+    for tile in cached.tiles.iter() {
         canvas.draw_pixmap_nearest(
-            tile.as_ref(),
-            x.floor() - outer as f32 + target_x[column] as f32,
-            y.floor() - outer as f32 + target_y[row] as f32,
-            (target_x[column + 1] - target_x[column]) as f32,
-            (target_y[row + 1] - target_y[row]) as f32,
+            tile.pixels.as_ref(),
+            base_x + cached.target_x[tile.column] as f32,
+            base_y + cached.target_y[tile.row] as f32,
+            (cached.target_x[tile.column + 1] - cached.target_x[tile.column]) as f32,
+            (cached.target_y[tile.row + 1] - cached.target_y[tile.row]) as f32,
         );
     }
-    canvas.fill_path(&path, fill, FillRule::Winding);
     canvas.restore();
+}
+
+fn paint_rounded_shadow_impl(
+    canvas: &mut Canvas,
+    rect: (f32, f32, f32, f32),
+    radius: f32,
+    shadow: Shadow,
+    fill: Color,
+    cache: Option<&mut ShadowCache>,
+) -> Option<()> {
+    let (x, y, width, height) = rect;
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let plan = plan_nine_slice(canvas, x, y, width, height, radius, shadow);
+    if !plan.use_nine_slice {
+        let path = rounded_rect_path(x, y, width, height, radius)?;
+        canvas.save();
+        canvas.set_shadow(Some(shadow));
+        canvas.fill_path_with_shadow_cache(
+            &path,
+            fill,
+            FillRule::Winding,
+            BlendMode::SourceOver,
+            cache,
+        );
+        canvas.restore();
+        return Some(());
+    }
+    let key = NineSliceKey::new(
+        width,
+        height,
+        plan.fraction_x,
+        plan.fraction_y,
+        radius,
+        shadow,
+    );
+    let uncached;
+    let cached = match cache {
+        Some(cache) => {
+            cache.nine_slice(key, || build_nine_slice_shadow(key, &plan, radius, shadow))?
+        }
+        None => {
+            uncached = build_nine_slice_shadow(key, &plan, radius, shadow)?;
+            &uncached
+        }
+    };
+    draw_nine_slice_tiles(canvas, x, y, cached);
+    if fill.alpha() > 0.0 {
+        let path = rounded_rect_path(x, y, width, height, radius)?;
+        canvas.save();
+        canvas.set_shadow(None);
+        canvas.fill_path_raw(&path, fill, FillRule::Winding, BlendMode::SourceOver);
+        canvas.restore();
+    }
     Some(())
+}
+
+pub fn paint_rounded_shadow(
+    canvas: &mut Canvas,
+    rect: (f32, f32, f32, f32),
+    radius: f32,
+    shadow: Shadow,
+    fill: Color,
+) -> Option<()> {
+    paint_rounded_shadow_impl(canvas, rect, radius, shadow, fill, None)
 }
 
 pub struct PreviewEdge {
@@ -1565,6 +1788,60 @@ mod tests {
             assert_eq!(cache.entries.len(), entries, "{width}");
             assert!(cache.pixel_count() <= MAX_CACHED_SHADOW_PIXELS);
         }
+    }
+
+    #[test]
+    fn high_res_rounded_rect_shadow_uses_cached_nine_slice_and_matches_full_raster() {
+        let shadow = Shadow {
+            color: Color::from_rgba8(0, 0, 0, 140),
+            blur: 32.0,
+            offset_x: 0.0,
+            offset_y: 12.0,
+        };
+        let mut cache = ShadowCache::default();
+        let rect = (80.0, 80.0, 1920.0, 1080.0);
+        let mut actual = Canvas::new(2080, 1240).expect("1080p canvas");
+        actual
+            .paint_rounded_rect_shadow_with_cache(
+                rect,
+                24.0,
+                shadow,
+                Color::TRANSPARENT,
+                &mut cache,
+            )
+            .expect("1080p nine-slice shadow");
+        assert_eq!(cache.nine_slice_entries(), 1);
+        assert_eq!(cache.full_entries(), 0);
+
+        let mut expected = Canvas::new(2080, 1240).expect("expected 1080p canvas");
+        let path = rounded_rect_path(rect.0, rect.1, rect.2, rect.3, 24.0).expect("path");
+        expected.set_shadow(Some(shadow));
+        expected.fill_path(&path, Color::TRANSPARENT, FillRule::Winding);
+        let max_diff = actual
+            .pixmap()
+            .data()
+            .iter()
+            .zip(expected.pixmap().data().iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 1, "max_diff={max_diff}");
+
+        let forked = cache.clone();
+        assert!(cache.shares_entries(&forked));
+
+        let mut four_k = Canvas::new(4000, 2320).expect("4k canvas");
+        four_k
+            .paint_rounded_rect_shadow_with_cache(
+                (80.0, 80.0, 3840.0, 2160.0),
+                24.0,
+                shadow,
+                Color::TRANSPARENT,
+                &mut cache,
+            )
+            .expect("4k nine-slice shadow");
+        assert_eq!(cache.nine_slice_entries(), 2);
+        assert_eq!(cache.full_entries(), 0);
     }
 
     #[test]

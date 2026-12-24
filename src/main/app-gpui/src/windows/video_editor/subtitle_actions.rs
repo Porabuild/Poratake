@@ -361,22 +361,29 @@ impl VideoEditorWindow {
 
         let model = self.transcription_model.clone();
         let prompt = self.prompt_field.read(cx).value().trim().to_string();
+        let cancel = Arc::new(crate::video::transcription::CancelSignal::new());
         self.transcription_prompt = prompt.clone();
+        self.transcription_cancel = Some(cancel.clone());
         self.transcription = TranscriptionStatus::Generating(0);
         cx.notify();
 
+        let worker_cancel = cancel.clone();
         cx.spawn(async move |entity, cx| {
             let (tx, rx) = smol::channel::unbounded::<TranscriptionEvent>();
             let work = cx.background_executor().spawn(async move {
                 let download_tx = tx.clone();
-                if let Err(error) = crate::video::transcription::download_model(&model, |percent| {
-                    let _ = download_tx.try_send(TranscriptionEvent::Download(percent));
-                }) {
+                if let Err(error) = crate::video::transcription::download_model_cancellable(
+                    &model,
+                    &worker_cancel,
+                    |percent| {
+                        let _ = download_tx.try_send(TranscriptionEvent::Download(percent));
+                    },
+                ) {
                     let _ = tx.try_send(TranscriptionEvent::Finished(Err(error)));
                     return;
                 }
                 let generate_tx = tx.clone();
-                let result = crate::video::transcription::transcribe(
+                let result = crate::video::transcription::transcribe_cancellable(
                     &project,
                     &crate::video::transcription::Options {
                         model,
@@ -387,6 +394,7 @@ impl VideoEditorWindow {
                         },
                         ..crate::video::transcription::Options::default()
                     },
+                    &worker_cancel,
                     |percent| {
                         let _ = generate_tx.try_send(TranscriptionEvent::Generate(percent));
                     },
@@ -395,14 +403,22 @@ impl VideoEditorWindow {
                     result.map(|data| data.segments.len()),
                 ));
             });
+            let mut saw_finished = false;
             while let Ok(event) = rx.recv().await {
                 let finished = matches!(event, TranscriptionEvent::Finished(_));
+                if finished {
+                    saw_finished = true;
+                }
                 if let TranscriptionEvent::Finished(result) = &event {
-                    let (title, body) = match result {
-                        Ok(count) => ("Subtitles ready", format!("{count} segments transcribed.")),
-                        Err(error) => ("Transcription failed", error.clone()),
-                    };
-                    cx.update(|cx| crate::windows::toast::Toast::show(cx, title, &body));
+                    if !cancel.is_cancelled() {
+                        let (title, body) = match result {
+                            Ok(count) => {
+                                ("Subtitles ready", format!("{count} segments transcribed."))
+                            }
+                            Err(error) => ("Transcription failed", error.clone()),
+                        };
+                        cx.update(|cx| crate::windows::toast::Toast::show(cx, title, &body));
+                    }
                 }
                 let applied = entity.update(cx, |this, cx| {
                     match event {
@@ -413,8 +429,10 @@ impl VideoEditorWindow {
                             this.transcription = TranscriptionStatus::Generating(percent);
                         }
                         TranscriptionEvent::Finished(result) => {
+                            this.transcription_cancel = None;
                             this.transcription = match result {
                                 Ok(_) => TranscriptionStatus::Idle,
+                                Err(_) if cancel.is_cancelled() => TranscriptionStatus::Idle,
                                 Err(error) => TranscriptionStatus::Failed(error),
                             };
                             this.reload_subtitles_from_disk(cx);
@@ -426,6 +444,9 @@ impl VideoEditorWindow {
                 if finished || applied.is_err() {
                     break;
                 }
+            }
+            if !saw_finished {
+                cancel.cancel();
             }
             work.await;
         })

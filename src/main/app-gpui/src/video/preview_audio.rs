@@ -6,7 +6,7 @@ use std::num::NonZero;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use parking_lot::RwLock;
@@ -47,13 +47,49 @@ pub struct PagedAudioInner {
     path: PathBuf,
     total_samples: usize,
     file: Mutex<File>,
-    chunks: Mutex<VecDeque<(usize, Arc<[i16]>)>>,
+    chunks: RwLock<VecDeque<(usize, Arc<[i16]>)>>,
+    in_flight: parking_lot::Mutex<Vec<usize>>,
+}
+
+struct InFlightGuard<'a> {
+    inner: &'a PagedAudioInner,
+    chunk_index: usize,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut in_flight = self.inner.in_flight.lock();
+        if let Some(pos) = in_flight.iter().position(|&idx| idx == self.chunk_index) {
+            in_flight.swap_remove(pos);
+        }
+    }
 }
 
 impl Drop for PagedAudioInner {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+struct PrefetchQueue {
+    tx: mpsc::SyncSender<(Weak<PagedAudioInner>, usize)>,
+}
+
+fn prefetch_queue() -> &'static PrefetchQueue {
+    static QUEUE: OnceLock<PrefetchQueue> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<(Weak<PagedAudioInner>, usize)>(64);
+        let _ = std::thread::Builder::new()
+            .name("preview-audio-prefetch".into())
+            .spawn(move || {
+                while let Ok((weak, chunk_index)) = rx.recv() {
+                    if let Some(inner) = weak.upgrade() {
+                        let _ = inner.load_chunk(chunk_index);
+                    }
+                }
+            });
+        PrefetchQueue { tx }
+    })
 }
 
 struct PagedAudioWriter {
@@ -117,25 +153,79 @@ impl PagedAudioWriter {
             path,
             total_samples,
             file: Mutex::new(file),
-            chunks: Mutex::new(VecDeque::with_capacity(PAGED_MAX_CHUNKS)),
+            chunks: RwLock::new(VecDeque::with_capacity(PAGED_MAX_CHUNKS)),
+            in_flight: parking_lot::Mutex::new(Vec::new()),
         })
     }
 }
 
 impl PagedAudioInner {
+    #[cfg(test)]
     fn create(samples: &[i16]) -> Option<Self> {
         let mut writer = PagedAudioWriter::create()?;
         writer.write_samples(samples).ok()?;
         writer.finish()
     }
 
+    fn is_chunk_cached(&self, chunk_index: usize) -> bool {
+        self.chunks
+            .try_read()
+            .is_some_and(|chunks| chunks.iter().any(|(idx, _)| *idx == chunk_index))
+    }
+
+    fn enqueue_prefetch(
+        self: &Arc<Self>,
+        chunk_index: usize,
+        cached_guard: Option<&VecDeque<(usize, Arc<[i16]>)>>,
+    ) {
+        if chunk_index.saturating_mul(PAGED_CHUNK_SAMPLES) >= self.total_samples {
+            return;
+        }
+        let already_cached = match cached_guard {
+            Some(chunks) => chunks.iter().any(|(idx, _)| *idx == chunk_index),
+            None => self.is_chunk_cached(chunk_index),
+        };
+        if already_cached {
+            return;
+        }
+        let Some(mut in_flight) = self.in_flight.try_lock() else {
+            return;
+        };
+        if in_flight.contains(&chunk_index) {
+            return;
+        }
+        in_flight.push(chunk_index);
+        drop(in_flight);
+        if prefetch_queue()
+            .tx
+            .try_send((Arc::downgrade(self), chunk_index))
+            .is_err()
+        {
+            let mut in_flight = self.in_flight.lock();
+            if let Some(pos) = in_flight.iter().position(|&idx| idx == chunk_index) {
+                in_flight.swap_remove(pos);
+            }
+        }
+    }
+
+    pub(crate) fn prefetch_at(self: &Arc<Self>, sample_pos: usize) {
+        if sample_pos >= self.total_samples {
+            return;
+        }
+        let chunk_index = sample_pos / PAGED_CHUNK_SAMPLES;
+        self.enqueue_prefetch(chunk_index, None);
+        self.enqueue_prefetch(chunk_index + 1, None);
+    }
+
     fn load_chunk(&self, chunk_index: usize) -> Arc<[i16]> {
-        if let Ok(mut chunks) = self.chunks.lock() {
-            if let Some(pos) = chunks.iter().position(|(idx, _)| *idx == chunk_index) {
-                let entry = chunks.remove(pos).expect("checked index");
-                let data = entry.1.clone();
-                chunks.push_back(entry);
-                return data;
+        let _in_flight_guard = InFlightGuard {
+            inner: self,
+            chunk_index,
+        };
+        {
+            let chunks = self.chunks.read();
+            if let Some((_, data)) = chunks.iter().find(|(idx, _)| *idx == chunk_index) {
+                return data.clone();
             }
         }
         let sample_start = chunk_index * PAGED_CHUNK_SAMPLES;
@@ -186,7 +276,8 @@ impl PagedAudioInner {
             }
         }
         let data: Arc<[i16]> = Arc::from(pcm);
-        if let Ok(mut chunks) = self.chunks.lock() {
+        {
+            let mut chunks = self.chunks.write();
             if let Some(pos) = chunks.iter().position(|(idx, _)| *idx == chunk_index) {
                 chunks.remove(pos);
             } else if chunks.len() >= PAGED_MAX_CHUNKS {
@@ -195,6 +286,52 @@ impl PagedAudioInner {
             chunks.push_back((chunk_index, data.clone()));
         }
         data
+    }
+
+    fn read_range_nonblocking(self: &Arc<Self>, start: usize, out: &mut [i16]) {
+        if out.is_empty() || start >= self.total_samples {
+            out.fill(0);
+            return;
+        }
+        let available = out.len().min(self.total_samples - start);
+        let mut written = 0usize;
+        let guard = self.chunks.try_read();
+        let cached_ref = guard.as_deref();
+        while written < available {
+            let pos = start + written;
+            let chunk_index = pos / PAGED_CHUNK_SAMPLES;
+            let chunk_offset = pos % PAGED_CHUNK_SAMPLES;
+            let next_boundary = (chunk_index + 1)
+                .saturating_mul(PAGED_CHUNK_SAMPLES)
+                .min(self.total_samples);
+            let span = (available - written).min(next_boundary - pos);
+            let copied = cached_ref.is_some_and(|chunks| {
+                chunks
+                    .iter()
+                    .find(|(idx, _)| *idx == chunk_index)
+                    .is_some_and(|(_, chunk)| {
+                        if chunk_offset >= chunk.len() {
+                            return false;
+                        }
+                        let take = span.min(chunk.len() - chunk_offset);
+                        out[written..written + take]
+                            .copy_from_slice(&chunk[chunk_offset..chunk_offset + take]);
+                        if take < span {
+                            out[written + take..written + span].fill(0);
+                        }
+                        true
+                    })
+            });
+            if !copied {
+                out[written..written + span].fill(0);
+                self.enqueue_prefetch(chunk_index, cached_ref);
+            }
+            self.enqueue_prefetch(chunk_index + 1, cached_ref);
+            written += span;
+        }
+        if available < out.len() {
+            out[available..].fill(0);
+        }
     }
 
     fn read_range(&self, start: usize, out: &mut [i16]) {
@@ -229,58 +366,80 @@ pub enum AudioBuffer {
     Paged(Arc<PagedAudioInner>),
 }
 
-impl AudioBuffer {
-    pub fn from_pcm(samples: audio::Pcm) -> Self {
-        if samples.len() > IN_MEMORY_MAX_SAMPLES {
-            if let Some(paged) = PagedAudioInner::create(&samples) {
-                return Self::Paged(Arc::new(paged));
-            }
+struct AudioBufferBuilder {
+    in_memory_limit: usize,
+    memory: Vec<i16>,
+    writer: Option<PagedAudioWriter>,
+    spill_unavailable: bool,
+    failed: bool,
+}
+
+impl AudioBufferBuilder {
+    fn new(in_memory_limit: usize) -> Self {
+        Self {
+            in_memory_limit,
+            memory: Vec::new(),
+            writer: None,
+            spill_unavailable: false,
+            failed: false,
         }
-        Self::InMemory(Arc::new(samples))
     }
 
+    fn push(&mut self, chunk: &[i16]) -> bool {
+        if let Some(paged) = self.writer.as_mut() {
+            if paged.write_samples(chunk).is_err() {
+                self.failed = true;
+                return false;
+            }
+            return true;
+        }
+        if !self.spill_unavailable
+            && self.memory.len().saturating_add(chunk.len()) > self.in_memory_limit
+        {
+            if let Some(mut paged) = PagedAudioWriter::create() {
+                if (!self.memory.is_empty() && paged.write_samples(&self.memory).is_err())
+                    || paged.write_samples(chunk).is_err()
+                {
+                    self.failed = true;
+                    return false;
+                }
+                self.memory = Vec::new();
+                self.writer = Some(paged);
+                return true;
+            }
+            self.spill_unavailable = true;
+        }
+        self.memory.extend_from_slice(chunk);
+        true
+    }
+
+    fn finish(self) -> Option<AudioBuffer> {
+        if self.failed {
+            return None;
+        }
+        if let Some(paged) = self.writer {
+            let inner = Arc::new(paged.finish()?);
+            if inner.total_samples == 0 {
+                return None;
+            }
+            return Some(AudioBuffer::Paged(inner));
+        }
+        (!self.memory.is_empty()).then(|| AudioBuffer::InMemory(Arc::new(self.memory)))
+    }
+}
+
+impl AudioBuffer {
     pub fn decode_from_path(path: &Path) -> Option<Self> {
         Self::decode_from_path_with_limit(path, IN_MEMORY_MAX_SAMPLES)
     }
 
     pub(crate) fn decode_from_path_with_limit(path: &Path, in_memory_limit: usize) -> Option<Self> {
-        let mut memory: Vec<i16> = Vec::new();
-        let mut writer: Option<PagedAudioWriter> = None;
-        let mut spill_unavailable = false;
-        let mut failed = false;
-        let ok = audio::decode_streaming(path, &mut |chunk| {
-            if let Some(paged) = writer.as_mut() {
-                if paged.write_samples(chunk).is_err() {
-                    failed = true;
-                    return false;
-                }
-                return true;
-            }
-            if !spill_unavailable && memory.len().saturating_add(chunk.len()) > in_memory_limit {
-                if let Some(mut paged) = PagedAudioWriter::create() {
-                    if (!memory.is_empty() && paged.write_samples(&memory).is_err())
-                        || paged.write_samples(chunk).is_err()
-                    {
-                        failed = true;
-                        return false;
-                    }
-                    memory = Vec::new();
-                    writer = Some(paged);
-                    return true;
-                }
-                spill_unavailable = true;
-            }
-            memory.extend_from_slice(chunk);
-            true
-        });
-        if !ok || failed {
+        let mut builder = AudioBufferBuilder::new(in_memory_limit);
+        let ok = audio::decode_streaming(path, &mut |chunk| builder.push(chunk));
+        if !ok {
             return None;
         }
-        if let Some(paged) = writer {
-            let inner = paged.finish()?;
-            return (inner.total_samples > 0).then(|| Self::Paged(Arc::new(inner)));
-        }
-        (!memory.is_empty()).then(|| Self::InMemory(Arc::new(memory)))
+        builder.finish()
     }
 
     #[cfg(test)]
@@ -317,11 +476,27 @@ impl AudioBuffer {
         }
     }
 
-    fn read_vec(&self, range: Range<usize>) -> audio::Pcm {
-        let len = range.end.saturating_sub(range.start);
-        let mut out = vec![0_i16; len];
-        self.read_range(range.start, &mut out);
-        out
+    pub(crate) fn read_range_nonblocking(&self, start: usize, out: &mut [i16]) {
+        match self {
+            Self::InMemory(samples) => {
+                if out.is_empty() || start >= samples.len() {
+                    out.fill(0);
+                    return;
+                }
+                let take = out.len().min(samples.len() - start);
+                out[..take].copy_from_slice(&samples[start..start + take]);
+                if take < out.len() {
+                    out[take..].fill(0);
+                }
+            }
+            Self::Paged(paged) => paged.read_range_nonblocking(start, out),
+        }
+    }
+
+    pub(crate) fn prefetch_at(&self, sample_pos: usize) {
+        if let Self::Paged(paged) = self {
+            paged.prefetch_at(sample_pos);
+        }
     }
 
     fn source_range(&self, placement: &audio::Placement) -> Range<usize> {
@@ -431,6 +606,24 @@ impl SharedPcm {
         }
     }
 
+    fn prefetch_at(&self, sample_pos: usize) {
+        if let SharedPcmInner::Clips { clips, .. } = &self.inner {
+            for clip in clips.iter() {
+                if clip.length == 0 {
+                    continue;
+                }
+                if sample_pos >= clip.timeline_start && sample_pos < clip.end() {
+                    clip.buffer
+                        .prefetch_at(clip.source_start + (sample_pos - clip.timeline_start));
+                } else if clip.timeline_start > sample_pos
+                    && clip.timeline_start - sample_pos <= PAGED_CHUNK_SAMPLES
+                {
+                    clip.buffer.prefetch_at(clip.source_start);
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = i16> {
         SharedPcmReader::new(self.clone())
@@ -442,24 +635,76 @@ fn build_clip(
     placement: &audio::Placement,
     voice_clarity: bool,
 ) -> ClipDescriptor {
+    build_clip_with_limit(buffer, placement, voice_clarity, IN_MEMORY_MAX_SAMPLES)
+}
+
+fn preroll_voice_clarity(
+    filter: &mut audio::VoiceClarityFilter,
+    target_start: usize,
+    preroll_buf: &mut Vec<i16>,
+    float_buf: &mut Vec<f32>,
+    mut read: impl FnMut(usize, &mut [i16]),
+) {
+    let preroll_start = target_start.saturating_sub(VOICE_CLARITY_PREROLL_SAMPLES) & !1;
+    let mut cursor = preroll_start;
+    if cursor < target_start {
+        preroll_buf.resize(STREAM_CHUNK_SAMPLES, 0);
+    }
+    while cursor < target_start {
+        let take = (target_start - cursor).min(STREAM_CHUNK_SAMPLES);
+        read(cursor, &mut preroll_buf[..take]);
+        float_buf.clear();
+        float_buf.extend(
+            preroll_buf[..take]
+                .iter()
+                .map(|&sample| f32::from(sample) / 32_768.0),
+        );
+        filter.process(float_buf);
+        cursor += take;
+    }
+}
+
+fn build_clip_with_limit(
+    buffer: AudioBuffer,
+    placement: &audio::Placement,
+    voice_clarity: bool,
+    in_memory_limit: usize,
+) -> ClipDescriptor {
     let range = buffer.source_range(placement);
     if placement.changes_speed() {
-        let source_slice = if voice_clarity {
-            let preroll_start = range.start.saturating_sub(VOICE_CLARITY_PREROLL_SAMPLES) & !1;
-            let mut filtered = buffer.read_vec(preroll_start..range.end);
-            audio::apply_voice_clarity_i16(
-                &mut filtered,
-                AUDIO_SAMPLE_RATE,
-                AUDIO_CHANNELS as usize,
+        let channels = AUDIO_CHANNELS as usize;
+        let total_source_frames = range.len() / channels;
+        let mut builder = AudioBufferBuilder::new(in_memory_limit);
+        let mut float_buf = Vec::new();
+        let mut filter = voice_clarity.then(|| {
+            let mut filter = audio::VoiceClarityFilter::new(AUDIO_SAMPLE_RATE, channels);
+            let mut preroll_buf = Vec::new();
+            preroll_voice_clarity(
+                &mut filter,
+                range.start,
+                &mut preroll_buf,
+                &mut float_buf,
+                |start, dst| buffer.read_range(start, dst),
             );
-            filtered.split_off(range.start - preroll_start)
-        } else {
-            buffer.read_vec(range)
-        };
-        let stretched = audio::time_stretch(&source_slice, placement.speed);
+            filter
+        });
+        audio::time_stretch_streaming(
+            total_source_frames,
+            placement.speed,
+            |start_frame, out| {
+                buffer.read_range(range.start + start_frame * channels, out);
+                if let Some(filter) = filter.as_mut() {
+                    filter.process_i16(out, &mut float_buf);
+                }
+            },
+            |chunk| builder.push(chunk),
+        );
+        let stretched = builder
+            .finish()
+            .unwrap_or_else(|| AudioBuffer::InMemory(Arc::new(Vec::new())));
         let (silence, length) = placement.output_lengths(stretched.len());
         return ClipDescriptor {
-            buffer: AudioBuffer::from_pcm(stretched),
+            buffer: stretched,
             source_start: 0,
             timeline_start: silence,
             length,
@@ -506,10 +751,19 @@ pub(crate) struct SharedPcmReader {
     acc: Vec<f32>,
     float_buf: Vec<f32>,
     filter_states: Vec<ActiveFilter>,
+    realtime: bool,
 }
 
 impl SharedPcmReader {
     fn new(shared: SharedPcm) -> Self {
+        Self::with_realtime(shared, false)
+    }
+
+    fn new_realtime(shared: SharedPcm) -> Self {
+        Self::with_realtime(shared, true)
+    }
+
+    fn with_realtime(shared: SharedPcm, realtime: bool) -> Self {
         Self {
             shared,
             position: 0,
@@ -521,6 +775,7 @@ impl SharedPcmReader {
             acc: Vec::new(),
             float_buf: Vec::new(),
             filter_states: Vec::new(),
+            realtime,
         }
     }
 
@@ -652,6 +907,7 @@ impl SharedPcmReader {
                             &mut self.preroll_buf,
                             &mut self.float_buf,
                             &mut self.filter_states,
+                            self.realtime,
                         );
                     }
                     _ => {
@@ -675,6 +931,7 @@ impl SharedPcmReader {
                                 &mut self.preroll_buf,
                                 &mut self.float_buf,
                                 &mut self.filter_states,
+                                self.realtime,
                             );
                             for (dst, src) in self.acc[dst_start..dst_start + count]
                                 .iter_mut()
@@ -702,9 +959,17 @@ impl SharedPcmReader {
         preroll_buf: &mut Vec<i16>,
         float_buf: &mut Vec<f32>,
         filter_states: &mut Vec<ActiveFilter>,
+        realtime: bool,
     ) {
+        let read = |start: usize, dst: &mut [i16]| {
+            if realtime {
+                clip.buffer.read_range_nonblocking(start, dst);
+            } else {
+                clip.buffer.read_range(start, dst);
+            }
+        };
         if !clip.voice_clarity {
-            clip.buffer.read_range(source_start, out);
+            read(source_start, out);
             return;
         }
         let existing_pos = filter_states
@@ -718,23 +983,7 @@ impl SharedPcmReader {
                 }
                 let mut filter =
                     audio::VoiceClarityFilter::new(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS as usize);
-                let preroll_start = source_start.saturating_sub(VOICE_CLARITY_PREROLL_SAMPLES) & !1;
-                let mut cursor = preroll_start;
-                if cursor < source_start {
-                    preroll_buf.resize(STREAM_CHUNK_SAMPLES, 0);
-                }
-                while cursor < source_start {
-                    let take = (source_start - cursor).min(STREAM_CHUNK_SAMPLES);
-                    clip.buffer.read_range(cursor, &mut preroll_buf[..take]);
-                    float_buf.clear();
-                    float_buf.extend(
-                        preroll_buf[..take]
-                            .iter()
-                            .map(|&sample| f32::from(sample) / 32768.0),
-                    );
-                    filter.process(float_buf);
-                    cursor += take;
-                }
+                preroll_voice_clarity(&mut filter, source_start, preroll_buf, float_buf, &read);
                 filter_states.push(ActiveFilter {
                     clip_index,
                     next_source_sample: source_start,
@@ -743,7 +992,7 @@ impl SharedPcmReader {
                 filter_states.len() - 1
             }
         };
-        clip.buffer.read_range(source_start, out);
+        read(source_start, out);
         let state = &mut filter_states[state_index];
         state.filter.process_i16(out, float_buf);
         state.next_source_sample = source_start + out.len();
@@ -802,6 +1051,9 @@ struct AudioTransport {
 
 impl AudioTransport {
     fn new(stems: Vec<LiveStem>) -> Self {
+        for stem in &stems {
+            stem.samples.prefetch_at(0);
+        }
         Self {
             playing: AtomicBool::new(false),
             scrub_only: AtomicBool::new(false),
@@ -816,6 +1068,12 @@ impl AudioTransport {
         let frame = (offset.max(0.0) * f64::from(AUDIO_SAMPLE_RATE)).round() as u64;
         self.frame_cursor.store(frame, Ordering::Release);
         self.seek_generation.fetch_add(1, Ordering::AcqRel);
+        let sample_pos = (frame as usize).saturating_mul(AUDIO_CHANNELS as usize);
+        if let Some(stems) = self.stems.try_read() {
+            for stem in stems.iter() {
+                stem.samples.prefetch_at(sample_pos);
+            }
+        }
     }
 
     fn set_mode(&self, playing: bool, scrub_only: bool) {
@@ -839,6 +1097,11 @@ impl AudioTransport {
     }
 
     fn set_stems(&self, stems: Vec<LiveStem>) {
+        let sample_pos = (self.frame_cursor.load(Ordering::Acquire) as usize)
+            .saturating_mul(AUDIO_CHANNELS as usize);
+        for stem in &stems {
+            stem.samples.prefetch_at(sample_pos);
+        }
         *self.stems.write() = stems;
         self.stems_generation.fetch_add(1, Ordering::AcqRel);
         self.seek_generation.fetch_add(1, Ordering::AcqRel);
@@ -890,7 +1153,7 @@ impl TimelineAudioSource {
             .stems
             .read()
             .iter()
-            .map(|stem| SharedPcmReader::new(stem.samples.clone()))
+            .map(|stem| SharedPcmReader::new_realtime(stem.samples.clone()))
             .collect();
         Self {
             transport,
@@ -997,7 +1260,7 @@ impl TimelineAudioSource {
             self.last_stems_generation = stems_gen;
             self.readers = stems
                 .iter()
-                .map(|stem| SharedPcmReader::new(stem.samples.clone()))
+                .map(|stem| SharedPcmReader::new_realtime(stem.samples.clone()))
                 .collect();
             self.stem_gains.clear();
         }
@@ -2255,5 +2518,114 @@ mod tests {
             streaming_total < naive_total / 10,
             "streaming={streaming_total} naive={naive_total}"
         );
+    }
+
+    #[test]
+    fn nonblocking_paged_reads_trigger_prefetch_and_serve_after_warmup() {
+        let sample_count = PAGED_CHUNK_SAMPLES * 2 + 128;
+        let samples: Vec<i16> = (0..sample_count)
+            .map(|i| ((i * 13) % 30_000) as i16 - 15_000)
+            .collect();
+        let paged = Arc::new(PagedAudioInner::create(&samples).expect("paged"));
+
+        let mut cold = vec![1_i16; 64];
+        paged.read_range_nonblocking(0, &mut cold);
+        assert!(cold.iter().all(|&s| s == 0));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !paged.is_chunk_cached(0) || !paged.is_chunk_cached(1) {
+            assert!(std::time::Instant::now() < deadline, "prefetch timed out");
+            std::thread::yield_now();
+        }
+
+        let mut warm = vec![0_i16; 64];
+        paged.read_range_nonblocking(0, &mut warm);
+        assert_eq!(warm, samples[..64]);
+
+        let boundary = PAGED_CHUNK_SAMPLES - 32;
+        let mut cross = vec![0_i16; 64];
+        paged.read_range_nonblocking(boundary, &mut cross);
+        assert_eq!(cross, samples[boundary..boundary + 64]);
+
+        let shared = SharedPcm::from_clips(vec![ClipDescriptor {
+            buffer: AudioBuffer::Paged(paged.clone()),
+            source_start: 0,
+            timeline_start: 0,
+            length: sample_count,
+            voice_clarity: false,
+        }]);
+        let transport = Arc::new(AudioTransport::new(vec![live_stem(
+            VolumeSource::SystemAudio,
+            true,
+            shared,
+            1.0,
+        )]));
+        let seek_frame = (PAGED_CHUNK_SAMPLES * 2) / AUDIO_CHANNELS as usize;
+        transport.seek_to(seek_frame as f64 / f64::from(AUDIO_SAMPLE_RATE));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !paged.is_chunk_cached(2) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "seek prefetch timed out"
+            );
+            std::thread::yield_now();
+        }
+        let mut tail = vec![0_i16; 64];
+        paged.read_range_nonblocking(PAGED_CHUNK_SAMPLES * 2, &mut tail);
+        assert_eq!(
+            tail,
+            samples[PAGED_CHUNK_SAMPLES * 2..PAGED_CHUNK_SAMPLES * 2 + 64]
+        );
+    }
+
+    #[test]
+    fn speed_stretched_build_clip_streams_and_spills_to_paged_buffer() {
+        let frames = AUDIO_SAMPLE_RATE as usize;
+        let samples: Vec<i16> = (0..frames)
+            .flat_map(|i| {
+                let t = i as f64 / f64::from(AUDIO_SAMPLE_RATE);
+                let val = ((t * 320.0 * std::f64::consts::TAU).sin() * 10_000.0) as i16;
+                [val, val]
+            })
+            .collect();
+        let source = AudioBuffer::from(Arc::new(samples.clone()));
+        for speed in [0.5, 1.5, 2.0] {
+            let placement = audio::Placement {
+                start_time: 0.0,
+                end_time: 0.0,
+                original_duration: 1.0,
+                trim_start: 0.0,
+                trim_end: 0.0,
+                speed,
+            };
+            let clip = build_clip_with_limit(source.clone(), &placement, false, 1024);
+            assert!(matches!(clip.buffer, AudioBuffer::Paged(_)));
+            let expected = audio::time_stretch(&samples, speed);
+            assert_eq!(clip.length, expected.len());
+            let mut actual = vec![0_i16; expected.len()];
+            clip.buffer.read_range(0, &mut actual);
+            assert_eq!(actual, expected, "speed={speed}");
+        }
+
+        let placement = audio::Placement {
+            start_time: 0.0,
+            end_time: 0.0,
+            original_duration: 1.0,
+            trim_start: 0.0,
+            trim_end: 0.0,
+            speed: 1.5,
+        };
+        let mut expected_vc = samples;
+        audio::apply_voice_clarity_i16(
+            &mut expected_vc,
+            AUDIO_SAMPLE_RATE,
+            AUDIO_CHANNELS as usize,
+        );
+        let expected_vc = audio::time_stretch(&expected_vc, 1.5);
+        let clip_vc = build_clip_with_limit(source, &placement, true, 1024);
+        assert!(matches!(clip_vc.buffer, AudioBuffer::Paged(_)));
+        let mut actual_vc = vec![0_i16; expected_vc.len()];
+        clip_vc.buffer.read_range(0, &mut actual_vc);
+        assert_eq!(actual_vc, expected_vc);
     }
 }

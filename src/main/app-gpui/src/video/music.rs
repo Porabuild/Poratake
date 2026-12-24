@@ -130,13 +130,16 @@ pub fn add(project_path: &Path, source: &Path, timeline_start: f64) -> Result<Mu
     })
 }
 
-/// `probeAudioDuration` — decoding is the only probe this shell has, and it is
-/// exact.
 pub fn probe_duration(path: &Path) -> f64 {
-    let Some(samples) = crate::video::audio::decode(path) else {
+    let mut total_samples: usize = 0;
+    let ok = crate::video::audio::decode_streaming(path, &mut |chunk| {
+        total_samples = total_samples.saturating_add(chunk.len());
+        true
+    });
+    if !ok || total_samples == 0 {
         return 0.0;
-    };
-    let frames = samples.len() / AUDIO_CHANNELS as usize;
+    }
+    let frames = total_samples / AUDIO_CHANNELS as usize;
     frames as f64 / AUDIO_SAMPLE_RATE as f64
 }
 
@@ -281,5 +284,29 @@ mod tests {
             std::fs::read(project.join("music").join(second.file_name)).unwrap(),
             wav
         );
+    }
+
+    #[test]
+    fn probe_duration_returns_zero_for_missing_or_corrupt_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(probe_duration(&dir.path().join("missing.wav")), 0.0);
+        let corrupt = dir.path().join("corrupt.wav");
+        std::fs::write(&corrupt, b"not audio").unwrap();
+        assert_eq!(probe_duration(&corrupt), 0.0);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg_attr(target_os = "macos", ignore = "requires development FFmpeg")]
+    #[test]
+    fn probe_duration_streams_exact_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tone.wav");
+        let samples = vec![1000i16; AUDIO_SAMPLE_RATE as usize * AUDIO_CHANNELS as usize * 2];
+        std::fs::write(
+            &file,
+            crate::video::audio::encode_wav(&samples, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS as u16),
+        )
+        .unwrap();
+        assert!((probe_duration(&file) - 2.0).abs() < 0.01);
     }
 }

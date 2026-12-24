@@ -4,7 +4,6 @@ use gpui::{
     AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
     AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
 };
-use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;
 use std::{borrow::Cow, ops, sync::Arc};
 #[cfg(not(target_family = "wasm"))]
@@ -22,6 +21,7 @@ const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
 
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
+const MAX_RETAINED_SWIZZLE_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
 
 fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
@@ -58,18 +58,13 @@ impl Drop for WgpuAtlas {
     }
 }
 
-struct PendingUpload {
-    bounds: Bounds<DevicePixels>,
-    data: Vec<u8>,
-}
-
 struct WgpuAtlasTextures {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     max_texture_size: u32,
     color_texture_format: wgpu::TextureFormat,
     storage: WgpuAtlasStorage,
-    pending_uploads: FxHashMap<(AtlasTextureId, u32), PendingUpload>,
+    swizzle_scratch: Vec<u8>,
     next_texture_generation: u64,
     dropped_textures: bool,
     dropped_texture_count: u64,
@@ -96,7 +91,7 @@ impl WgpuAtlas {
             max_texture_size,
             color_texture_format,
             storage: WgpuAtlasStorage::default(),
-            pending_uploads: FxHashMap::default(),
+            swizzle_scratch: Vec::new(),
             next_texture_generation: 0,
             dropped_textures: false,
             dropped_texture_count: 0,
@@ -118,9 +113,7 @@ impl WgpuAtlas {
         )
     }
 
-    pub fn before_frame(&self) {
-        self.state.lock().backend.flush_uploads();
-    }
+    pub fn before_frame(&self) {}
 
     pub fn take_dropped_textures(&self) -> bool {
         std::mem::take(&mut self.state.lock().backend.dropped_textures)
@@ -248,7 +241,7 @@ impl WgpuAtlas {
         self.state.lock().clear(|textures| {
             textures.dropped_textures |= textures.storage.has_live_textures();
             textures.storage = WgpuAtlasStorage::default();
-            textures.pending_uploads.clear();
+            textures.swizzle_scratch = Vec::new();
         });
     }
 
@@ -260,7 +253,7 @@ impl WgpuAtlas {
             textures.queue = context.queue.clone();
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
-            textures.pending_uploads.clear();
+            textures.swizzle_scratch = Vec::new();
             textures.dropped_textures = false;
             #[cfg(not(target_family = "wasm"))]
             {
@@ -415,7 +408,6 @@ impl AtlasBackend for WgpuAtlasTextures {
         };
 
         if let Some(mut texture) = texture_slot.take() {
-            self.pending_uploads.remove(&(id, tile.tile_id.0));
             texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
@@ -559,50 +551,50 @@ impl WgpuAtlasTextures {
     fn upload_texture(
         &mut self,
         id: AtlasTextureId,
-        tile_id: TileId,
+        _tile_id: TileId,
         bounds: Bounds<DevicePixels>,
         bytes: &[u8],
     ) {
-        let data = self
-            .storage
-            .get(id)
-            .map(|texture| swizzle_upload_data(bytes, texture.format).into_owned())
-            .unwrap_or_else(|| bytes.to_vec());
+        let Some(texture) = self.storage.get(id) else {
+            return;
+        };
+        let bytes_per_pixel = texture.bytes_per_pixel();
+        let data = match texture.format {
+            wgpu::TextureFormat::Rgba8Unorm => {
+                swizzle_bgra_into(&mut self.swizzle_scratch, bytes);
+                self.swizzle_scratch.as_slice()
+            }
+            _ => bytes,
+        };
 
-        self.pending_uploads
-            .insert((id, tile_id.0), PendingUpload { bounds, data });
-    }
-
-    fn flush_uploads(&mut self) {
-        for ((id, _), upload) in self.pending_uploads.drain() {
-            let Some(texture) = self.storage.get(id) else {
-                continue;
-            };
-            let bytes_per_pixel = texture.bytes_per_pixel();
-
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: upload.bounds.origin.x.0 as u32,
-                        y: upload.bounds.origin.y.0 as u32,
-                        z: 0,
-                    },
-                    aspect: wgpu::TextureAspect::All,
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: bounds.origin.x.0 as u32,
+                    y: bounds.origin.y.0 as u32,
+                    z: 0,
                 },
-                &upload.data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(upload.bounds.size.width.0 as u32 * bytes_per_pixel as u32),
-                    rows_per_image: None,
-                },
-                wgpu::Extent3d {
-                    width: upload.bounds.size.width.0 as u32,
-                    height: upload.bounds.size.height.0 as u32,
-                    depth_or_array_layers: 1,
-                },
-            );
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bounds.size.width.0 as u32 * bytes_per_pixel as u32),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: bounds.size.width.0 as u32,
+                height: bounds.size.height.0 as u32,
+                depth_or_array_layers: 1,
+            },
+        );
+        if bytes.len() <= MAX_RETAINED_SWIZZLE_SCRATCH_BYTES
+            && self.swizzle_scratch.capacity() > MAX_RETAINED_SWIZZLE_SCRATCH_BYTES
+        {
+            self.swizzle_scratch
+                .shrink_to(MAX_RETAINED_SWIZZLE_SCRATCH_BYTES);
         }
     }
 }
@@ -706,16 +698,11 @@ impl WgpuAtlasTexture {
     }
 }
 
-fn swizzle_upload_data<'a>(bytes: &'a [u8], format: wgpu::TextureFormat) -> Cow<'a, [u8]> {
-    match format {
-        wgpu::TextureFormat::Rgba8Unorm => {
-            let mut data = bytes.to_vec();
-            for pixel in data.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
-            Cow::Owned(data)
-        }
-        _ => Cow::Borrowed(bytes),
+fn swizzle_bgra_into(scratch: &mut Vec<u8>, bytes: &[u8]) {
+    scratch.clear();
+    scratch.extend_from_slice(bytes);
+    for pixel in scratch.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
     }
 }
 
@@ -880,19 +867,12 @@ mod tests {
     }
 
     #[test]
-    fn swizzle_upload_data_preserves_bgra_uploads() {
-        let input = vec![0x10, 0x20, 0x30, 0x40];
-        assert_eq!(
-            swizzle_upload_data(&input, wgpu::TextureFormat::Bgra8Unorm).as_ref(),
-            input.as_slice()
-        );
-    }
-
-    #[test]
-    fn swizzle_upload_data_converts_bgra_to_rgba() {
+    fn swizzle_bgra_into_converts_bgra_to_rgba() {
         let input = vec![0x10, 0x20, 0x30, 0x40, 0xAA, 0xBB, 0xCC, 0xDD];
+        let mut scratch = Vec::new();
+        swizzle_bgra_into(&mut scratch, &input);
         assert_eq!(
-            swizzle_upload_data(&input, wgpu::TextureFormat::Rgba8Unorm).as_ref(),
+            scratch.as_slice(),
             &[0x30, 0x20, 0x10, 0x40, 0xCC, 0xBB, 0xAA, 0xDD]
         );
     }
@@ -1006,7 +986,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_cancels_pending_upload_on_shared_packed_texture() -> anyhow::Result<()> {
+    fn remove_on_shared_packed_texture_keeps_keeper_live() -> anyhow::Result<()> {
         let (device, queue) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
 
@@ -1036,9 +1016,8 @@ mod tests {
         assert_eq!(keeper_tile.texture_id, transient_tile.texture_id);
 
         atlas.remove(&transient_key);
-        let pending_uploads = &atlas.state.lock().backend.pending_uploads;
-        assert_eq!(pending_uploads.len(), 1);
-        assert!(pending_uploads.contains_key(&(keeper_tile.texture_id, keeper_tile.tile_id.0)));
+        atlas.before_frame();
+        assert!(atlas.get_texture_info(keeper_tile.texture_id).is_some());
         Ok(())
     }
 
@@ -1173,15 +1152,7 @@ mod tests {
         assert_eq!(second.texture_id, first.texture_id);
         assert_eq!(second_info.generation, first_info.generation);
         assert!(!atlas.take_dropped_textures());
-        {
-            let lock = atlas.state.lock();
-            let pending = lock
-                .backend
-                .pending_uploads
-                .get(&(second.texture_id, second.tile_id.0))
-                .context("updated bytes should be queued")?;
-            assert_eq!(pending.data[0], 2);
-        }
+        assert_eq!(atlas.state.lock().backend.swizzle_scratch.capacity(), 0);
         atlas.before_frame();
 
         let size_b = Size {
@@ -1192,6 +1163,46 @@ mod tests {
         let resized = atlas.update_or_insert(key, size_b, &frame_c)?;
         assert_eq!(resized.bounds.size, size_b);
         assert!(atlas.take_dropped_textures());
+        Ok(())
+    }
+
+    #[test]
+    fn rgba_in_place_updates_swizzle_and_reuse_scratch_buffer() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(88),
+            frame_index: 0,
+        });
+        let size = Size {
+            width: DevicePixels(640),
+            height: DevicePixels(360),
+        };
+        let mut frame_a = vec![0u8; 640 * 360 * 4];
+        frame_a[..4].copy_from_slice(&[0x10, 0x20, 0x30, 0xFF]);
+        let mut frame_b = vec![0u8; 640 * 360 * 4];
+        frame_b[..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xFF]);
+
+        let first = atlas.update_or_insert(key.clone(), size, &frame_a)?;
+        let (first_ptr, first_cap) = {
+            let lock = atlas.state.lock();
+            let scratch = &lock.backend.swizzle_scratch;
+            assert_eq!(&scratch[..4], &[0x30, 0x20, 0x10, 0xFF]);
+            (scratch.as_ptr(), scratch.capacity())
+        };
+
+        let second = atlas.update_or_insert(key, size, &frame_b)?;
+        assert_eq!(second.texture_id, first.texture_id);
+        {
+            let lock = atlas.state.lock();
+            let scratch = &lock.backend.swizzle_scratch;
+            assert_eq!(&scratch[..4], &[0xCC, 0xBB, 0xAA, 0xFF]);
+            assert_eq!(scratch.as_ptr(), first_ptr);
+            assert_eq!(scratch.capacity(), first_cap);
+        }
+        atlas.clear();
+        assert_eq!(atlas.state.lock().backend.swizzle_scratch.capacity(), 0);
         Ok(())
     }
 }

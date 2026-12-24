@@ -3940,3 +3940,25 @@ fn subtitle_cue_editor_edits_seeks_splits_merges_persists_and_exports(
     assert_eq!(reloaded.segments.len(), 2);
     assert_eq!(reloaded.segments[0].text, "Edited line one Line two");
 }
+
+#[herogpui::test]
+fn dropping_video_editor_cancels_transcription_and_keyboard_demo(cx: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    test_state(cx, directory.path());
+    let transcription_cancel = Arc::new(crate::video::transcription::CancelSignal::new());
+    let keyboard_stop = Arc::new(AtomicBool::new(false));
+    let window = cx.add_window(|_, cx| {
+        let mut editor = VideoEditorWindow::new_for_test(None, cx);
+        editor.transcription_cancel = Some(transcription_cancel.clone());
+        editor.keyboard_demo = Some(keyboard_stop.clone());
+        editor
+    });
+    assert!(!transcription_cancel.is_cancelled());
+    assert!(!keyboard_stop.load(Ordering::Relaxed));
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(transcription_cancel.is_cancelled());
+    assert!(keyboard_stop.load(Ordering::Relaxed));
+}

@@ -1,6 +1,8 @@
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use crate::video::sidecars::{SubtitleData, SubtitleMeta, SubtitleSegment, SubtitleWord};
 
@@ -85,8 +87,228 @@ fn dtw_preset(model: &str) -> &str {
 /// whisper wants 16 kHz mono; the decoder hands back 48 kHz stereo.
 pub const WHISPER_SAMPLE_RATE: u32 = 16_000;
 
-/// Downmixes to mono and resamples to 16 kHz by linear interpolation, which is
-/// what `-ar 16000 -ac 1` gives.
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+const CANCELLED_ERROR: &str = "Transcription cancelled";
+static NEXT_TRANSCRIBE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub struct CancelSignal {
+    cancelled: AtomicBool,
+    child_pid: Mutex<Option<u32>>,
+}
+
+impl Default for CancelSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelSignal {
+    pub fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            child_pid: Mutex::new(None),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let pid = self
+            .child_pid
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(pid) = pid {
+            terminate_process_group(pid);
+        }
+    }
+
+    fn register_child(&self, pid: u32) -> bool {
+        let mut slot = self
+            .child_pid
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_cancelled() {
+            drop(slot);
+            terminate_process_group(pid);
+            return false;
+        }
+        *slot = Some(pid);
+        true
+    }
+
+    fn clear_child(&self, pid: u32) {
+        let mut slot = self
+            .child_pid
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *slot == Some(pid) {
+            *slot = None;
+        }
+    }
+}
+
+fn terminate_process_group(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        if let Ok(pgid) = i32::try_from(pid) {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+            let _ = TerminateProcess(handle, 1);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn unique_temp_stem(folder: &Path) -> PathBuf {
+    let id = NEXT_TRANSCRIBE_ID.fetch_add(1, Ordering::Relaxed);
+    folder.join(format!("temp_transcribe_{}_{id}", std::process::id()))
+}
+
+fn append_bounded_stderr(target: &mut String, chunk: &str, max_bytes: usize) {
+    if max_bytes == 0 {
+        target.clear();
+        return;
+    }
+    target.push_str(chunk);
+    if target.len() <= max_bytes {
+        return;
+    }
+    let mut drop_bytes = target.len() - max_bytes;
+    while drop_bytes < target.len() && !target.is_char_boundary(drop_bytes) {
+        drop_bytes += 1;
+    }
+    target.drain(..drop_bytes);
+}
+
+struct ChildGuard<'a> {
+    child: std::process::Child,
+    cancel: &'a CancelSignal,
+    reaped: bool,
+}
+
+impl<'a> ChildGuard<'a> {
+    fn new(child: std::process::Child, cancel: &'a CancelSignal) -> Self {
+        Self {
+            child,
+            cancel,
+            reaped: false,
+        }
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait();
+        self.reaped = true;
+        self.cancel.clear_child(self.child.id());
+        status
+    }
+}
+
+impl Drop for ChildGuard<'_> {
+    fn drop(&mut self) {
+        self.cancel.clear_child(self.child.id());
+        if !self.reaped {
+            terminate_process_group(self.child.id());
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+pub(crate) struct StreamingWhisperResampler {
+    source_rate: u32,
+    step: f64,
+    pending_left: Option<i16>,
+    prev_frame: Option<(u64, f64)>,
+    total_frames: u64,
+    next_out_index: u64,
+}
+
+impl StreamingWhisperResampler {
+    pub(crate) fn new(source_rate: u32) -> Self {
+        let step = if source_rate == 0 {
+            0.0
+        } else {
+            f64::from(source_rate) / f64::from(WHISPER_SAMPLE_RATE)
+        };
+        Self {
+            source_rate,
+            step,
+            pending_left: None,
+            prev_frame: None,
+            total_frames: 0,
+            next_out_index: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, samples: &[i16], out: &mut Vec<i16>) {
+        if self.source_rate == 0 || samples.is_empty() {
+            return;
+        }
+        let rest = match self.pending_left.take() {
+            Some(left) => {
+                self.push_frame((f64::from(left) + f64::from(samples[0])) / 2.0, out);
+                &samples[1..]
+            }
+            None => samples,
+        };
+        let (pairs, remainder) = rest.as_chunks::<2>();
+        self.pending_left = remainder.first().copied();
+        for &[left, right] in pairs {
+            self.push_frame((f64::from(left) + f64::from(right)) / 2.0, out);
+        }
+    }
+
+    fn push_frame(&mut self, mono: f64, out: &mut Vec<i16>) {
+        let current_index = self.total_frames;
+        self.total_frames += 1;
+        if let Some((prev_index, prev_mono)) = self.prev_frame {
+            while (self.next_out_index as f64 * self.step).floor() as u64 == prev_index {
+                let fraction = self.next_out_index as f64 * self.step - prev_index as f64;
+                let value = prev_mono * (1.0 - fraction) + mono * fraction;
+                out.push(value.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16);
+                self.next_out_index += 1;
+            }
+        }
+        self.prev_frame = Some((current_index, mono));
+    }
+
+    pub(crate) fn finish(&mut self, out: &mut Vec<i16>) {
+        if self.source_rate == 0 {
+            return;
+        }
+        let Some((_, prev_mono)) = self.prev_frame else {
+            return;
+        };
+        let target_frames = ((self.total_frames as f64) * f64::from(WHISPER_SAMPLE_RATE)
+            / f64::from(self.source_rate))
+        .round() as u64;
+        let sample = prev_mono.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        while self.next_out_index < target_frames {
+            out.push(sample);
+            self.next_out_index += 1;
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn to_whisper_pcm(samples: &[i16], source_rate: u32) -> Vec<i16> {
     let frames = samples.len() / 2;
     if frames == 0 || source_rate == 0 {
@@ -95,25 +317,14 @@ pub fn to_whisper_pcm(samples: &[i16], source_rate: u32) -> Vec<i16> {
     let target_frames =
         ((frames as f64) * WHISPER_SAMPLE_RATE as f64 / source_rate as f64).round() as usize;
     let mut mono = Vec::with_capacity(target_frames);
-
-    for index in 0..target_frames {
-        let position = index as f64 * source_rate as f64 / WHISPER_SAMPLE_RATE as f64;
-        let left_frame = position.floor() as usize;
-        let right_frame = (left_frame + 1).min(frames - 1);
-        let fraction = position - left_frame as f64;
-
-        let average = |frame: usize| -> f64 {
-            let offset = frame * 2;
-            (samples[offset] as f64 + samples[offset + 1] as f64) / 2.0
-        };
-        let value = average(left_frame.min(frames - 1)) * (1.0 - fraction)
-            + average(right_frame) * fraction;
-        mono.push(value.clamp(i16::MIN as f64, i16::MAX as f64) as i16);
-    }
+    let mut resampler = StreamingWhisperResampler::new(source_rate);
+    resampler.push(samples, &mut mono);
+    resampler.finish(&mut mono);
     mono
 }
 
 /// A 16-bit mono PCM WAV, the container whisper's `-f` reads.
+#[cfg(test)]
 pub fn wav_bytes(samples: &[i16], sample_rate: u32) -> Vec<u8> {
     crate::video::audio::encode_wav(samples, sample_rate, 1)
 }
@@ -275,7 +486,14 @@ fn parse_tokens(
 
 const MODEL_BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 
-pub fn download_model(model: &str, on_progress: impl Fn(u8) + Send) -> Result<PathBuf, String> {
+pub fn download_model_cancellable(
+    model: &str,
+    cancel: &CancelSignal,
+    on_progress: impl Fn(u8) + Send,
+) -> Result<PathBuf, String> {
+    if cancel.is_cancelled() {
+        return Err(CANCELLED_ERROR.to_string());
+    }
     let target = model_path(model);
     if target.is_file() {
         return Ok(target);
@@ -301,9 +519,13 @@ pub fn download_model(model: &str, on_progress: impl Fn(u8) + Send) -> Result<Pa
         ));
     }
 
-    // The file is written under a temporary name so an interrupted download
-    // never leaves a half-written model that later looks installed.
-    let partial = folder.join(format!("{}.part", model_file(model)));
+    let id = NEXT_TRANSCRIBE_ID.fetch_add(1, Ordering::Relaxed);
+    let partial = folder.join(format!(
+        "{}.{}.{id}.part",
+        model_file(model),
+        std::process::id()
+    ));
+    let _partial_guard = TempFileGuard(partial.clone());
     let mut file = std::fs::File::create(&partial)
         .map_err(|error| format!("could not write the model: {error}"))?;
     let total: Option<u64> = response
@@ -316,6 +538,10 @@ pub fn download_model(model: &str, on_progress: impl Fn(u8) + Send) -> Result<Pa
     let mut written: u64 = 0;
     let mut reported = 0u8;
     loop {
+        if cancel.is_cancelled() {
+            drop(file);
+            return Err(CANCELLED_ERROR.to_string());
+        }
         let count = reader
             .read(&mut buffer)
             .map_err(|error| format!("could not write the model: {error}"))?;
@@ -334,6 +560,9 @@ pub fn download_model(model: &str, on_progress: impl Fn(u8) + Send) -> Result<Pa
         }
     }
     drop(file);
+    if cancel.is_cancelled() {
+        return Err(CANCELLED_ERROR.to_string());
+    }
     std::fs::rename(&partial, &target)
         .map_err(|error| format!("could not save the model: {error}"))?;
     on_progress(100);
@@ -586,11 +815,15 @@ impl Default for Options {
     }
 }
 
-pub fn transcribe(
+pub fn transcribe_cancellable(
     project: &Path,
     options: &Options,
+    cancel: &CancelSignal,
     on_progress: impl Fn(u8) + Send,
 ) -> Result<SubtitleData, String> {
+    if cancel.is_cancelled() {
+        return Err(CANCELLED_ERROR.to_string());
+    }
     let cpu_cli = cli_path();
     let vulkan_cli = vulkan_cli_path();
     if !cpu_cli.is_file() && vulkan_cli.is_none() {
@@ -603,11 +836,16 @@ pub fn transcribe(
 
     on_progress(5);
     let folder = crate::video::project::project_folder(project).unwrap_or_else(std::env::temp_dir);
-    let wav_path = folder.join("temp_transcribe.wav");
-    let json_stem = folder.join("temp_transcribe");
-    let json_path = folder.join("temp_transcribe.json");
+    let json_stem = unique_temp_stem(&folder);
+    let wav_path = json_stem.with_extension("wav");
+    let json_path = json_stem.with_extension("json");
+    let _wav_guard = TempFileGuard(wav_path.clone());
+    let _json_guard = TempFileGuard(json_path.clone());
 
-    write_whisper_audio(project, &wav_path)?;
+    write_whisper_audio_streaming(project, &wav_path, cancel)?;
+    if cancel.is_cancelled() {
+        return Err(CANCELLED_ERROR.to_string());
+    }
 
     on_progress(15);
     let result = run_whisper_with_fallback(
@@ -618,16 +856,20 @@ pub fn transcribe(
         &json_stem,
         &json_path,
         options,
+        cancel,
         &on_progress,
     );
-    let _ = std::fs::remove_file(&wav_path);
+    drop(_wav_guard);
+    if cancel.is_cancelled() {
+        return Err(CANCELLED_ERROR.to_string());
+    }
 
     on_progress(95);
     result?;
 
     let contents = std::fs::read_to_string(&json_path)
         .map_err(|_| "Whisper produced no transcript".to_string())?;
-    let _ = std::fs::remove_file(&json_path);
+    drop(_json_guard);
 
     let parsed: serde_json::Value = serde_json::from_str(&contents)
         .map_err(|error| format!("the transcript could not be parsed: {error}"))?;
@@ -656,26 +898,158 @@ pub fn transcribe(
     Ok(data)
 }
 
-fn write_whisper_audio(project: &Path, wav_path: &Path) -> Result<(), String> {
-    let samples = audio_for(project).ok_or_else(|| "Audio file not found".to_string())?;
-    let mono = to_whisper_pcm(&samples, crate::video::encoder::AUDIO_SAMPLE_RATE);
-    drop(samples);
-    if mono.is_empty() {
-        return Err("The recording has no audio to transcribe".to_string());
-    }
-    std::fs::write(wav_path, wav_bytes(&mono, WHISPER_SAMPLE_RATE))
-        .map_err(|error| format!("could not write the audio: {error}"))
+enum StreamAudioOutcome {
+    Wrote,
+    Empty,
+    Missing,
+    Cancelled,
+    Failed(String),
 }
 
-/// The microphone track is the one worth transcribing; system audio is the
-/// fallback when a recording has no microphone.
-fn audio_for(project: &Path) -> Option<Vec<i16>> {
-    let mic = crate::video::project::mic_audio_path(project);
-    if let Some(samples) = crate::video::audio::decode(&mic) {
-        return Some(samples);
+fn write_wav_header(
+    writer: &mut (impl Write + Seek),
+    data_bytes: u32,
+    sample_rate: u32,
+) -> std::io::Result<()> {
+    writer.seek(SeekFrom::Start(0))?;
+    let header = crate::video::audio::encode_wav_header(data_bytes, sample_rate, 1);
+    writer.write_all(&header)
+}
+
+fn flush_mono_to_writer(
+    writer: &mut std::fs::File,
+    mono: &mut Vec<i16>,
+    byte_buf: &mut Vec<u8>,
+    total_samples: &mut usize,
+) -> Result<(), String> {
+    if mono.is_empty() {
+        return Ok(());
     }
+    byte_buf.clear();
+    byte_buf.reserve(mono.len().saturating_mul(2));
+    for sample in mono.iter() {
+        byte_buf.extend_from_slice(&sample.to_le_bytes());
+    }
+    let result = writer
+        .write_all(byte_buf)
+        .map_err(|error| format!("could not write the audio: {error}"));
+    if result.is_ok() {
+        *total_samples = total_samples.saturating_add(mono.len());
+    }
+    mono.clear();
+    result
+}
+
+fn stream_audio_to_wav(
+    source_path: &Path,
+    wav_path: &Path,
+    source_rate: u32,
+    cancel: &CancelSignal,
+) -> StreamAudioOutcome {
+    let mut writer = match std::fs::File::create(wav_path) {
+        Ok(file) => file,
+        Err(error) => {
+            return StreamAudioOutcome::Failed(format!("could not write the audio: {error}"));
+        }
+    };
+    let outcome = (|| -> StreamAudioOutcome {
+        if let Err(error) = write_wav_header(&mut writer, 0, WHISPER_SAMPLE_RATE) {
+            return StreamAudioOutcome::Failed(format!("could not write the audio: {error}"));
+        }
+        let mut resampler = StreamingWhisperResampler::new(source_rate);
+        let mut mono_buf: Vec<i16> = Vec::with_capacity(8192);
+        let mut byte_buf: Vec<u8> = Vec::with_capacity(16384);
+        let mut total_samples: usize = 0;
+        let mut write_err: Option<String> = None;
+        let ok = crate::video::audio::decode_streaming(source_path, &mut |chunk| {
+            if cancel.is_cancelled() {
+                return false;
+            }
+            resampler.push(chunk, &mut mono_buf);
+            if let Err(error) = flush_mono_to_writer(
+                &mut writer,
+                &mut mono_buf,
+                &mut byte_buf,
+                &mut total_samples,
+            ) {
+                write_err = Some(error);
+                return false;
+            }
+            true
+        });
+        if cancel.is_cancelled() {
+            return StreamAudioOutcome::Cancelled;
+        }
+        if let Some(err) = write_err {
+            return StreamAudioOutcome::Failed(err);
+        }
+        if !ok {
+            return StreamAudioOutcome::Missing;
+        }
+        resampler.finish(&mut mono_buf);
+        if let Err(error) = flush_mono_to_writer(
+            &mut writer,
+            &mut mono_buf,
+            &mut byte_buf,
+            &mut total_samples,
+        ) {
+            return StreamAudioOutcome::Failed(error);
+        }
+        if total_samples == 0 {
+            return StreamAudioOutcome::Empty;
+        }
+        let data_bytes = match u32::try_from(total_samples.saturating_mul(2)) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return StreamAudioOutcome::Failed(
+                    "The audio file exceeds the 4 GB WAV limit".to_string(),
+                );
+            }
+        };
+        if let Err(error) = write_wav_header(&mut writer, data_bytes, WHISPER_SAMPLE_RATE) {
+            return StreamAudioOutcome::Failed(format!("could not write the audio: {error}"));
+        }
+        if let Err(error) = writer.flush() {
+            return StreamAudioOutcome::Failed(format!("could not write the audio: {error}"));
+        }
+        StreamAudioOutcome::Wrote
+    })();
+    if !matches!(outcome, StreamAudioOutcome::Wrote) {
+        drop(writer);
+        let _ = std::fs::remove_file(wav_path);
+    }
+    outcome
+}
+
+fn write_whisper_audio_streaming(
+    project: &Path,
+    wav_path: &Path,
+    cancel: &CancelSignal,
+) -> Result<(), String> {
+    let source_rate = crate::video::encoder::AUDIO_SAMPLE_RATE;
+    let mic = crate::video::project::mic_audio_path(project);
     let system = crate::video::project::system_audio_path(project);
-    crate::video::audio::decode(&system)
+    let mut saw_file = false;
+    for candidate in [mic, system] {
+        if cancel.is_cancelled() {
+            return Err(CANCELLED_ERROR.to_string());
+        }
+        if !candidate.is_file() {
+            continue;
+        }
+        saw_file = true;
+        match stream_audio_to_wav(&candidate, wav_path, source_rate, cancel) {
+            StreamAudioOutcome::Wrote => return Ok(()),
+            StreamAudioOutcome::Empty | StreamAudioOutcome::Missing => continue,
+            StreamAudioOutcome::Cancelled => return Err(CANCELLED_ERROR.to_string()),
+            StreamAudioOutcome::Failed(error) => return Err(error),
+        }
+    }
+    if saw_file {
+        Err("The recording has no audio to transcribe".to_string())
+    } else {
+        Err("Audio file not found".to_string())
+    }
 }
 
 fn run_whisper_with_fallback(
@@ -686,18 +1060,40 @@ fn run_whisper_with_fallback(
     json_stem: &Path,
     json_path: &Path,
     options: &Options,
+    cancel: &CancelSignal,
     on_progress: &dyn Fn(u8),
 ) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        return Err(CANCELLED_ERROR.to_string());
+    }
     if let Some(gpu_cli) = vulkan_cli.filter(|path| path.is_file()) {
-        if run_whisper(gpu_cli, model, wav_path, json_stem, options, on_progress).is_ok()
-            && json_path.is_file()
-        {
+        let gpu_result = run_whisper(
+            gpu_cli,
+            model,
+            wav_path,
+            json_stem,
+            options,
+            cancel,
+            on_progress,
+        );
+        if cancel.is_cancelled() {
+            return Err(CANCELLED_ERROR.to_string());
+        }
+        if gpu_result.is_ok() && json_path.is_file() {
             return Ok(());
         }
         let _ = std::fs::remove_file(json_path);
         on_progress(15);
         if cpu_cli.is_file() {
-            return run_whisper(cpu_cli, model, wav_path, json_stem, options, on_progress);
+            return run_whisper(
+                cpu_cli,
+                model,
+                wav_path,
+                json_stem,
+                options,
+                cancel,
+                on_progress,
+            );
         }
     }
 
@@ -705,7 +1101,15 @@ fn run_whisper_with_fallback(
         return Err("Whisper binary not found".to_string());
     }
 
-    run_whisper(cpu_cli, model, wav_path, json_stem, options, on_progress)
+    run_whisper(
+        cpu_cli,
+        model,
+        wav_path,
+        json_stem,
+        options,
+        cancel,
+        on_progress,
+    )
 }
 
 fn run_whisper(
@@ -714,6 +1118,7 @@ fn run_whisper(
     wav: &Path,
     json_stem: &Path,
     options: &Options,
+    cancel: &CancelSignal,
     on_progress: &dyn Fn(u8),
 ) -> Result<(), String> {
     let base_args: Vec<String> = vec![
@@ -742,13 +1147,14 @@ fn run_whisper(
         args.push(prompt.clone());
     }
 
-    let (success, stderr) = spawn_whisper(cli, &args, on_progress)?;
+    let (success, stderr) = spawn_whisper(cli, &args, cancel, on_progress)?;
     if success {
         return Ok(());
     }
+    if cancel.is_cancelled() {
+        return Err(CANCELLED_ERROR.to_string());
+    }
 
-    // Builds without DTW support reject `-dtw`; drop it and use the plain JSON
-    // output, exactly as the Electron path falls back.
     if !is_dtw_unsupported(&stderr) {
         return Err(format!("Whisper failed: {}", stderr.trim()));
     }
@@ -771,7 +1177,7 @@ fn run_whisper(
         });
     }
 
-    let (success, stderr) = spawn_whisper(cli, &fallback, on_progress)?;
+    let (success, stderr) = spawn_whisper(cli, &fallback, cancel, on_progress)?;
     if success {
         return Ok(());
     }
@@ -781,19 +1187,40 @@ fn run_whisper(
 fn spawn_whisper(
     cli: &Path,
     args: &[String],
+    cancel: &CancelSignal,
     on_progress: &dyn Fn(u8),
 ) -> Result<(bool, String), String> {
-    let mut child = crate::util::process::command(cli)
+    if cancel.is_cancelled() {
+        return Err(CANCELLED_ERROR.to_string());
+    }
+    let mut command = crate::util::process::command(cli);
+    command
         .args(args)
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let child = command
         .spawn()
         .map_err(|error| format!("Whisper could not be started: {error}"))?;
+    let mut guard = ChildGuard::new(child, cancel);
+    let pid = guard.child.id();
+    if !cancel.register_child(pid) {
+        let _ = guard.wait();
+        return Err(CANCELLED_ERROR.to_string());
+    }
     let mut stderr_text = String::new();
-    if let Some(stderr) = child.stderr.take() {
+    if let Some(stderr) = guard.child.stderr.take() {
         let mut reader = BufReader::new(stderr);
         let mut buffer = [0u8; 8192];
         loop {
+            if cancel.is_cancelled() {
+                let _ = guard.wait();
+                return Err(CANCELLED_ERROR.to_string());
+            }
             let count = reader
                 .read(&mut buffer)
                 .map_err(|error| format!("Whisper could not be started: {error}"))?;
@@ -801,15 +1228,18 @@ fn spawn_whisper(
                 break;
             }
             let chunk = String::from_utf8_lossy(&buffer[..count]);
-            stderr_text.push_str(&chunk);
+            append_bounded_stderr(&mut stderr_text, &chunk, MAX_STDERR_BYTES);
             if let Some(percent) = parse_whisper_progress(&chunk) {
                 on_progress(15 + (f64::from(percent) * 0.8).round() as u8);
             }
         }
     }
-    let status = child
+    let status = guard
         .wait()
         .map_err(|error| format!("Whisper could not be started: {error}"))?;
+    if cancel.is_cancelled() {
+        return Err(CANCELLED_ERROR.to_string());
+    }
     Ok((status.success(), stderr_text))
 }
 
@@ -1015,6 +1445,7 @@ mod tests {
         }
 
         let progress = std::sync::Mutex::new(Vec::new());
+        let cancel = CancelSignal::new();
         let result = run_whisper_with_fallback(
             Some(&gpu_cli),
             &cpu_cli,
@@ -1023,6 +1454,7 @@ mod tests {
             &json_stem,
             &json_path,
             &Options::default(),
+            &cancel,
             &|pct| progress.lock().expect("lock").push(pct),
         );
 
@@ -1146,5 +1578,144 @@ mod tests {
         let vtt_content = std::fs::read_to_string(&vtt_path).expect("read vtt");
         assert!(vtt_content.starts_with("WEBVTT\n\n"));
         assert!(vtt_content.contains("01:00:00.000 --> 01:00:02.750\nOne hour mark"));
+    }
+
+    #[test]
+    fn streaming_resampler_matches_batch_across_odd_chunk_boundaries() {
+        let samples: Vec<i16> = (0..10_000)
+            .flat_map(|i| {
+                let l = ((i * 37) % 30_000) as i16 - 15_000;
+                let r = ((i * 53) % 30_000) as i16 - 15_000;
+                [l, r]
+            })
+            .collect();
+        for rate in [8_000, 44_100, 48_000] {
+            let expected = to_whisper_pcm(&samples, rate);
+            let mut streamed = Vec::new();
+            let mut resampler = StreamingWhisperResampler::new(rate);
+            for chunk in samples.chunks(137) {
+                resampler.push(chunk, &mut streamed);
+            }
+            resampler.finish(&mut streamed);
+            assert_eq!(streamed, expected, "rate={rate}");
+        }
+    }
+
+    #[test]
+    fn unique_temp_stems_never_collide() {
+        let dir = std::env::temp_dir();
+        let a = unique_temp_stem(&dir);
+        let b = unique_temp_stem(&dir);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn temp_file_guard_removes_file_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("temp_test.wav");
+        std::fs::write(&file, b"data").unwrap();
+        {
+            let _guard = TempFileGuard(file.clone());
+            assert!(file.exists());
+        }
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn bounded_stderr_caps_size_and_preserves_tail() {
+        let mut stderr = String::new();
+        let filler = "x".repeat(2048);
+        for _ in 0..80 {
+            append_bounded_stderr(&mut stderr, &filler, MAX_STDERR_BYTES);
+        }
+        append_bounded_stderr(
+            &mut stderr,
+            "error: unknown argument -dtw",
+            MAX_STDERR_BYTES,
+        );
+        assert!(stderr.len() <= MAX_STDERR_BYTES);
+        assert!(is_dtw_unsupported(&stderr));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_whisper_cancellation_terminates_process_group_and_reaps() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("whisper-stub");
+        let child_pid_file = dir.path().join("child.pid");
+        let sh_pid_file = dir.path().join("sh.pid");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nsleep 30 &\necho $! > '{}'\necho 'ready' >&2\nwait\n",
+                sh_pid_file.display(),
+                child_pid_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let cancel = std::sync::Arc::new(CancelSignal::new());
+        let cancel_thread = cancel.clone();
+        let pid_path = child_pid_file.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_secs(5) {
+                if std::fs::read_to_string(&pid_path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    .is_some()
+                {
+                    cancel_thread.cancel();
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            let _ = done_tx.send(());
+        });
+
+        let started = std::time::Instant::now();
+        let result = spawn_whisper(&script, &[], &cancel, &|_| {});
+        assert_eq!(result.unwrap_err(), CANCELLED_ERROR);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+        if let Ok(text) = std::fs::read_to_string(&sh_pid_file) {
+            if let Ok(sh_pid) = text.trim().parse::<i32>() {
+                assert_ne!(unsafe { libc::kill(sh_pid, 0) }, 0);
+            }
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg_attr(target_os = "macos", ignore = "requires development FFmpeg")]
+    #[test]
+    fn stream_audio_to_wav_matches_batch_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("input.wav");
+        let output = dir.path().join("output.wav");
+        let samples: Vec<i16> = (0..9600)
+            .flat_map(|i| {
+                [
+                    ((i * 19) % 20000 - 10000) as i16,
+                    ((i * 23) % 20000 - 10000) as i16,
+                ]
+            })
+            .collect();
+        std::fs::write(
+            &source,
+            crate::video::audio::encode_wav(&samples, 48_000, 2),
+        )
+        .unwrap();
+        let cancel = CancelSignal::new();
+        let outcome = stream_audio_to_wav(&source, &output, 48_000, &cancel);
+        assert!(matches!(outcome, StreamAudioOutcome::Wrote));
+        let expected = wav_bytes(&to_whisper_pcm(&samples, 48_000), WHISPER_SAMPLE_RATE);
+        let actual = std::fs::read(&output).unwrap();
+        assert_eq!(actual, expected);
     }
 }

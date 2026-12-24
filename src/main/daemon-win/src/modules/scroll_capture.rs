@@ -27,15 +27,14 @@ use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CAPTUREBLT, CombineRgn,
-    CreateCompatibleBitmap, CreateCompatibleDC, CreateRectRgn, CreateSolidBrush, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, EndPaint, FillRect, FrameRect, GetDC, GetDIBits, HFONT, InvalidateRect,
-    PAINTSTRUCT, RGN_DIFF, ReleaseDC, SRCCOPY, SelectObject, SetWindowRgn,
+    BeginPaint, CombineRgn, CreateRectRgn, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
+    FrameRect, HFONT, InvalidateRect, PAINTSTRUCT, RGN_DIFF, SetWindowRgn,
 };
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, TME_LEAVE,
     TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_RETURN,
@@ -94,12 +93,117 @@ fn dpi_for_scale_factor(scale_factor: f64) -> u32 {
     (96.0 * scale_factor).round().max(96.0) as u32
 }
 
+struct WorkerMtaGuard {
+    should_uninit: bool,
+}
+
+impl WorkerMtaGuard {
+    fn enter() -> Self {
+        let _ = crate::com::retain_process_mta();
+        let should_uninit = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        Self { should_uninit }
+    }
+}
+
+impl Drop for WorkerMtaGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+struct CaptureJob {
+    state: Arc<Mutex<CaptureState>>,
+    accumulator: Arc<Mutex<FrameAccumulator>>,
+    bounds: CaptureBounds,
+    generation: u64,
+    expected_overlap: usize,
+    is_initial: bool,
+    reply_request_id: Option<String>,
+    interval: u32,
+}
+
+#[derive(Default)]
+struct CaptureWorker {
+    tx: Mutex<Option<mpsc::Sender<CaptureJob>>>,
+}
+
+impl CaptureWorker {
+    fn submit(&self, job: CaptureJob) -> Result<(), String> {
+        let mut guard = self
+            .tx
+            .lock()
+            .map_err(|_| "Scroll capture worker lock poisoned".to_string())?;
+        if let Some(sender) = guard.as_ref() {
+            match sender.send(job) {
+                Ok(()) => return Ok(()),
+                Err(send_err) => {
+                    *guard = None;
+                    let recovered_job = send_err.0;
+                    return Self::spawn_and_send(&mut guard, recovered_job);
+                }
+            }
+        }
+        Self::spawn_and_send(&mut guard, job)
+    }
+
+    fn spawn_and_send(
+        guard: &mut Option<mpsc::Sender<CaptureJob>>,
+        job: CaptureJob,
+    ) -> Result<(), String> {
+        let (tx, rx) = mpsc::channel::<CaptureJob>();
+        thread::Builder::new()
+            .name("scroll-capture-frame".to_string())
+            .spawn(move || {
+                let _mta = WorkerMtaGuard::enter();
+                while let Ok(job) = rx.recv() {
+                    let state = job.state.clone();
+                    let generation = job.generation;
+                    let is_initial = job.is_initial;
+                    let bounds = job.bounds;
+                    let interval = job.interval;
+                    let reply_request_id = job.reply_request_id.clone();
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_capture_job(job);
+                    }))
+                    .is_err()
+                    {
+                        run_on_ui(move || {
+                            restore_hidden_capture_windows(Some(&state));
+                            apply_capture_outcome(
+                                &state,
+                                generation,
+                                is_initial,
+                                bounds,
+                                interval,
+                                reply_request_id,
+                                Err("Scroll capture worker panicked".to_string()),
+                            );
+                        });
+                    }
+                }
+            })
+            .map_err(|error| format!("Failed to start scroll capture worker: {error}"))?;
+        tx.send(job)
+            .map_err(|_| "Scroll capture worker stopped unexpectedly".to_string())?;
+        *guard = Some(tx);
+        Ok(())
+    }
+}
+
 struct CaptureState {
     bounds: Option<CaptureBounds>,
-    accumulator: FrameAccumulator,
+    accumulator: Arc<Mutex<FrameAccumulator>>,
+    worker: Arc<CaptureWorker>,
     is_capturing: bool,
     is_finishing: bool,
     is_auto_scrolling: bool,
+    capture_in_flight: bool,
+    session_generation: u64,
+    frame_count: usize,
     done_requested: bool,
     finish_job: Option<Arc<FinishJob>>,
     auto_scroll_speed: ScrollSpeed,
@@ -115,10 +219,14 @@ impl Default for CaptureState {
     fn default() -> Self {
         Self {
             bounds: None,
-            accumulator: FrameAccumulator::default(),
+            accumulator: Arc::new(Mutex::new(FrameAccumulator::default())),
+            worker: Arc::new(CaptureWorker::default()),
             is_capturing: false,
             is_finishing: false,
             is_auto_scrolling: false,
+            capture_in_flight: false,
+            session_generation: 0,
+            frame_count: 0,
             done_requested: false,
             finish_job: None,
             auto_scroll_speed: ScrollSpeed::default(),
@@ -258,14 +366,28 @@ type FinishSupervisorSpawner =
     Box<dyn FnOnce(FinishSupervisorTask) -> io::Result<JoinHandle<()>> + Send + 'static>;
 
 impl CaptureState {
+    fn is_generation_active(&self, generation: u64) -> bool {
+        self.session_generation == generation
+            && self.is_capturing
+            && self.is_auto_scrolling
+            && !self.is_finishing
+            && !self.done_requested
+    }
+
     fn stop_auto_scroll(&mut self) {
         self.is_auto_scrolling = false;
+        self.capture_in_flight = false;
         self.current_scroll_step = 0;
         self.capture_on_next_tick = false;
+        self.session_generation = self.session_generation.wrapping_add(1);
     }
 
     fn reset(&mut self) {
-        *self = Self::default();
+        let next_generation = self.session_generation.wrapping_add(1);
+        *self = Self {
+            session_generation: next_generation,
+            ..Self::default()
+        };
     }
 }
 
@@ -277,11 +399,19 @@ fn spawn_finish_writer(
     spawn: FinishWriterSpawner,
 ) -> io::Result<JoinHandle<PngWriteResult>> {
     let task = Box::new(move || {
-        let frames = match state.lock() {
-            Ok(mut state) => state.accumulator.take_frames(),
+        let accumulator = match state.lock() {
+            Ok(state) => state.accumulator.clone(),
             Err(_) => {
                 return Err(PngWriteError::Failed(
                     "Scroll capture state poisoned".to_string(),
+                ));
+            }
+        };
+        let frames = match accumulator.lock() {
+            Ok(mut accumulator) => accumulator.take_frames(),
+            Err(_) => {
+                return Err(PngWriteError::Failed(
+                    "Scroll capture accumulator poisoned".to_string(),
                 ));
             }
         };
@@ -397,6 +527,7 @@ struct ScrollUiState {
     dpi: u32,
     hovered: Option<usize>,
     pressed: Option<usize>,
+    hidden_for_capture: [bool; 2],
     escape_token: Option<usize>,
     enter_token: Option<usize>,
     capture_state: Option<Arc<Mutex<CaptureState>>>,
@@ -410,6 +541,7 @@ thread_local! {
         dpi: 96,
         hovered: None,
         pressed: None,
+        hidden_for_capture: [false; 2],
         escape_token: None,
         enter_token: None,
         capture_state: None,
@@ -754,11 +886,8 @@ fn toggle_auto_scroll_from_ui() {
         return;
     }
 
-    if let Err((code, message)) = start_auto_scroll_ui(&state) {
-        let frame_count = state
-            .lock()
-            .map(|state| state.accumulator.frames().len())
-            .unwrap_or(0);
+    if let Err((code, message)) = start_auto_scroll_ui(&state, None) {
+        let frame_count = state.lock().map(|state| state.frame_count).unwrap_or(0);
         if let Some(payload) = scroll_capture_start_error_payload(&code, &message, frame_count) {
             send_event(SCROLL_CAPTURE_SCROLL_ENDED_EVENT, Some(payload));
         }
@@ -1004,6 +1133,7 @@ fn teardown_ui() {
         ui.capture_state = None;
         ui.hovered = None;
         ui.pressed = None;
+        ui.hidden_for_capture = [false; 2];
         (
             ui.boundary.take(),
             ui.panel.take(),
@@ -1040,7 +1170,327 @@ fn teardown_ui() {
     }
 }
 
-fn start_auto_scroll_ui(state: &Arc<Mutex<CaptureState>>) -> Result<(), (String, String)> {
+fn hide_overlapping_capture_windows(bounds: CaptureBounds) {
+    let (windows, thickness) = UI_STATE.with(|ui| {
+        let ui = ui.borrow();
+        (
+            [ui.boundary, ui.panel],
+            scale_for_dpi(BOUNDARY_THICKNESS, ui.dpi),
+        )
+    });
+    let capture_rect = bounds.rect();
+    let visible = windows
+        .map(|window| window.is_some_and(|window| unsafe { IsWindowVisible(window).as_bool() }));
+    let covers_capture = [
+        windows[0]
+            .is_some_and(|window| ring_covers_rect(&window_rect(window), thickness, &capture_rect)),
+        windows[1].is_some_and(|window| rects_intersect(&window_rect(window), &capture_rect)),
+    ];
+    let to_hide = windows_to_hide(visible, covers_capture);
+    for index in 0..2 {
+        if to_hide[index]
+            && let Some(window) = windows[index]
+        {
+            UI_STATE.with(|ui| {
+                ui.borrow_mut().hidden_for_capture[index] = true;
+            });
+            unsafe {
+                let _ = ShowWindow(window, SW_HIDE);
+            }
+        }
+    }
+}
+
+fn restore_hidden_capture_windows(state: Option<&Arc<Mutex<CaptureState>>>) {
+    if state.is_some_and(|state| state.lock().is_ok_and(|state| state.capture_in_flight)) {
+        return;
+    }
+    let to_restore = UI_STATE.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        let windows = [ui.boundary, ui.panel];
+        let hidden = std::mem::take(&mut ui.hidden_for_capture);
+        [
+            hidden[0].then_some(windows[0]).flatten(),
+            hidden[1].then_some(windows[1]).flatten(),
+        ]
+    });
+    for window in to_restore.into_iter().flatten() {
+        unsafe {
+            let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+fn stop_panel_timer() {
+    let panel = UI_STATE.with(|ui| ui.borrow().panel);
+    if let Some(panel) = panel {
+        unsafe {
+            let _ = KillTimer(Some(panel), AUTO_SCROLL_TIMER_ID);
+            let _ = InvalidateRect(Some(panel), None, false);
+        }
+    }
+}
+
+fn apply_capture_outcome(
+    state: &Arc<Mutex<CaptureState>>,
+    generation: u64,
+    is_initial: bool,
+    bounds: CaptureBounds,
+    interval: u32,
+    reply_request_id: Option<String>,
+    outcome: Result<(CaptureOutcome, usize, usize), String>,
+) {
+    enum FollowUp {
+        None,
+        RespondSuccess(String),
+        RespondError(String, String, String),
+        EmitFrame(usize, usize),
+        EmitEnded(String, String, usize),
+        EmitTickEnded(serde_json::Value),
+    }
+
+    let terminal_follow_up = |code: &str,
+                              message: String,
+                              reason: &str,
+                              frame_count: usize,
+                              reply_request_id: Option<String>| {
+        if is_initial {
+            match reply_request_id {
+                Some(request_id) => FollowUp::RespondError(request_id, code.to_string(), message),
+                None => FollowUp::EmitEnded(code.to_string(), message, frame_count),
+            }
+        } else {
+            let payload = if reason == "capture-error" {
+                json!({
+                    "reason": reason,
+                    "message": message,
+                    "frameCount": frame_count,
+                })
+            } else {
+                json!({
+                    "reason": reason,
+                    "frameCount": frame_count,
+                })
+            };
+            FollowUp::EmitTickEnded(payload)
+        }
+    };
+
+    let follow_up = {
+        let Ok(mut state) = state.lock() else {
+            return;
+        };
+        if !state.is_generation_active(generation) {
+            if state.session_generation == generation {
+                state.capture_in_flight = false;
+            }
+            if let Some(request_id) = reply_request_id {
+                drop(state);
+                respond_error(
+                    &request_id,
+                    "CANCELLED",
+                    "Scroll capture was stopped before the initial frame completed",
+                );
+            }
+            return;
+        }
+        state.capture_in_flight = false;
+        match outcome {
+            Ok((CaptureOutcome::Added, frame_count, raw_height)) => {
+                state.frame_count = frame_count;
+                if is_initial {
+                    reply_request_id.map_or(FollowUp::None, FollowUp::RespondSuccess)
+                } else {
+                    let estimated_height = logical_height(raw_height, state.scale_factor);
+                    if estimated_height >= state.max_height {
+                        state.stop_auto_scroll();
+                        FollowUp::EmitTickEnded(json!({
+                            "reason": "max-height",
+                            "frameCount": frame_count,
+                            "estimatedHeight": estimated_height,
+                        }))
+                    } else {
+                        FollowUp::EmitFrame(frame_count, estimated_height)
+                    }
+                }
+            }
+            Ok((CaptureOutcome::Repeated, frame_count, _)) => {
+                state.frame_count = frame_count;
+                if is_initial {
+                    reply_request_id.map_or(FollowUp::None, FollowUp::RespondSuccess)
+                } else {
+                    FollowUp::None
+                }
+            }
+            Ok((CaptureOutcome::Ended, frame_count, _)) => {
+                state.frame_count = frame_count;
+                state.stop_auto_scroll();
+                terminal_follow_up(
+                    "SCROLL_ENDED",
+                    "Scrollable content has ended".to_string(),
+                    "duplicate",
+                    frame_count,
+                    reply_request_id,
+                )
+            }
+            Ok((CaptureOutcome::NoOverlap, frame_count, _)) => {
+                state.frame_count = frame_count;
+                state.stop_auto_scroll();
+                terminal_follow_up(
+                    "NO_OVERLAP",
+                    "The captured frame does not overlap the previous frame".to_string(),
+                    "no-overlap",
+                    frame_count,
+                    reply_request_id,
+                )
+            }
+            Err(message) => {
+                let frame_count = state.frame_count;
+                state.stop_auto_scroll();
+                terminal_follow_up(
+                    "CAPTURE_FAILED",
+                    message,
+                    "capture-error",
+                    frame_count,
+                    reply_request_id,
+                )
+            }
+        }
+    };
+
+    match follow_up {
+        FollowUp::None | FollowUp::RespondSuccess(_) if is_initial => {
+            unsafe {
+                let _ = SetCursorPos(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+            }
+            let panel = UI_STATE.with(|ui| ui.borrow().panel);
+            let Some(panel) = panel else {
+                if let Ok(mut state) = state.lock() {
+                    state.stop_auto_scroll();
+                }
+                if let FollowUp::RespondSuccess(request_id) = follow_up {
+                    respond_error(
+                        &request_id,
+                        "UI_ERROR",
+                        "Scroll capture controls are unavailable",
+                    );
+                }
+                return;
+            };
+            unsafe {
+                if SetTimer(Some(panel), AUTO_SCROLL_TIMER_ID, interval, None) == 0 {
+                    if let Ok(mut state) = state.lock() {
+                        state.stop_auto_scroll();
+                    }
+                    if let FollowUp::RespondSuccess(request_id) = follow_up {
+                        respond_error(
+                            &request_id,
+                            "UI_ERROR",
+                            "Failed to start the auto-scroll timer",
+                        );
+                    }
+                    return;
+                }
+                let _ = InvalidateRect(Some(panel), None, false);
+            }
+            if let FollowUp::RespondSuccess(request_id) = follow_up {
+                respond_success(&request_id, json!({ "autoScrolling": true }));
+            }
+        }
+        FollowUp::RespondError(request_id, code, message) => {
+            stop_panel_timer();
+            respond_error(&request_id, &code, &message);
+        }
+        FollowUp::EmitEnded(code, message, frame_count) => {
+            stop_panel_timer();
+            if let Some(payload) = scroll_capture_start_error_payload(&code, &message, frame_count)
+            {
+                send_event(SCROLL_CAPTURE_SCROLL_ENDED_EVENT, Some(payload));
+            }
+        }
+        FollowUp::EmitFrame(frame_count, estimated_height) => {
+            send_event(
+                SCROLL_CAPTURE_FRAME_EVENT,
+                Some(json!({
+                    "frameCount": frame_count,
+                    "estimatedHeight": estimated_height,
+                })),
+            );
+        }
+        FollowUp::EmitTickEnded(payload) => {
+            stop_panel_timer();
+            send_event(SCROLL_CAPTURE_SCROLL_ENDED_EVENT, Some(payload));
+        }
+        FollowUp::None | FollowUp::RespondSuccess(_) => {}
+    }
+}
+
+fn run_capture_job(job: CaptureJob) {
+    let CaptureJob {
+        state,
+        accumulator,
+        bounds,
+        generation,
+        expected_overlap,
+        is_initial,
+        reply_request_id,
+        interval,
+    } = job;
+    let pixels_result = capture_frame_wgc_or_gdi(bounds);
+    let outcome = {
+        let Ok(mut state_guard) = state.lock() else {
+            run_on_ui(move || restore_hidden_capture_windows(None));
+            return;
+        };
+        if !state_guard.is_generation_active(generation) {
+            if state_guard.session_generation == generation {
+                state_guard.capture_in_flight = false;
+            }
+            drop(state_guard);
+            run_on_ui(move || {
+                restore_hidden_capture_windows(Some(&state));
+                if let Some(request_id) = reply_request_id {
+                    respond_error(
+                        &request_id,
+                        "CANCELLED",
+                        "Scroll capture was stopped before the initial frame completed",
+                    );
+                }
+            });
+            return;
+        }
+        let result = pixels_result.and_then(|(pixels, width, height)| {
+            let mut acc = accumulator
+                .lock()
+                .map_err(|_| "Scroll capture accumulator poisoned".to_string())?;
+            let outcome = acc.submit(pixels, width, height, expected_overlap);
+            let frame_count = acc.frames().len();
+            let estimated_height = acc.estimated_height();
+            state_guard.frame_count = frame_count;
+            Ok((outcome, frame_count, estimated_height))
+        });
+        drop(state_guard);
+        result
+    };
+
+    run_on_ui(move || {
+        apply_capture_outcome(
+            &state,
+            generation,
+            is_initial,
+            bounds,
+            interval,
+            reply_request_id,
+            outcome,
+        );
+        restore_hidden_capture_windows(Some(&state));
+    });
+}
+
+fn start_auto_scroll_ui(
+    state: &Arc<Mutex<CaptureState>>,
+    reply_request_id: Option<String>,
+) -> Result<(), (String, String)> {
     let running_interval = {
         let state = state.lock().map_err(|_| {
             (
@@ -1077,10 +1527,13 @@ fn start_auto_scroll_ui(state: &Arc<Mutex<CaptureState>>) -> Result<(), (String,
                 ));
             }
         }
+        if let Some(request_id) = reply_request_id {
+            respond_success(&request_id, json!({ "autoScrolling": true }));
+        }
         return Ok(());
     }
 
-    let (bounds, interval) = {
+    let (bounds, interval, generation, expected_overlap, accumulator, worker) = {
         let mut state = state.lock().map_err(|_| {
             (
                 "INTERNAL_ERROR".to_string(),
@@ -1102,7 +1555,9 @@ fn start_auto_scroll_ui(state: &Arc<Mutex<CaptureState>>) -> Result<(), (String,
             ));
         };
 
+        state.session_generation = state.session_generation.wrapping_add(1);
         state.is_auto_scrolling = true;
+        state.capture_in_flight = true;
         state.current_scroll_step = 0;
         state.capture_on_next_tick = false;
         let plan = scroll_plan(
@@ -1112,58 +1567,38 @@ fn start_auto_scroll_ui(state: &Arc<Mutex<CaptureState>>) -> Result<(), (String,
         state.scroll_step_points =
             (plan.target_logical_points as f64 * state.scale_factor).round() as usize;
         state.scroll_steps_per_frame = plan.wheel_detents;
+        let height = bounds.height as usize;
+        let expected_overlap = height
+            .saturating_sub(state.scroll_step_points)
+            .clamp(1, height);
 
-        match capture_current_frame(&mut state) {
-            Ok(CaptureOutcome::Added | CaptureOutcome::Repeated) => {}
-            Ok(CaptureOutcome::Ended) => {
-                state.stop_auto_scroll();
-                return Err((
-                    "SCROLL_ENDED".to_string(),
-                    "Scrollable content has ended".to_string(),
-                ));
-            }
-            Ok(CaptureOutcome::NoOverlap) => {
-                state.stop_auto_scroll();
-                return Err((
-                    "NO_OVERLAP".to_string(),
-                    "The captured frame does not overlap the previous frame".to_string(),
-                ));
-            }
-            Err(error) => {
-                state.stop_auto_scroll();
-                return Err(("CAPTURE_FAILED".to_string(), error));
-            }
-        }
-
-        (bounds, plan.interval_millis as u32)
+        (
+            bounds,
+            plan.interval_millis as u32,
+            state.session_generation,
+            expected_overlap,
+            state.accumulator.clone(),
+            state.worker.clone(),
+        )
     };
 
-    unsafe {
-        let _ = SetCursorPos(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
-    }
-
-    let panel = UI_STATE.with(|ui| ui.borrow().panel);
-    let Some(panel) = panel else {
+    hide_overlapping_capture_windows(bounds);
+    let job = CaptureJob {
+        state: state.clone(),
+        accumulator,
+        bounds,
+        generation,
+        expected_overlap,
+        is_initial: true,
+        reply_request_id,
+        interval,
+    };
+    if let Err(error) = worker.submit(job) {
         if let Ok(mut state) = state.lock() {
             state.stop_auto_scroll();
         }
-        return Err((
-            "UI_ERROR".to_string(),
-            "Scroll capture controls are unavailable".to_string(),
-        ));
-    };
-
-    unsafe {
-        if SetTimer(Some(panel), AUTO_SCROLL_TIMER_ID, interval, None) == 0 {
-            if let Ok(mut state) = state.lock() {
-                state.stop_auto_scroll();
-            }
-            return Err((
-                "UI_ERROR".to_string(),
-                "Failed to start the auto-scroll timer".to_string(),
-            ));
-        }
-        let _ = InvalidateRect(Some(panel), None, false);
+        restore_hidden_capture_windows(Some(state));
+        return Err(("CAPTURE_FAILED".to_string(), error));
     }
 
     Ok(())
@@ -1173,14 +1608,7 @@ fn stop_auto_scroll_ui(state: &Arc<Mutex<CaptureState>>) {
     if let Ok(mut state) = state.lock() {
         state.stop_auto_scroll();
     }
-
-    let panel = UI_STATE.with(|ui| ui.borrow().panel);
-    if let Some(panel) = panel {
-        unsafe {
-            let _ = KillTimer(Some(panel), AUTO_SCROLL_TIMER_ID);
-            let _ = InvalidateRect(Some(panel), None, false);
-        }
-    }
+    stop_panel_timer();
 }
 
 fn auto_scroll_tick() {
@@ -1189,11 +1617,12 @@ fn auto_scroll_tick() {
         return;
     };
 
+    let mut pending_capture = None;
     let mut event = None;
     let mut stop = false;
 
     if let Ok(mut state) = state.lock() {
-        if !state.is_capturing || !state.is_auto_scrolling {
+        if !state.is_capturing || !state.is_auto_scrolling || state.capture_in_flight {
             return;
         }
 
@@ -1203,51 +1632,18 @@ fn auto_scroll_tick() {
 
         if state.capture_on_next_tick {
             state.capture_on_next_tick = false;
-            match capture_current_frame(&mut state) {
-                Ok(CaptureOutcome::Added) => {
-                    let estimated_height =
-                        logical_height(state.accumulator.estimated_height(), state.scale_factor);
-                    if estimated_height >= state.max_height {
-                        stop = true;
-                        event = Some(json!({
-                            "reason": "max-height",
-                            "frameCount": state.accumulator.frames().len(),
-                            "estimatedHeight": estimated_height,
-                        }));
-                    } else {
-                        send_event(
-                            SCROLL_CAPTURE_FRAME_EVENT,
-                            Some(json!({
-                                "frameCount": state.accumulator.frames().len(),
-                                "estimatedHeight": estimated_height,
-                            })),
-                        );
-                    }
-                }
-                Ok(CaptureOutcome::Repeated) => {}
-                Ok(CaptureOutcome::Ended) => {
-                    stop = true;
-                    event = Some(json!({
-                        "reason": "duplicate",
-                        "frameCount": state.accumulator.frames().len(),
-                    }));
-                }
-                Ok(CaptureOutcome::NoOverlap) => {
-                    stop = true;
-                    event = Some(json!({
-                        "reason": "no-overlap",
-                        "frameCount": state.accumulator.frames().len(),
-                    }));
-                }
-                Err(message) => {
-                    stop = true;
-                    event = Some(json!({
-                        "reason": "capture-error",
-                        "message": message,
-                        "frameCount": state.accumulator.frames().len(),
-                    }));
-                }
-            }
+            state.capture_in_flight = true;
+            let height = bounds.height as usize;
+            let expected_overlap = height
+                .saturating_sub(state.scroll_step_points)
+                .clamp(1, height);
+            pending_capture = Some((
+                bounds,
+                state.session_generation,
+                expected_overlap,
+                state.accumulator.clone(),
+                state.worker.clone(),
+            ));
         } else {
             let mut cursor = POINT::default();
             let cursor_inside =
@@ -1260,7 +1656,7 @@ fn auto_scroll_tick() {
                 stop = true;
                 event = Some(json!({
                     "reason": "input-error",
-                    "frameCount": state.accumulator.frames().len(),
+                    "frameCount": state.frame_count,
                 }));
             } else {
                 state.current_scroll_step += 1;
@@ -1276,14 +1672,38 @@ fn auto_scroll_tick() {
         }
     }
 
-    if stop {
-        let panel = UI_STATE.with(|ui| ui.borrow().panel);
-        if let Some(panel) = panel {
-            unsafe {
-                let _ = KillTimer(Some(panel), AUTO_SCROLL_TIMER_ID);
-                let _ = InvalidateRect(Some(panel), None, false);
-            }
+    if let Some((bounds, generation, expected_overlap, accumulator, worker)) = pending_capture {
+        hide_overlapping_capture_windows(bounds);
+        let job = CaptureJob {
+            state: state.clone(),
+            accumulator,
+            bounds,
+            generation,
+            expected_overlap,
+            is_initial: false,
+            reply_request_id: None,
+            interval: 0,
+        };
+        if let Err(message) = worker.submit(job) {
+            let frame_count = state
+                .lock()
+                .map(|mut state| {
+                    state.stop_auto_scroll();
+                    state.frame_count
+                })
+                .unwrap_or(0);
+            restore_hidden_capture_windows(Some(&state));
+            stop = true;
+            event = Some(json!({
+                "reason": "capture-error",
+                "message": message,
+                "frameCount": frame_count,
+            }));
         }
+    }
+
+    if stop {
+        stop_panel_timer();
         send_event(SCROLL_CAPTURE_SCROLL_ENDED_EVENT, event);
     }
 }
@@ -1303,6 +1723,7 @@ fn inject_scroll_wheel() -> bool {
     unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 1 }
 }
 
+#[cfg(test)]
 fn with_hidden_capture_windows<T, E>(
     visibility: [bool; 2],
     mut set_visible: impl FnMut(usize, bool),
@@ -1358,134 +1779,24 @@ fn ring_covers_rect(ring: &RECT, thickness: i32, capture: &RECT) -> bool {
     !contains_rect(&hole, capture)
 }
 
-fn capture_pixels_without_ui(bounds: CaptureBounds) -> Result<Vec<u8>, String> {
-    let (windows, thickness) = UI_STATE.with(|ui| {
-        let ui = ui.borrow();
-        (
-            [ui.boundary, ui.panel],
-            scale_for_dpi(BOUNDARY_THICKNESS, ui.dpi),
-        )
-    });
-    let capture_rect = bounds.rect();
-    let visible = windows
-        .map(|window| window.is_some_and(|window| unsafe { IsWindowVisible(window).as_bool() }));
-    let covers_capture = [
-        windows[0]
-            .is_some_and(|window| ring_covers_rect(&window_rect(window), thickness, &capture_rect)),
-        windows[1].is_some_and(|window| rects_intersect(&window_rect(window), &capture_rect)),
-    ];
-
-    with_hidden_capture_windows(
-        windows_to_hide(visible, covers_capture),
-        |index, visible| {
-            let Some(window) = windows[index] else {
-                return;
-            };
-            let command = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
-            unsafe {
-                let _ = ShowWindow(window, command);
-            }
-        },
-        || capture_pixels(bounds),
-    )
+fn bgra_to_rgba_opaque(pixels: &mut [u8]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
 }
 
-fn capture_current_frame(state: &mut CaptureState) -> Result<CaptureOutcome, String> {
-    let bounds = state
-        .bounds
-        .ok_or_else(|| "Capture bounds are unavailable".to_string())?;
-    let pixels = capture_pixels_without_ui(bounds)?;
-    let width = bounds.width as usize;
-    let height = bounds.height as usize;
-    let expected = height
-        .saturating_sub(state.scroll_step_points)
-        .clamp(1, height);
-    Ok(state.accumulator.submit(pixels, width, height, expected))
-}
-
-fn capture_pixels(bounds: CaptureBounds) -> Result<Vec<u8>, String> {
-    let width = bounds.width;
-    let height = bounds.height;
-    let pixel_count = (width as usize)
-        .checked_mul(height as usize)
+fn capture_frame_wgc_or_gdi(bounds: CaptureBounds) -> Result<(Vec<u8>, usize, usize), String> {
+    let mut frame = crate::desktop_frame::capture_rect(bounds.rect())?;
+    let expected_len = (frame.width as usize)
+        .checked_mul(frame.height as usize)
         .and_then(|count| count.checked_mul(4))
         .ok_or_else(|| "Capture dimensions are too large".to_string())?;
-
-    unsafe {
-        let screen_dc = GetDC(None);
-        if screen_dc.is_invalid() {
-            return Err("Failed to acquire the screen device context".to_string());
-        }
-
-        let memory_dc = CreateCompatibleDC(Some(screen_dc));
-        if memory_dc.is_invalid() {
-            ReleaseDC(None, screen_dc);
-            return Err("Failed to create a capture device context".to_string());
-        }
-
-        let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
-        if bitmap.is_invalid() {
-            let _ = DeleteDC(memory_dc);
-            ReleaseDC(None, screen_dc);
-            return Err("Failed to create a capture bitmap".to_string());
-        }
-
-        let previous = SelectObject(memory_dc, bitmap.into());
-        let copied = BitBlt(
-            memory_dc,
-            0,
-            0,
-            width,
-            height,
-            Some(screen_dc),
-            bounds.x,
-            bounds.y,
-            SRCCOPY | CAPTUREBLT,
-        );
-        SelectObject(memory_dc, previous);
-
-        let mut bitmap_info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut pixels = vec![0_u8; pixel_count];
-        let rows = if copied.is_ok() {
-            GetDIBits(
-                memory_dc,
-                bitmap,
-                0,
-                height as u32,
-                Some(pixels.as_mut_ptr().cast()),
-                &mut bitmap_info,
-                DIB_RGB_COLORS,
-            )
-        } else {
-            0
-        };
-
-        let _ = DeleteObject(bitmap.into());
-        let _ = DeleteDC(memory_dc);
-        ReleaseDC(None, screen_dc);
-
-        if rows != height {
-            return Err("Failed to copy pixels from the screen".to_string());
-        }
-
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-            pixel[3] = 255;
-        }
-
-        Ok(pixels)
+    if frame.width == 0 || frame.height == 0 || frame.pixels.len() != expected_len {
+        return Err("Captured frame has invalid dimensions".to_string());
     }
+    bgra_to_rgba_opaque(&mut frame.pixels);
+    Ok((frame.pixels, frame.width as usize, frame.height as usize))
 }
 
 pub struct ScrollCaptureModule {
@@ -1619,9 +1930,10 @@ impl ScrollCaptureModule {
 
         let state = self.state.clone();
         let request_id = request.id.clone();
-        run_on_ui(move || match start_auto_scroll_ui(&state) {
-            Ok(()) => respond_success(&request_id, json!({ "autoScrolling": true })),
-            Err((code, message)) => respond_error(&request_id, &code, &message),
+        run_on_ui(move || {
+            if let Err((code, message)) = start_auto_scroll_ui(&state, Some(request_id.clone())) {
+                respond_error(&request_id, &code, &message);
+            }
         });
         Reply::Deferred
     }
@@ -1697,7 +2009,7 @@ impl ScrollCaptureModule {
             state.is_finishing = true;
             state.done_requested = true;
             state.finish_job = Some(job.clone());
-            state.accumulator.frames().len()
+            state.frame_count
         };
 
         let state = self.state.clone();
@@ -1873,9 +2185,14 @@ mod tests {
         let mut state = module.state.lock().unwrap();
         state.is_capturing = true;
         assert_eq!(
-            state.accumulator.submit(vec![0; 2 * 2 * 4], 2, 2, 1),
+            state
+                .accumulator
+                .lock()
+                .unwrap()
+                .submit(vec![0; 2 * 2 * 4], 2, 2, 1),
             CaptureOutcome::Added
         );
+        state.frame_count = 1;
         drop(state);
         module
     }
@@ -2143,7 +2460,7 @@ mod tests {
         assert!(state.is_capturing);
         assert!(!state.is_finishing);
         assert!(!state.done_requested);
-        assert_eq!(state.accumulator.frames().len(), 1);
+        assert_eq!(state.accumulator.lock().unwrap().frames().len(), 1);
         drop(state);
         assert!(matches!(
             module.cancel(&Request {
@@ -2154,7 +2471,17 @@ mod tests {
             }),
             Reply::Now(Ok(Some(value))) if value == json!({"cancelled": true})
         ));
-        assert!(module.state.lock().unwrap().accumulator.frames().is_empty());
+        assert!(
+            module
+                .state
+                .lock()
+                .unwrap()
+                .accumulator
+                .lock()
+                .unwrap()
+                .frames()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2175,7 +2502,7 @@ mod tests {
         assert!(state.is_capturing);
         assert!(!state.is_finishing);
         assert!(!state.done_requested);
-        assert_eq!(state.accumulator.frames().len(), 1);
+        assert_eq!(state.accumulator.lock().unwrap().frames().len(), 1);
         drop(state);
         assert!(!module.finish_worker_active());
         assert!(matches!(
@@ -2187,7 +2514,17 @@ mod tests {
             }),
             Reply::Now(Ok(Some(value))) if value == json!({"cancelled": true})
         ));
-        assert!(module.state.lock().unwrap().accumulator.frames().is_empty());
+        assert!(
+            module
+                .state
+                .lock()
+                .unwrap()
+                .accumulator
+                .lock()
+                .unwrap()
+                .frames()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2244,7 +2581,7 @@ mod tests {
         let state = state.lock().unwrap();
         assert!(!state.is_capturing);
         assert!(!state.is_finishing);
-        assert!(state.accumulator.frames().is_empty());
+        assert!(state.accumulator.lock().unwrap().frames().is_empty());
         UI_STATE.with(|ui| ui.borrow_mut().capture_state = None);
     }
 
@@ -2265,7 +2602,7 @@ mod tests {
         let state = module.state.lock().unwrap();
         assert!(!state.is_capturing);
         assert!(!state.is_finishing);
-        assert!(state.accumulator.frames().is_empty());
+        assert!(state.accumulator.lock().unwrap().frames().is_empty());
         drop(state);
         assert!(module.finish_worker.as_ref().unwrap().job.is_completed());
         assert!(!module.finish_worker_active());
@@ -2426,5 +2763,28 @@ mod tests {
                 (1, true)
             ]
         );
+    }
+
+    #[test]
+    fn bgra_to_rgba_opaque_swaps_red_and_blue_and_forces_alpha() {
+        let mut pixels = vec![10, 20, 30, 0, 40, 50, 60, 128];
+        bgra_to_rgba_opaque(&mut pixels);
+        assert_eq!(pixels, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+    }
+
+    #[test]
+    fn stale_generation_and_in_flight_flags_protect_capture_state() {
+        let mut state = CaptureState {
+            is_capturing: true,
+            is_auto_scrolling: true,
+            capture_in_flight: true,
+            ..CaptureState::default()
+        };
+        let active_gen = state.session_generation;
+        assert!(state.is_generation_active(active_gen));
+        state.stop_auto_scroll();
+        assert!(!state.capture_in_flight);
+        assert!(!state.is_generation_active(active_gen));
+        assert_ne!(state.session_generation, active_gen);
     }
 }
