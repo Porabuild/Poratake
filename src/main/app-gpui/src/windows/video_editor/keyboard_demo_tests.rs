@@ -3946,19 +3946,75 @@ fn dropping_video_editor_cancels_transcription_and_keyboard_demo(cx: &mut gpui::
     let directory = tempfile::tempdir().unwrap();
     test_state(cx, directory.path());
     let transcription_cancel = Arc::new(crate::video::transcription::CancelSignal::new());
+    let export_cancel = Arc::new(AtomicBool::new(false));
     let keyboard_stop = Arc::new(AtomicBool::new(false));
     let window = cx.add_window(|_, cx| {
         let mut editor = VideoEditorWindow::new_for_test(None, cx);
         editor.transcription_cancel = Some(transcription_cancel.clone());
+        editor.export_cancelled = export_cancel.clone();
         editor.keyboard_demo = Some(keyboard_stop.clone());
         editor
     });
     assert!(!transcription_cancel.is_cancelled());
+    assert!(!export_cancel.load(Ordering::Relaxed));
     assert!(!keyboard_stop.load(Ordering::Relaxed));
     window
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
     cx.run_until_parked();
     assert!(transcription_cancel.is_cancelled());
+    assert!(export_cancel.load(Ordering::Relaxed));
     assert!(keyboard_stop.load(Ordering::Relaxed));
+}
+
+#[herogpui::test]
+fn escape_clears_selection_and_refocuses_editor_and_tabs_keep_arrows(
+    cx: &mut gpui::TestAppContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    test_state(cx, directory.path());
+    let project = directory.path().join("Shortcuts.poratake");
+    std::fs::create_dir(&project).unwrap();
+    let state = VideoEditorState {
+        source_duration: Some(10.0),
+        segments: vec![model::Segment::spanning(10.0)],
+        ..Default::default()
+    };
+    model::save_state(&project, &state);
+    let (editor, cx) = cx.add_window_view(|_, cx| {
+        let mut editor = VideoEditorWindow::new_for_test(Some(project), cx);
+        editor.selected_clip = Some("seg-0".into());
+        editor.playhead = 4.0;
+        editor
+    });
+    cx.settle();
+
+    let focus_handle = cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            let escape = gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("escape").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            };
+            editor.on_key(&escape, window, cx);
+            assert!(editor.selected_clip.is_none());
+            editor.focus_handle.clone()
+        })
+    });
+    assert!(cx.update(|window, _| focus_handle.is_focused(window)));
+
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            assert!(!editor.is_playing);
+            let play = gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("space").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            };
+            editor.on_key(&play, window, cx);
+            assert!(editor.is_playing);
+            editor.on_key(&play, window, cx);
+            assert!(!editor.is_playing);
+        });
+    });
 }

@@ -21,6 +21,7 @@ use crate::video::{keyboard_audio, sidecars};
 use crate::windows::video_editor::model::{Segment, VideoEditorState};
 
 const RESYNC_THRESHOLD_SECONDS: f64 = 0.3;
+const DEVICE_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 const IN_MEMORY_MAX_SAMPLES: usize = 7_200_000 * AUDIO_CHANNELS as usize;
 const PAGED_CHUNK_SAMPLES: usize = 16 * AUDIO_SAMPLE_RATE as usize * AUDIO_CHANNELS as usize;
 const PAGED_MAX_CHUNKS: usize = 4;
@@ -1611,7 +1612,7 @@ impl OutputDevice {
 struct Output {
     transport: Arc<AudioTransport>,
     playing: bool,
-    _device: OutputDevice,
+    device: Option<OutputDevice>,
 }
 
 #[derive(Default)]
@@ -1621,6 +1622,7 @@ pub struct PreviewAudio {
     signature: StemSignature,
     built_once: bool,
     device_error_logged: bool,
+    last_device_error: Option<std::time::Instant>,
 }
 
 impl PreviewAudio {
@@ -1632,8 +1634,11 @@ impl PreviewAudio {
         &self.cache
     }
 
+    #[cfg(test)]
     pub fn has_device(&self) -> bool {
-        self.output.is_some()
+        self.output
+            .as_ref()
+            .is_some_and(|output| output.device.is_some())
     }
 
     pub fn invalidate(&mut self, path: &Path) {
@@ -1650,6 +1655,45 @@ impl PreviewAudio {
             return;
         };
         output.transport.apply_volumes(state);
+    }
+
+    fn attach_device(output: &mut Output, device: OutputDevice) {
+        let (rate, channel_count) = device.format();
+        let source = TimelineAudioSource::new(output.transport.clone(), rate, channel_count);
+        device.mixer().add(source);
+        output.device = Some(device);
+    }
+
+    fn ensure_device(&mut self) -> bool {
+        let Some(output) = self.output.as_mut() else {
+            return false;
+        };
+        if output.device.is_some() {
+            return true;
+        }
+        if self
+            .last_device_error
+            .is_some_and(|at| at.elapsed() < DEVICE_RETRY_COOLDOWN)
+        {
+            return false;
+        }
+        match rodio::DeviceSinkBuilder::open_default_sink() {
+            Ok(mut device) => {
+                device.log_on_drop(false);
+                Self::attach_device(output, OutputDevice::Native(device));
+                self.device_error_logged = false;
+                self.last_device_error = None;
+                true
+            }
+            Err(error) => {
+                self.last_device_error = Some(std::time::Instant::now());
+                if !self.device_error_logged {
+                    self.device_error_logged = true;
+                    eprintln!("[preview-audio] no audio device: {error}");
+                }
+                false
+            }
+        }
     }
 
     pub fn install(&mut self, built: BuiltStems, state: &VideoEditorState, offset: f64) {
@@ -1682,6 +1726,7 @@ impl PreviewAudio {
                 output.transport.set_mode(true, false);
             } else {
                 output.transport.set_mode(false, false);
+                output.device = None;
             }
             self.cache = built.cache;
             self.signature = built.signature;
@@ -1689,36 +1734,16 @@ impl PreviewAudio {
             return;
         }
 
-        let device = match built.device {
-            Some(device) => OutputDevice::Native(device),
-            None if built.device_failed => {
-                self.device_error_logged = true;
-                self.cache = built.cache;
-                return;
-            }
-            None => match rodio::DeviceSinkBuilder::open_default_sink() {
-                Ok(mut device) => {
-                    device.log_on_drop(false);
-                    OutputDevice::Native(device)
-                }
-                Err(error) => {
-                    if !self.device_error_logged {
-                        self.device_error_logged = true;
-                        eprintln!("[preview-audio] no audio device: {error}");
-                    }
-                    self.cache = built.cache;
-                    return;
-                }
-            },
-        };
-
-        let (rate, channel_count) = device.format();
         let transport = Arc::new(AudioTransport::new(live_stems));
-        let source = TimelineAudioSource::new(transport.clone(), rate, channel_count);
-        device.mixer().add(source);
-
         transport.seek_to(offset);
         transport.set_mode(false, false);
+        if built.device_failed {
+            self.last_device_error = Some(std::time::Instant::now());
+            if !self.device_error_logged {
+                self.device_error_logged = true;
+            }
+        }
+        drop(built.device);
 
         self.cache = built.cache;
         self.signature = built.signature;
@@ -1726,13 +1751,16 @@ impl PreviewAudio {
         self.output = Some(Output {
             transport,
             playing: false,
-            _device: device,
+            device: None,
         });
     }
 
     pub fn transport(&mut self, playing: bool, offset: f64) {
         if !playing || offset < 0.0 || !self.has_samples() {
             self.pause_all();
+            return;
+        }
+        if !self.ensure_device() {
             return;
         }
         let Some(output) = self.output.as_mut() else {
@@ -1754,6 +1782,9 @@ impl PreviewAudio {
         if !self.has_program() {
             return;
         }
+        if !self.ensure_device() {
+            return;
+        }
         let Some(output) = self.output.as_mut() else {
             return;
         };
@@ -1770,6 +1801,7 @@ impl PreviewAudio {
             return;
         }
         output.transport.set_mode(false, false);
+        output.device = None;
     }
 
     pub fn pause_all(&mut self) {
@@ -1778,6 +1810,7 @@ impl PreviewAudio {
         };
         output.playing = false;
         output.transport.set_mode(false, false);
+        output.device = None;
     }
 
     pub(crate) fn has_samples(&self) -> bool {
@@ -1811,7 +1844,7 @@ mod tests {
             output: Some(Output {
                 transport,
                 playing,
-                _device: OutputDevice::Software(mixer),
+                device: Some(OutputDevice::Software(mixer)),
             }),
             ..PreviewAudio::default()
         };
@@ -2627,5 +2660,31 @@ mod tests {
         let mut actual_vc = vec![0_i16; expected_vc.len()];
         clip_vc.buffer.read_range(0, &mut actual_vc);
         assert_eq!(actual_vc, expected_vc);
+    }
+
+    #[test]
+    fn install_stays_lazy_and_persists_signature_when_device_fails() {
+        let state = VideoEditorState::default();
+        let mut preview = PreviewAudio::new();
+        assert!(preview.needs_rebuild(&state));
+        let built = BuiltStems {
+            stems: vec![BuiltStem {
+                volume: VolumeSource::SystemAudio,
+                program: true,
+                samples: Arc::new(vec![0; AUDIO_SAMPLE_RATE as usize * 2]).into(),
+            }],
+            cache: HashMap::new(),
+            signature: StemSignature::capture(&state),
+            device: None,
+            device_failed: true,
+        };
+        preview.install(built, &state, 0.0);
+        assert!(!preview.needs_rebuild(&state));
+        assert!(preview.device_error_logged);
+        assert!(!preview.has_device());
+        preview.pause_all();
+        assert!(!preview.has_device());
+        preview.stop_scrub();
+        assert!(!preview.has_device());
     }
 }

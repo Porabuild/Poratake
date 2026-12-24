@@ -135,7 +135,7 @@ pub fn spawn_ffmpeg_piped(
         })
         .stderr(Stdio::piped());
 
-    let mut child = command.spawn().ok()?;
+    let mut child = crate::child_lifetime::spawn_with_daemon_lifetime(command).ok()?;
     let stdin = child.stdin.take()?;
     let stdout = if capture_stdout {
         Some(child.stdout.take()?)

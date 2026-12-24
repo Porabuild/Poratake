@@ -17,6 +17,9 @@ pub(super) trait AsModal {
 
 pub(super) trait InnerModal: ClassType + MainThreadOnly {
     fn begin_modal(&self, window: &NSWindow, handler: &Block<dyn Fn(NSModalResponse)>);
+    fn begin_windowless(&self, _handler: &Block<dyn Fn(NSModalResponse)>) -> bool {
+        false
+    }
     fn run_modal(&self) -> NSModalResponse;
 }
 
@@ -68,27 +71,27 @@ impl<R: 'static + Default, D: AsModal + 'static> ModalFuture<R, D> {
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let app = NSApplication::sharedApplication(mtm);
 
-        let win = if let Some(win) = win {
-            Some(win)
-        } else {
-            unsafe { app.mainWindow() }.or_else(|| app.windows().firstObject())
-        };
-
-        // if async exec is possible start sheet modal
-        // otherwise fallback to sync
-        if unsafe { app.isRunning() } && win.is_some() {
+        if unsafe { app.isRunning() } {
             let state = state.clone();
 
-            // Hack to work around us getting the window above
-            struct WindowWrapper(Retained<NSWindow>);
+            struct WindowWrapper(Option<Retained<NSWindow>>);
             unsafe impl Send for WindowWrapper {}
-            let window = WindowWrapper(win.unwrap());
+            let window = WindowWrapper(win);
 
             run_on_main(move |mtm| {
                 let window = window;
+                let app = NSApplication::sharedApplication(mtm);
+                let parent = match window.0 {
+                    Some(w) => (w.isVisible() && !w.isMiniaturized()).then_some(w),
+                    None => app
+                        .mainWindow()
+                        .filter(|w| w.isVisible() && !w.isMiniaturized()),
+                };
+                let dialog_callback = std::rc::Rc::new(dialog_callback);
 
                 let completion = {
                     let state = state.clone();
+                    let dialog_callback = dialog_callback.clone();
                     block2::RcBlock::new(move |result| {
                         dialog_callback(state.clone(), result);
                     })
@@ -99,7 +102,12 @@ impl<R: 'static + Default, D: AsModal + 'static> ModalFuture<R, D> {
 
                 state.lock().unwrap().modal = Some(modal);
 
-                inner.begin_modal(&window.0, &completion);
+                if let Some(parent) = parent {
+                    inner.begin_modal(&parent, &completion);
+                } else if !inner.begin_windowless(&completion) {
+                    let ret = inner.run_modal();
+                    dialog_callback(state.clone(), ret);
+                }
             });
         } else {
             eprintln!("\n Hi! It looks like you are running async dialog in unsupported environment, I will fallback to sync dialog for you. \n");

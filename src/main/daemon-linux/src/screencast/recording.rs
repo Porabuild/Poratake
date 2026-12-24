@@ -5,7 +5,9 @@ use anyhow::Result;
 use image::{Rgba, RgbaImage};
 use poratake_daemon_common::geometry::{CaptureRect, DisplayOrigin, PixelFitRect, fit_rect_pixels};
 
-use crate::recording_input::{CursorTimeline, area_cursor_position};
+use crate::recording_input::{
+    CursorTimeline, area_cursor_position, window_cursor_position_in_bounds,
+};
 
 use super::frames::CapturedFrame;
 use super::geometry::{SourceExtent, SourceRegion, source_crop_with_tolerance};
@@ -22,6 +24,53 @@ pub struct RecordingSource {
     crop_slot: Arc<Mutex<Option<PixelFitRect>>>,
     cursor_timeline: Option<Arc<CursorTimeline>>,
     cached_frame: Mutex<Option<(u64, Arc<RgbaImage>)>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CursorMapping {
+    crop: PixelFitRect,
+    canvas_size: (u32, u32),
+    window_mode: bool,
+}
+
+fn project_wayland_cursor(
+    cursor_x: i32,
+    cursor_y: i32,
+    mapping: CursorMapping,
+) -> Option<(f64, f64)> {
+    let source_rect = CaptureRect {
+        x: mapping.crop.x as i32,
+        y: mapping.crop.y as i32,
+        width: mapping.crop.width as i32,
+        height: mapping.crop.height as i32,
+    };
+    let frame_rect = CaptureRect {
+        x: 0,
+        y: 0,
+        width: source_rect.width,
+        height: source_rect.height,
+    };
+    if mapping.window_mode
+        && (mapping.crop.width, mapping.crop.height) != mapping.canvas_size
+        && mapping.canvas_size.0 > 0
+        && mapping.canvas_size.1 > 0
+    {
+        return window_cursor_position_in_bounds(
+            (f64::from(cursor_x), f64::from(cursor_y)),
+            source_rect,
+            CaptureRect {
+                x: 0,
+                y: 0,
+                width: mapping.canvas_size.0 as i32,
+                height: mapping.canvas_size.1 as i32,
+            },
+        );
+    }
+    area_cursor_position(
+        (f64::from(cursor_x), f64::from(cursor_y)),
+        source_rect,
+        frame_rect,
+    )
 }
 
 fn recording_cursor_mode(capture_cursor: bool) -> CaptureCursor {
@@ -50,6 +99,7 @@ impl RecordingSource {
         let kind = SourceKind::for_recording(window_mode);
         let region = recording_region(region, window_mode);
         let crop_slot: Arc<Mutex<Option<PixelFitRect>>> = Arc::new(Mutex::new(None));
+        let canvas_slot: Arc<Mutex<Option<(u32, u32)>>> = Arc::new(Mutex::new(None));
         let (cursor_timeline, cursor_sink) = if track_cursor {
             let timeline = Arc::new(CursorTimeline::new(CaptureRect {
                 x: 0,
@@ -58,27 +108,24 @@ impl RecordingSource {
                 height: 1,
             }));
             let sink_crop = crop_slot.clone();
+            let sink_canvas = canvas_slot.clone();
             let sink_timeline = timeline.clone();
             let sink: super::stream::CursorSink = Arc::new(move |cursor_x: i32, cursor_y: i32| {
                 let Some(crop) = *sink_crop.lock().unwrap() else {
                     return;
                 };
-                let source_rect = CaptureRect {
-                    x: crop.x as i32,
-                    y: crop.y as i32,
-                    width: crop.width as i32,
-                    height: crop.height as i32,
-                };
-                let frame_rect = CaptureRect {
-                    x: 0,
-                    y: 0,
-                    width: source_rect.width,
-                    height: source_rect.height,
-                };
-                if let Some((nx, ny)) = area_cursor_position(
-                    (f64::from(cursor_x), f64::from(cursor_y)),
-                    source_rect,
-                    frame_rect,
+                let canvas_size = sink_canvas
+                    .lock()
+                    .unwrap()
+                    .unwrap_or((crop.width, crop.height));
+                if let Some((nx, ny)) = project_wayland_cursor(
+                    cursor_x,
+                    cursor_y,
+                    CursorMapping {
+                        crop,
+                        canvas_size,
+                        window_mode,
+                    },
                 ) {
                     sink_timeline.record_move(nx, ny);
                 }
@@ -100,6 +147,7 @@ impl RecordingSource {
         let first = screencast.latest_frame(Instant::now() + FRAME_TIMEOUT)?;
         let crop = frame_crop(&screencast, region, &first)?;
         *crop_slot.lock().unwrap() = Some(crop);
+        *canvas_slot.lock().unwrap() = Some((crop.width, crop.height));
         if let Some(timeline) = cursor_timeline.as_ref() {
             timeline.set_frame(CaptureRect {
                 x: 0,
@@ -415,5 +463,51 @@ mod tests {
         assert_eq!(fitted.get_pixel(0, 0).0, [0, 0, 0, 255]);
         assert_eq!(fitted.get_pixel(2, 2).0, [200, 100, 50, 255]);
         assert_eq!(fitted.get_pixel(0, 3).0, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn wayland_cursor_projects_into_letterboxed_window_canvas() {
+        let crop = PixelFitRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 400,
+        };
+        let canvas = (800, 800);
+        let top_left = project_wayland_cursor(
+            0,
+            0,
+            CursorMapping {
+                crop,
+                canvas_size: canvas,
+                window_mode: true,
+            },
+        )
+        .unwrap();
+        let center = project_wayland_cursor(
+            400,
+            200,
+            CursorMapping {
+                crop,
+                canvas_size: canvas,
+                window_mode: true,
+            },
+        )
+        .unwrap();
+        let non_window = project_wayland_cursor(
+            0,
+            0,
+            CursorMapping {
+                crop,
+                canvas_size: canvas,
+                window_mode: false,
+            },
+        )
+        .unwrap();
+        assert!((top_left.0 - 0.0).abs() < 1e-6);
+        assert!((top_left.1 - 0.25).abs() < 1e-6);
+        assert!((center.0 - 0.5).abs() < 1e-6);
+        assert!((center.1 - 0.5).abs() < 1e-6);
+        assert!((non_window.1 - 0.0).abs() < 1e-6);
     }
 }

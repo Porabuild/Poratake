@@ -650,7 +650,7 @@ pub(crate) fn area_cursor_position(
     ))
 }
 
-fn window_cursor_position_in_bounds(
+pub(crate) fn window_cursor_position_in_bounds(
     point: (f64, f64),
     bounds: CaptureRect,
     frame: CaptureRect,

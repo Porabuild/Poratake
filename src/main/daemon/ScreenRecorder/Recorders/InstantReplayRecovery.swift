@@ -38,16 +38,28 @@ struct InstantReplayRecovery {
     }
 
     static let stableUptime: TimeInterval = 30
+    static let maxImmediateBypasses = 1
 
     private var phase = Phase.idle
     private var recoveredAt: TimeInterval?
+    private var immediateBypasses = 0
 
     var isPending: Bool {
         phase != .idle
     }
 
-    mutating func interrupted(at now: TimeInterval) {
-        let isStable = recoveredAt.map { now - $0 >= Self.stableUptime } ?? true
+    mutating func interrupted(at now: TimeInterval, bypassCooldown: Bool = false) {
+        let elapsedStable = recoveredAt.map { now - $0 >= Self.stableUptime } ?? true
+        let isStable: Bool
+        if elapsedStable {
+            immediateBypasses = 0
+            isStable = true
+        } else if bypassCooldown && immediateBypasses < Self.maxImmediateBypasses {
+            immediateBypasses += 1
+            isStable = true
+        } else {
+            isStable = false
+        }
         recoveredAt = nil
         phase = .busy(attemptNext: isStable)
     }
@@ -87,14 +99,17 @@ struct InstantReplayRecovery {
 final class SystemChangeObserver {
     private var tokens: [(center: NotificationCenter, token: NSObjectProtocol)] = []
 
-    func start(_ onChange: @escaping @MainActor () -> Void) {
-        guard tokens.isEmpty else { return }
+    func start(includeAppActivation: Bool = false, _ onChange: @escaping @MainActor () -> Void) {
+        stop()
         let workspaceCenter = NSWorkspace.shared.notificationCenter
-        let sources: [(NotificationCenter, Notification.Name)] = [
+        var sources: [(NotificationCenter, Notification.Name)] = [
             (workspaceCenter, NSWorkspace.didWakeNotification),
             (workspaceCenter, NSWorkspace.screensDidWakeNotification),
             (.default, NSApplication.didChangeScreenParametersNotification),
         ]
+        if includeAppActivation {
+            sources.append((workspaceCenter, NSWorkspace.didActivateApplicationNotification))
+        }
         tokens = sources.map { center, name in
             let token = center.addObserver(forName: name, object: nil, queue: .main) { _ in
                 MainActor.assumeIsolated { onChange() }

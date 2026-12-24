@@ -495,9 +495,35 @@ impl VideoEditorWindow {
             flag.store(true, Ordering::Relaxed);
         }
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_check = stop.clone();
         self.keyboard_demo = Some(stop.clone());
         let kind = self.state.audio_style.keyboard_sound_type.clone();
-        std::thread::spawn(move || play_keyboard_demo_loop(&kind, stop));
+        let (done_tx, done_rx) = smol::channel::bounded(1);
+        let spawned = std::thread::Builder::new()
+            .name("keyboard-demo".into())
+            .spawn(move || {
+                play_keyboard_demo_loop(&kind, stop);
+                let _ = done_tx.try_send(());
+            });
+        if spawned.is_err() {
+            self.keyboard_demo = None;
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let _ = done_rx.recv().await;
+            let _ = this.update(cx, |editor, cx| {
+                if editor
+                    .keyboard_demo
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &stop_for_check))
+                {
+                    editor.keyboard_demo = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 

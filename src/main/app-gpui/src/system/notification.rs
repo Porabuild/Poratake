@@ -1,13 +1,18 @@
 #[cfg(target_os = "macos")]
-use block2::RcBlock;
+use block2::{DynBlock, RcBlock};
 #[cfg(target_os = "macos")]
-use objc2::runtime::Bool;
+use objc2::rc::Retained;
 #[cfg(target_os = "macos")]
-use objc2_foundation::{NSBundle, NSError, NSString};
+use objc2::runtime::{Bool, ProtocolObject};
+#[cfg(target_os = "macos")]
+use objc2::{define_class, msg_send, AnyThread};
+#[cfg(target_os = "macos")]
+use objc2_foundation::{NSBundle, NSError, NSObject, NSObjectProtocol, NSString};
 #[cfg(target_os = "macos")]
 use objc2_user_notifications::{
-    UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest,
-    UNUserNotificationCenter,
+    UNAuthorizationOptions, UNMutableNotificationContent, UNNotification,
+    UNNotificationPresentationOptions, UNNotificationRequest, UNUserNotificationCenter,
+    UNUserNotificationCenterDelegate,
 };
 #[cfg(windows)]
 use windows::core::HSTRING;
@@ -164,6 +169,56 @@ fn show_linux_notification(title: &str, body: &str, transient: bool) -> Result<(
 }
 
 #[cfg(target_os = "macos")]
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "PoratakeNotificationDelegate"]
+    struct ForegroundNotificationDelegate;
+
+    unsafe impl NSObjectProtocol for ForegroundNotificationDelegate {}
+
+    unsafe impl UNUserNotificationCenterDelegate for ForegroundNotificationDelegate {
+        #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+        fn will_present_notification(
+            &self,
+            _center: &UNUserNotificationCenter,
+            _notification: &UNNotification,
+            completion_handler: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+        ) {
+            completion_handler
+                .call((UNNotificationPresentationOptions::Banner
+                    | UNNotificationPresentationOptions::List,));
+        }
+    }
+);
+
+#[cfg(target_os = "macos")]
+impl ForegroundNotificationDelegate {
+    fn new() -> Retained<Self> {
+        let this = Self::alloc().set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct SendableDelegate(Retained<ForegroundNotificationDelegate>);
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for SendableDelegate {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for SendableDelegate {}
+
+#[cfg(target_os = "macos")]
+fn ensure_macos_notification_delegate(center: &UNUserNotificationCenter) {
+    static DELEGATE: std::sync::OnceLock<SendableDelegate> = std::sync::OnceLock::new();
+    let delegate = DELEGATE.get_or_init(|| {
+        let delegate = ForegroundNotificationDelegate::new();
+        center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        SendableDelegate(delegate)
+    });
+    let _ = &delegate.0;
+}
+
+#[cfg(target_os = "macos")]
 fn show_macos_notification(title: &str, body: &str) -> Option<String> {
     // `currentNotificationCenter` throws an Objective-C exception when the
     // process has no bundle identifier (a bare binary, as in `cargo test`),
@@ -174,6 +229,7 @@ fn show_macos_notification(title: &str, body: &str) -> Option<String> {
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
     );
     let center = UNUserNotificationCenter::currentNotificationCenter();
+    ensure_macos_notification_delegate(&center);
     let title = title.to_owned();
     let body = body.to_owned();
     let center_for_authorization = center.clone();

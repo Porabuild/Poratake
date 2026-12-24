@@ -1,5 +1,6 @@
 {
   "ci": [
+    "cursor-and-print-regression.swift",
     "display-coordinates.swift",
     "instant-replay-active-window.swift",
     "instant-replay-recovery.swift",

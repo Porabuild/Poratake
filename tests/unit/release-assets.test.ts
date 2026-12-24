@@ -55,6 +55,21 @@ function createFixture(
     writeFileSync(nativePath, 'native-bytes');
     chmodSync(nativePath, 0o755);
   }
+  for (const licenseName of [
+    'Poratake-AGPL-3.0.txt',
+    'THIRD_PARTY_NOTICES.md',
+    'FFmpeg-LGPL-2.1.txt',
+    'HeroGPUI-Apache-2.0.txt',
+    'ZXing-LICENSE.txt',
+    'Geist-OFL-1.1.txt',
+  ]) {
+    const licensePath = path.join(resourcesPath, 'licenses', licenseName);
+    mkdirSync(path.dirname(licensePath), { recursive: true });
+    writeFileSync(licensePath, 'license-bytes');
+  }
+  const soundPath = path.join(resourcesPath, 'sounds', 'capture.wav');
+  mkdirSync(path.dirname(soundPath), { recursive: true });
+  writeFileSync(soundPath, 'sound-bytes');
 
   const fileName = overrides.metadataPath ?? path.basename(zipPath);
   const metadataHash = overrides.metadataHash ?? hash;
@@ -99,6 +114,16 @@ function validate(fixture: ReturnType<typeof createFixture>) {
 describe('release asset validation', () => {
   it('accepts matching updater metadata and packaged native binaries', () => {
     expect(validate(createFixture()).status).toBe(0);
+  });
+
+  it('rejects a bundle missing a required license file', () => {
+    const fixture = createFixture();
+    rmSync(
+      path.join(fixture.resourcesPath, 'licenses', 'Poratake-AGPL-3.0.txt')
+    );
+    const result = validate(fixture);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Poratake-AGPL-3.0.txt');
   });
 
   it('rejects metadata for another version', () => {

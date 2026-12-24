@@ -14,14 +14,46 @@ use std::{
 
 use crate::WgpuContext;
 
-const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
+const IMAGE_ATLAS_SIZE: Size<DevicePixels> = Size {
     width: DevicePixels(1024),
     height: DevicePixels(1024),
+};
+const NON_IMAGE_ATLAS_SIZE: Size<DevicePixels> = Size {
+    width: DevicePixels(512),
+    height: DevicePixels(512),
 };
 
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 const MAX_RETAINED_SWIZZLE_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
+
+fn expected_upload_len(size: Size<DevicePixels>, bytes_per_pixel: usize) -> Option<usize> {
+    if size.width.0 <= 0 || size.height.0 <= 0 {
+        return None;
+    }
+    (size.width.0 as usize)
+        .checked_mul(size.height.0 as usize)?
+        .checked_mul(bytes_per_pixel)
+}
+
+fn validate_upload_bytes(
+    kind: AtlasTextureKind,
+    size: Size<DevicePixels>,
+    bytes: &[u8],
+) -> Result<()> {
+    let bytes_per_pixel = match kind {
+        AtlasTextureKind::Monochrome => 1usize,
+        AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => 4usize,
+    };
+    let expected = expected_upload_len(size, bytes_per_pixel)
+        .with_context(|| format!("invalid atlas tile size: {size:?}"))?;
+    anyhow::ensure!(
+        bytes.len() == expected,
+        "atlas upload buffer length {} does not match expected {expected} for {size:?} ({bytes_per_pixel} bpp)",
+        bytes.len()
+    );
+    Ok(())
+}
 
 fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
@@ -112,8 +144,6 @@ impl WgpuAtlas {
             context.color_texture_format(),
         )
     }
-
-    pub fn before_frame(&self) {}
 
     pub fn take_dropped_textures(&self) -> bool {
         std::mem::take(&mut self.state.lock().backend.dropped_textures)
@@ -375,6 +405,7 @@ impl AtlasBackend for WgpuAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> Result<AtlasTile> {
+        validate_upload_bytes(kind, size, bytes)?;
         let tile = self
             .allocate(size, kind, is_image)
             .context("failed to allocate")?;
@@ -391,6 +422,7 @@ impl AtlasBackend for WgpuAtlasTextures {
         if tile.bounds.size != size {
             return Ok(false);
         }
+        validate_upload_bytes(tile.texture_id.kind, size, bytes)?;
         let Some(texture) = self.storage.get(tile.texture_id) else {
             return Ok(false);
         };
@@ -411,6 +443,13 @@ impl AtlasBackend for WgpuAtlasTextures {
             texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
+                if texture.dedicated
+                    && self.swizzle_scratch.capacity() > MAX_RETAINED_SWIZZLE_SCRATCH_BYTES
+                {
+                    self.swizzle_scratch.clear();
+                    self.swizzle_scratch
+                        .shrink_to(MAX_RETAINED_SWIZZLE_SCRATCH_BYTES);
+                }
                 self.dropped_textures = true;
                 self.dropped_texture_count = self.dropped_texture_count.wrapping_add(1);
                 self.storage[id.kind]
@@ -477,8 +516,10 @@ impl WgpuAtlasTextures {
 
         let size = if dedicated {
             min_size.min(&max_atlas_size)
+        } else if is_image {
+            IMAGE_ATLAS_SIZE.min(&max_atlas_size)
         } else {
-            DEFAULT_ATLAS_SIZE.min(&max_atlas_size)
+            NON_IMAGE_ATLAS_SIZE.min(&max_atlas_size)
         };
         let format = match kind {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
@@ -750,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn before_frame_skips_uploads_for_removed_texture() -> anyhow::Result<()> {
+    fn removed_texture_is_dropped_immediately() -> anyhow::Result<()> {
         let (device, queue) = test_device_and_queue()?;
 
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
@@ -764,13 +805,26 @@ mod tests {
         };
         let mut build = || Ok(Some((size, Cow::Owned(vec![0, 0, 0, 255]))));
 
-        // Regression test: before the fix, this panicked in flush_uploads
-        atlas
+        let tile = atlas
             .get_or_insert_with(key.clone(), &mut build)?
             .expect("tile should be created");
         atlas.remove(&key);
-        atlas.before_frame();
+        assert!(atlas.get_texture_info(tile.texture_id).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn validate_upload_bytes_rejects_mismatched_buffers() {
+        let size = Size {
+            width: DevicePixels(4),
+            height: DevicePixels(2),
+        };
+        assert!(validate_upload_bytes(AtlasTextureKind::Polychrome, size, &[0u8; 32]).is_ok());
+        assert!(validate_upload_bytes(AtlasTextureKind::Polychrome, size, &[0u8; 31]).is_err());
+        assert!(validate_upload_bytes(AtlasTextureKind::Monochrome, size, &[0u8; 8]).is_ok());
+        assert!(validate_upload_bytes(AtlasTextureKind::Monochrome, size, &[0u8; 7]).is_err());
+        assert_eq!(NON_IMAGE_ATLAS_SIZE.width.0, 512);
+        assert_eq!(IMAGE_ATLAS_SIZE.width.0, 1024);
     }
 
     #[test]
@@ -1016,7 +1070,6 @@ mod tests {
         assert_eq!(keeper_tile.texture_id, transient_tile.texture_id);
 
         atlas.remove(&transient_key);
-        atlas.before_frame();
         assert!(atlas.get_texture_info(keeper_tile.texture_id).is_some());
         Ok(())
     }
@@ -1143,7 +1196,6 @@ mod tests {
         let first_info = atlas
             .get_texture_info(first.texture_id)
             .context("first texture should exist")?;
-        atlas.before_frame();
 
         let second = atlas.update_or_insert(key.clone(), size_a, &frame_b)?;
         let second_info = atlas
@@ -1153,7 +1205,6 @@ mod tests {
         assert_eq!(second_info.generation, first_info.generation);
         assert!(!atlas.take_dropped_textures());
         assert_eq!(atlas.state.lock().backend.swizzle_scratch.capacity(), 0);
-        atlas.before_frame();
 
         let size_b = Size {
             width: DevicePixels(800),
