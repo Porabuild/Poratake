@@ -1,3 +1,5 @@
+use std::io::Read;
+
 use crate::config::schema::RestProviderConfig;
 
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -121,23 +123,47 @@ pub fn extract_url(body: &str, config: &RestProviderConfig) -> anyhow::Result<St
     Ok(value.to_string())
 }
 
+struct ExactLength<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for ExactLength<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let limit = self.remaining.min(buffer.len() as u64) as usize;
+        if limit == 0 {
+            return Ok(0);
+        }
+        let count = self.inner.read(&mut buffer[..limit])?;
+        if count == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        self.remaining -= count as u64;
+        Ok(count)
+    }
+}
+
 pub fn multipart_body(
     boundary: &str,
     field_name: &str,
     filename: &str,
     content_type: &str,
-    bytes: &[u8],
-) -> Vec<u8> {
+    payload: impl Read,
+    payload_length: u64,
+) -> (impl Read, u64) {
     let header = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
     );
     let footer = format!("\r\n--{boundary}--\r\n");
 
-    let mut body = Vec::with_capacity(header.len() + bytes.len() + footer.len());
-    body.extend_from_slice(header.as_bytes());
-    body.extend_from_slice(bytes);
-    body.extend_from_slice(footer.as_bytes());
-    body
+    let length = header.len() as u64 + payload_length + footer.len() as u64;
+    let body = std::io::Cursor::new(header)
+        .chain(ExactLength {
+            inner: payload,
+            remaining: payload_length,
+        })
+        .chain(std::io::Cursor::new(footer));
+    (body, length)
 }
 
 fn boundary() -> String {
@@ -165,7 +191,8 @@ pub fn upload(
     config: &RestProviderConfig,
     filename: &str,
     content_type: &str,
-    bytes: Vec<u8>,
+    payload: impl Read,
+    payload_length: u64,
 ) -> anyhow::Result<String> {
     if config.url.trim().is_empty() {
         anyhow::bail!("the upload URL is not configured");
@@ -177,19 +204,29 @@ pub fn upload(
     };
 
     let boundary = boundary();
-    let body = multipart_body(&boundary, field_name, filename, content_type, &bytes);
+    let (mut body, body_length) = multipart_body(
+        &boundary,
+        field_name,
+        filename,
+        content_type,
+        payload,
+        payload_length,
+    );
 
     let agent = super::build_agent(TIMEOUT);
     let request = apply_custom_headers(
-        agent.post(&config.url).header(
-            "Content-Type",
-            &format!("multipart/form-data; boundary={boundary}"),
-        ),
+        agent
+            .post(&config.url)
+            .header(
+                "Content-Type",
+                &format!("multipart/form-data; boundary={boundary}"),
+            )
+            .header("Content-Length", body_length),
         &config.headers,
     );
 
     let mut response = request
-        .send(&body[..])
+        .send(ureq::SendBody::from_reader(&mut body))
         .map_err(|error| anyhow::anyhow!("upload failed: {error}"))?;
     let status = response.status().as_u16();
     let text = response.body_mut().read_to_string().unwrap_or_default();
@@ -300,11 +337,79 @@ mod tests {
 
     #[test]
     fn multipart_body_wraps_the_payload() {
-        let body = multipart_body("BOUND", "file", "a.png", "image/png", b"12345");
+        let (mut reader, length) =
+            multipart_body("BOUND", "file", "a.png", "image/png", &b"12345"[..], 5);
+        let mut body = Vec::new();
+        reader.read_to_end(&mut body).unwrap();
+        assert_eq!(body.len() as u64, length);
         let text = String::from_utf8_lossy(&body);
         assert!(text.starts_with(
             "--BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\""
         ));
         assert!(text.contains("Content-Type: image/png\r\n\r\n12345\r\n--BOUND--\r\n"));
+    }
+
+    fn receive_upload(listener: std::net::TcpListener) -> (String, Vec<u8>) {
+        use std::io::Write;
+
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut body = Vec::new();
+        (&stream).take(length).read_to_end(&mut body).unwrap();
+        if body.len() as u64 == length {
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nhttps://x/y.z")
+                .unwrap();
+        }
+        (head, body)
+    }
+
+    #[test]
+    fn uploads_stream_the_payload_with_an_exact_length() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = config();
+        config.url = format!("http://{}/upload", listener.local_addr().unwrap());
+        config.response_is_plain_text = true;
+        let server = std::thread::spawn(move || receive_upload(listener));
+        let payload: Vec<u8> = (0..300_000u32).map(|value| value as u8).collect();
+        let url = upload(
+            &config,
+            "a.mp4",
+            "video/mp4",
+            &payload[..],
+            payload.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(url, "https://x/y.z");
+        let (head, body) = server.join().unwrap();
+        assert_eq!(head.matches("content-length").count(), 1);
+        assert!(!head.contains("transfer-encoding"));
+        assert!(body
+            .windows(payload.len())
+            .any(|window| window == &payload[..]));
+        assert!(body.ends_with(b"--\r\n"));
+    }
+
+    #[test]
+    fn an_upload_that_ends_early_fails() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = config();
+        config.url = format!("http://{}/upload", listener.local_addr().unwrap());
+        config.response_is_plain_text = true;
+        let server = std::thread::spawn(move || receive_upload(listener));
+        assert!(upload(&config, "a.mp4", "video/mp4", &b"short"[..], 100).is_err());
+        server.join().unwrap();
     }
 }
