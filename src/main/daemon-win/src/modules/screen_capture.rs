@@ -24,7 +24,7 @@ use super::video_pipeline::{
 use crate::com::retain_process_mta;
 use crate::display_calibration::transfer_for_blocking;
 use crate::display_color::{DisplayTransfer, capture_pixel_format};
-use crate::encoder_writer::EncoderWriter;
+use crate::encoder_writer::{EncoderWriter, vendor_encoder_refused};
 use crate::mf::{create_attributes, create_video_type, retain_media_foundation};
 use poratake_daemon_common::contract::resolve_scaled_dimensions;
 use std::ffi::c_void;
@@ -52,12 +52,13 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize,
-    IMFAttributes, IMFByteStream, IMFDXGIDeviceManager, IMFSample, MF_MT_ALL_SAMPLES_INDEPENDENT,
-    MF_MT_FIXED_SIZE_SAMPLES, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_SAMPLE_SIZE,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER, MFCreateSinkWriterFromURL,
-    MFGetSystemTime, MFVideoFormat_ARGB32, eAVEncCommonRateControlMode_CBR,
-    eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR,
+    CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, IMFAttributes, IMFByteStream,
+    IMFDXGIDeviceManager, IMFSample, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_FIXED_SIZE_SAMPLES,
+    MF_MT_MAX_KEYFRAME_SPACING, MF_MT_SAMPLE_SIZE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SINK_WRITER_D3D_MANAGER, MFCreateSinkWriterFromURL, MFGetSystemTime, MFVideoFormat_ARGB32,
+    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality,
+    eAVEncCommonRateControlMode_UnconstrainedVBR,
 };
 #[cfg(test)]
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
@@ -2103,8 +2104,13 @@ impl MediaFoundationEncoder {
                 config.quality_preset.as_deref(),
                 config.bitrate_kbps,
             );
-            match open_sink_writer_for_codec(&temporary_path, &manager, candidate, config, bitrate)
-            {
+            match open_sink_writer_for_codec(
+                &temporary_path,
+                Some(&manager),
+                candidate,
+                config,
+                bitrate,
+            ) {
                 Ok((writer, stream_index, audio_stream_index)) => {
                     opened = Some((writer, stream_index, audio_stream_index, candidate));
                     break;
@@ -2274,7 +2280,7 @@ impl Drop for MediaFoundationEncoder {
 
 fn open_sink_writer_for_codec(
     temporary_path: &Path,
-    manager: &IMFDXGIDeviceManager,
+    manager: Option<&IMFDXGIDeviceManager>,
     codec: WindowsVideoCodec,
     config: &VideoEncoderConfig,
     bitrate: u32,
@@ -2284,9 +2290,11 @@ fn open_sink_writer_for_codec(
         attributes
             .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
             .map_err(mf_attribute_error)?;
-        attributes
-            .SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, manager)
-            .map_err(mf_attribute_error)?;
+        if let Some(manager) = manager {
+            attributes
+                .SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, manager)
+                .map_err(mf_attribute_error)?;
+        }
     }
 
     let wide_path: Vec<u16> = temporary_path
@@ -2373,6 +2381,10 @@ fn open_sink_writer_for_codec(
     input_result.map_err(|error| {
         RecorderError::capture(format!("Failed to configure BGRA video input: {error}"))
     })?;
+    if manager.is_some() && vendor_encoder_refused(&writer, stream_index, codec.as_str()) {
+        drop(writer);
+        return open_sink_writer_for_codec(temporary_path, None, codec, config, bitrate);
+    }
 
     let audio_stream_index = if config.mux_audio {
         Some(configure_aac_audio_stream(&writer)?)
@@ -2401,9 +2413,10 @@ fn build_encoding_parameters(
     quality_level: Option<u32>,
     gop_frames: u32,
 ) -> Result<IMFAttributes, RecorderError> {
-    let attributes = create_attributes(3)?;
+    let attributes = create_attributes(4)?;
     unsafe {
         let _ = attributes.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop_frames);
+        let _ = attributes.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0);
         let mode = match rate_control {
             Some("cbr") => Some(eAVEncCommonRateControlMode_CBR.0 as u32),
             Some("vbr") => Some(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
@@ -2440,6 +2453,137 @@ fn temporary_video_path(output_path: &Path) -> Result<PathBuf, RecorderError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_center_levels(path: &Path, width: u32, height: u32) -> Vec<(i64, u8)> {
+        use windows::Win32::Media::MediaFoundation::{
+            MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+            MFCreateSourceReaderFromURL, MFVideoFormat_RGB32,
+        };
+
+        let attributes = create_attributes(1).unwrap();
+        let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        let mut levels = Vec::new();
+        unsafe {
+            attributes
+                .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
+                .unwrap();
+            let reader = MFCreateSourceReaderFromURL(
+                &windows::core::HSTRING::from(path.as_os_str()),
+                &attributes,
+            )
+            .unwrap();
+            let output =
+                create_video_type(MFVideoFormat_RGB32, width, height, 30, 1, None).unwrap();
+            reader.SetCurrentMediaType(stream, None, &output).unwrap();
+            loop {
+                let (mut flags, mut time, mut sample) = (0, 0, None);
+                reader
+                    .ReadSample(
+                        stream,
+                        0,
+                        None,
+                        Some(&mut flags),
+                        Some(&mut time),
+                        Some(&mut sample),
+                    )
+                    .unwrap();
+                let Some(sample) = sample else {
+                    return levels;
+                };
+                let buffer = sample.ConvertToContiguousBuffer().unwrap();
+                let (mut data, mut length) = (std::ptr::null_mut(), 0);
+                buffer.Lock(&mut data, None, Some(&mut length)).unwrap();
+                let pixels = std::slice::from_raw_parts(data, length as usize);
+                let row = length as usize / height.next_multiple_of(16).max(height) as usize;
+                let center = height as usize / 2 * row + width as usize / 2 * 4;
+                levels.push((time, pixels[center]));
+                buffer.Unlock().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn recordings_below_the_gpu_encoder_minimum_save_every_frame_in_order() {
+        use super::super::video_pipeline::{
+            create_bgra_textures, create_release_callbacks, create_tracked_texture_sample,
+        };
+
+        retain_media_foundation().unwrap();
+        let (device, context, _) = create_d3d_device(None).unwrap();
+        let manager = create_dxgi_device_manager(&device).unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("poratake-small-recording-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let level = |index: usize| 40 + index as u8 * 15;
+
+        for (width, height) in [(64, 64), (100, 100), (144, 1080), (1920, 48)] {
+            let path = directory.join(format!("{width}x{height}.mp4"));
+            let config = VideoEncoderConfig {
+                width,
+                height,
+                frame_rate: 30,
+                codec: "h264".into(),
+                rate_control: None,
+                bitrate_kbps: None,
+                quality_level: None,
+                quality_preset: None,
+                mux_audio: false,
+            };
+            let (writer, stream, _) = open_sink_writer_for_codec(
+                &path,
+                Some(&manager),
+                WindowsVideoCodec::H264,
+                &config,
+                2_000_000,
+            )
+            .unwrap();
+            let textures = create_bgra_textures(&device, width, height, 6).unwrap();
+            let (callbacks, releases) = create_release_callbacks(6);
+            let mut lengths = vec![None; 6];
+            for index in 0..12 {
+                let slot = match index < 6 {
+                    true => index,
+                    false => releases.recv_timeout(Duration::from_secs(5)).unwrap(),
+                };
+                let pixels = [level(index), level(index), level(index), 255]
+                    .repeat((width * height) as usize);
+                unsafe {
+                    context.UpdateSubresource(
+                        &textures[slot],
+                        0,
+                        None,
+                        pixels.as_ptr().cast(),
+                        width * 4,
+                        0,
+                    );
+                }
+                let sample = create_tracked_texture_sample(
+                    &textures[slot],
+                    &callbacks[slot],
+                    &mut lengths,
+                    slot,
+                    index as i64 * 333_333,
+                    333_333,
+                )
+                .unwrap();
+                unsafe { writer.WriteSample(stream, &sample) }.unwrap();
+            }
+            unsafe { writer.Finalize() }.unwrap();
+            drop(writer);
+
+            let frames = read_center_levels(&path, width, height);
+            assert_eq!(frames.len(), 12, "{width}x{height}");
+            assert_eq!(frames[0].0, 0, "{width}x{height}");
+            for (index, (_, value)) in frames.iter().enumerate() {
+                assert!(
+                    value.abs_diff(level(index)) <= 4,
+                    "{width}x{height} frame {index}: {value} instead of {}",
+                    level(index)
+                );
+            }
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn frame_handoff_overwrites_stale_frames_when_encoding_is_busy() {
