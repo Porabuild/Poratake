@@ -251,6 +251,7 @@ class ScreenRecorderModule: Module {
             container: params["container"]?.string(),
             codec: params["codec"]?.string(),
             rateControl: params["rateControl"]?.string(),
+            qualityPreset: params["qualityPreset"]?.string(),
             bitrateKbps: params["bitrateKbps"]?.int(),
             qualityLevel: params["qualityLevel"]?.int(),
             outputWidth: params["outputWidth"]?.int(),

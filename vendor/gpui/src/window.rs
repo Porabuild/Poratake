@@ -1247,6 +1247,7 @@ struct WindowImageAtlasCache {
     max_inactive_bytes: usize,
     resident_tiles: FxHashMap<RenderImageParams, ResidentImageTile>,
     live_images: FxHashMap<ImageId, std::sync::Weak<RenderImage>>,
+    uploaded_revisions: FxHashMap<RenderImageParams, u64>,
 }
 
 impl WindowImageAtlasCache {
@@ -1256,6 +1257,20 @@ impl WindowImageAtlasCache {
             max_inactive_bytes,
             resident_tiles: FxHashMap::default(),
             live_images: FxHashMap::default(),
+            uploaded_revisions: FxHashMap::default(),
+        }
+    }
+
+    fn has_uploaded_revision(&self, params: RenderImageParams, revision: u64) -> bool {
+        self.uploaded_revisions
+            .get(&params)
+            .copied()
+            .is_some_and(|uploaded| uploaded == revision)
+    }
+
+    fn record_uploaded_revision(&mut self, params: RenderImageParams, revision: u64) {
+        if revision > 0 {
+            self.uploaded_revisions.insert(params, revision);
         }
     }
 
@@ -1270,9 +1285,13 @@ impl WindowImageAtlasCache {
             image_id: data.id,
             frame_index,
         };
-        self.live_images
-            .entry(data.id)
-            .or_insert_with(|| Arc::downgrade(data));
+        if data.revision() > 0 {
+            self.live_images.insert(data.id, Arc::downgrade(data));
+        } else {
+            self.live_images
+                .entry(data.id)
+                .or_insert_with(|| Arc::downgrade(data));
+        }
         let frame_count = data.frame_count();
         let evict_when_inactive =
             frame_count > 1 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes;
@@ -1305,6 +1324,7 @@ impl WindowImageAtlasCache {
                 }
             } else {
                 self.resident_tiles.remove(&params);
+                self.uploaded_revisions.remove(&params);
                 sprite_atlas.remove(&AtlasKey::from(params));
             }
         }
@@ -1329,6 +1349,7 @@ impl WindowImageAtlasCache {
         }
 
         let live_images = &self.live_images;
+        let uploaded_revisions = &mut self.uploaded_revisions;
         let mut has_inactive = false;
         self.resident_tiles.retain(|params, tile| {
             if tile.last_used_frame == current_frame {
@@ -1338,6 +1359,7 @@ impl WindowImageAtlasCache {
                 .get(&params.image_id)
                 .is_some_and(|weak| weak.strong_count() == 0);
             if tile.evict_when_inactive || image_dropped {
+                uploaded_revisions.remove(params);
                 sprite_atlas.remove(&AtlasKey::from(*params));
                 return false;
             }
@@ -1388,6 +1410,7 @@ impl WindowImageAtlasCache {
                     }
                     for params in keys {
                         self.resident_tiles.remove(&params);
+                        self.uploaded_revisions.remove(&params);
                         sprite_atlas.remove(&AtlasKey::from(params));
                     }
                     total_inactive_bytes = total_inactive_bytes.saturating_sub(retained_bytes);
@@ -1412,6 +1435,7 @@ impl WindowImageAtlasCache {
             return;
         }
         let live_images = &self.live_images;
+        let uploaded_revisions = &mut self.uploaded_revisions;
         self.resident_tiles.retain(|params, _| {
             let image_dropped = live_images
                 .get(&params.image_id)
@@ -1420,6 +1444,7 @@ impl WindowImageAtlasCache {
             {
                 return true;
             }
+            uploaded_revisions.remove(params);
             sprite_atlas.remove(&AtlasKey::from(*params));
             false
         });
@@ -5951,18 +5976,34 @@ impl Window {
             .saturating_mul(frame_size.height.0.max(0) as usize)
             .saturating_mul(4);
 
-        let tile = self
-            .sprite_atlas
-            .get_or_insert_with(AtlasKey::from(params), &mut || {
-                Ok(Some((
-                    frame_size,
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
-            })?
-            .expect("Callback above only returns Some");
+        let revision = data.revision();
+        let tile = if revision > 0
+            && !self
+                .image_atlas_cache
+                .has_uploaded_revision(params, revision)
+        {
+            let bytes = data
+                .as_bytes(frame_index)
+                .expect("It's the caller's job to pass a valid frame index");
+            let tile = self
+                .sprite_atlas
+                .update_or_insert(AtlasKey::from(params), frame_size, bytes)?;
+            self.image_atlas_cache
+                .record_uploaded_revision(params, revision);
+            tile
+        } else {
+            self.sprite_atlas
+                .get_or_insert_with(AtlasKey::from(params), &mut || {
+                    Ok(Some((
+                        frame_size,
+                        Cow::Borrowed(
+                            data.as_bytes(frame_index)
+                                .expect("It's the caller's job to pass a valid frame index"),
+                        ),
+                    )))
+                })?
+                .expect("Callback above only returns Some")
+        };
 
         let frame_bytes = if frame_size.width.0 > 512 || frame_size.height.0 > 512 {
             self.sprite_atlas

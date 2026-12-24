@@ -107,6 +107,36 @@ struct InstantReplaySaveResultPayload: Sendable {
     }
 }
 
+struct ReplayWindowCandidate: Equatable, Sendable {
+    let windowID: CGWindowID
+    let ownerPID: pid_t
+    let layer: Int
+    let isOnScreen: Bool
+    let width: CGFloat
+    let height: CGFloat
+}
+
+enum InstantReplayWindowSelection {
+    static func selectActiveWindow(
+        from candidates: [ReplayWindowCandidate],
+        activePID: pid_t,
+        excludedPIDs: Set<pid_t>,
+        excludedWindowIDs: Set<CGWindowID>
+    ) -> ReplayWindowCandidate? {
+        guard activePID > 0, !excludedPIDs.contains(activePID) else { return nil }
+        return candidates
+            .filter { candidate in
+                candidate.ownerPID == activePID
+                    && candidate.layer == 0
+                    && candidate.isOnScreen
+                    && candidate.width >= 2
+                    && candidate.height >= 2
+                    && !excludedWindowIDs.contains(candidate.windowID)
+            }
+            .max(by: { ($0.width * $0.height) < ($1.width * $1.height) })
+    }
+}
+
 @available(macOS 12.3, *)
 final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, AVAssetWriterDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     private struct SharedState {
@@ -151,6 +181,17 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
     private var shared = SharedState()
     private let streamFailures = StreamFailureInbox()
     private let hudPanel = ReplayHudPanel()
+    private var appActivationObserver: NSObjectProtocol?
+    private var activeWindowID: CGWindowID?
+    private var activeWindowUpdateGeneration: UInt64 = 0
+    private var activeWindowExcludedPIDs: Set<pid_t> = []
+    private var activeWindowExcludedIDs: Set<CGWindowID> = []
+
+    deinit {
+        if let observer = appActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
 
     private var config = InstantReplayConfig()
     private var assetWriter: AVAssetWriter?
@@ -616,7 +657,23 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
 
         let excludedWindowIDs = Set(RecordingCaptureWindowRegistry.shared.currentWindowIDs() + [hudWindowID].compactMap { $0 })
         let excludedWindows = content.windows.filter { excludedWindowIDs.contains($0.windowID) }
-        let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
+        let useActiveWindow = config.captureMode == "active-window"
+        let excludedPIDs = Set(config.excludedPids.map { pid_t($0) } + [ProcessInfo.processInfo.processIdentifier])
+        let filter: SCContentFilter
+        if useActiveWindow,
+           let frontmost = NSWorkspace.shared.frontmostApplication,
+           let window = Self.resolveEligibleWindow(
+               from: content.windows,
+               activePID: frontmost.processIdentifier,
+               excludedPIDs: excludedPIDs,
+               excludedWindowIDs: excludedWindowIDs
+           ) {
+            filter = SCContentFilter(desktopIndependentWindow: window)
+            activeWindowID = window.windowID
+        } else {
+            filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
+            activeWindowID = nil
+        }
 
         let needsAudio = config.includeAudio || config.micEnabled
         let streamConfig = SCStreamConfiguration()
@@ -630,12 +687,15 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
         streamConfig.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
         if #available(macOS 14.0, *) {
             streamConfig.captureResolution = .best
+            if useActiveWindow {
+                streamConfig.preservesAspectRatio = true
+            }
         }
         if #available(macOS 13.0, *) {
             streamConfig.capturesAudio = needsAudio
             streamConfig.sampleRate = 48000
             streamConfig.channelCount = 2
-            streamConfig.scalesToFit = isDownscaled
+            streamConfig.scalesToFit = isDownscaled || useActiveWindow
         }
 
         let encoders = RecordingEncoding.probeEncoders()
@@ -653,7 +713,10 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
             width: scaled.width,
             height: scaled.height,
             frameRate: frameRate,
-            bitrateKbps: config.bitrateKbps
+            bitrateKbps: config.bitrateKbps,
+            qualityPreset: config.qualityPreset,
+            requestedCodec: config.codec ?? "auto",
+            codecName: resolvedCodec.name
         )
         if var compression = videoSettings[AVVideoCompressionPropertiesKey] as? [String: Any] {
             compression[AVVideoMaxKeyFrameIntervalKey] = frameRate * 2
@@ -752,7 +815,118 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
             try await preparedStream.startCapture()
         }
 
+        if useActiveWindow {
+            startActiveWindowObserver(
+                initialWindowID: activeWindowID,
+                excludedPIDs: excludedPIDs,
+                excludedWindowIDs: excludedWindowIDs
+            )
+        }
         startIdleFrameTimer()
+    }
+
+    @MainActor
+    private static func resolveEligibleWindow(
+        from windows: [SCWindow],
+        activePID: pid_t,
+        excludedPIDs: Set<pid_t>,
+        excludedWindowIDs: Set<CGWindowID>
+    ) -> SCWindow? {
+        let candidates = windows.compactMap { window -> ReplayWindowCandidate? in
+            guard let pid = window.owningApplication?.processID else { return nil }
+            return ReplayWindowCandidate(
+                windowID: window.windowID,
+                ownerPID: pid,
+                layer: window.windowLayer,
+                isOnScreen: window.isOnScreen,
+                width: window.frame.width,
+                height: window.frame.height
+            )
+        }
+        guard let selected = InstantReplayWindowSelection.selectActiveWindow(
+            from: candidates,
+            activePID: activePID,
+            excludedPIDs: excludedPIDs,
+            excludedWindowIDs: excludedWindowIDs
+        ) else {
+            return nil
+        }
+        return windows.first(where: { $0.windowID == selected.windowID })
+    }
+
+    @MainActor
+    private func startActiveWindowObserver(
+        initialWindowID: CGWindowID?,
+        excludedPIDs: Set<pid_t>,
+        excludedWindowIDs: Set<CGWindowID>
+    ) {
+        stopActiveWindowObserver()
+        activeWindowID = initialWindowID
+        activeWindowExcludedPIDs = excludedPIDs
+        activeWindowExcludedIDs = excludedWindowIDs
+        appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return
+            }
+            let pid = app.processIdentifier
+            Task { @MainActor [weak self] in
+                await self?.updateActiveWindowFilter(for: pid)
+            }
+        }
+    }
+
+    @MainActor
+    private func stopActiveWindowObserver() {
+        activeWindowUpdateGeneration &+= 1
+        if let observer = appActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            appActivationObserver = nil
+        }
+        activeWindowID = nil
+        activeWindowExcludedPIDs = []
+        activeWindowExcludedIDs = []
+    }
+
+    @MainActor
+    private func updateActiveWindowFilter(for pid: pid_t) async {
+        guard appActivationObserver != nil,
+              !activeWindowExcludedPIDs.contains(pid),
+              let stream = withStateLock({ shared.stream }) else {
+            return
+        }
+        activeWindowUpdateGeneration &+= 1
+        let generation = activeWindowUpdateGeneration
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(
+            false,
+            onScreenWindowsOnly: true
+        ) else {
+            return
+        }
+        guard generation == activeWindowUpdateGeneration,
+              appActivationObserver != nil,
+              withStateLock({ shared.stream }) === stream,
+              let window = Self.resolveEligibleWindow(
+                  from: content.windows,
+                  activePID: pid,
+                  excludedPIDs: activeWindowExcludedPIDs,
+                  excludedWindowIDs: activeWindowExcludedIDs
+              ),
+              window.windowID != activeWindowID else {
+            return
+        }
+        do {
+            try await stream.updateContentFilter(SCContentFilter(desktopIndependentWindow: window))
+            guard generation == activeWindowUpdateGeneration, appActivationObserver != nil else {
+                return
+            }
+            activeWindowID = window.windowID
+        } catch {
+            return
+        }
     }
 
     @MainActor
@@ -855,6 +1029,7 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
 
     @MainActor
     private func teardownActiveCapture() async {
+        stopActiveWindowObserver()
         stopIdleFrameTimer()
         stopMicrophoneCapture()
 

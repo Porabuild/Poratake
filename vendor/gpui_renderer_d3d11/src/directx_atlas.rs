@@ -44,6 +44,10 @@ struct DirectXAtlasTextures {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    #[cfg(test)]
+    textures_created: u64,
+    #[cfg(test)]
+    in_place_updates: u64,
 }
 
 struct DirectXAtlasTexture {
@@ -66,6 +70,10 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
+            #[cfg(test)]
+            textures_created: 0,
+            #[cfg(test)]
+            in_place_updates: 0,
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         DirectXAtlas {
@@ -85,6 +93,12 @@ impl DirectXAtlas {
         let lock = self.state.lock();
         let texture = lock.backend.texture(id)?;
         Some(texture.view.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (u64, u64) {
+        let lock = self.state.lock();
+        (lock.backend.textures_created, lock.backend.in_place_updates)
     }
 
     pub(crate) fn handle_device_lost(
@@ -111,6 +125,15 @@ impl PlatformAtlas for DirectXAtlas {
         >,
     ) -> anyhow::Result<Option<AtlasTile>> {
         self.state.lock().get_or_insert_with(key, build)
+    }
+
+    fn update_or_insert<'a>(
+        &self,
+        key: AtlasKey,
+        size: Size<DevicePixels>,
+        bytes: &'a [u8],
+    ) -> anyhow::Result<AtlasTile> {
+        self.state.lock().update_or_insert(key, size, bytes)
     }
 
     fn remove(&self, key: &AtlasKey) {
@@ -146,6 +169,29 @@ impl AtlasBackend for DirectXAtlasTextures {
             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
         texture.upload(&self.device_context, tile.bounds, bytes);
         Ok(tile)
+    }
+
+    fn update_in_place(
+        &mut self,
+        tile: AtlasTile,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+    ) -> anyhow::Result<bool> {
+        if tile.bounds.size != size {
+            return Ok(false);
+        }
+        let Some(texture) = self.texture(tile.texture_id) else {
+            return Ok(false);
+        };
+        if !texture.dedicated || texture.live_atlas_keys != 1 {
+            return Ok(false);
+        }
+        texture.upload(&self.device_context, tile.bounds, bytes);
+        #[cfg(test)]
+        {
+            self.in_place_updates = self.in_place_updates.saturating_add(1);
+        }
+        Ok(true)
     }
 
     fn remove(&mut self, tile: AtlasTile) {
@@ -301,6 +347,10 @@ impl DirectXAtlasTextures {
             view,
             live_atlas_keys: 0,
         };
+        #[cfg(test)]
+        {
+            self.textures_created = self.textures_created.saturating_add(1);
+        }
         if let Some(ix) = index {
             texture_list.textures[ix] = Some(atlas_texture);
             texture_list.textures.get_mut(ix).unwrap().as_mut()
@@ -536,5 +586,29 @@ mod tests {
         if replacement.texture_id == keeper_tile.texture_id {
             assert_ne!(replacement.bounds.origin, keeper_tile.bounds.origin);
         }
+    }
+
+    #[test]
+    fn test_update_or_insert_reuses_dedicated_texture_in_place() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+
+        let size = Size {
+            width: DevicePixels(640),
+            height: DevicePixels(360),
+        };
+        let key = make_image_key(999);
+        let frame_a = vec![10u8; 640 * 360 * 4];
+        let frame_b = vec![20u8; 640 * 360 * 4];
+        let frame_c = vec![30u8; 640 * 360 * 4];
+
+        let first = atlas.update_or_insert(key.clone(), size, &frame_a).unwrap();
+        let second = atlas.update_or_insert(key.clone(), size, &frame_b).unwrap();
+        let third = atlas.update_or_insert(key, size, &frame_c).unwrap();
+
+        assert_eq!(first.texture_id, second.texture_id);
+        assert_eq!(second.texture_id, third.texture_id);
+        assert_eq!(atlas.stats(), (1, 2));
     }
 }

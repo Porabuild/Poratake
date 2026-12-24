@@ -14,6 +14,7 @@ use crate::windows::video_editor::drawing_overlay::Rect;
 #[derive(Clone, PartialEq, Eq)]
 pub struct RedactPreviewKey {
     image_id: gpui::ImageId,
+    image_revision: u64,
     x_bits: u64,
     y_bits: u64,
     width_bits: u64,
@@ -65,6 +66,7 @@ pub fn redact_preview_key(
     }
     Some(RedactPreviewKey {
         image_id: preview_image.id,
+        image_revision: preview_image.revision(),
         x_bits: rx.to_bits(),
         y_bits: ry.to_bits(),
         width_bits: rw.to_bits(),

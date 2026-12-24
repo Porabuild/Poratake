@@ -124,6 +124,15 @@ impl PlatformAtlas for MetalAtlas {
         self.state.lock().get_or_insert_with(key, build)
     }
 
+    fn update_or_insert<'a>(
+        &self,
+        key: AtlasKey,
+        size: Size<DevicePixels>,
+        bytes: &'a [u8],
+    ) -> Result<AtlasTile> {
+        self.state.lock().update_or_insert(key, size, bytes)
+    }
+
     fn remove(&self, key: &AtlasKey) {
         self.state.lock().remove(key);
     }
@@ -156,6 +165,78 @@ impl AtlasBackend for MetalAtlasTextures {
             .context("looking up allocated atlas texture")?;
         texture.upload(tile.bounds.origin, &upload)?;
         Ok(tile)
+    }
+
+    fn update_in_place(
+        &mut self,
+        tile: AtlasTile,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+    ) -> Result<bool> {
+        if tile.bounds.size != size {
+            return Ok(false);
+        }
+        let upload = AtlasUpload::new(tile.texture_id.kind, size, bytes)?;
+        let min_in_flight = self.in_flight_frames.iter().copied().min();
+        let active_frame_id = self.in_flight_frames.last().copied().unwrap_or(0);
+        let device = self.device.clone();
+        let supports_shared_storage = self.supports_shared_storage;
+        let textures = match tile.texture_id.kind {
+            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
+            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+            AtlasTextureKind::Subpixel => unreachable!(),
+        };
+        let Some(texture) = textures
+            .textures
+            .get_mut(tile.texture_id.index as usize)
+            .and_then(Option::as_mut)
+        else {
+            return Ok(false);
+        };
+        if !texture.dedicated || texture.live_atlas_keys != 1 {
+            return Ok(false);
+        }
+        if let Some(min_frame) = min_in_flight {
+            if texture.last_frame_id >= min_frame {
+                if let Some(pos) = texture
+                    .spare_textures
+                    .iter()
+                    .position(|(_, last_frame)| *last_frame < min_frame)
+                {
+                    let (spare, spare_frame) = texture.spare_textures.swap_remove(pos);
+                    let prev_tex = std::mem::replace(&mut texture.metal_texture, spare);
+                    let prev_frame = std::mem::replace(&mut texture.last_frame_id, spare_frame);
+                    texture.spare_textures.push((prev_tex, prev_frame));
+                } else {
+                    if texture.spare_textures.len() >= 3 {
+                        return Ok(false);
+                    }
+                    let descriptor = MTLTextureDescriptor::new();
+                    unsafe {
+                        descriptor.setWidth(texture.metal_texture.width());
+                        descriptor.setHeight(texture.metal_texture.height());
+                    }
+                    descriptor.setPixelFormat(texture.metal_texture.pixelFormat());
+                    descriptor.setUsage(texture.metal_texture.usage());
+                    descriptor.setStorageMode(if supports_shared_storage {
+                        MTLStorageMode::Shared
+                    } else {
+                        MTLStorageMode::Managed
+                    });
+                    let spare = device
+                        .newTextureWithDescriptor(&descriptor)
+                        .context("allocating streaming atlas spare texture")?;
+                    let single_bytes = texture.byte_size / (1 + texture.spare_textures.len());
+                    texture.byte_size = texture.byte_size.saturating_add(single_bytes);
+                    let prev_tex = std::mem::replace(&mut texture.metal_texture, spare);
+                    let prev_frame = texture.last_frame_id;
+                    texture.spare_textures.push((prev_tex, prev_frame));
+                }
+            }
+        }
+        texture.upload(tile.bounds.origin, &upload)?;
+        texture.last_frame_id = active_frame_id;
+        Ok(true)
     }
 
     fn remove(&mut self, tile: AtlasTile) {
@@ -371,6 +452,8 @@ impl MetalAtlasTextures {
             byte_size,
             allocator: AtlasAllocator::new(size_to_etagere(size)),
             metal_texture,
+            last_frame_id: 0,
+            spare_textures: Vec::new(),
             live_atlas_keys: 0,
             allocated_tiles: 0,
         };
@@ -396,6 +479,8 @@ struct MetalAtlasTexture {
     byte_size: usize,
     allocator: AtlasAllocator,
     metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    last_frame_id: u64,
+    spare_textures: Vec<(Retained<ProtocolObject<dyn MTLTexture>>, u64)>,
     live_atlas_keys: u32,
     allocated_tiles: u32,
 }
@@ -970,5 +1055,69 @@ mod tests {
             })
             .expect("inserting atlas tile")
             .expect("retrieving inserted atlas tile")
+    }
+
+    #[test]
+    fn test_update_or_insert_reuses_dedicated_texture_and_ping_pongs() {
+        let Some(atlas) = create_atlas().map(Arc::new) else {
+            return;
+        };
+        let frame_size = size(DevicePixels(640), DevicePixels(360));
+        let key = make_image_key(42, 0);
+        let frame_a = vec![1u8; 640 * 360 * 4];
+        let frame_b = vec![2u8; 640 * 360 * 4];
+        let frame_c = vec![3u8; 640 * 360 * 4];
+
+        let first = atlas
+            .update_or_insert(key.clone(), frame_size, &frame_a)
+            .unwrap();
+        let initial_ptr = atlas
+            .metal_texture(first.texture_id)
+            .map(|t| Retained::as_ptr(&t));
+
+        let idle_update = atlas
+            .update_or_insert(key.clone(), frame_size, &frame_b)
+            .unwrap();
+        assert_eq!(first.texture_id, idle_update.texture_id);
+        assert_eq!(
+            atlas
+                .metal_texture(idle_update.texture_id)
+                .map(|t| Retained::as_ptr(&t)),
+            initial_ptr
+        );
+
+        let initial_bytes = atlas.texture_bytes(first.texture_id);
+        let guard_a = atlas.begin_frame();
+        let swapped = atlas
+            .update_or_insert(key.clone(), frame_size, &frame_c)
+            .unwrap();
+        assert_eq!(first.texture_id, swapped.texture_id);
+        let swapped_ptr = atlas
+            .metal_texture(swapped.texture_id)
+            .map(|t| Retained::as_ptr(&t));
+        assert_ne!(swapped_ptr, initial_ptr);
+        assert_eq!(atlas.texture_bytes(first.texture_id), initial_bytes * 2);
+
+        let guard_b = atlas.begin_frame();
+        let third_tex = atlas
+            .update_or_insert(key.clone(), frame_size, &frame_a)
+            .unwrap();
+        let third_ptr = atlas
+            .metal_texture(third_tex.texture_id)
+            .map(|t| Retained::as_ptr(&t));
+        assert_ne!(third_ptr, initial_ptr);
+        assert_ne!(third_ptr, swapped_ptr);
+        assert_eq!(atlas.texture_bytes(first.texture_id), initial_bytes * 3);
+
+        drop(guard_a);
+        drop(guard_b);
+        let reused_after_drop = atlas.update_or_insert(key, frame_size, &frame_b).unwrap();
+        assert_eq!(first.texture_id, reused_after_drop.texture_id);
+        assert_eq!(
+            atlas
+                .metal_texture(reused_after_drop.texture_id)
+                .map(|t| Retained::as_ptr(&t)),
+            third_ptr
+        );
     }
 }

@@ -373,6 +373,7 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             mode: config.mode,
             container: config.container,
             codec: config.codec,
+            qualityPreset: config.qualityPreset,
             bitrateKbps: config.bitrateKbps,
             fragmented: config.fragmented,
             muxAudio: needsMuxedAudio
@@ -558,6 +559,7 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
         mode: String = "studio",
         container: String? = nil,
         codec: String? = nil,
+        qualityPreset: String? = nil,
         bitrateKbps: Int? = nil,
         fragmented: Bool = true,
         muxAudio: Bool = false
@@ -591,7 +593,10 @@ class ScreenCaptureRecorder: NSObject, SCStreamDelegate, AVCaptureAudioDataOutpu
             width: videoWidth,
             height: videoHeight,
             frameRate: frameRate,
-            bitrateKbps: bitrateKbps
+            bitrateKbps: bitrateKbps,
+            qualityPreset: qualityPreset,
+            requestedCodec: codec ?? (mode == "direct" ? "auto" : "h264"),
+            codecName: resolvedCodec.name
         )
 
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)

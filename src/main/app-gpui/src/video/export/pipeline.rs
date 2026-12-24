@@ -5,10 +5,15 @@ use tiny_skia::Pixmap;
 use crate::video::composition::opaque::bgra_into;
 use crate::video::composition::segments::{self, VideoSegment};
 use crate::video::composition::{Config, Engine, Frames};
-use crate::video::decoder::VideoDecoder;
-use crate::video::encoder::{Encoder, Settings, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
-use crate::video::{audio, audio_tracks, keyboard_audio, project, sidecars};
+use crate::video::decoder::{DecodedFrame, PendingFrame, VideoDecoder};
+use crate::video::encoder::{
+    Encoder, Settings, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, UNITS_PER_SECOND,
+};
+use crate::video::{audio, audio_tracks, keyboard_audio, preview_audio, project, sidecars};
 use crate::windows::video_editor::model::VideoEditorState;
+
+const EXPORT_AUDIO_CHUNK_FRAMES: usize = AUDIO_SAMPLE_RATE as usize;
+const EXPORT_AUDIO_CHUNK_SAMPLES: usize = EXPORT_AUDIO_CHUNK_FRAMES * AUDIO_CHANNELS as usize;
 
 use super::gif::run_gif;
 use super::spec::{
@@ -95,6 +100,8 @@ pub fn run_with_camera_segments_presence(
         source_duration: request.state.source_duration.unwrap_or(info.duration),
         video_frame: None,
         camera_frame: None,
+        last_video_time: None,
+        last_camera_time: None,
     };
 
     let result = match request.state.export_settings.format.as_str() {
@@ -139,6 +146,103 @@ pub(super) struct Session<'a> {
     pub(super) source_duration: f64,
     pub(super) video_frame: Option<Pixmap>,
     pub(super) camera_frame: Option<Pixmap>,
+    pub(super) last_video_time: Option<f64>,
+    pub(super) last_camera_time: Option<f64>,
+}
+
+struct PendingDecode {
+    video_time: f64,
+    camera_visible: bool,
+    video: Option<PendingFrame>,
+    camera: Option<PendingFrame>,
+}
+
+fn timeline_video_time(
+    video_segments: &[VideoSegment],
+    first_frame_duration: f64,
+    timeline_time: f64,
+) -> f64 {
+    let adjusted = (timeline_time - first_frame_duration).max(0.0);
+    segments::map_timeline_to_video_time(adjusted, video_segments)
+        .or_else(|| video_segments.last().map(|segment| segment.end_time))
+        .unwrap_or(adjusted)
+}
+
+impl Session<'_> {
+    fn start_decode_for_time(
+        &self,
+        first_frame_duration: f64,
+        timeline_time: f64,
+        expected_video_time: Option<f64>,
+        expected_camera_time: Option<f64>,
+    ) -> PendingDecode {
+        let video_time =
+            timeline_video_time(self.video_segments, first_frame_duration, timeline_time);
+        let camera_visible = self.camera.is_some() && self.engine.camera_visible_at(timeline_time);
+        let video = if expected_video_time == Some(video_time) {
+            None
+        } else {
+            self.decoder.begin_frame_at(video_time)
+        };
+        let camera = match self.camera {
+            Some(camera) if camera_visible && expected_camera_time != Some(video_time) => {
+                camera.begin_frame_at(video_time)
+            }
+            _ => None,
+        };
+        PendingDecode {
+            video_time,
+            camera_visible,
+            video,
+            camera,
+        }
+    }
+
+    fn finish_decode(&mut self, pending: PendingDecode) -> Result<(), String> {
+        let video_time = pending.video_time;
+        if let Some(frame_task) = pending.video {
+            store_decoded_frame(frame_task.wait(), &mut self.video_frame);
+            self.last_video_time = self.video_frame.is_some().then_some(video_time);
+        } else if self.last_video_time != Some(video_time) || self.video_frame.is_none() {
+            store_decoded_frame(self.decoder.frame_at(video_time), &mut self.video_frame);
+            self.last_video_time = self.video_frame.is_some().then_some(video_time);
+        }
+        if self.video_frame.is_none() {
+            return Err(format!(
+                "the recording could not be decoded at {video_time:.2} seconds"
+            ));
+        }
+
+        if !pending.camera_visible {
+            self.camera_frame = None;
+            self.last_camera_time = None;
+            return Ok(());
+        }
+        if let Some(camera_task) = pending.camera {
+            store_decoded_frame(camera_task.wait(), &mut self.camera_frame);
+            self.last_camera_time = self.camera_frame.is_some().then_some(video_time);
+        } else if self.last_camera_time != Some(video_time) || self.camera_frame.is_none() {
+            if let Some(camera) = self.camera {
+                store_decoded_frame(camera.frame_at(video_time), &mut self.camera_frame);
+                self.last_camera_time = self.camera_frame.is_some().then_some(video_time);
+            }
+        }
+        Ok(())
+    }
+
+    fn render_current(&mut self, timeline_time: f64) -> Result<Pixmap, String> {
+        self.engine
+            .render_frame_at(
+                timeline_time,
+                Frames {
+                    video: self.video_frame.as_ref().map(Pixmap::as_ref),
+                    camera: self.camera_frame.as_ref().map(Pixmap::as_ref),
+                },
+                self.dimensions.width,
+                self.dimensions.height,
+            )
+            .ok_or_else(|| "the frame could not be composed".to_string())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -155,10 +259,10 @@ pub(super) fn encode(
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let first_frame_duration = session.engine.first_frame_duration();
-    let audio_track = options
+    let mut audio_mixer = options
         .include_audio
         .then(|| {
-            build_audio(
+            ExportAudioMixer::new(
                 &request.project,
                 &request.state,
                 session.source_duration,
@@ -179,42 +283,118 @@ pub(super) fn encode(
                 &request.state.export_settings.quality_preset,
                 session.camera.is_some(),
             ),
-            has_audio: audio_track.is_some(),
+            has_audio: audio_mixer.is_some(),
         },
     )?;
 
-    if let Some(samples) = audio_track {
-        const AUDIO_CHUNK_FRAMES: usize = 45 * 1_024;
-        let channels = AUDIO_CHANNELS as usize;
-        let chunk_samples = AUDIO_CHUNK_FRAMES * channels;
-        let start_offset = audio_offset(first_frame_duration);
-        let mut emitted_frames = 0_u64;
-        for chunk in samples.chunks(chunk_samples) {
-            let offset_hns = start_offset.saturating_add(
-                (u128::from(emitted_frames) * 10_000_000u128 + u128::from(AUDIO_SAMPLE_RATE / 2))
-                    .saturating_div(u128::from(AUDIO_SAMPLE_RATE)) as i64,
-            );
-            encoder.write_audio(audio::to_bytes(chunk), offset_hns)?;
-            emitted_frames = emitted_frames.saturating_add((chunk.len() / channels) as u64);
-        }
+    if let Some(mixer) = audio_mixer.as_mut() {
+        write_export_audio(
+            mixer,
+            &encoder,
+            audio_offset(first_frame_duration),
+            should_cancel,
+        )?;
     }
 
-    for index in 0..session.total_frames {
-        if should_cancel() {
-            drop(encoder);
-            return Err("the export was cancelled".to_string());
-        }
-
-        let timeline_time = index as f64 / session.fps as f64;
-        let frame = compose_pixmap(session, first_frame_duration, timeline_time)?;
-        let mut buffer = encoder.take_reusable_buffer();
-        bgra_into(&frame, &mut buffer);
-        crate::video::composition::recycle_scratch_pixmap(frame);
-        encoder.write_frame(buffer)?;
-        progress((index + 1) as f32 / session.total_frames as f32);
+    let result = run_overlapped_frames(
+        session,
+        first_frame_duration,
+        &mut |frame| {
+            let mut buffer = encoder.take_reusable_buffer();
+            bgra_into(&frame, &mut buffer);
+            crate::video::composition::recycle_scratch_pixmap(frame);
+            encoder.write_frame(buffer)
+        },
+        progress,
+        should_cancel,
+    );
+    if result.is_err() {
+        drop(encoder);
+        return result;
     }
 
     encoder.finish_cancellable(should_cancel)
+}
+
+fn run_overlapped_frames(
+    session: &mut Session<'_>,
+    first_frame_duration: f64,
+    write_frame: &mut dyn FnMut(Pixmap) -> Result<(), String>,
+    progress: &mut dyn FnMut(f32),
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let mut pending = (session.total_frames > 0).then(|| {
+        session.start_decode_for_time(
+            first_frame_duration,
+            0.0,
+            session.last_video_time,
+            session.last_camera_time,
+        )
+    });
+
+    for index in 0..session.total_frames {
+        if should_cancel() {
+            drop(pending);
+            return Err("the export was cancelled".to_string());
+        }
+
+        let current = pending.take().unwrap_or_else(|| {
+            let timeline_time = index as f64 / session.fps as f64;
+            session.start_decode_for_time(
+                first_frame_duration,
+                timeline_time,
+                session.last_video_time,
+                session.last_camera_time,
+            )
+        });
+        session.finish_decode(current)?;
+
+        let timeline_time = index as f64 / session.fps as f64;
+        if index + 1 < session.total_frames {
+            let next_time = (index + 1) as f64 / session.fps as f64;
+            pending = Some(session.start_decode_for_time(
+                first_frame_duration,
+                next_time,
+                session.last_video_time,
+                session.last_camera_time,
+            ));
+        }
+
+        let frame = session.render_current(timeline_time)?;
+        write_frame(frame)?;
+        progress((index + 1) as f32 / session.total_frames as f32);
+    }
+
+    drop(pending);
+    Ok(())
+}
+
+fn write_export_audio(
+    mixer: &mut ExportAudioMixer,
+    encoder: &Encoder,
+    base_offset: i64,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let channels = AUDIO_CHANNELS as usize;
+    let total_frames = mixer.total_samples() / channels;
+    let mut frame_offset = 0_usize;
+    let mut chunk = Vec::with_capacity(EXPORT_AUDIO_CHUNK_SAMPLES);
+    while frame_offset < total_frames {
+        if should_cancel() {
+            return Err("the export was cancelled".to_string());
+        }
+        let take_frames = (total_frames - frame_offset).min(EXPORT_AUDIO_CHUNK_FRAMES);
+        chunk.resize(take_frames * channels, 0);
+        mixer.render_chunk(frame_offset * channels, &mut chunk);
+        let time = base_offset.saturating_add(
+            (u128::from(frame_offset as u64) * (UNITS_PER_SECOND as u128)
+                + u128::from(AUDIO_SAMPLE_RATE / 2))
+            .saturating_div(u128::from(AUDIO_SAMPLE_RATE)) as i64,
+        );
+        encoder.write_audio(audio::to_bytes(&chunk), time)?;
+        frame_offset += take_frames;
+    }
+    Ok(())
 }
 
 pub(super) fn compose_pixmap(
@@ -222,43 +402,39 @@ pub(super) fn compose_pixmap(
     first_frame_duration: f64,
     timeline_time: f64,
 ) -> Result<Pixmap, String> {
-    let adjusted = (timeline_time - first_frame_duration).max(0.0);
-    let video_time = segments::map_timeline_to_video_time(adjusted, session.video_segments)
-        .or_else(|| {
-            session
-                .video_segments
-                .last()
-                .map(|segment| segment.end_time)
-        })
-        .unwrap_or(adjusted);
+    let video_time =
+        timeline_video_time(session.video_segments, first_frame_duration, timeline_time);
 
-    update_frame_pixmap(session.decoder, video_time, &mut session.video_frame);
+    if session.last_video_time != Some(video_time) || session.video_frame.is_none() {
+        store_decoded_frame(
+            session.decoder.frame_at(video_time),
+            &mut session.video_frame,
+        );
+        session.last_video_time = session.video_frame.is_some().then_some(video_time);
+    }
     if session.video_frame.is_none() {
         return Err(format!(
             "the recording could not be decoded at {video_time:.2} seconds"
         ));
     }
     match session.camera {
-        Some(camera) => update_frame_pixmap(camera, video_time, &mut session.camera_frame),
-        None => session.camera_frame = None,
+        Some(camera) if session.engine.camera_visible_at(timeline_time) => {
+            if session.last_camera_time != Some(video_time) || session.camera_frame.is_none() {
+                store_decoded_frame(camera.frame_at(video_time), &mut session.camera_frame);
+                session.last_camera_time = session.camera_frame.is_some().then_some(video_time);
+            }
+        }
+        _ => {
+            session.camera_frame = None;
+            session.last_camera_time = None;
+        }
     }
 
-    session
-        .engine
-        .render_frame_at(
-            timeline_time,
-            Frames {
-                video: session.video_frame.as_ref().map(Pixmap::as_ref),
-                camera: session.camera_frame.as_ref().map(Pixmap::as_ref),
-            },
-            session.dimensions.width,
-            session.dimensions.height,
-        )
-        .ok_or_else(|| "the frame could not be composed".to_string())
+    session.render_current(timeline_time)
 }
 
-fn update_frame_pixmap(decoder: &VideoDecoder, time: f64, scratch: &mut Option<Pixmap>) {
-    let Some(frame) = decoder.frame_at(time) else {
+fn store_decoded_frame(frame: Option<DecodedFrame>, scratch: &mut Option<Pixmap>) {
+    let Some(frame) = frame else {
         *scratch = None;
         return;
     };
@@ -271,67 +447,358 @@ fn update_frame_pixmap(decoder: &VideoDecoder, time: f64, scratch: &mut Option<P
     *scratch = frame.to_pixmap();
 }
 
+struct ExportAudioMixer {
+    stems: Vec<(preview_audio::SharedPcmReader, f32)>,
+    total_samples: usize,
+    scratch: Vec<i16>,
+    accumulator: Vec<f32>,
+}
+
+impl ExportAudioMixer {
+    fn new(
+        project_path: &Path,
+        state: &VideoEditorState,
+        source_duration: f64,
+        audio_duration: f64,
+    ) -> Option<Self> {
+        let sources = audio_tracks::Sources::resolve(project_path);
+        let mut decoded_cache: std::collections::HashMap<PathBuf, preview_audio::AudioBuffer> =
+            std::collections::HashMap::new();
+        let grouped = preview_audio::group_stems(
+            audio_tracks::stems(&sources, state, source_duration),
+            sources.mic.as_deref(),
+            state.audio_style.mic_noise_reduction,
+            &mut decoded_cache,
+            |volume| volume.resolve(state) > 0.0,
+        );
+        let mut stems: Vec<(preview_audio::SharedPcmReader, f32)> = grouped
+            .into_iter()
+            .filter_map(|stem| {
+                let volume = stem.volume.resolve(state).clamp(0.0, 4.0) as f32;
+                (volume > 0.0).then(|| {
+                    (
+                        preview_audio::SharedPcm::stream_from_shared(stem.samples),
+                        volume,
+                    )
+                })
+            })
+            .collect();
+
+        let keyboard_volume = audio_tracks::VolumeSource::Keyboard
+            .resolve(state)
+            .clamp(0.0, 4.0) as f32;
+        if keyboard_volume > 0.0 {
+            if let Some(data) = sidecars::load_keyboard(project_path) {
+                if let Some(timeline) = keyboard_audio::KeyboardTimeline::build(
+                    &data,
+                    &state.segments,
+                    &state.audio_style.keyboard_sound_type,
+                    audio_duration,
+                ) {
+                    stems.push((
+                        preview_audio::SharedPcm::stream_from_keyboard(timeline),
+                        keyboard_volume,
+                    ));
+                }
+            }
+        }
+
+        if stems.is_empty() {
+            return None;
+        }
+        let frames = (audio_duration * AUDIO_SAMPLE_RATE as f64).round() as usize;
+        if frames == 0 {
+            return None;
+        }
+        Some(Self {
+            stems,
+            total_samples: frames * AUDIO_CHANNELS as usize,
+            scratch: Vec::new(),
+            accumulator: Vec::new(),
+        })
+    }
+
+    fn total_samples(&self) -> usize {
+        self.total_samples
+    }
+
+    fn render_chunk(&mut self, start_sample: usize, out: &mut [i16]) {
+        if out.is_empty() {
+            return;
+        }
+        let len = out.len();
+        self.accumulator.clear();
+        self.accumulator.resize(len, 0.0);
+        self.scratch.resize(len, 0);
+        for (reader, volume) in &mut self.stems {
+            let volume = *volume;
+            if volume == 0.0 {
+                continue;
+            }
+            reader.read_samples(start_sample, &mut self.scratch[..len]);
+            for (acc, &sample) in self.accumulator.iter_mut().zip(&self.scratch[..len]) {
+                *acc += f32::from(sample) * volume;
+            }
+        }
+        for (dst, value) in out.iter_mut().zip(&self.accumulator) {
+            *dst = value.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        }
+    }
+}
+
 pub(super) fn build_audio(
     project_path: &Path,
     state: &VideoEditorState,
     source_duration: f64,
     audio_duration: f64,
 ) -> Option<audio::Pcm> {
-    let sources = audio_tracks::Sources::resolve(project_path);
-    let mut tracks: Vec<audio::Track> = Vec::new();
-    let mut decoded_cache: std::collections::HashMap<PathBuf, audio::Pcm> =
-        std::collections::HashMap::new();
+    let mut mixer = ExportAudioMixer::new(project_path, state, source_duration, audio_duration)?;
+    let total_samples = mixer.total_samples();
+    let mut out = vec![0_i16; total_samples];
+    let mut offset = 0usize;
+    while offset < total_samples {
+        let end = (offset + EXPORT_AUDIO_CHUNK_SAMPLES).min(total_samples);
+        mixer.render_chunk(offset, &mut out[offset..end]);
+        offset = end;
+    }
+    Some(out)
+}
 
-    for stem in audio_tracks::stems(&sources, state, source_duration) {
-        let volume = stem.volume.resolve(state);
-        if volume <= 0.0 {
-            continue;
-        }
-        if !decoded_cache.contains_key(&stem.path) {
-            let Some(mut samples) = audio::decode(&stem.path) else {
-                continue;
-            };
-            let is_mic = matches!(stem.volume, audio_tracks::VolumeSource::MicAudio)
-                || sources.mic.as_deref() == Some(stem.path.as_path());
-            if state.audio_style.mic_noise_reduction && is_mic {
-                audio::apply_voice_clarity_i16(
-                    &mut samples,
-                    AUDIO_SAMPLE_RATE,
-                    AUDIO_CHANNELS as usize,
-                );
-            }
-            decoded_cache.insert(stem.path.clone(), samples);
-        }
-        let Some(samples) = decoded_cache.get(&stem.path) else {
-            continue;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::video::decoder::VideoInfo;
+    use crate::windows::video_editor::model::Segment;
+
+    fn test_decoder(width: u32, height: u32, duration: f64) -> VideoDecoder {
+        VideoDecoder::from_frame_fn_for_test(
+            VideoInfo {
+                width,
+                height,
+                duration,
+                frame_rate: 10.0,
+                has_embedded_audio: Some(false),
+            },
+            move |time| {
+                let value = (time * 200.0).round().clamp(0.0, 255.0) as u8;
+                let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+                for _ in 0..(width * height) {
+                    bgra.extend_from_slice(&[value, value.wrapping_add(40), 180, 255]);
+                }
+                bgra
+            },
+        )
+    }
+
+    #[test]
+    fn overlapped_decode_matches_compose_pixmap_across_speeds_first_frame_and_camera() {
+        let decoder = test_decoder(64, 36, 2.0);
+        let camera = test_decoder(32, 32, 2.0);
+        let mut state = VideoEditorState {
+            source_duration: Some(2.0),
+            segments: vec![
+                Segment {
+                    id: "seg-slow".into(),
+                    original_start: 0.0,
+                    original_end: 0.5,
+                    trim_min_start: 0.0,
+                    trim_max_end: 2.0,
+                    speed: Some(0.5),
+                },
+                Segment {
+                    id: "seg-fast".into(),
+                    original_start: 0.8,
+                    original_end: 1.4,
+                    trim_min_start: 0.0,
+                    trim_max_end: 2.0,
+                    speed: Some(2.0),
+                },
+            ],
+            ..VideoEditorState::default()
         };
-        tracks.push(audio::Track {
-            samples: audio::place(samples, &stem.placement),
-            volume,
-        });
-    }
+        state.wallpaper.enabled = false;
+        state.first_frame.enabled = true;
+        state.camera_segments = vec![crate::windows::video_editor::model::CameraSegment {
+            id: "cam-1".into(),
+            start_time: 0.3,
+            end_time: 0.9,
+        }];
+        let video_segments = segments::to_video_segments(&state.segments);
+        let mut seq_config = Config::new(64.0, 36.0, state.clone());
+        seq_config.fps = 10.0;
+        let mut pipe_config = Config::new(64.0, 36.0, state.clone());
+        pipe_config.fps = 10.0;
+        let mut seq_engine = Engine::new(seq_config);
+        let mut pipe_engine = Engine::new(pipe_config);
+        let total_duration = seq_engine.total_duration();
+        let total_frames = export_frame_count(total_duration, 10);
+        let first_frame_duration = seq_engine.first_frame_duration();
 
-    let keyboard_volume = audio_tracks::VolumeSource::Keyboard.resolve(state);
-    if keyboard_volume > 0.0 {
-        if let Some(data) = sidecars::load_keyboard(project_path) {
-            if let Some(samples) = keyboard_audio::render(
-                &data,
-                &state.segments,
-                &state.audio_style.keyboard_sound_type,
-                audio_duration,
-            ) {
-                tracks.push(audio::Track {
-                    samples,
-                    volume: keyboard_volume,
-                });
+        let mut seq_session = Session {
+            engine: &mut seq_engine,
+            decoder: &decoder,
+            camera: Some(&camera),
+            video_segments: &video_segments,
+            dimensions: Dimensions {
+                width: 64,
+                height: 36,
+                scale: 1.0,
+            },
+            fps: 10,
+            total_frames,
+            total_duration,
+            source_duration: 2.0,
+            video_frame: None,
+            camera_frame: None,
+            last_video_time: None,
+            last_camera_time: None,
+        };
+        let mut pipe_session = Session {
+            engine: &mut pipe_engine,
+            decoder: &decoder,
+            camera: Some(&camera),
+            video_segments: &video_segments,
+            dimensions: Dimensions {
+                width: 64,
+                height: 36,
+                scale: 1.0,
+            },
+            fps: 10,
+            total_frames,
+            total_duration,
+            source_duration: 2.0,
+            video_frame: None,
+            camera_frame: None,
+            last_video_time: None,
+            last_camera_time: None,
+        };
+
+        let mut pending = (total_frames > 0)
+            .then(|| pipe_session.start_decode_for_time(first_frame_duration, 0.0, None, None));
+        for index in 0..total_frames {
+            let time = index as f64 / 10.0;
+            let expected = compose_pixmap(&mut seq_session, first_frame_duration, time).unwrap();
+            let current = pending.take().unwrap();
+            pipe_session.finish_decode(current).unwrap();
+            if index + 1 < total_frames {
+                pending = Some(pipe_session.start_decode_for_time(
+                    first_frame_duration,
+                    (index + 1) as f64 / 10.0,
+                    pipe_session.last_video_time,
+                    pipe_session.last_camera_time,
+                ));
             }
+            let actual = pipe_session.render_current(time).unwrap();
+            assert_eq!(actual.data(), expected.data(), "frame {index} mismatch");
         }
     }
 
-    if tracks.is_empty() {
-        return None;
+    fn stereo_wav_bytes(samples: &[i16], sample_rate: u32) -> Vec<u8> {
+        let data_len = (samples.len() * 2) as u32;
+        let channels: u16 = 2;
+        let bits_per_sample: u16 = 16;
+        let byte_rate = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
+        let block_align = channels * (bits_per_sample / 8);
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&byte_rate.to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&bits_per_sample.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for &sample in samples {
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        wav
     }
-    let frames = (audio_duration * AUDIO_SAMPLE_RATE as f64).round() as usize;
-    let mixed = audio::mix(&tracks, frames);
-    (mixed.len() >= AUDIO_CHANNELS as usize).then_some(mixed)
+
+    #[test]
+    fn export_audio_mixer_chunked_matches_build_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("ExportAudio.poratake");
+        std::fs::create_dir(&project).unwrap();
+        let samples: Vec<i16> = (0..AUDIO_SAMPLE_RATE as usize * 3)
+            .flat_map(|f| {
+                let s = ((f as f64 * 440.0 * std::f64::consts::TAU / f64::from(AUDIO_SAMPLE_RATE))
+                    .sin()
+                    * 10_000.0) as i16;
+                [s, -s]
+            })
+            .collect();
+        let wav = stereo_wav_bytes(&samples, AUDIO_SAMPLE_RATE);
+        std::fs::write(project::system_audio_path(&project), wav).unwrap();
+        let state = VideoEditorState {
+            source_duration: Some(1.5),
+            segments: vec![Segment::spanning(1.5)],
+            ..VideoEditorState::default()
+        };
+        let full = build_audio(&project, &state, 1.5, 1.5).expect("full audio");
+        let mut mixer = ExportAudioMixer::new(&project, &state, 1.5, 1.5).expect("mixer");
+        let mut chunked = vec![0_i16; mixer.total_samples()];
+        let mut offset = 0usize;
+        while offset < chunked.len() {
+            let end = (offset + 12_345).min(chunked.len());
+            mixer.render_chunk(offset, &mut chunked[offset..end]);
+            offset = end;
+        }
+        assert_eq!(chunked, full);
+    }
+
+    #[test]
+    fn cancelling_overlapped_export_stops_and_drops_pending_decode() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let decoder = test_decoder(64, 36, 1.0);
+        let state = VideoEditorState {
+            source_duration: Some(1.0),
+            segments: vec![Segment::spanning(1.0)],
+            ..VideoEditorState::default()
+        };
+        let video_segments = segments::to_video_segments(&state.segments);
+        let mut config = Config::new(64.0, 36.0, state.clone());
+        config.fps = 10.0;
+        let mut engine = Engine::new(config);
+        let total_duration = engine.total_duration();
+        let mut session = Session {
+            engine: &mut engine,
+            decoder: &decoder,
+            camera: None,
+            video_segments: &video_segments,
+            dimensions: Dimensions {
+                width: 64,
+                height: 36,
+                scale: 1.0,
+            },
+            fps: 10,
+            total_frames: export_frame_count(total_duration, 10),
+            total_duration,
+            source_duration: 1.0,
+            video_frame: None,
+            camera_frame: None,
+            last_video_time: None,
+            last_camera_time: None,
+        };
+        let cancelled = AtomicBool::new(false);
+        let mut written_frames = 0_usize;
+        let result = run_overlapped_frames(
+            &mut session,
+            0.0,
+            &mut |_| {
+                written_frames += 1;
+                Ok(())
+            },
+            &mut |_| {
+                cancelled.store(true, Ordering::Release);
+            },
+            &|| cancelled.load(Ordering::Acquire),
+        );
+        assert_eq!(result, Err("the export was cancelled".to_string()));
+        assert_eq!(written_frames, 1);
+    }
 }

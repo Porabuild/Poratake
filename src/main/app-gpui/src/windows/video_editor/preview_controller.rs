@@ -149,11 +149,21 @@ impl VideoEditorWindow {
         }
     }
 
+    pub(super) fn sync_decoder_playback_state(&self) {
+        let active = self.is_playing && !self.preview_window_hidden && !self.is_scrubbing;
+        self.desired_playback_active
+            .store(active, std::sync::atomic::Ordering::Release);
+        if let Some(mut source) = self.source.as_ref().and_then(|source| source.try_lock()) {
+            source.set_playback_active(active);
+        }
+    }
+
     pub(super) fn set_preview_window_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
         if self.preview_window_hidden == hidden {
             return;
         }
         self.preview_window_hidden = hidden;
+        self.sync_decoder_playback_state();
         if hidden {
             let frame_queued = self.queued_frame.take().is_some();
             if self.compose_in_flight || frame_queued {
@@ -215,12 +225,15 @@ impl VideoEditorWindow {
         cx: &mut Context<Self>,
     ) {
         let first_frame = self.preview_image.is_none();
+        let next_id = image.id;
         self.preview_stage.update(cx, |stage, cx| {
             stage.set_frame(Some(image.clone()));
             cx.notify();
         });
         if let Some(previous) = self.preview_image.replace(image) {
-            cx.drop_image(previous, None);
+            if previous.id != next_id {
+                cx.drop_image(previous, None);
+            }
         }
         self.refresh_draft_redact_preview(cx);
         if self.should_notify_window_on_frame(first_frame) {
@@ -299,8 +312,10 @@ impl VideoEditorWindow {
             && time > 0.0
             && time >= self.total_duration();
 
+        let surface_id = self.preview_surface_id;
+        let surface_revision = self.preview_surface_revision.clone();
+        let desired_playback_active = self.desired_playback_active.clone();
         let executor = cx.background_executor().clone();
-        let is_playing = self.is_playing;
         cx.spawn(async move |entity, cx| {
             let (composed, elapsed, decode_wait) = cx
                 .background_executor()
@@ -308,11 +323,15 @@ impl VideoEditorWindow {
                     let started = std::time::Instant::now();
                     let mut decode_wait = Duration::ZERO;
                     let mut guard = source.lock();
-                    guard.set_playback_active(is_playing);
+                    guard.set_playback_active(
+                        desired_playback_active.load(std::sync::atomic::Ordering::Acquire),
+                    );
                     if let Some(ceiling) = preview_decode_ceiling {
                         guard.set_preview_max_size(Some(ceiling));
                     }
-                    let image = guard.compose_render_image(
+                    let image = guard.compose_frame_image_measured(
+                        surface_id,
+                        &surface_revision,
                         time,
                         max_dimensions,
                         viewport_physical,
@@ -321,6 +340,9 @@ impl VideoEditorWindow {
                         camera_wait_superseded
                             .as_ref()
                             .map(|wait| (wait, &executor)),
+                    );
+                    guard.set_playback_active(
+                        desired_playback_active.load(std::sync::atomic::Ordering::Acquire),
                     );
                     if release_at_end && !cancelled.is_closed() {
                         guard.release_buffered_frames();
@@ -493,9 +515,7 @@ impl VideoEditorWindow {
                 .min(self.total_duration());
         }
         self.is_playing = !self.is_playing;
-        if let Some(mut source) = self.source.as_ref().and_then(|source| source.try_lock()) {
-            source.set_playback_active(self.is_playing);
-        }
+        self.sync_decoder_playback_state();
         if self.is_playing {
             self.playhead = self.preview_playhead.take().unwrap_or(self.playhead);
             if self.playhead >= self.total_duration() {
@@ -541,6 +561,7 @@ impl VideoEditorWindow {
 
     pub fn begin_scrub(&mut self) {
         if !std::mem::replace(&mut self.is_scrubbing, true) {
+            self.sync_decoder_playback_state();
             self.invalidate_preview_frames();
         }
     }
@@ -549,6 +570,7 @@ impl VideoEditorWindow {
         if !std::mem::take(&mut self.is_scrubbing) {
             return;
         }
+        self.sync_decoder_playback_state();
         self.invalidate_preview_frames();
         self.request_frame(cx);
     }
