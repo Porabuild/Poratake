@@ -19,6 +19,7 @@
     "vendor/gpui_platform_macos",
     "vendor/gpui_platform_windows",
     "vendor/gpui_renderer_d3d11",
+    "vendor/gpui_renderer_wgpu",
     "vendor/rfd",
     "bun.lock",
     "*.log",

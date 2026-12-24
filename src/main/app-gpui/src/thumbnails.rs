@@ -546,26 +546,38 @@ fn generate(original: &Path, target: &Path) -> bool {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn generate_video_thumbnail(original: &Path, target: &Path) -> bool {
-    let source = resolve_video_source(original);
-    let Some(source) = source.filter(|path| path.is_file()) else {
-        return false;
-    };
+fn extract_video_thumbnail_ffmpeg(source: &Path) -> Option<image::DynamicImage> {
     let ffmpeg = crate::video::ffmpeg_path();
-    let Some(png_bytes) =
-        poratake_daemon_common::ffmpeg::extract_frame_png(&ffmpeg, &source, THUMBNAIL_WIDTH)
-    else {
-        return false;
-    };
-    let decoded = match image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png) {
-        Ok(image) => image,
+    let png_bytes =
+        poratake_daemon_common::ffmpeg::extract_frame_png(&ffmpeg, source, THUMBNAIL_WIDTH)?;
+    match image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png) {
+        Ok(image) => Some(image),
         Err(error) => {
             eprintln!(
                 "[thumbnails] failed to decode video frame for {}: {error}",
                 source.display()
             );
-            return false;
+            None
         }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn generate_video_thumbnail(original: &Path, target: &Path) -> bool {
+    let Some(source) = resolve_video_source(original).filter(|path| path.is_file()) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    let decoded = crate::video::macos_avf::AvfVideoDecoder::first_frame_scaled(
+        &source,
+        (THUMBNAIL_WIDTH, THUMBNAIL_WIDTH),
+    )
+    .and_then(|frame| decoded_frame_to_image(&frame))
+    .or_else(|| extract_video_thumbnail_ffmpeg(&source));
+    #[cfg(target_os = "linux")]
+    let decoded = extract_video_thumbnail_ffmpeg(&source);
+    let Some(decoded) = decoded else {
+        return false;
     };
     save_video_thumbnail(decoded, target)
 }
@@ -592,7 +604,7 @@ fn generate_video_thumbnail(_original: &Path, _target: &Path) -> bool {
     false
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn decoded_frame_to_image(
     frame: &crate::video::decoder::DecodedFrame,
 ) -> Option<image::DynamicImage> {
@@ -783,5 +795,40 @@ mod tests {
             bgra: vec![0u8; 4].into(),
         };
         assert!(decoded_frame_to_image(&mismatched).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn generates_bounded_video_thumbnail_natively_on_macos() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("capture.mov");
+        let target = dir.path().join("video-thumb.jpg");
+        std::fs::write(&source, include_bytes!("ui/parity/fixtures/capture.mov"))
+            .expect("write video fixture");
+        let info = crate::video::macos_avf::AvfVideoDecoder::open(&source)
+            .expect("open video fixture")
+            .info();
+        let frame = crate::video::macos_avf::AvfVideoDecoder::first_frame_scaled(
+            &source,
+            (THUMBNAIL_WIDTH, THUMBNAIL_WIDTH),
+        )
+        .expect("native scaled frame");
+        assert!(frame.width <= THUMBNAIL_WIDTH);
+        assert!(frame.height <= THUMBNAIL_WIDTH);
+        let expected_aspect = f64::from(info.width) / f64::from(info.height);
+        let actual_aspect = f64::from(frame.width) / f64::from(frame.height);
+        assert!(
+            (actual_aspect - expected_aspect).abs() < 0.05,
+            "expected aspect {expected_aspect:.3}, got {actual_aspect:.3} ({}x{} vs {}x{})",
+            frame.width,
+            frame.height,
+            info.width,
+            info.height
+        );
+        assert!(generate_video_thumbnail(&source, &target));
+        let thumb = image::open(&target).expect("open native video thumbnail");
+        assert!(thumb.width() <= THUMBNAIL_WIDTH);
+        assert!(thumb.height() <= THUMBNAIL_WIDTH);
+        assert_eq!((thumb.width(), thumb.height()), (frame.width, frame.height));
     }
 }

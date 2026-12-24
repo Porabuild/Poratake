@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use tiny_skia::Pixmap;
 
-use crate::video::composition::opaque::{bgra_into, bgra_into_serial};
+use crate::video::composition::opaque::{bgra_into, bgra_into_serial, rgba_into};
 use crate::video::composition::segments::{self, VideoSegment};
 use crate::video::composition::{Config, Engine, Frames};
 use crate::video::decoder::{DecodedFrame, PendingFrame, VideoDecoder};
@@ -330,53 +330,26 @@ pub(super) fn encode(
 
     let frame_duration_hns = UNITS_PER_SECOND / i64::from(session.fps.max(1));
     let mut written_frames = 0_i64;
-    let worker_count =
-        crate::render::blur::pool_worker_count().clamp(1, MAX_PARALLEL_EXPORT_WORKERS);
-    let result = if session.total_frames >= PARALLEL_EXPORT_MIN_FRAMES && worker_count > 1 {
-        run_parallel_frames(
-            session,
-            first_frame_duration,
-            worker_count,
-            &mut |buffer| {
-                if !staged_audio {
-                    if let Some(feeder) = audio_feeder.as_mut() {
-                        let target_hns = written_frames
-                            .saturating_mul(frame_duration_hns)
-                            .saturating_add(UNITS_PER_SECOND);
-                        feeder.pump_until(&encoder, target_hns, should_cancel)?;
-                    }
+    let result = run_composed_frames(
+        session,
+        first_frame_duration,
+        PixelFormat::Bgra,
+        &mut |_index, buffer| {
+            if !staged_audio {
+                if let Some(feeder) = audio_feeder.as_mut() {
+                    let target_hns = written_frames
+                        .saturating_mul(frame_duration_hns)
+                        .saturating_add(UNITS_PER_SECOND);
+                    feeder.pump_until(&encoder, target_hns, should_cancel)?;
                 }
-                encoder.write_frame(buffer)?;
-                written_frames += 1;
-                Ok(encoder.take_reusable_buffer())
-            },
-            progress,
-            should_cancel,
-        )
-    } else {
-        run_overlapped_frames(
-            session,
-            first_frame_duration,
-            &mut |frame| {
-                if !staged_audio {
-                    if let Some(feeder) = audio_feeder.as_mut() {
-                        let target_hns = written_frames
-                            .saturating_mul(frame_duration_hns)
-                            .saturating_add(UNITS_PER_SECOND);
-                        feeder.pump_until(&encoder, target_hns, should_cancel)?;
-                    }
-                }
-                let mut buffer = encoder.take_reusable_buffer();
-                bgra_into(&frame, &mut buffer);
-                crate::video::composition::recycle_scratch_pixmap(frame);
-                encoder.write_frame(buffer)?;
-                written_frames += 1;
-                Ok(())
-            },
-            progress,
-            should_cancel,
-        )
-    };
+            }
+            encoder.write_frame(buffer)?;
+            written_frames += 1;
+            Ok(encoder.take_reusable_buffer())
+        },
+        progress,
+        should_cancel,
+    );
     if result.is_err() {
         drop(encoder);
         return result;
@@ -391,6 +364,59 @@ pub(super) fn encode(
     }
 
     encoder.finish_cancellable(should_cancel)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PixelFormat {
+    Bgra,
+    OpaqueRgba,
+}
+
+fn write_pixmap_bytes(pixmap: &Pixmap, format: PixelFormat, serial: bool, out: &mut Vec<u8>) {
+    match format {
+        PixelFormat::Bgra if serial => bgra_into_serial(pixmap, out),
+        PixelFormat::Bgra => bgra_into(pixmap, out),
+        PixelFormat::OpaqueRgba => rgba_into(pixmap, out),
+    }
+}
+
+pub(super) fn run_composed_frames(
+    session: &mut Session<'_>,
+    first_frame_duration: f64,
+    format: PixelFormat,
+    consume_frame: &mut dyn FnMut(u64, Vec<u8>) -> Result<Vec<u8>, String>,
+    progress: &mut dyn FnMut(f32),
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let worker_count =
+        crate::render::blur::pool_worker_count().clamp(1, MAX_PARALLEL_EXPORT_WORKERS);
+    if session.total_frames >= PARALLEL_EXPORT_MIN_FRAMES && worker_count > 1 {
+        return run_parallel_frames(
+            session,
+            first_frame_duration,
+            format,
+            worker_count,
+            consume_frame,
+            progress,
+            should_cancel,
+        );
+    }
+    let mut reusable = Vec::new();
+    let mut index = 0_u64;
+    run_overlapped_frames(
+        session,
+        first_frame_duration,
+        &mut |frame| {
+            let mut buffer = std::mem::take(&mut reusable);
+            write_pixmap_bytes(&frame, format, false, &mut buffer);
+            crate::video::composition::recycle_scratch_pixmap(frame);
+            reusable = consume_frame(index, buffer)?;
+            index += 1;
+            Ok(())
+        },
+        progress,
+        should_cancel,
+    )
 }
 
 struct ComposeJob {
@@ -415,8 +441,9 @@ impl Drop for StopGuard<'_> {
 fn run_parallel_frames(
     session: &mut Session<'_>,
     first_frame_duration: f64,
+    format: PixelFormat,
     worker_count: usize,
-    write_bgra: &mut dyn FnMut(Vec<u8>) -> Result<Vec<u8>, String>,
+    consume_frame: &mut dyn FnMut(u64, Vec<u8>) -> Result<Vec<u8>, String>,
     progress: &mut dyn FnMut(f32),
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<(), String> {
@@ -445,9 +472,9 @@ fn run_parallel_frames(
     let first_time = session.advance_overlapped(0, first_frame_duration, &mut pending)?;
     let first_pixmap = session.render_current(first_time)?;
     let mut first_buf = Vec::new();
-    bgra_into(&first_pixmap, &mut first_buf);
+    write_pixmap_bytes(&first_pixmap, format, false, &mut first_buf);
     crate::video::composition::recycle_scratch_pixmap(first_pixmap);
-    let first_recycled = write_bgra(first_buf)?;
+    let first_recycled = consume_frame(0, first_buf)?;
     progress(1.0 / total_frames as f32);
     if total_frames == 1 {
         return Ok(());
@@ -505,7 +532,7 @@ fn run_parallel_frames(
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .pop()
                                     .unwrap_or_default();
-                                bgra_into_serial(&pixmap, &mut buffer);
+                                write_pixmap_bytes(&pixmap, format, true, &mut buffer);
                                 crate::video::composition::recycle_scratch_pixmap(pixmap);
                                 buffer
                             })
@@ -520,7 +547,7 @@ fn run_parallel_frames(
         let drain_one = |ready: &mut BTreeMap<u64, Vec<u8>>,
                          next_to_write: &mut u64,
                          in_flight: &mut usize,
-                         write_bgra: &mut dyn FnMut(Vec<u8>) -> Result<Vec<u8>, String>,
+                         consume_frame: &mut dyn FnMut(u64, Vec<u8>) -> Result<Vec<u8>, String>,
                          progress: &mut dyn FnMut(f32)|
          -> Result<(), String> {
             let (frame_index, frame_result) = done_rx
@@ -533,7 +560,7 @@ fn run_parallel_frames(
                 if should_cancel() {
                     return Err("the export was cancelled".to_string());
                 }
-                let recycled = write_bgra(ordered)?;
+                let recycled = consume_frame(*next_to_write, ordered)?;
                 if !recycled.is_empty() {
                     spares
                         .lock()
@@ -561,7 +588,7 @@ fn run_parallel_frames(
                     &mut ready,
                     &mut next_to_write,
                     &mut in_flight,
-                    write_bgra,
+                    consume_frame,
                     progress,
                 ) {
                     outcome = Err(error);
@@ -608,7 +635,7 @@ fn run_parallel_frames(
                     &mut ready,
                     &mut next_to_write,
                     &mut in_flight,
-                    write_bgra,
+                    consume_frame,
                     progress,
                 ) {
                     outcome = Err(error);
@@ -719,6 +746,7 @@ impl<'a> AudioStreamFeeder<'a> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn compose_pixmap(
     session: &mut Session<'_>,
     first_frame_duration: f64,
@@ -768,7 +796,7 @@ fn store_decoded_frame(frame: Option<DecodedFrame>, scratch: &mut Option<std::sy
     *scratch = frame.to_pixmap().map(std::sync::Arc::new);
 }
 
-struct ExportAudioMixer {
+pub(super) struct ExportAudioMixer {
     stems: Vec<(preview_audio::SharedPcmReader, f32)>,
     total_samples: usize,
     scratch: Vec<i16>,
@@ -776,7 +804,7 @@ struct ExportAudioMixer {
 }
 
 impl ExportAudioMixer {
-    fn new(
+    pub(super) fn new(
         project_path: &Path,
         state: &VideoEditorState,
         source_duration: f64,
@@ -839,11 +867,11 @@ impl ExportAudioMixer {
         })
     }
 
-    fn total_samples(&self) -> usize {
+    pub(super) fn total_samples(&self) -> usize {
         self.total_samples
     }
 
-    fn render_chunk(&mut self, start_sample: usize, out: &mut [i16]) {
+    pub(super) fn render_chunk(&mut self, start_sample: usize, out: &mut [i16]) {
         if out.is_empty() {
             return;
         }
@@ -867,6 +895,7 @@ impl ExportAudioMixer {
     }
 }
 
+#[cfg(test)]
 pub(super) fn build_audio(
     project_path: &Path,
     state: &VideoEditorState,
@@ -1218,8 +1247,9 @@ mod tests {
         run_parallel_frames(
             &mut par_session,
             first_frame_duration,
+            PixelFormat::Bgra,
             3,
-            &mut |buf| {
+            &mut |_index, buf| {
                 actual.push(buf.clone());
                 recycle_pool.push(buf);
                 Ok(recycle_pool.pop().unwrap_or_default())
@@ -1267,8 +1297,9 @@ mod tests {
         let result = run_parallel_frames(
             &mut session,
             0.0,
+            PixelFormat::Bgra,
             3,
-            &mut |_| {
+            &mut |_, _| {
                 written += 1;
                 cancelled.store(true, Ordering::Release);
                 Ok(Vec::new())
@@ -1293,8 +1324,9 @@ mod tests {
         let err = run_parallel_frames(
             &mut session,
             0.0,
+            PixelFormat::Bgra,
             3,
-            &mut |_| Err("disk full".to_string()),
+            &mut |_, _| Err("disk full".to_string()),
             &mut |_| {},
             &|| false,
         )
@@ -1317,8 +1349,9 @@ mod tests {
             let _ = run_parallel_frames(
                 &mut session,
                 0.0,
+                PixelFormat::Bgra,
                 3,
-                &mut |_| {
+                &mut |_, _| {
                     seen += 1;
                     if seen == 3 {
                         panic!("boom");
@@ -1346,8 +1379,9 @@ mod tests {
         assert!(run_parallel_frames(
             &mut session,
             0.0,
+            PixelFormat::Bgra,
             3,
-            &mut |_| Ok(Vec::new()),
+            &mut |_, _| Ok(Vec::new()),
             &mut |_| {},
             &|| false,
         )

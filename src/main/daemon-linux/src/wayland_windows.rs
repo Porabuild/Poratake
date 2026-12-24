@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::process::Command;
 
 use anyhow::{Context as _, Result, anyhow};
-#[cfg(feature = "wayland")]
+#[cfg(any(feature = "wayland", test))]
 use poratake_daemon_common::geometry::CaptureRect;
 use poratake_daemon_common::geometry::{WindowBounds, WindowInfo};
 use serde::Deserialize;
@@ -23,6 +23,7 @@ struct HyprlandWorkspaceRef {
 
 #[derive(Deserialize)]
 struct HyprlandClient {
+    #[serde(default)]
     address: String,
     #[serde(default)]
     title: String,
@@ -34,7 +35,9 @@ struct HyprlandClient {
     mapped: bool,
     #[serde(default)]
     hidden: bool,
+    #[serde(default)]
     at: [f64; 2],
+    #[serde(default)]
     size: [f64; 2],
     workspace: Option<HyprlandWorkspaceRef>,
 }
@@ -53,6 +56,12 @@ struct SwayNode {
     pid: Option<i64>,
     #[serde(default)]
     visible: Option<bool>,
+    #[cfg_attr(
+        not(any(feature = "wayland", test)),
+        expect(dead_code, reason = "only used by Wayland active-window parsing")
+    )]
+    #[serde(default)]
+    focused: bool,
     #[serde(default)]
     rect: Option<SwayRect>,
     #[serde(default)]
@@ -73,15 +82,56 @@ fn non_empty(value: Option<&OsStr>) -> bool {
     value.is_some_and(|raw| !raw.is_empty())
 }
 
+fn is_excluded_pid(pid: i64, own_pid: u32, excluded_pids: &[u32]) -> bool {
+    if pid <= 0 {
+        return true;
+    }
+    let Ok(pid_u32) = u32::try_from(pid) else {
+        return true;
+    };
+    pid_u32 == own_pid || excluded_pids.contains(&pid_u32)
+}
+
+fn has_hyprland() -> bool {
+    non_empty(std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").as_deref())
+}
+
+fn has_sway() -> bool {
+    non_empty(std::env::var_os("SWAYSOCK").as_deref())
+}
+
+#[cfg(feature = "wayland")]
+pub fn is_supported() -> bool {
+    has_hyprland() || has_sway()
+}
+
 pub fn list_windows() -> Result<Vec<WindowInfo>> {
     let own_pid = std::process::id();
-    if non_empty(std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").as_deref()) {
+    if has_hyprland() {
         return list_hyprland_windows(own_pid);
     }
-    if non_empty(std::env::var_os("SWAYSOCK").as_deref()) {
+    if has_sway() {
         return list_sway_windows(own_pid);
     }
     Err(anyhow!("Wayland window listing requires Hyprland or Sway"))
+}
+
+#[cfg(any(feature = "wayland", test))]
+fn capture_rect_from_bounds(x: f64, y: f64, width: f64, height: f64) -> Option<CaptureRect> {
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return None;
+    }
+    let width = width.round() as i32;
+    let height = height.round() as i32;
+    if width < 2 || height < 2 {
+        return None;
+    }
+    Some(CaptureRect {
+        x: x.round() as i32,
+        y: y.round() as i32,
+        width,
+        height,
+    })
 }
 
 #[cfg(feature = "wayland")]
@@ -90,17 +140,85 @@ pub fn window_bounds(window_id: i64) -> Option<CaptureRect> {
     let info = windows
         .into_iter()
         .find(|window| window.window_id == window_id)?;
-    let width = info.bounds.width.round() as i32;
-    let height = info.bounds.height.round() as i32;
-    if width <= 0 || height <= 0 {
+    capture_rect_from_bounds(
+        info.bounds.x,
+        info.bounds.y,
+        info.bounds.width,
+        info.bounds.height,
+    )
+}
+
+#[cfg(feature = "wayland")]
+pub fn active_window_bounds(excluded_pids: &[u32]) -> Option<CaptureRect> {
+    let own_pid = std::process::id();
+    if has_hyprland() {
+        let output = Command::new("hyprctl")
+            .args(["-j", "activewindow"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let json = String::from_utf8_lossy(&output.stdout);
+        return parse_hyprland_active_window(&json, own_pid, excluded_pids);
+    }
+    if has_sway() {
+        let output = Command::new("swaymsg")
+            .args(["-t", "get_tree"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let tree = String::from_utf8_lossy(&output.stdout);
+        return parse_sway_active_window(&tree, own_pid, excluded_pids);
+    }
+    None
+}
+
+#[cfg(any(feature = "wayland", test))]
+pub fn parse_hyprland_active_window(
+    json: &str,
+    own_pid: u32,
+    excluded_pids: &[u32],
+) -> Option<CaptureRect> {
+    let client: HyprlandClient = serde_json::from_str(json).ok()?;
+    if client.address.is_empty()
+        || !client.mapped
+        || client.hidden
+        || is_excluded_pid(client.pid, own_pid, excluded_pids)
+    {
         return None;
     }
-    Some(CaptureRect {
-        x: info.bounds.x.round() as i32,
-        y: info.bounds.y.round() as i32,
-        width,
-        height,
-    })
+    capture_rect_from_bounds(client.at[0], client.at[1], client.size[0], client.size[1])
+}
+
+#[cfg(any(feature = "wayland", test))]
+pub fn parse_sway_active_window(
+    tree_json: &str,
+    own_pid: u32,
+    excluded_pids: &[u32],
+) -> Option<CaptureRect> {
+    let root: SwayNode = serde_json::from_str(tree_json).ok()?;
+    let node = find_focused_sway_node(&root)?;
+    if node.visible == Some(false) || is_excluded_pid(node.pid?, own_pid, excluded_pids) {
+        return None;
+    }
+    let rect = node.rect.as_ref()?;
+    capture_rect_from_bounds(rect.x, rect.y, rect.width, rect.height)
+}
+
+#[cfg(any(feature = "wayland", test))]
+fn find_focused_sway_node(node: &SwayNode) -> Option<&SwayNode> {
+    let is_leaf = node.nodes.is_empty() && node.floating_nodes.is_empty();
+    let is_window_kind = matches!(node.node_type.as_str(), "con" | "floating_con");
+    if is_leaf && is_window_kind && node.focused {
+        return Some(node);
+    }
+    node.nodes
+        .iter()
+        .chain(&node.floating_nodes)
+        .find_map(find_focused_sway_node)
 }
 
 fn list_hyprland_windows(own_pid: u32) -> Result<Vec<WindowInfo>> {
@@ -163,11 +281,10 @@ pub fn parse_hyprland_clients(
     let clients: Vec<HyprlandClient> =
         serde_json::from_str(clients_json).context("invalid hyprctl clients JSON")?;
 
-    let own_pid_i64 = i64::from(own_pid);
     Ok(clients
         .into_iter()
         .filter_map(|client| {
-            if !client.mapped || client.hidden || client.pid == own_pid_i64 {
+            if !client.mapped || client.hidden || is_excluded_pid(client.pid, own_pid, &[]) {
                 return None;
             }
             let workspace_id = client.workspace?.id;
@@ -199,11 +316,11 @@ pub fn parse_hyprland_clients(
 pub fn parse_sway_tree(tree_json: &str, own_pid: u32) -> Result<Vec<WindowInfo>> {
     let root: SwayNode = serde_json::from_str(tree_json).context("invalid sway tree JSON")?;
     let mut windows = Vec::new();
-    collect_sway_windows(&root, i64::from(own_pid), &mut windows);
+    collect_sway_windows(&root, own_pid, &mut windows);
     Ok(windows)
 }
 
-fn collect_sway_windows(node: &SwayNode, own_pid: i64, out: &mut Vec<WindowInfo>) {
+fn collect_sway_windows(node: &SwayNode, own_pid: u32, out: &mut Vec<WindowInfo>) {
     let is_leaf = node.nodes.is_empty() && node.floating_nodes.is_empty();
     let is_window_kind = matches!(node.node_type.as_str(), "con" | "floating_con");
     if is_leaf
@@ -211,7 +328,7 @@ fn collect_sway_windows(node: &SwayNode, own_pid: i64, out: &mut Vec<WindowInfo>
         && node.visible == Some(true)
         && node.id > 0
         && let Some(pid) = node.pid
-        && pid != own_pid
+        && !is_excluded_pid(pid, own_pid, &[])
         && let Some(rect) = &node.rect
         && rect.width >= MIN_WINDOW_SIZE
         && rect.height >= MIN_WINDOW_SIZE
@@ -346,5 +463,82 @@ mod tests {
         assert_eq!(windows[0].owner_name, "foot");
         assert_eq!(windows[1].window_id, 14);
         assert_eq!(windows[1].title, "Calc");
+    }
+
+    #[test]
+    fn parses_hyprland_active_window_and_filters_invalid_entries() {
+        let valid = r#"{"address":"0x123","title":"Code","class":"code","pid":1200,"mapped":true,"hidden":false,"at":[120,40],"size":[1280,720]}"#;
+        assert_eq!(
+            parse_hyprland_active_window(valid, 999, &[555]),
+            Some(CaptureRect {
+                x: 120,
+                y: 40,
+                width: 1280,
+                height: 720,
+            })
+        );
+        assert_eq!(parse_hyprland_active_window(valid, 1200, &[]), None);
+        assert_eq!(parse_hyprland_active_window(valid, 999, &[1200]), None);
+        assert_eq!(parse_hyprland_active_window("{}", 999, &[]), None);
+        let hidden = r#"{"address":"0x123","pid":1200,"mapped":true,"hidden":true,"at":[0,0],"size":[800,600]}"#;
+        assert_eq!(parse_hyprland_active_window(hidden, 999, &[]), None);
+        let unmapped = r#"{"address":"0x123","pid":1200,"mapped":false,"hidden":false,"at":[0,0],"size":[800,600]}"#;
+        assert_eq!(parse_hyprland_active_window(unmapped, 999, &[]), None);
+        let tiny = r#"{"address":"0x123","pid":1200,"mapped":true,"hidden":false,"at":[0,0],"size":[1,1]}"#;
+        assert_eq!(parse_hyprland_active_window(tiny, 999, &[]), None);
+    }
+
+    #[test]
+    fn parses_sway_active_window_and_excludes_self_and_configured_pids() {
+        let tree = r#"{
+            "id": 1,
+            "type": "root",
+            "nodes": [{
+                "id": 2,
+                "type": "workspace",
+                "nodes": [
+                    {
+                        "id": 10,
+                        "type": "con",
+                        "pid": 3001,
+                        "visible": true,
+                        "focused": false,
+                        "rect": {"x": 0, "y": 0, "width": 800, "height": 600},
+                        "nodes": [],
+                        "floating_nodes": []
+                    }
+                ],
+                "floating_nodes": [
+                    {
+                        "id": 11,
+                        "type": "floating_con",
+                        "pid": 3002,
+                        "visible": true,
+                        "focused": true,
+                        "rect": {"x": -100, "y": 50, "width": 640, "height": 480},
+                        "nodes": [],
+                        "floating_nodes": []
+                    }
+                ]
+            }],
+            "floating_nodes": []
+        }"#;
+        assert_eq!(
+            parse_sway_active_window(tree, 999, &[777]),
+            Some(CaptureRect {
+                x: -100,
+                y: 50,
+                width: 640,
+                height: 480,
+            })
+        );
+        assert_eq!(parse_sway_active_window(tree, 3002, &[]), None);
+        assert_eq!(parse_sway_active_window(tree, 999, &[3002]), None);
+
+        let hidden = tree.replace(
+            "\"visible\": true,\n                        \"focused\": true",
+            "\"visible\": false,\n                        \"focused\": true",
+        );
+        assert_eq!(parse_sway_active_window(&hidden, 999, &[]), None);
     }
 }

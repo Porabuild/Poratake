@@ -125,6 +125,26 @@ impl RecordingSource {
         self.size
     }
 
+    pub fn logical_origin(&self) -> DisplayOrigin {
+        self.screencast.info().position.unwrap_or_default()
+    }
+
+    pub fn scale(&self) -> (f64, f64) {
+        let Some((logical_w, logical_h)) = self.screencast.info().logical_size else {
+            return (FALLBACK_REQUEST_SCALE, FALLBACK_REQUEST_SCALE);
+        };
+        if logical_w == 0 || logical_h == 0 {
+            return (FALLBACK_REQUEST_SCALE, FALLBACK_REQUEST_SCALE);
+        }
+        let sx = f64::from(self.size.0) / f64::from(logical_w);
+        let sy = f64::from(self.size.1) / f64::from(logical_h);
+        if sx.is_finite() && sx > 0.0 && sy.is_finite() && sy > 0.0 {
+            (sx, sy)
+        } else {
+            (FALLBACK_REQUEST_SCALE, FALLBACK_REQUEST_SCALE)
+        }
+    }
+
     pub fn cursor_timeline(&self) -> Option<Arc<CursorTimeline>> {
         self.cursor_timeline.clone()
     }

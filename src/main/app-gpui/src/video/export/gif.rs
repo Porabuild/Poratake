@@ -2,13 +2,15 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+#[cfg(test)]
 use tiny_skia::Pixmap;
 
+#[cfg(test)]
 use crate::video::composition::opaque::rgba as to_rgba;
 
-use super::pipeline::{compose_pixmap, Session};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::pipeline::{encode, EncodeOptions};
+use super::pipeline::{run_composed_frames, PixelFormat, Session};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::spec::gif_width;
 use super::spec::{gif_dimensions, Request};
@@ -204,43 +206,184 @@ fn run_gif_direct(
         .set_repeat(Repeat::Infinite)
         .map_err(|error| format!("could not start the GIF: {error}"))?;
 
-    let fps = u64::from(session.fps);
+    let width = session.dimensions.width;
+    let height = session.dimensions.height;
+    let fps = u64::from(session.fps.max(1));
     let mut elapsed_centiseconds = 0;
     let first_frame_duration = session.engine.first_frame_duration();
 
-    for index in 0..session.total_frames {
-        if should_cancel() {
-            drop(encoder);
-            let _ = std::fs::remove_file(&request.output);
-            return Err("the export was cancelled".to_string());
-        }
-
-        let timeline_time = index as f64 / session.fps as f64;
-        let composed = compose_pixmap(session, first_frame_duration, timeline_time)?;
-        let next_centiseconds = ((index + 1) * 100 + fps / 2) / fps;
-        let delay = image::Delay::from_numer_denom_ms(
-            ((next_centiseconds - elapsed_centiseconds) * 10) as u32,
-            1,
-        );
-        elapsed_centiseconds = next_centiseconds;
-        let frame = image::Frame::from_parts(to_opaque_rgba_buffer(&composed), 0, 0, delay);
-        crate::video::composition::recycle_scratch_pixmap(composed);
-        encoder
-            .encode_frame(frame)
-            .map_err(|error| format!("could not write a frame: {error}"))?;
-        progress(phase_fraction(
-            0.0,
-            GIF_DIRECT_ENCODE_SHARE,
-            (index + 1) as f32 / session.total_frames as f32,
-        ));
-    }
+    let result = run_composed_frames(
+        session,
+        first_frame_duration,
+        PixelFormat::OpaqueRgba,
+        &mut |index, rgba| {
+            let next_centiseconds = ((index + 1) * 100 + fps / 2) / fps;
+            let delay = image::Delay::from_numer_denom_ms(
+                ((next_centiseconds - elapsed_centiseconds) * 10) as u32,
+                1,
+            );
+            elapsed_centiseconds = next_centiseconds;
+            let buffer = image::RgbaImage::from_raw(width, height, rgba)
+                .expect("composed frame dimensions match its pixels");
+            let frame = image::Frame::from_parts(buffer, 0, 0, delay);
+            encoder
+                .encode_frame(frame)
+                .map_err(|error| format!("could not write a frame: {error}"))?;
+            Ok(Vec::new())
+        },
+        &mut |fraction| progress(phase_fraction(0.0, GIF_DIRECT_ENCODE_SHARE, fraction)),
+        should_cancel,
+    );
 
     drop(encoder);
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&request.output);
+        return Err(error);
+    }
     progress(1.0);
     Ok(request.output.clone())
 }
 
+#[cfg(test)]
 pub(super) fn to_opaque_rgba_buffer(pixmap: &Pixmap) -> image::RgbaImage {
     image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), to_rgba(pixmap))
         .expect("pixmap dimensions match its pixels")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::video::composition::segments;
+    use crate::video::composition::{Config, Engine};
+    use crate::video::decoder::{VideoDecoder, VideoInfo};
+    use crate::video::export::spec::{export_frame_count, Dimensions};
+    use crate::windows::video_editor::model::{Segment, VideoEditorState};
+
+    fn test_decoder(width: u32, height: u32, duration: f64) -> VideoDecoder {
+        VideoDecoder::from_frame_fn_for_test(
+            VideoInfo {
+                width,
+                height,
+                duration,
+                frame_rate: 10.0,
+                has_embedded_audio: Some(false),
+            },
+            move |time| {
+                let value = (time * 200.0).round().clamp(0.0, 255.0) as u8;
+                [value, value.wrapping_add(40), 180, 255].repeat((width * height) as usize)
+            },
+        )
+    }
+
+    #[test]
+    fn gif_direct_parallel_matches_sequential_and_cleans_up_on_cancel() {
+        use image::AnimationDecoder as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let decoder = test_decoder(64, 36, 1.0);
+        let mut state = VideoEditorState {
+            source_duration: Some(1.0),
+            segments: vec![Segment::spanning(1.0)],
+            ..VideoEditorState::default()
+        };
+        state.export_settings.format = "gif".into();
+        state.export_settings.resolution = "720p".into();
+        state.wallpaper.enabled = false;
+        let video_segments = segments::to_video_segments(&state.segments);
+
+        let parallel_out = dir.path().join("parallel.gif");
+        let seq_out = dir.path().join("seq.gif");
+        let cancel_out = dir.path().join("cancel.gif");
+
+        let make_request = |output: PathBuf| Request {
+            project: dir.path().to_path_buf(),
+            output,
+            state: state.clone(),
+        };
+
+        let mut config = Config::new(64.0, 36.0, state.clone());
+        config.fps = 10.0;
+        let mut engine = Engine::new(config);
+        let total_duration = engine.total_duration();
+        let mut session = Session {
+            engine: &mut engine,
+            decoder: &decoder,
+            camera: None,
+            video_segments: &video_segments,
+            dimensions: Dimensions {
+                width: 64,
+                height: 36,
+                scale: 1.0,
+            },
+            fps: 10,
+            total_frames: export_frame_count(total_duration, 10),
+            total_duration,
+            source_duration: 1.0,
+            video_frame: None,
+            camera_frame: None,
+            last_video_time: None,
+            last_camera_time: None,
+        };
+        let mut last_progress = 0.0_f32;
+        run_gif_direct(
+            &make_request(parallel_out.clone()),
+            &mut session,
+            &mut |p| {
+                assert!(p >= last_progress);
+                last_progress = p;
+            },
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(last_progress, 1.0);
+
+        let (cw, ch) = session.engine.dimensions();
+        let dims = gif_dimensions(cw, ch, &state.export_settings.resolution);
+        let file = std::fs::File::create(&seq_out).unwrap();
+        let mut encoder =
+            image::codecs::gif::GifEncoder::new_with_speed(std::io::BufWriter::new(file), 10);
+        encoder
+            .set_repeat(image::codecs::gif::Repeat::Infinite)
+            .unwrap();
+        session.dimensions = dims;
+        let mut elapsed_cs = 0_u64;
+        for index in 0..session.total_frames {
+            let t = index as f64 / 10.0;
+            let composed = super::super::pipeline::compose_pixmap(&mut session, 0.0, t).unwrap();
+            let next_cs = ((index + 1) * 100 + 5) / 10;
+            let delay = image::Delay::from_numer_denom_ms(((next_cs - elapsed_cs) * 10) as u32, 1);
+            elapsed_cs = next_cs;
+            encoder
+                .encode_frame(image::Frame::from_parts(
+                    to_opaque_rgba_buffer(&composed),
+                    0,
+                    0,
+                    delay,
+                ))
+                .unwrap();
+        }
+        drop(encoder);
+
+        let par_bytes = std::fs::read(&parallel_out).unwrap();
+        let seq_bytes = std::fs::read(&seq_out).unwrap();
+        assert_eq!(par_bytes, seq_bytes);
+        let decoded = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&par_bytes))
+            .unwrap()
+            .into_frames()
+            .collect_frames()
+            .unwrap();
+        assert_eq!(decoded.len(), session.total_frames as usize);
+
+        let cancel = AtomicBool::new(false);
+        let err = run_gif_direct(
+            &make_request(cancel_out.clone()),
+            &mut session,
+            &mut |_| cancel.store(true, Ordering::Release),
+            &|| cancel.load(Ordering::Acquire),
+        )
+        .unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(!cancel_out.exists());
+    }
 }

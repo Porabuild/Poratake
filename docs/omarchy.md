@@ -98,6 +98,9 @@ desktop verification:
   both **Direct** (ready-to-share `MP4` or `MKV` with muxed audio) and
   **Studio** (multi-track `.poratake` project bundle) recording modes from the
   recording toolbar's Video settings modal
+- Instant Replay (`instant-replay`), including `active-window` tracking on
+  Hyprland and Sway via background compositor IPC polling and PipeWire
+  ScreenCast crop/letterboxing
 - The screenshot editor, all-in-one panel, history (with native FFmpeg video
   thumbnails), pin, print, and video editor
 - Application-level global shortcuts when the desktop exposes
@@ -127,8 +130,9 @@ Tesseract engine with English included and downloads missing `tessdata_fast`
 - **Still X11-only:** scroll capture, desktop wallpaper (`desktop-wallpaper`),
   and the desktop-icons toggle. On Wayland compositors without
   `zwlr_layer_shell_v1` (such as GNOME), `recording-overlay` falls back to
-  `visible: false`; interactive window discovery (`capture-window` and
-  `record-window`) currently requires Hyprland or Sway IPC.
+  `visible: false`; interactive window discovery (`capture-window`,
+  `record-window`, and `active-window` instant replay) currently requires
+  Hyprland or Sway IPC.
 
 X11 sessions keep the full Linux feature set (minus the desktop-icons toggle),
 including window capture and recording, scroll capture, click-through GTK

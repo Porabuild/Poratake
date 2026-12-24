@@ -1,11 +1,19 @@
 use tiny_skia::Pixmap;
 
+#[cfg(test)]
 pub fn rgba(pixmap: &Pixmap) -> Vec<u8> {
-    let mut bytes = pixmap.data().to_vec();
-    for pixel in bytes.as_chunks_mut::<4>().0 {
+    let mut bytes = Vec::new();
+    rgba_into(pixmap, &mut bytes);
+    bytes
+}
+
+pub fn rgba_into(pixmap: &Pixmap, out: &mut Vec<u8>) {
+    let source = pixmap.data();
+    out.clear();
+    out.extend_from_slice(source);
+    for pixel in out.as_chunks_mut::<4>().0 {
         pixel[3] = 255;
     }
-    bytes
 }
 
 pub fn bgra(pixmap: &Pixmap) -> Vec<u8> {
