@@ -21,7 +21,36 @@ pub fn decode(path: &Path) -> Option<Pcm> {
     if !path.is_file() {
         return None;
     }
-    backend::decode(path)
+    let mut samples = Vec::new();
+    let ok = backend::decode_streaming(path, &mut |chunk| {
+        samples.extend_from_slice(chunk);
+        true
+    });
+    (ok && !samples.is_empty()).then_some(samples)
+}
+
+pub(crate) fn encode_wav(samples: &[i16], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let byte_rate = sample_rate * u32::from(channels) * 2;
+    let block_align = channels * 2;
+    let mut bytes = Vec::with_capacity(44 + data_len as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&channels.to_le_bytes());
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&byte_rate.to_le_bytes());
+    bytes.extend_from_slice(&block_align.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    bytes
 }
 
 pub(crate) fn decode_streaming(
@@ -596,15 +625,6 @@ mod backend {
 
     /// Media Foundation interfaces are not agile, so decoding runs entirely on
     /// one short-lived thread and only the samples cross back.
-    pub fn decode(path: &Path) -> Option<Pcm> {
-        let mut samples = Vec::new();
-        let ok = decode_streaming(path, &mut |chunk| {
-            samples.extend_from_slice(chunk);
-            true
-        });
-        (ok && !samples.is_empty()).then_some(samples)
-    }
-
     pub fn decode_streaming(
         path: &Path,
         on_chunk: &mut (dyn FnMut(&[i16]) -> bool + Send),
@@ -904,31 +924,38 @@ mod backend {
     use std::path::Path;
     use std::process::Stdio;
 
+    #[cfg(test)]
     use super::Pcm;
 
     const PCM_READ_CHUNK_BYTES: usize = 64 * 1024;
-
-    pub fn decode(path: &Path) -> Option<Pcm> {
-        let mut samples = Vec::new();
-        let ok = decode_streaming(path, &mut |chunk| {
-            samples.extend_from_slice(chunk);
-            true
-        });
-        (ok && !samples.is_empty()).then_some(samples)
-    }
 
     pub fn decode_streaming(
         path: &Path,
         on_chunk: &mut (dyn FnMut(&[i16]) -> bool + Send),
     ) -> bool {
-        if decode_wav_streaming(path, on_chunk) {
+        let emitted = std::sync::atomic::AtomicBool::new(false);
+        let mut tracked = |chunk: &[i16]| {
+            if !chunk.is_empty() {
+                emitted.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            on_chunk(chunk)
+        };
+        if decode_wav_streaming(path, &mut tracked) {
             return true;
+        }
+        if emitted.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
         }
         #[cfg(target_os = "macos")]
-        if crate::video::macos_avf::decode_audio_streaming(path, on_chunk) {
-            return true;
+        {
+            if crate::video::macos_avf::decode_audio_streaming(path, &mut tracked) {
+                return true;
+            }
+            if emitted.load(std::sync::atomic::Ordering::Relaxed) {
+                return false;
+            }
         }
-        decode_with_ffmpeg_streaming(&crate::video::ffmpeg_path(), path, on_chunk)
+        decode_with_ffmpeg_streaming(&crate::video::ffmpeg_path(), path, &mut tracked)
     }
 
     fn decode_wav_streaming(path: &Path, on_chunk: &mut dyn FnMut(&[i16]) -> bool) -> bool {
@@ -1058,7 +1085,26 @@ mod backend {
         path: &Path,
         on_chunk: &mut dyn FnMut(&[i16]) -> bool,
     ) -> bool {
-        let mut child = match crate::util::process::command(ffmpeg)
+        decode_with_ffmpeg_streaming_with_timeout(
+            ffmpeg,
+            path,
+            std::time::Duration::from_secs(120),
+            on_chunk,
+        )
+    }
+
+    fn decode_with_ffmpeg_streaming_with_timeout(
+        ffmpeg: &Path,
+        path: &Path,
+        timeout: std::time::Duration,
+        on_chunk: &mut dyn FnMut(&[i16]) -> bool,
+    ) -> bool {
+        use std::os::unix::process::CommandExt as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Condvar, Mutex};
+
+        let mut command = crate::util::process::command(ffmpeg);
+        command
             .args(["-hide_banner", "-loglevel", "error", "-threads", "0", "-i"])
             .arg(path)
             .args([
@@ -1078,37 +1124,74 @@ mod backend {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn()
-        {
+            .process_group(0);
+        let mut child = match command.spawn() {
             Ok(child) => child,
             Err(_) => return false,
         };
+        let pid = child.id();
         let Some(mut stdout) = child.stdout.take() else {
+            crate::video::kill_process_group(pid);
             let _ = child.kill();
             let _ = child.wait();
             return false;
         };
-        let mut stopped_early = false;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        let read_result = read_pcm_s16le_streaming(&mut stdout, &mut |chunk| {
-            if std::time::Instant::now() >= deadline {
-                stopped_early = true;
-                return false;
+        let done = (Mutex::new(false), Condvar::new());
+        let timed_out = AtomicBool::new(false);
+        let mut caller_stopped = false;
+        let (read_result, status) = std::thread::scope(|scope| {
+            let watchdog = scope.spawn(|| {
+                let (lock, cvar) = &done;
+                let mut finished = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !*finished {
+                    let (next, wait_result) = cvar
+                        .wait_timeout(finished, timeout)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    finished = next;
+                    if !*finished && wait_result.timed_out() {
+                        timed_out.store(true, Ordering::Release);
+                        crate::video::kill_process_group(pid);
+                    }
+                }
+            });
+            let read_result = read_pcm_s16le_streaming(&mut stdout, &mut |chunk| {
+                if timed_out.load(Ordering::Acquire) {
+                    return false;
+                }
+                if !on_chunk(chunk) {
+                    caller_stopped = true;
+                    return false;
+                }
+                true
+            });
+            drop(stdout);
+            if caller_stopped {
+                crate::video::kill_process_group(pid);
+                let _ = child.kill();
             }
-            if !on_chunk(chunk) {
-                stopped_early = true;
-                return false;
+            let status = child.wait();
+            {
+                let (lock, cvar) = &done;
+                let mut finished = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *finished = true;
+                cvar.notify_all();
             }
-            true
+            let _ = watchdog.join();
+            (read_result, status)
         });
-        drop(stdout);
-        if stopped_early {
-            let _ = child.kill();
-            let _ = child.wait();
-            return read_result.unwrap_or(false) && std::time::Instant::now() < deadline;
+        let was_timed_out = timed_out.load(Ordering::Acquire);
+        if was_timed_out {
+            return false;
         }
-        let status = child.wait();
-        matches!(status, Ok(status) if status.success()) && read_result.unwrap_or(false)
+        let emitted = read_result.unwrap_or(false);
+        if caller_stopped {
+            return emitted;
+        }
+        matches!(status, Ok(status) if status.success()) && emitted
     }
 
     #[cfg(test)]
@@ -1116,6 +1199,59 @@ mod backend {
         use std::os::unix::fs::PermissionsExt as _;
 
         use super::*;
+
+        #[test]
+        fn streaming_ffmpeg_timeout_kills_hung_process_promptly() {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let fake = dir.path().join("fake-ffmpeg.sh");
+            std::fs::write(&fake, "#!/bin/sh\nsleep 5\n").expect("write script");
+            let mut perms = std::fs::metadata(&fake).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake, perms).expect("chmod");
+            let media = dir.path().join("input.mp4");
+            std::fs::write(&media, b"fake").expect("write media");
+
+            let start = std::time::Instant::now();
+            let ok = decode_with_ffmpeg_streaming_with_timeout(
+                &fake,
+                &media,
+                std::time::Duration::from_millis(200),
+                &mut |_| true,
+            );
+            assert!(!ok);
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        }
+
+        #[test]
+        fn streaming_ffmpeg_early_stop_reaps_child_and_returns_true() {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let fake = dir.path().join("fake-ffmpeg-pcm.sh");
+            std::fs::write(
+                &fake,
+                "#!/bin/sh\nwhile true; do head -c 8192 /dev/zero; done\n",
+            )
+            .expect("write script");
+            let mut perms = std::fs::metadata(&fake).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake, perms).expect("chmod");
+            let media = dir.path().join("input.mp4");
+            std::fs::write(&media, b"fake").expect("write media");
+
+            let mut chunks = 0_usize;
+            let start = std::time::Instant::now();
+            let ok = decode_with_ffmpeg_streaming_with_timeout(
+                &fake,
+                &media,
+                std::time::Duration::from_secs(5),
+                &mut |_| {
+                    chunks += 1;
+                    false
+                },
+            );
+            assert!(ok);
+            assert_eq!(chunks, 1);
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        }
 
         struct OddChunkReader<'a> {
             bytes: &'a [u8],
@@ -1183,12 +1319,6 @@ mod backend {
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod backend {
     use std::path::Path;
-
-    use super::Pcm;
-
-    pub fn decode(_path: &Path) -> Option<Pcm> {
-        None
-    }
 
     pub fn decode_streaming(
         _path: &Path,

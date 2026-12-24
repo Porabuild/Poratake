@@ -21,68 +21,6 @@ use crate::windows::video_editor::styles::CursorStyle;
 use self::segments::VideoSegment;
 use self::zoom::{Transform, ZoomCache};
 
-fn copy_opaque_aligned(
-    canvas: &mut Canvas,
-    video: PixmapRef<'_>,
-    x: f32,
-    y: f32,
-    target_w: f64,
-    target_h: f64,
-) -> bool {
-    if !canvas.is_unclipped_opaque() {
-        return false;
-    }
-    let vw = video.width();
-    let vh = video.height();
-    if vw == 0 || vh == 0 {
-        return false;
-    }
-    if (target_w - f64::from(vw)).abs() > 1e-3 || (target_h - f64::from(vh)).abs() > 1e-3 {
-        return false;
-    }
-    let transform = canvas.transform();
-    if (transform.sx - 1.0).abs() > 1e-4
-        || (transform.sy - 1.0).abs() > 1e-4
-        || transform.kx.abs() > 1e-4
-        || transform.ky.abs() > 1e-4
-    {
-        return false;
-    }
-    let dx_f = transform.tx + x;
-    let dy_f = transform.ty + y;
-    let dx = dx_f.round();
-    let dy = dy_f.round();
-    if (dx_f - dx).abs() > 1e-3 || (dy_f - dy).abs() > 1e-3 || dx < 0.0 || dy < 0.0 {
-        return false;
-    }
-    let dx = dx as u32;
-    let dy = dy as u32;
-    let canvas_w = canvas.width();
-    let canvas_h = canvas.height();
-    if dx.saturating_add(vw) > canvas_w || dy.saturating_add(vh) > canvas_h {
-        return false;
-    }
-    let src = video.data();
-    if !src.as_chunks::<4>().0.iter().all(|p| p[3] == 255) {
-        return false;
-    }
-    let dst = canvas.pixmap_mut().data_mut();
-    let src_row_bytes = vw as usize * 4;
-    let dst_row_bytes = canvas_w as usize * 4;
-    let dst_x_bytes = dx as usize * 4;
-    if src_row_bytes == dst_row_bytes && dst_x_bytes == 0 && dy == 0 && vh == canvas_h {
-        dst.copy_from_slice(src);
-        return true;
-    }
-    for row in 0..vh as usize {
-        let src_start = row * src_row_bytes;
-        let dst_start = (dy as usize + row) * dst_row_bytes + dst_x_bytes;
-        dst[dst_start..dst_start + src_row_bytes]
-            .copy_from_slice(&src[src_start..src_start + src_row_bytes]);
-    }
-    true
-}
-
 fn composition_dimensions(config: &Config) -> (u32, u32) {
     let wallpaper = &config.state.wallpaper;
     let enabled = wallpaper.enabled;
@@ -199,13 +137,15 @@ pub fn recycle_scratch_pixmap(pixmap: Pixmap) {
     PIXMAP_SCRATCH.with(|scratch| scratch.borrow_mut().recycle_pixmap(pixmap));
 }
 
+#[derive(Clone)]
 struct CachedWallpaper {
     width: u32,
     height: u32,
     transform: tiny_skia::Transform,
-    pixmap: Pixmap,
+    pixmap: std::sync::Arc<Pixmap>,
 }
 
+#[derive(Clone)]
 struct CachedClipMask {
     canvas_w: u32,
     canvas_h: u32,
@@ -254,8 +194,8 @@ impl Engine {
             zoom_cache: ZoomCache::default(),
             video_shadows: PathShadowCache::default(),
             camera_shadows: PathShadowCache::default(),
-            wallpaper_cache: None,
-            clip_mask_cache: None,
+            wallpaper_cache: self.wallpaper_cache.clone(),
+            clip_mask_cache: self.clip_mask_cache.clone(),
             video_segments: self.video_segments.clone(),
             cached_dimensions: self.cached_dimensions,
         }
@@ -388,7 +328,9 @@ impl Engine {
 
     fn clear_wallpaper_cache(&mut self) {
         if let Some(cached) = self.wallpaper_cache.take() {
-            recycle_scratch_pixmap(cached.pixmap);
+            if let Ok(pixmap) = std::sync::Arc::try_unwrap(cached.pixmap) {
+                recycle_scratch_pixmap(pixmap);
+            }
         }
     }
 
@@ -567,7 +509,7 @@ impl Engine {
                 width,
                 height,
                 transform,
-                pixmap: cached_pixmap,
+                pixmap: std::sync::Arc::new(cached_pixmap),
             });
         }
         layout
@@ -907,19 +849,6 @@ impl Engine {
                 self.config.video_height as f32,
                 layout.video_clip_radius as f32,
             );
-        }
-        if !needs_clip
-            && copy_opaque_aligned(
-                canvas,
-                video,
-                x as f32,
-                y as f32,
-                self.config.video_width,
-                self.config.video_height,
-            )
-        {
-            canvas.restore();
-            return;
         }
         canvas.draw_pixmap(
             video,

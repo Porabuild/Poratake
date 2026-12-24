@@ -1062,49 +1062,7 @@ fn open_capture_source(
                     width: width as i32,
                     height: height as i32,
                 };
-                let grab_frame: FrameGrabber = if capture_mode == "active-window" {
-                    let origin_x = selected.map(|(rect, _)| rect.x).unwrap_or(0);
-                    let origin_y = selected.map(|(rect, _)| rect.y).unwrap_or(0);
-                    let excluded = excluded_pids.to_vec();
-                    let mut last_frame: Option<Arc<RgbaImage>> = None;
-                    let mut last_poll: Option<Instant> = None;
-                    let mut cached_bounds: Option<CaptureRect> = None;
-                    Box::new(move || {
-                        let full = source.next_frame()?;
-                        let should_poll =
-                            last_poll.is_none_or(|at| at.elapsed() >= Duration::from_millis(200));
-                        if should_poll {
-                            cached_bounds = crate::wayland_windows::active_window_bounds(&excluded);
-                            last_poll = Some(Instant::now());
-                        }
-                        if let Some(bounds) = cached_bounds {
-                            let rx = (bounds.x - origin_x).max(0) as u32;
-                            let ry = (bounds.y - origin_y).max(0) as u32;
-                            if rx < full.width() && ry < full.height() {
-                                let rw = (bounds.width.max(0) as u32).min(full.width() - rx);
-                                let rh = (bounds.height.max(0) as u32).min(full.height() - ry);
-                                if rw >= 2 && rh >= 2 {
-                                    let cropped = image::imageops::crop_imm(&*full, rx, ry, rw, rh)
-                                        .to_image();
-                                    let fitted = Arc::new(letterbox_rgba_into(
-                                        &cropped,
-                                        full.width(),
-                                        full.height(),
-                                    ));
-                                    last_frame = Some(fitted.clone());
-                                    return Ok(fitted);
-                                }
-                            }
-                        }
-                        if let Some(previous) = last_frame.clone() {
-                            return Ok(previous);
-                        }
-                        last_frame = Some(full.clone());
-                        Ok(full)
-                    })
-                } else {
-                    Box::new(move || source.next_frame())
-                };
+                let grab_frame: FrameGrabber = Box::new(move || source.next_frame());
                 Ok(OpenedCapture {
                     grab_frame,
                     grab_rect: grab,

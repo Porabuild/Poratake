@@ -162,3 +162,93 @@ pub fn spawn_ffmpeg_stdin_shared(
 pub fn reply_error(code: &str, message: &str) -> Reply {
     Reply::Now(Err((code.to_string(), message.to_string())))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn resolve_container_prefers_request_then_extension() {
+        assert_eq!(resolve_container(Some("mkv"), Path::new("out.mp4")), "mkv");
+        assert_eq!(resolve_container(Some("mov"), Path::new("out.mp4")), "mov");
+        assert_eq!(resolve_container(Some("webm"), Path::new("out.mkv")), "mp4");
+        assert_eq!(resolve_container(None, Path::new("clip.MKV")), "mkv");
+        assert_eq!(resolve_container(None, Path::new("clip.Mov")), "mov");
+        assert_eq!(resolve_container(None, Path::new("clip.bin")), "mp4");
+    }
+
+    #[test]
+    fn resolve_video_rate_prioritizes_cq_over_bitrate() {
+        assert!(matches!(
+            resolve_video_rate(Some("cq"), Some(5000), Some(18)),
+            ffmpeg::VideoRate::Crf(18)
+        ));
+        assert!(matches!(
+            resolve_video_rate(Some("cbr"), Some(4000), Some(18)),
+            ffmpeg::VideoRate::Bitrate(4_000_000)
+        ));
+        assert!(matches!(
+            resolve_video_rate(None, None, None),
+            ffmpeg::VideoRate::Crf(23)
+        ));
+    }
+
+    #[test]
+    fn emit_repeat_frames_handles_interrupt_and_closed_pipe() {
+        let frame = RgbaImage::new(2, 2);
+        let stdin = Mutex::new(None);
+        let count = AtomicU64::new(0);
+        assert!(matches!(
+            emit_repeat_frames(
+                2,
+                &frame,
+                &stdin,
+                || true,
+                || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            ),
+            RepeatOutcome::Interrupted
+        ));
+        assert!(matches!(
+            emit_repeat_frames(
+                2,
+                &frame,
+                &stdin,
+                || false,
+                || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            ),
+            RepeatOutcome::Closed
+        ));
+        assert!(matches!(
+            emit_repeat_frames(
+                0,
+                &frame,
+                &stdin,
+                || true,
+                || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            ),
+            RepeatOutcome::Continue
+        ));
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn spawn_ffmpeg_piped_returns_none_for_missing_binary() {
+        assert!(
+            spawn_ffmpeg_piped(
+                Path::new("/nonexistent/poratake-ffmpeg"),
+                &[],
+                None,
+                false,
+                "test"
+            )
+            .is_none()
+        );
+    }
+}

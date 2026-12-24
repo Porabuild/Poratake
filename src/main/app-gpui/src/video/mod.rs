@@ -222,12 +222,17 @@ impl ProcessExit {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn terminate(child: &mut std::process::Child) {
+pub(crate) fn kill_process_group(pid: u32) {
     unsafe extern "C" {
         fn kill(pid: i32, signal: i32) -> i32;
     }
 
-    let _ = unsafe { kill(-(child.id() as i32), 9) };
+    let _ = unsafe { kill(-(pid as i32), 9) };
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn terminate(child: &mut std::process::Child) {
+    kill_process_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }

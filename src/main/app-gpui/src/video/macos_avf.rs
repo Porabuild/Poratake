@@ -14,6 +14,7 @@ use objc2_foundation::{NSArray, NSString, NSURL};
 use crate::video::decoder::{DecodedFrame, VideoInfo};
 use crate::video::encoder::{
     AUDIO_BITS_PER_SAMPLE, AUDIO_BYTES_PER_SECOND, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE,
+    UNITS_PER_SECOND,
 };
 use crate::video::frame_pool::FramePool;
 
@@ -28,10 +29,10 @@ const K_VIMAGE_DO_NOT_TILE: u32 = 16;
 const MAX_CACHE_FRAMES: usize = 6;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const K_AV_ASSET_READER_STATUS_READING: isize = 1;
+const K_AV_ASSET_WRITER_STATUS_WRITING: isize = 1;
 const K_AV_ASSET_WRITER_STATUS_COMPLETED: isize = 2;
 const K_AV_ASSET_WRITER_STATUS_FAILED: isize = 3;
 const K_AV_ASSET_WRITER_STATUS_CANCELLED: isize = 4;
-const HNS_TIMESCALE: i32 = 10_000_000;
 const WRITER_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITER_FINISH_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -198,8 +199,15 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn dispatch_queue_create(label: *const std::ffi::c_char, attr: *const c_void)
         -> *mut AnyObject;
+    fn dispatch_sync_f(
+        queue: *mut AnyObject,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
     fn dispatch_release(object: *mut AnyObject);
 }
+
+extern "C" fn noop_dispatch(_: *mut c_void) {}
 
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {
@@ -832,16 +840,66 @@ enum PendingMedia {
     Audio { buffer: SendCf },
 }
 
+unsafe fn writer_failed(writer: &AnyObject) -> Option<String> {
+    let status: isize = msg_send![writer, status];
+    if status == K_AV_ASSET_WRITER_STATUS_WRITING {
+        None
+    } else {
+        Some(writer_error_message(writer))
+    }
+}
+
+struct CancelOnDrop<'a> {
+    writer: &'a AnyObject,
+    active: bool,
+}
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                let _: () = msg_send![self.writer, cancelWriting];
+            }
+        }
+    }
+}
+
+unsafe fn add_writer_input(
+    writer: &AnyObject,
+    input_cls: &AnyClass,
+    media_type: *const AnyObject,
+    output_settings: &AnyObject,
+    label: &str,
+) -> Result<Retained<AnyObject>, String> {
+    let input: *mut AnyObject = msg_send![
+        input_cls,
+        assetWriterInputWithMediaType: media_type,
+        outputSettings: output_settings
+    ];
+    let input =
+        Retained::retain(input).ok_or_else(|| format!("could not create {label} writer input"))?;
+    let _: () = msg_send![&*input, setExpectsMediaDataInRealTime: Bool::NO];
+    let can_add: Bool = msg_send![writer, canAddInput: &*input];
+    if !can_add.as_bool() {
+        return Err(format!("AVAssetWriter rejected {label} input"));
+    }
+    let _: () = msg_send![writer, addInput: &*input];
+    Ok(input)
+}
+
 struct PumpShared {
     queue: VecDeque<PendingMedia>,
     finishing: bool,
     done: bool,
+    aborted: bool,
     error: Option<String>,
 }
 
 struct InputPump {
     shared: Arc<(Mutex<PumpShared>, Condvar)>,
+    writer: SendRetained,
     dispatch_queue: *mut AnyObject,
+    drained: AtomicBool,
 }
 
 impl InputPump {
@@ -860,11 +918,13 @@ impl InputPump {
                 queue: VecDeque::with_capacity(4),
                 finishing: false,
                 done: false,
+                aborted: false,
                 error: None,
             }),
             Condvar::new(),
         ));
         let shared_cb = shared.clone();
+        let writer_cb = SendRetained(writer.clone());
         let writer = SendRetained(writer);
         let input = SendRetained(input);
         let adaptor = adaptor.map(SendRetained);
@@ -873,13 +933,34 @@ impl InputPump {
             autoreleasepool(|_| unsafe {
                 let (lock, cvar) = &*shared_cb;
                 loop {
+                    {
+                        let guard = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.aborted {
+                            return;
+                        }
+                    }
                     let ready: Bool = msg_send![&*input.0, isReadyForMoreMediaData];
                     if !ready.as_bool() {
+                        if let Some(message) = writer_failed(&writer_cb.0) {
+                            let mut guard = lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if !guard.aborted {
+                                guard.error.get_or_insert(message);
+                                guard.done = true;
+                                cvar.notify_all();
+                            }
+                        }
                         return;
                     }
                     let mut guard = lock
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard.aborted {
+                        return;
+                    }
                     if guard.error.is_some() || guard.done {
                         let _: () = msg_send![&*input.0, markAsFinished];
                         guard.done = true;
@@ -893,8 +974,8 @@ impl InputPump {
                             cvar.notify_all();
                             return;
                         }
-                        let (next, _) = cvar
-                            .wait_timeout(guard, Duration::from_millis(25))
+                        let next = cvar
+                            .wait(guard)
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         drop(next);
                         continue;
@@ -919,14 +1000,16 @@ impl InputPump {
                         _ => Bool::NO,
                     };
                     if !appended.as_bool() {
-                        let message = writer_error_message(&writer.0);
+                        let message = writer_error_message(&writer_cb.0);
                         let mut guard = lock
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.error = Some(message);
-                        guard.done = true;
-                        let _: () = msg_send![&*input.0, markAsFinished];
-                        cvar.notify_all();
+                        if !guard.aborted {
+                            guard.error.get_or_insert(message);
+                            guard.done = true;
+                            let _: () = msg_send![&*input.0, markAsFinished];
+                            cvar.notify_all();
+                        }
                         return;
                     }
                 }
@@ -941,7 +1024,9 @@ impl InputPump {
         }
         Ok(Self {
             shared,
+            writer,
             dispatch_queue,
+            drained: AtomicBool::new(false),
         })
     }
 
@@ -966,6 +1051,12 @@ impl InputPump {
             if guard.done {
                 return Err("AVAssetWriter input closed unexpectedly".to_string());
             }
+            if let Some(message) = unsafe { writer_failed(&self.writer.0) } {
+                guard.error.get_or_insert_with(|| message.clone());
+                guard.done = true;
+                cvar.notify_all();
+                return Err(format!("AVAssetWriter failed: {message}"));
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err("AVAssetWriter timed out waiting for input readiness".to_string());
@@ -980,6 +1071,15 @@ impl InputPump {
         }
         if let Some(error) = guard.error.as_ref() {
             return Err(format!("AVAssetWriter failed: {error}"));
+        }
+        if guard.done {
+            return Err("AVAssetWriter input closed unexpectedly".to_string());
+        }
+        if let Some(message) = unsafe { writer_failed(&self.writer.0) } {
+            guard.error.get_or_insert_with(|| message.clone());
+            guard.done = true;
+            cvar.notify_all();
+            return Err(format!("AVAssetWriter failed: {message}"));
         }
         guard.queue.push_back(item);
         cvar.notify_all();
@@ -1008,6 +1108,12 @@ impl InputPump {
                 cvar.notify_all();
                 return Err("the export was cancelled".to_string());
             }
+            if let Some(message) = unsafe { writer_failed(&self.writer.0) } {
+                guard.error.get_or_insert_with(|| message.clone());
+                guard.done = true;
+                cvar.notify_all();
+                return Err(format!("AVAssetWriter failed: {message}"));
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 guard.error = Some("timed out".to_string());
@@ -1024,13 +1130,20 @@ impl InputPump {
             None => Ok(()),
         }
     }
+
     fn abort(&self) {
         let (lock, cvar) = &*self.shared;
         if let Ok(mut guard) = lock.lock() {
+            guard.aborted = true;
             guard.finishing = true;
             guard.done = true;
             guard.queue.clear();
             cvar.notify_all();
+        }
+        if !self.drained.swap(true, Ordering::AcqRel) && !self.dispatch_queue.is_null() {
+            unsafe {
+                dispatch_sync_f(self.dispatch_queue, std::ptr::null_mut(), noop_dispatch);
+            }
         }
     }
 }
@@ -1050,9 +1163,11 @@ pub(crate) struct AvfVideoEncoder {
     video_pump: InputPump,
     audio_pump: Option<InputPump>,
     adaptor: Retained<AnyObject>,
-    audio_format: *mut c_void,
+    audio_format: Option<SendCf>,
     width: u32,
     height: u32,
+    frame_duration_hns: i64,
+    last_video_pts_hns: i64,
     video_frames: u64,
     finished: bool,
 }
@@ -1064,11 +1179,8 @@ impl Drop for AvfVideoEncoder {
             audio_pump.abort();
         }
         let _ = self.audio_pump.take();
+        let _ = self.audio_format.take();
         autoreleasepool(|_| unsafe {
-            if !self.audio_format.is_null() {
-                CFRelease(self.audio_format);
-                self.audio_format = std::ptr::null_mut();
-            }
             if !self.finished {
                 let _: () = msg_send![&*self.writer, cancelWriting];
             }
@@ -1157,19 +1269,13 @@ impl AvfVideoEncoder {
 
             let input_cls = AnyClass::get(c"AVAssetWriterInput")
                 .ok_or_else(|| "AVAssetWriterInput is unavailable".to_string())?;
-            let video_input: *mut AnyObject = msg_send![
+            let video_input = add_writer_input(
+                &writer,
                 input_cls,
-                assetWriterInputWithMediaType: AVMediaTypeVideo,
-                outputSettings: &*video_settings
-            ];
-            let video_input = Retained::retain(video_input)
-                .ok_or_else(|| "could not create video writer input".to_string())?;
-            let _: () = msg_send![&*video_input, setExpectsMediaDataInRealTime: Bool::NO];
-            let can_add_video: Bool = msg_send![&*writer, canAddInput: &*video_input];
-            if !can_add_video.as_bool() {
-                return Err("AVAssetWriter rejected video input".to_string());
-            }
-            let _: () = msg_send![&*writer, addInput: &*video_input];
+                AVMediaTypeVideo,
+                &video_settings,
+                "video",
+            )?;
 
             let pixel_format = ns_number_u32(K_CV_PIXEL_FORMAT_TYPE_32_BGRA)
                 .ok_or_else(|| "could not allocate pixel format".to_string())?;
@@ -1190,7 +1296,7 @@ impl AvfVideoEncoder {
                 .ok_or_else(|| "could not create pixel buffer adaptor".to_string())?;
 
             let mut audio_input = None;
-            let mut audio_format = std::ptr::null_mut();
+            let mut audio_format = None;
             if settings.has_audio {
                 let format_id = ns_number_u32(K_AUDIO_FORMAT_MPEG4_AAC)
                     .ok_or_else(|| "could not allocate AAC format id".to_string())?;
@@ -1207,19 +1313,13 @@ impl AvfVideoEncoder {
                     (AVEncoderBitRateKey, &*audio_bitrate),
                 ])
                 .ok_or_else(|| "could not build AAC output settings".to_string())?;
-                let input: *mut AnyObject = msg_send![
+                let input = add_writer_input(
+                    &writer,
                     input_cls,
-                    assetWriterInputWithMediaType: AVMediaTypeAudio,
-                    outputSettings: &*audio_settings
-                ];
-                let input = Retained::retain(input)
-                    .ok_or_else(|| "could not create audio writer input".to_string())?;
-                let _: () = msg_send![&*input, setExpectsMediaDataInRealTime: Bool::NO];
-                let can_add_audio: Bool = msg_send![&*writer, canAddInput: &*input];
-                if !can_add_audio.as_bool() {
-                    return Err("AVAssetWriter rejected audio input".to_string());
-                }
-                let _: () = msg_send![&*writer, addInput: &*input];
+                    AVMediaTypeAudio,
+                    &audio_settings,
+                    "audio",
+                )?;
 
                 let bytes_per_frame = AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8);
                 let asbd = AudioStreamBasicDescription {
@@ -1234,6 +1334,7 @@ impl AvfVideoEncoder {
                     bits_per_channel: AUDIO_BITS_PER_SAMPLE,
                     reserved: 0,
                 };
+                let mut raw_audio_format: *mut c_void = std::ptr::null_mut();
                 let status = CMAudioFormatDescriptionCreate(
                     std::ptr::null(),
                     &asbd,
@@ -1242,26 +1343,28 @@ impl AvfVideoEncoder {
                     0,
                     std::ptr::null(),
                     std::ptr::null(),
-                    &mut audio_format,
+                    &mut raw_audio_format,
                 );
-                if status != 0 || audio_format.is_null() {
+                if status != 0 || raw_audio_format.is_null() {
                     return Err(format!(
                         "could not create PCM format description (status {status})"
                     ));
                 }
+                audio_format = Some(SendCf(raw_audio_format));
                 audio_input = Some(input);
             }
 
             let started: Bool = msg_send![&*writer, startWriting];
             if !started.as_bool() {
-                if !audio_format.is_null() {
-                    CFRelease(audio_format);
-                }
                 return Err(format!(
                     "AVAssetWriter failed to start: {}",
                     writer_error_message(&writer)
                 ));
             }
+            let mut cancel_guard = CancelOnDrop {
+                writer: &writer,
+                active: true,
+            };
             let _: () = msg_send![&*writer, startSessionAtSourceTime: kCMTimeZero];
 
             let video_pump = InputPump::start(
@@ -1279,6 +1382,9 @@ impl AvfVideoEncoder {
                 )?),
                 None => None,
             };
+            cancel_guard.active = false;
+            drop(cancel_guard);
+            let frame_duration_hns = UNITS_PER_SECOND / i64::from(settings.frame_rate.max(1));
 
             Ok(Self {
                 writer,
@@ -1288,6 +1394,8 @@ impl AvfVideoEncoder {
                 audio_format,
                 width: settings.width,
                 height: settings.height,
+                frame_duration_hns,
+                last_video_pts_hns: 0,
                 video_frames: 0,
                 finished: false,
             })
@@ -1340,19 +1448,18 @@ impl AvfVideoEncoder {
                 }
             }
 
-            let lock_status = CVPixelBufferLockBaseAddress(pixel_buffer, 0);
+            let pixel_buffer = SendCf(pixel_buffer);
+            let lock_status = CVPixelBufferLockBaseAddress(pixel_buffer.0, 0);
             if lock_status != 0 {
-                CFRelease(pixel_buffer);
                 return Err(format!(
                     "could not lock CVPixelBuffer (status {lock_status})"
                 ));
             }
-            let dst = CVPixelBufferGetBaseAddress(pixel_buffer);
-            let dst_stride = CVPixelBufferGetBytesPerRow(pixel_buffer);
+            let dst = CVPixelBufferGetBaseAddress(pixel_buffer.0);
+            let dst_stride = CVPixelBufferGetBytesPerRow(pixel_buffer.0);
             let height = self.height as usize;
             if dst.is_null() || dst_stride < row_bytes {
-                CVPixelBufferUnlockBaseAddress(pixel_buffer, 0);
-                CFRelease(pixel_buffer);
+                CVPixelBufferUnlockBaseAddress(pixel_buffer.0, 0);
                 return Err("CVPixelBuffer has invalid layout".to_string());
             }
             if dst_stride == row_bytes {
@@ -1366,17 +1473,19 @@ impl AvfVideoEncoder {
                     );
                 }
             }
-            CVPixelBufferUnlockBaseAddress(pixel_buffer, 0);
+            CVPixelBufferUnlockBaseAddress(pixel_buffer.0, 0);
 
-            let pts = CMTimeMake(time_hns.max(0), HNS_TIMESCALE);
+            let clamped_pts = time_hns.max(0);
+            let pts = CMTimeMake(clamped_pts, UNITS_PER_SECOND as i32);
             self.video_pump.push(
                 PendingMedia::Video {
-                    buffer: SendCf(pixel_buffer),
+                    buffer: pixel_buffer,
                     pts,
                 },
                 4,
                 cancelled,
             )?;
+            self.last_video_pts_hns = clamped_pts;
             self.video_frames += 1;
             Ok(())
         })
@@ -1388,7 +1497,9 @@ impl AvfVideoEncoder {
         time_hns: i64,
         cancelled: &AtomicBool,
     ) -> Result<(), String> {
-        let Some(audio_pump) = self.audio_pump.as_ref() else {
+        let (Some(audio_pump), Some(audio_format)) =
+            (self.audio_pump.as_ref(), self.audio_format.as_ref())
+        else {
             return Ok(());
         };
         let bytes_per_frame = (AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8)) as usize;
@@ -1398,7 +1509,7 @@ impl AvfVideoEncoder {
         }
         let num_frames = (aligned_len / bytes_per_frame) as isize;
         autoreleasepool(|_| unsafe {
-            let mut block_buffer: *mut c_void = std::ptr::null_mut();
+            let mut raw_block_buffer: *mut c_void = std::ptr::null_mut();
             let block_status = CMBlockBufferCreateWithMemoryBlock(
                 std::ptr::null(),
                 std::ptr::null_mut(),
@@ -1408,37 +1519,37 @@ impl AvfVideoEncoder {
                 0,
                 aligned_len,
                 K_CM_BLOCK_BUFFER_ASSURE_MEMORY_NOW_FLAG,
-                &mut block_buffer,
+                &mut raw_block_buffer,
             );
-            if block_status != 0 || block_buffer.is_null() {
+            if block_status != 0 || raw_block_buffer.is_null() {
                 return Err(format!(
                     "could not allocate audio CMBlockBuffer (status {block_status})"
                 ));
             }
+            let block_buffer = SendCf(raw_block_buffer);
             let copy_status = CMBlockBufferReplaceDataBytes(
                 pcm_le_bytes.as_ptr().cast(),
-                block_buffer,
+                block_buffer.0,
                 0,
                 aligned_len,
             );
             if copy_status != 0 {
-                CFRelease(block_buffer);
                 return Err(format!(
                     "could not copy PCM audio bytes (status {copy_status})"
                 ));
             }
-            let pts = CMTimeMake(time_hns.max(0), HNS_TIMESCALE);
+            let pts = CMTimeMake(time_hns.max(0), UNITS_PER_SECOND as i32);
             let mut sample_buffer: *mut c_void = std::ptr::null_mut();
             let sample_status = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
                 std::ptr::null(),
-                block_buffer,
-                self.audio_format,
+                block_buffer.0,
+                audio_format.0,
                 num_frames,
                 pts,
                 std::ptr::null(),
                 &mut sample_buffer,
             );
-            CFRelease(block_buffer);
+            drop(block_buffer);
             if sample_status != 0 || sample_buffer.is_null() {
                 return Err(format!(
                     "could not create audio CMSampleBuffer (status {sample_status})"
@@ -1467,6 +1578,14 @@ impl AvfVideoEncoder {
             audio_pump.wait_finished(cancelled)?;
         }
         autoreleasepool(|_| unsafe {
+            if self.video_frames == 1 && self.audio_pump.is_none() {
+                let end_time = CMTimeMake(
+                    self.last_video_pts_hns
+                        .saturating_add(self.frame_duration_hns),
+                    UNITS_PER_SECOND as i32,
+                );
+                let _: () = msg_send![&*self.writer, endSessionAtSourceTime: end_time];
+            }
             let signal = Arc::new((Mutex::new(false), Condvar::new()));
             let signal_cb = signal.clone();
             let block = RcBlock::new(move || {
@@ -1485,12 +1604,14 @@ impl AvfVideoEncoder {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             while !*done {
                 if cancelled.load(Ordering::Acquire) {
+                    drop(done);
                     let _: () = msg_send![&*self.writer, cancelWriting];
                     self.finished = true;
                     return Err("the export was cancelled".to_string());
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
+                    drop(done);
                     let _: () = msg_send![&*self.writer, cancelWriting];
                     self.finished = true;
                     return Err("AVAssetWriter did not finish".to_string());
@@ -1930,7 +2051,7 @@ mod tests {
             has_audio: true,
         };
         let mut encoder = AvfVideoEncoder::create(&output, settings).expect("create avf encoder");
-        let frame_duration = 10_000_000_i64 / 12;
+        let frame_duration = UNITS_PER_SECOND / 12;
         let audio_offset = frame_duration;
 
         let pcm: Vec<i16> = (0..AUDIO_SAMPLE_RATE as usize)
@@ -1941,12 +2062,22 @@ mod tests {
             })
             .collect();
         let pcm_bytes = crate::video::audio::to_bytes(&pcm);
+        let silence_frames = ((audio_offset as u128 * u128::from(AUDIO_SAMPLE_RATE)
+            + UNITS_PER_SECOND as u128 / 2)
+            / UNITS_PER_SECOND as u128) as usize;
+        let silence_bytes = vec![0u8; silence_frames * AUDIO_CHANNELS as usize * 2];
         let colors = [
             [48_u8, 32, 240, 255],
             [32, 64, 192, 255],
             [32, 192, 64, 255],
             [192, 64, 32, 255],
         ];
+        encoder
+            .write_audio(&silence_bytes, 0, &cancelled)
+            .expect("write leading silence");
+        encoder
+            .write_audio(&pcm_bytes, audio_offset, &cancelled)
+            .expect("write audio");
         for i in 0..12 {
             let color = match i {
                 0 => colors[0],
@@ -1958,9 +2089,6 @@ mod tests {
                 .write_video(&color.repeat(320 * 180), i * frame_duration, &cancelled)
                 .expect("write video frame");
         }
-        encoder
-            .write_audio(&pcm_bytes, audio_offset, &cancelled)
-            .expect("write audio");
         encoder.finish(&cancelled).expect("finish avf encoder");
 
         let mut decoder = AvfVideoDecoder::open(&output).expect("reopen exported mp4");
@@ -1997,5 +2125,121 @@ mod tests {
         }));
         assert!(!streamed.is_empty());
         assert_eq!(streamed.len() % 2, 0);
+        let quiet_end = (silence_frames / 2) * AUDIO_CHANNELS as usize;
+        let tone_start =
+            (silence_frames + (AUDIO_SAMPLE_RATE as usize / 10)) * AUDIO_CHANNELS as usize;
+        let tone_end = tone_start + (AUDIO_SAMPLE_RATE as usize / 5) * AUDIO_CHANNELS as usize;
+        let quiet: f64 = streamed[..quiet_end]
+            .iter()
+            .map(|sample| f64::from(sample.unsigned_abs()))
+            .sum::<f64>()
+            / quiet_end as f64;
+        let tone = &streamed[tone_start..tone_end];
+        let active: f64 = tone
+            .iter()
+            .map(|sample| f64::from(sample.unsigned_abs()))
+            .sum::<f64>()
+            / tone.len() as f64;
+        assert!(
+            quiet < active / 20.0,
+            "intro not silent: {quiet} vs {active}"
+        );
+        assert!(crate::video::audio::tone_strength(tone, 440.0) > 0.5);
+
+        let mut stopped_chunks = 0_usize;
+        assert!(decode_audio_streaming(&output, &mut |_| {
+            stopped_chunks += 1;
+            false
+        }));
+        assert_eq!(stopped_chunks, 1);
+    }
+
+    #[test]
+    fn avf_encoder_handles_single_frame_mov_errors_and_early_drop() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cancelled = AtomicBool::new(false);
+        let mov_path = dir.path().join("single.mov");
+        let settings = crate::video::encoder::Settings {
+            width: 160,
+            height: 120,
+            frame_rate: 10,
+            bitrate: 500_000,
+            has_audio: false,
+        };
+        let mut encoder = AvfVideoEncoder::create(&mov_path, settings).expect("create mov encoder");
+        assert!(encoder.write_video(&[0u8; 8], 0, &cancelled).is_err());
+        encoder
+            .write_video(&[64u8; 160 * 120 * 4], 0, &cancelled)
+            .expect("single frame");
+        encoder.finish(&cancelled).expect("finish mov");
+        let decoder = AvfVideoDecoder::open(&mov_path).expect("open mov");
+        assert!(decoder.info().duration > 0.0, "single frame duration was 0");
+
+        let empty_path = dir.path().join("empty.mp4");
+        let empty = AvfVideoEncoder::create(&empty_path, settings).expect("create empty encoder");
+        assert!(empty.finish(&cancelled).is_err());
+
+        for iteration in 0..5 {
+            let cancel = AtomicBool::new(false);
+            let path = dir.path().join(format!("aborted-{iteration}.mp4"));
+            let mut enc = AvfVideoEncoder::create(
+                &path,
+                crate::video::encoder::Settings {
+                    width: 160,
+                    height: 120,
+                    frame_rate: 15,
+                    bitrate: 500_000,
+                    has_audio: true,
+                },
+            )
+            .expect("create abortable encoder");
+            let frame = [32u8; 160 * 120 * 4];
+            let _ = enc.write_video(&frame, 0, &cancel);
+            cancel.store(true, Ordering::Release);
+            drop(enc);
+        }
+
+        let cancel_finish = AtomicBool::new(true);
+        let path = dir.path().join("cancel-finish.mp4");
+        let mut enc = AvfVideoEncoder::create(&path, settings).expect("create cancel finish");
+        enc.write_video(&[12u8; 160 * 120 * 4], 0, &cancelled)
+            .expect("frame");
+        let err = enc.finish(&cancel_finish).unwrap_err();
+        assert_eq!(err, "the export was cancelled");
+    }
+
+    #[test]
+    fn avf_encoder_surfaces_async_writer_failure_without_hanging() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let output = dir.path().join("fail-fast.mp4");
+        let cancelled = AtomicBool::new(false);
+        let mut encoder = AvfVideoEncoder::create(
+            &output,
+            crate::video::encoder::Settings {
+                width: 160,
+                height: 120,
+                frame_rate: 15,
+                bitrate: 500_000,
+                has_audio: true,
+            },
+        )
+        .expect("create encoder");
+        let frame = [40u8; 160 * 120 * 4];
+        let pcm = vec![0u8; AUDIO_SAMPLE_RATE as usize * 4 / 10];
+        encoder.write_video(&frame, 0, &cancelled).expect("first");
+        let _ = encoder.write_video(&frame, 0, &cancelled);
+        let start = Instant::now();
+        let result = (0..12)
+            .try_for_each(|i| encoder.write_audio(&pcm, i * (UNITS_PER_SECOND / 10), &cancelled));
+        let outcome = result.and_then(|_| encoder.finish(&cancelled));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(
+            matches!(outcome, Err(ref msg) if msg.contains("AVAssetWriter failed:")),
+            "unexpected outcome: {outcome:?}"
+        );
     }
 }

@@ -246,6 +246,7 @@ impl AudioBuffer {
     pub(crate) fn decode_from_path_with_limit(path: &Path, in_memory_limit: usize) -> Option<Self> {
         let mut memory: Vec<i16> = Vec::new();
         let mut writer: Option<PagedAudioWriter> = None;
+        let mut spill_unavailable = false;
         let mut failed = false;
         let ok = audio::decode_streaming(path, &mut |chunk| {
             if let Some(paged) = writer.as_mut() {
@@ -255,7 +256,7 @@ impl AudioBuffer {
                 }
                 return true;
             }
-            if memory.len().saturating_add(chunk.len()) > in_memory_limit {
+            if !spill_unavailable && memory.len().saturating_add(chunk.len()) > in_memory_limit {
                 if let Some(mut paged) = PagedAudioWriter::create() {
                     if (!memory.is_empty() && paged.write_samples(&memory).is_err())
                         || paged.write_samples(chunk).is_err()
@@ -267,6 +268,7 @@ impl AudioBuffer {
                     writer = Some(paged);
                     return true;
                 }
+                spill_unavailable = true;
             }
             memory.extend_from_slice(chunk);
             true
@@ -2017,23 +2019,13 @@ mod tests {
         let samples: audio::Pcm = (0..40_000_usize)
             .map(|index| ((index as i64 * 23 - 10_000) & 0x7fff) as i16)
             .collect();
-        let mut wav = Vec::with_capacity(44 + samples.len() * 2);
-        let data_len = (samples.len() * 2) as u32;
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        wav.extend_from_slice(&16_u32.to_le_bytes());
-        wav.extend_from_slice(&1_u16.to_le_bytes());
-        wav.extend_from_slice(&(AUDIO_CHANNELS as u16).to_le_bytes());
-        wav.extend_from_slice(&AUDIO_SAMPLE_RATE.to_le_bytes());
-        let byte_rate = AUDIO_SAMPLE_RATE * AUDIO_CHANNELS * 2;
-        wav.extend_from_slice(&byte_rate.to_le_bytes());
-        wav.extend_from_slice(&((AUDIO_CHANNELS * 2) as u16).to_le_bytes());
-        wav.extend_from_slice(&16_u16.to_le_bytes());
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&data_len.to_le_bytes());
-        wav.extend_from_slice(&audio::to_bytes(&samples));
+        let wav = audio::encode_wav(&samples, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS as u16);
         std::fs::write(&wav_path, wav).expect("write wav");
+
+        let in_mem =
+            AudioBuffer::decode_from_path_with_limit(&wav_path, samples.len()).expect("in-memory");
+        assert!(matches!(in_mem, AudioBuffer::InMemory(_)));
+        assert_eq!(in_mem.len(), samples.len());
 
         let spilled =
             AudioBuffer::decode_from_path_with_limit(&wav_path, 16_000).expect("spilled buffer");
@@ -2048,6 +2040,13 @@ mod tests {
         assert_eq!(round_trip, samples);
         drop(spilled);
         assert!(!temp_path.exists());
+
+        let mut aborted = PagedAudioWriter::create().expect("create writer");
+        aborted.write_samples(&[1, 2, 3, 4]).expect("write");
+        let aborted_path = aborted.path.clone().expect("path");
+        assert!(aborted_path.is_file());
+        drop(aborted);
+        assert!(!aborted_path.exists());
     }
 
     #[test]

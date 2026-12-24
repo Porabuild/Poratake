@@ -48,6 +48,7 @@ pub struct Encoder {
     commands: Option<mpsc::SyncSender<Command>>,
     spare_rx: Receiver<Vec<u8>>,
     settings: Settings,
+    prefers_staged_audio: bool,
     frames_written: u64,
     cancelled: Arc<AtomicBool>,
     child: ChildSlot,
@@ -82,20 +83,26 @@ impl Encoder {
             })
             .map_err(|error| format!("could not start the encoder: {error}"))?;
 
-        let encoder = Self {
+        let mut encoder = Self {
             commands: Some(command_tx),
             spare_rx,
             settings,
+            prefers_staged_audio: true,
             frames_written: 0,
             cancelled,
             child,
             worker: Some(worker),
         };
-        ready_rx
+        let prefers_staged_audio = ready_rx
             .recv_timeout(std::time::Duration::from_secs(30))
             .map_err(|_| "the encoder did not start".to_string())??;
+        encoder.prefers_staged_audio = prefers_staged_audio;
 
         Ok(encoder)
+    }
+
+    pub(crate) fn prefers_staged_audio(&self) -> bool {
+        self.prefers_staged_audio
     }
 
     pub fn take_reusable_buffer(&self) -> Vec<u8> {
@@ -389,7 +396,7 @@ mod backend {
         settings: Settings,
         commands: Receiver<Command>,
         spare_tx: mpsc::SyncSender<Vec<u8>>,
-        ready: Sender<Result<(), String>>,
+        ready: Sender<Result<bool, String>>,
         cancelled: Arc<AtomicBool>,
         _child: ChildSlot,
     ) {
@@ -403,7 +410,7 @@ mod backend {
 
             match open_writer(&path, settings) {
                 Ok((writer, video_stream, audio_stream, d3d_pool)) => {
-                    let _ = ready.send(Ok(()));
+                    let _ = ready.send(Ok(false));
                     pump(
                         writer,
                         video_stream,
@@ -782,12 +789,12 @@ mod backend {
         settings: Settings,
         commands: Receiver<Command>,
         spare_tx: mpsc::SyncSender<Vec<u8>>,
-        ready: Sender<Result<(), String>>,
+        ready: Sender<Result<bool, String>>,
         cancelled: Arc<AtomicBool>,
         child: ChildSlot,
     ) {
         if let Ok(avf) = crate::video::macos_avf::AvfVideoEncoder::create(&path, settings) {
-            let _ = ready.send(Ok(()));
+            let _ = ready.send(Ok(false));
             run_avf(avf, commands, spare_tx, &cancelled);
             return;
         }
@@ -872,7 +879,7 @@ mod backend {
         settings: Settings,
         commands: Receiver<Command>,
         spare_tx: mpsc::SyncSender<Vec<u8>>,
-        ready: Sender<Result<(), String>>,
+        ready: Sender<Result<bool, String>>,
         cancelled: Arc<AtomicBool>,
         child: ChildSlot,
     ) {
@@ -889,7 +896,7 @@ mod backend {
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0)
         ));
-        let _ = ready.send(Ok(()));
+        let _ = ready.send(Ok(true));
 
         let mut input = None;
         let mut audio_file: Option<(std::fs::File, u64)> = None;
@@ -1449,7 +1456,7 @@ mod backend {
         settings: Settings,
         commands: Receiver<Command>,
         spare_tx: mpsc::SyncSender<Vec<u8>>,
-        ready: Sender<Result<(), String>>,
+        ready: Sender<Result<bool, String>>,
         cancelled: Arc<AtomicBool>,
         child: ChildSlot,
     ) {
@@ -1502,7 +1509,7 @@ mod backend {
                 return;
             }
         };
-        let _ = ready.send(Ok(()));
+        let _ = ready.send(Ok(true));
         let mut frames_written = 0_u64;
 
         while let Ok(command) = commands.recv() {
@@ -1914,6 +1921,7 @@ mod tests {
             commands: Some(commands),
             spare_rx,
             settings,
+            prefers_staged_audio: false,
             frames_written: 0,
             cancelled,
             child: Arc::new(Mutex::new(None)),
@@ -2035,6 +2043,7 @@ mod tests {
                 bitrate: 1_000_000,
                 has_audio: false,
             },
+            prefers_staged_audio: false,
             frames_written: 0,
             cancelled,
             child: Arc::new(Mutex::new(None)),
@@ -2114,5 +2123,38 @@ mod tests {
             assert!(audio[..offset].iter().all(|sample| *sample == 0));
             assert_eq!(&audio[offset..], [samples, samples].concat());
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_encoder_streams_interleaved_audio_and_video() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("interleaved.mp4");
+        let fps = 12_u32;
+        let mut encoder = Encoder::create(
+            &output,
+            Settings {
+                width: 160,
+                height: 120,
+                frame_rate: fps,
+                bitrate: 800_000,
+                has_audio: true,
+            },
+        )
+        .expect("create macos encoder");
+        assert!(!encoder.prefers_staged_audio());
+        let chunk = vec![0u8; AUDIO_SAMPLE_RATE as usize * 4 / 2];
+        let frame = vec![48u8; 160 * 120 * 4];
+        for i in 0..24_i64 {
+            if i % 6 == 0 {
+                let time_hns = (i / 6) * (UNITS_PER_SECOND / 2);
+                encoder
+                    .write_audio(chunk.clone(), time_hns)
+                    .expect("write audio chunk");
+            }
+            encoder.write_frame(frame.clone()).expect("write frame");
+        }
+        encoder.finish().expect("finish interleaved export");
+        assert!(std::fs::metadata(&output).unwrap().len() > 0);
     }
 }
