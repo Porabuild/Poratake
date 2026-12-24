@@ -46,6 +46,7 @@
     "test:coverage": "vitest run --coverage",
     "test:daemon-win": "bun scripts/check-daemon-win.mjs",
     "test:visual": "bun scripts/parity/visual.mjs",
+    "check:changed": "bun scripts/check-changed.mjs",
     "checks": "bun run check:daemon-contract && bun run check:entry-points && bun run check:gpui-inventory && bun run check:daemon-notices && bun run lint && bun run format:check && bun run test && bun run test:daemon-win"
   },
   "devDependencies": {

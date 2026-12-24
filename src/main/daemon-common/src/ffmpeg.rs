@@ -1251,7 +1251,10 @@ mod tests {
     fn resolve_prefers_the_explicit_override() {
         // Anything that exists beats the PATH search, so a file that surely
         // exists on every test host pins the override branch.
-        let override_path = std::env::temp_dir().join("poratake-ffmpeg-override-check");
+        let override_path = std::env::temp_dir().join(format!(
+            "poratake-ffmpeg-override-check-{}",
+            std::process::id()
+        ));
         std::fs::write(&override_path, b"").expect("write override marker");
         assert_eq!(
             resolve_with_override(Some(override_path.as_os_str())).as_deref(),

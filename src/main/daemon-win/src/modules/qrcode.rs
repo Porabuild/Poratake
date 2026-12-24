@@ -543,7 +543,8 @@ mod tests {
 
     #[test]
     fn detect_returns_empty_payload_for_non_qr_image_bytes() {
-        let path = std::env::temp_dir().join("poratake-qrcode-blank.png");
+        let path =
+            std::env::temp_dir().join(format!("poratake-qrcode-blank-{}.png", std::process::id()));
         write_minimal_png(&path, 32, 32, 255);
         let payload = detect_qr_code(&path).expect("decode image");
         assert_eq!(payload, "");
@@ -552,7 +553,10 @@ mod tests {
 
     #[test]
     fn detect_reports_invalid_image_data() {
-        let path = std::env::temp_dir().join("poratake-qrcode-invalid.png");
+        let path = std::env::temp_dir().join(format!(
+            "poratake-qrcode-invalid-{}.png",
+            std::process::id()
+        ));
         std::fs::write(&path, b"invalid image").expect("write invalid image");
         let result = detect_qr_code(&path);
         assert!(result.is_err());

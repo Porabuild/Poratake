@@ -7,7 +7,8 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:PORATAKE_RUN_WINDOWS_SCROLL_CAPTURE_
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $manifest = Join-Path $root 'src/main/Cargo.toml'
-$daemon = Join-Path $root 'src/main/target/debug/poratake-daemon.exe'
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'src/main/target' }
+$daemon = Join-Path $targetDir 'debug/poratake-daemon.exe'
 $runId = [guid]::NewGuid().ToString('N')
 $evidenceRoot = Join-Path $env:RUNNER_TEMP "poratake-scroll-capture-$runId"
 $outputPath = Join-Path $env:RUNNER_TEMP "poratake-scroll-unverified-$runId.png"
