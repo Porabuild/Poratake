@@ -38,7 +38,7 @@ Your GPU hides failures. Media Foundation picks a hardware encoder and decoder w
 ffprobe -v error -select_streams v -show_entries stream=profile,has_b_frames,start_pts output.mp4
 ```
 
-- Export a 64×64 clip on a PC with a GPU as well. Hardware encoders have a minimum frame size, so small videos take the software path while the rest of the pipeline still uses the GPU. CI does not cover this combination.
+- Export and record 64×64 frames on a PC with a GPU as well. NVIDIA's H.264 encoder refuses frames narrower than 146 px or shorter than 50 px. When the writer has a D3D manager, Windows then picks Microsoft's own GPU encoder (`VEN_1414`), which accepts the format and fails on the first frame. `vendor_encoder_refused` detects this so the writer can be reopened without the manager. The software encoder then reads D3D textures on its own thread, so the device needs multithread protection. CI has no GPU and does not cover this.
 - Preview and saved video must match, including zoom, trims, cuts and composited layers.
 - Repeat a failing test under parallel load before calling it flaky.
 

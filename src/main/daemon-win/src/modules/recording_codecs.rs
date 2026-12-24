@@ -162,6 +162,16 @@ pub fn probe_encoders_in_mf() -> Vec<EncoderCapability> {
     encoders
 }
 
+pub fn has_vendor_encoder(codec: &str) -> bool {
+    lists_vendor_encoder(codec, &probe_encoders_in_mf())
+}
+
+fn lists_vendor_encoder(codec: &str, capabilities: &[EncoderCapability]) -> bool {
+    capabilities
+        .iter()
+        .any(|cap| cap.codec == codec && cap.hardware && cap.backend != "mf")
+}
+
 fn encodes_exact_size(
     codec: WindowsVideoCodec,
     capabilities: &[EncoderCapability],
@@ -431,6 +441,31 @@ mod tests {
             resolve_codec_candidates("prores", &capabilities, (2560, 1440)),
             vec![WindowsVideoCodec::H264]
         );
+    }
+
+    #[test]
+    fn only_a_gpu_vendor_encoder_for_the_same_codec_counts_as_refused() {
+        let encoder = |codec: &str, backend: &str, hardware| EncoderCapability {
+            backend: backend.into(),
+            ..capability(codec, hardware, true)
+        };
+
+        assert!(lists_vendor_encoder(
+            "h264",
+            &[encoder("h264", "nvenc", true)]
+        ));
+        assert!(!lists_vendor_encoder(
+            "h264",
+            &[encoder("hevc", "nvenc", true)]
+        ));
+        assert!(!lists_vendor_encoder(
+            "h264",
+            &[encoder("h264", "mf", true)]
+        ));
+        assert!(!lists_vendor_encoder(
+            "h264",
+            &[encoder("h264", "mf", false)]
+        ));
     }
 
     #[test]

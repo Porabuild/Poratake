@@ -296,7 +296,7 @@ fn write_padded_audio(
 mod backend {
     use super::*;
 
-    use poratake_daemon::encoder_writer::EncoderWriter;
+    use poratake_daemon::encoder_writer::{vendor_encoder_refused, EncoderWriter};
     use poratake_daemon::video_pipeline::{
         create_bgra_textures, create_d3d_device_with_fallback, create_dxgi_device_manager,
         create_release_callbacks, create_tracked_texture_sample, enable_multithread_protection,
@@ -569,6 +569,9 @@ mod backend {
             .map_err(mf_error)?;
 
         let video_stream = add_video_stream(&writer, settings)?;
+        if manager.is_some() && vendor_encoder_refused(&writer, video_stream, "h264") {
+            return Err("The GPU vendor's encoder refused this frame size".to_string());
+        }
         let audio_stream = if settings.has_audio {
             Some(add_audio_stream(&writer)?)
         } else {
@@ -772,6 +775,47 @@ mod backend {
                     0
                 );
                 assert_eq!(parameters.GetUINT32(&CODECAPI_AVEncMPVGOPSize).unwrap(), 60);
+            }
+        }
+
+        #[test]
+        fn frames_below_the_gpu_encoder_minimum_export_in_order() {
+            let directory = tempfile::tempdir().unwrap();
+            for (width, height) in [(48, 48), (64, 64), (128, 128), (144, 1080), (1920, 48)] {
+                let path = directory.path().join(format!("{width}x{height}.mp4"));
+                let settings = Settings {
+                    width,
+                    height,
+                    frame_rate: 30,
+                    bitrate: 1_000_000,
+                    has_audio: false,
+                };
+                let mut encoder = Encoder::create(&path, settings).unwrap();
+                let level = |index: u8| 40 + index * 15;
+                for index in 0..12 {
+                    let pixel = [level(index), level(index), level(index), 255];
+                    encoder
+                        .write_frame(pixel.repeat((width * height) as usize))
+                        .unwrap();
+                }
+                encoder.finish().unwrap();
+
+                let decoder = crate::video::decoder::VideoDecoder::open(&path).unwrap();
+                assert_eq!(
+                    (decoder.info().width, decoder.info().height),
+                    (width, height)
+                );
+                for index in 0..12 {
+                    let time = (f64::from(index) + 0.5) / 30.0;
+                    let frame = decoder.frame_at(time).unwrap();
+                    let center = ((height / 2 * width + width / 2) * 4) as usize;
+                    assert!(
+                        frame.bgra[center].abs_diff(level(index)) <= 4,
+                        "{width}x{height} frame {index}: {} instead of {}",
+                        frame.bgra[center],
+                        level(index)
+                    );
+                }
             }
         }
     }

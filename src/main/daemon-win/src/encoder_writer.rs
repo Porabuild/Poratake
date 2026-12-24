@@ -1,3 +1,4 @@
+use crate::modules::recording_codecs::has_vendor_encoder;
 use std::ops::Deref;
 use std::sync::mpsc::{Sender, channel};
 use windows::Win32::Foundation::E_NOTIMPL;
@@ -10,6 +11,7 @@ use windows::core::{GUID, Interface, Result};
 use windows_core::{Ref, implement};
 
 const NVIDIA_VENDOR_ID: &str = "VEN_10DE";
+const MICROSOFT_VENDOR_ID: &str = "VEN_1414";
 
 pub struct EncoderWriter {
     writer: IMFSinkWriter,
@@ -100,6 +102,12 @@ fn nvidia_encoder(
         _target: encoder,
         queue,
     })
+}
+
+pub fn vendor_encoder_refused(writer: &IMFSinkWriter, video_stream: u32, codec: &str) -> bool {
+    stream_encoder(writer, video_stream)
+        .and_then(|encoder| hardware_vendor(&encoder))
+        .is_ok_and(|vendor| vendor == MICROSOFT_VENDOR_ID && has_vendor_encoder(codec))
 }
 
 fn stream_encoder(writer: &IMFSinkWriter, video_stream: u32) -> Result<IMFTransform> {
