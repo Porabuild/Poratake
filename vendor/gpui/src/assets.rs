@@ -6,7 +6,10 @@ use std::{
     borrow::Cow,
     fmt,
     hash::Hash,
-    sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
 };
 
 /// A source of assets for this app to use.
@@ -39,51 +42,92 @@ pub struct RenderImageParams {
     pub frame_index: usize,
 }
 
+enum RenderImageStorage {
+    Frames(SmallVec<[Frame; 1]>),
+    SharedBgra {
+        size: Size<DevicePixels>,
+        bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    },
+}
+
 /// A cached and processed image, in BGRA format
 pub struct RenderImage {
     /// The ID associated with this image
     pub id: ImageId,
     /// The scale factor of this image on render.
     pub(crate) scale_factor: f32,
-    data: SmallVec<[Frame; 1]>,
+    revision: u64,
+    storage: RenderImageStorage,
 }
 
 impl PartialEq for RenderImage {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
+        self.id == other.id && self.revision == other.revision
     }
 }
 
 impl Eq for RenderImage {}
 
 impl RenderImage {
+    pub fn allocate_id() -> ImageId {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        ImageId(NEXT_ID.fetch_add(1, SeqCst))
+    }
+
     /// Create a new image from the given data.
     pub fn new(data: impl Into<SmallVec<[Frame; 1]>>) -> Self {
-        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-
         Self {
-            id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
+            id: Self::allocate_id(),
             scale_factor: 1.0,
-            data: data.into(),
+            revision: 0,
+            storage: RenderImageStorage::Frames(data.into()),
         }
+    }
+
+    pub fn new_streaming(
+        id: ImageId,
+        revision: u64,
+        size: Size<DevicePixels>,
+        bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    ) -> Self {
+        Self {
+            id,
+            scale_factor: 1.0,
+            revision: revision.max(1),
+            storage: RenderImageStorage::SharedBgra { size, bytes },
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Convert this image into a byte slice.
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
-        self.data
-            .get(frame_index)
-            .map(|frame| frame.buffer().as_raw().as_slice())
+        match &self.storage {
+            RenderImageStorage::Frames(data) => data
+                .get(frame_index)
+                .map(|frame| frame.buffer().as_raw().as_slice()),
+            RenderImageStorage::SharedBgra { bytes, .. } if frame_index == 0 => {
+                Some(AsRef::<[u8]>::as_ref(bytes.as_ref()))
+            }
+            RenderImageStorage::SharedBgra { .. } => None,
+        }
     }
 
     /// Get the size of this image, in pixels.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
-        self.data
-            .get(frame_index)
-            .map(|frame| {
-                let (width, height) = frame.buffer().dimensions();
-                size(width.into(), height.into())
-            })
-            .unwrap_or_default()
+        match &self.storage {
+            RenderImageStorage::Frames(data) => data
+                .get(frame_index)
+                .map(|frame| {
+                    let (width, height) = frame.buffer().dimensions();
+                    size(width.into(), height.into())
+                })
+                .unwrap_or_default(),
+            RenderImageStorage::SharedBgra { size, .. } if frame_index == 0 => *size,
+            RenderImageStorage::SharedBgra { .. } => Size::default(),
+        }
     }
 
     /// Get the size of this image, in pixels for display, adjusted for the scale factor.
@@ -94,23 +138,36 @@ impl RenderImage {
 
     /// Get the delay of this frame from the previous
     pub fn delay(&self, frame_index: usize) -> Delay {
-        self.data
-            .get(frame_index)
-            .map(|frame| frame.delay())
-            .unwrap_or(Delay::from_numer_denom_ms(100, 1))
+        match &self.storage {
+            RenderImageStorage::Frames(data) => data
+                .get(frame_index)
+                .map(|frame| frame.delay())
+                .unwrap_or(Delay::from_numer_denom_ms(100, 1)),
+            RenderImageStorage::SharedBgra { .. } => Delay::from_numer_denom_ms(100, 1),
+        }
     }
 
     /// Get the number of frames for this image.
     pub fn frame_count(&self) -> usize {
-        self.data.len()
+        match &self.storage {
+            RenderImageStorage::Frames(data) => data.len(),
+            RenderImageStorage::SharedBgra { .. } => 1,
+        }
     }
 }
 
 impl fmt::Debug for RenderImage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let dims = match &self.storage {
+            RenderImageStorage::Frames(data) => data.first().map(|f| f.buffer().dimensions()),
+            RenderImageStorage::SharedBgra { size, .. } => {
+                Some((size.width.0.max(0) as u32, size.height.0.max(0) as u32))
+            }
+        };
         f.debug_struct("ImageData")
             .field("id", &self.id)
-            .field("size", &self.data.first().map(|f| f.buffer().dimensions()))
+            .field("revision", &self.revision)
+            .field("size", &dims)
             .finish()
     }
 }

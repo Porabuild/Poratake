@@ -1924,6 +1924,16 @@ pub trait PlatformAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
+    fn update_or_insert<'a>(
+        &self,
+        key: AtlasKey,
+        size: Size<DevicePixels>,
+        bytes: &'a [u8],
+    ) -> Result<AtlasTile> {
+        self.remove(&key);
+        self.get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(bytes)))))?
+            .ok_or_else(|| anyhow::anyhow!("failed to insert atlas tile"))
+    }
     fn remove(&self, key: &AtlasKey);
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool);
@@ -1949,6 +1959,15 @@ pub trait AtlasBackend {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> Result<AtlasTile>;
+
+    fn update_in_place(
+        &mut self,
+        _tile: AtlasTile,
+        _size: Size<DevicePixels>,
+        _bytes: &[u8],
+    ) -> Result<bool> {
+        Ok(false)
+    }
 
     fn remove(&mut self, tile: AtlasTile);
 
@@ -2027,6 +2046,27 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                 Ok(Some(tile))
             }
         }
+    }
+
+    pub fn update_or_insert(
+        &mut self,
+        key: AtlasKey,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+    ) -> Result<AtlasTile> {
+        if let Some(tile) = self.tiles_by_key.get(&key).copied()
+            && tile.bounds.size == size
+            && self.backend.update_in_place(tile, size, bytes)?
+        {
+            return Ok(tile);
+        }
+        if let Some(previous) = self.tiles_by_key.remove(&key) {
+            self.backend.remove(previous);
+        }
+        let is_image = matches!(key, AtlasKey::Image(_));
+        let tile = self.backend.insert(key.texture_kind(), is_image, size, bytes)?;
+        self.tiles_by_key.insert(key, tile);
+        Ok(tile)
     }
 
     pub fn remove(&mut self, key: &AtlasKey) {
@@ -2120,6 +2160,15 @@ impl AtlasBackend for HeadlessAtlasBackend {
         })
     }
 
+    fn update_in_place(
+        &mut self,
+        tile: AtlasTile,
+        size: Size<DevicePixels>,
+        _bytes: &[u8],
+    ) -> Result<bool> {
+        Ok(tile.bounds.size == size)
+    }
+
     fn remove(&mut self, tile: AtlasTile) {
         self.texture_bytes.remove(&tile.texture_id);
     }
@@ -2136,6 +2185,15 @@ impl PlatformAtlas for HeadlessAtlas {
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
         self.state.lock().get_or_insert_with(key, build)
+    }
+
+    fn update_or_insert<'a>(
+        &self,
+        key: AtlasKey,
+        size: Size<DevicePixels>,
+        bytes: &'a [u8],
+    ) -> Result<AtlasTile> {
+        self.state.lock().update_or_insert(key, size, bytes)
     }
 
     fn remove(&self, key: &AtlasKey) {
@@ -3952,7 +4010,16 @@ mod atlas_tests {
             })
         }
 
-        fn remove(&mut self, tile: AtlasTile) {
+        fn update_in_place(
+        &mut self,
+        tile: AtlasTile,
+        size: Size<DevicePixels>,
+        _bytes: &[u8],
+    ) -> Result<bool> {
+        Ok(tile.bounds.size == size)
+    }
+
+    fn remove(&mut self, tile: AtlasTile) {
             self.removed_tiles.push(tile);
         }
 

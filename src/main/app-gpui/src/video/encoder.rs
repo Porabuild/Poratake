@@ -252,7 +252,7 @@ fn wait_for_child(
 }
 
 /// `MFTIME` counts 100-nanosecond units.
-const UNITS_PER_SECOND: i64 = 10_000_000;
+pub(crate) const UNITS_PER_SECOND: i64 = 10_000_000;
 
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn leading_silence_bytes(time: i64) -> Result<u64, String> {
@@ -290,9 +290,99 @@ mod backend {
     use super::*;
 
     use poratake_daemon::encoder_writer::EncoderWriter;
+    use poratake_daemon::video_pipeline::{
+        create_bgra_textures, create_d3d_device_with_fallback, create_dxgi_device_manager,
+        create_release_callbacks, create_tracked_texture_sample, enable_multithread_protection,
+        TextureSlotPool, ENCODER_BACKPRESSURE_TIMEOUT,
+    };
     use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Graphics::Direct3D11::{
+        ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    };
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    const EXPORT_D3D_TEXTURE_COUNT: usize = 4;
+
+    struct D3dUploadPool {
+        _manager: IMFDXGIDeviceManager,
+        _device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        textures: Vec<ID3D11Texture2D>,
+        texture_lengths: Vec<Option<u32>>,
+        slots: TextureSlotPool,
+        releases: Receiver<usize>,
+        callbacks: Vec<IMFAsyncCallback>,
+        row_pitch: u32,
+    }
+
+    impl D3dUploadPool {
+        fn new(
+            manager: IMFDXGIDeviceManager,
+            device: ID3D11Device,
+            context: ID3D11DeviceContext,
+            width: u32,
+            height: u32,
+        ) -> Result<Self, String> {
+            let textures = create_bgra_textures(&device, width, height, EXPORT_D3D_TEXTURE_COUNT)
+                .map_err(|error| error.message)?;
+            let (callbacks, releases) = create_release_callbacks(EXPORT_D3D_TEXTURE_COUNT);
+            Ok(Self {
+                _manager: manager,
+                _device: device,
+                context,
+                texture_lengths: vec![None; textures.len()],
+                textures,
+                slots: TextureSlotPool::new(EXPORT_D3D_TEXTURE_COUNT),
+                releases,
+                callbacks,
+                row_pitch: width.saturating_mul(4),
+            })
+        }
+
+        fn acquire_slot(&mut self) -> Result<usize, String> {
+            loop {
+                while let Ok(slot) = self.releases.try_recv() {
+                    self.slots.release(slot);
+                }
+                if let Some(slot) = self.slots.acquire() {
+                    return Ok(slot);
+                }
+                let slot = self
+                    .releases
+                    .recv_timeout(ENCODER_BACKPRESSURE_TIMEOUT)
+                    .map_err(|_| "timed out waiting for D3D11 export texture".to_string())?;
+                self.slots.release(slot);
+            }
+        }
+
+        unsafe fn make_sample(
+            &mut self,
+            bgra: &[u8],
+            time: i64,
+            duration: i64,
+        ) -> Result<IMFSample, String> {
+            let slot = self.acquire_slot()?;
+            let texture = &self.textures[slot];
+            self.context.UpdateSubresource(
+                texture,
+                0,
+                None,
+                bgra.as_ptr().cast(),
+                self.row_pitch,
+                0,
+            );
+            create_tracked_texture_sample(
+                texture,
+                &self.callbacks[slot],
+                &mut self.texture_lengths,
+                slot,
+                time,
+                duration,
+            )
+            .map_err(|error| error.message)
+        }
+    }
 
     pub fn run(
         path: PathBuf,
@@ -312,12 +402,13 @@ mod backend {
             }
 
             match open_writer(&path, settings) {
-                Ok((writer, video_stream, audio_stream)) => {
+                Ok((writer, video_stream, audio_stream, d3d_pool)) => {
                     let _ = ready.send(Ok(()));
                     pump(
                         writer,
                         video_stream,
                         audio_stream,
+                        d3d_pool,
                         commands,
                         spare_tx,
                         &cancelled,
@@ -337,6 +428,7 @@ mod backend {
         writer: EncoderWriter,
         video_stream: u32,
         audio_stream: Option<u32>,
+        mut d3d_pool: Option<D3dUploadPool>,
         commands: Receiver<Command>,
         spare_tx: mpsc::SyncSender<Vec<u8>>,
         cancelled: &AtomicBool,
@@ -353,7 +445,15 @@ mod backend {
                     duration,
                 } => {
                     if failure.is_none() {
-                        failure = write_video(&writer, video_stream, &bgra, time, duration).err();
+                        failure = write_video(
+                            &writer,
+                            video_stream,
+                            d3d_pool.as_mut(),
+                            &bgra,
+                            time,
+                            duration,
+                        )
+                        .err();
                     }
                     let _ = spare_tx.try_send(bgra);
                 }
@@ -377,30 +477,86 @@ mod backend {
                             .map_err(|error| format!("could not finalize the file: {error}")),
                     };
                     drop(writer);
+                    drop(d3d_pool);
                     let _ = reply.send(result);
                     return;
                 }
             }
         }
+        drop(writer);
+        drop(d3d_pool);
+    }
+
+    unsafe fn is_software_adapter(device: &ID3D11Device) -> bool {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Dxgi::{
+            IDXGIAdapter1, IDXGIDevice, DXGI_ADAPTER_FLAG_SOFTWARE,
+        };
+
+        let Ok(dxgi_device) = device.cast::<IDXGIDevice>() else {
+            return true;
+        };
+        let Ok(adapter) = dxgi_device.GetAdapter() else {
+            return true;
+        };
+        let Ok(adapter1) = adapter.cast::<IDXGIAdapter1>() else {
+            return true;
+        };
+        let Ok(desc) = adapter1.GetDesc1() else {
+            return true;
+        };
+        (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0
     }
 
     unsafe fn open_writer(
         path: &Path,
         settings: Settings,
+    ) -> Result<(EncoderWriter, u32, Option<u32>, Option<D3dUploadPool>), String> {
+        if let Ok((device, context)) = create_d3d_device_with_fallback(None) {
+            if !is_software_adapter(&device) && enable_multithread_protection(&device).is_ok() {
+                if let Ok(manager) = create_dxgi_device_manager(&device) {
+                    if let Ok(pool) = D3dUploadPool::new(
+                        manager.clone(),
+                        device,
+                        context,
+                        settings.width,
+                        settings.height,
+                    ) {
+                        if let Ok((writer, video_stream, audio_stream)) =
+                            open_writer_with_manager(path, settings, Some(&manager))
+                        {
+                            return Ok((writer, video_stream, audio_stream, Some(pool)));
+                        }
+                    }
+                }
+            }
+        }
+        let (writer, video_stream, audio_stream) = open_writer_with_manager(path, settings, None)?;
+        Ok((writer, video_stream, audio_stream, None))
+    }
+
+    unsafe fn open_writer_with_manager(
+        path: &Path,
+        settings: Settings,
+        manager: Option<&IMFDXGIDeviceManager>,
     ) -> Result<(EncoderWriter, u32, Option<u32>), String> {
         let wide = HSTRING::from(path.as_os_str());
 
         let mut attributes: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attributes, 2).map_err(mf_error)?;
+        MFCreateAttributes(&mut attributes, if manager.is_some() { 3 } else { 2 })
+            .map_err(mf_error)?;
         let attributes = attributes.ok_or_else(|| "no writer attributes".to_string())?;
-        // Hardware encoders are preferred; throttling is for live capture and
-        // only slows a file export down.
         attributes
             .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
             .map_err(mf_error)?;
         attributes
             .SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)
             .map_err(mf_error)?;
+        if let Some(manager) = manager {
+            attributes
+                .SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, manager)
+                .map_err(mf_error)?;
+        }
 
         let writer = MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None, &attributes)
             .map_err(mf_error)?;
@@ -462,10 +618,7 @@ mod backend {
         let mut params: Option<IMFAttributes> = None;
         let _ = MFCreateAttributes(&mut params, 2);
         let configured = params.as_ref().and_then(|attrs| {
-            let _ = attrs.SetUINT32(
-                &CODECAPI_AVEncCommonRateControlMode,
-                eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
-            );
+            let _ = attrs.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0);
             let _ = attrs.SetUINT32(&CODECAPI_AVEncMPVGOPSize, settings.frame_rate.max(1) * 2);
             writer.SetInputMediaType(stream, &input, attrs).ok()
         });
@@ -547,11 +700,15 @@ mod backend {
     unsafe fn write_video(
         writer: &IMFSinkWriter,
         stream: u32,
+        d3d_pool: Option<&mut D3dUploadPool>,
         bgra: &[u8],
         time: i64,
         duration: i64,
     ) -> Result<(), String> {
-        let sample = make_sample(bgra, time, duration)?;
+        let sample = match d3d_pool {
+            Some(pool) => pool.make_sample(bgra, time, duration)?,
+            None => make_sample(bgra, time, duration)?,
+        };
         writer.WriteSample(stream, &sample).map_err(mf_error)
     }
 

@@ -1044,7 +1044,7 @@ fn save_png(image: RgbaImage, path: &std::path::Path) -> Result<()> {
         .context("could not save Linux screenshot")
 }
 
-fn x11_atom(connection: &xcb::Connection, name: &str) -> Result<x::Atom> {
+pub(crate) fn x11_atom(connection: &xcb::Connection, name: &str) -> Result<x::Atom> {
     connection
         .wait_for_reply(connection.send_request(&x::InternAtom {
             only_if_exists: false,
@@ -1054,7 +1054,7 @@ fn x11_atom(connection: &xcb::Connection, name: &str) -> Result<x::Atom> {
         .map_err(|error| anyhow!("could not resolve X11 atom {name}: {error:?}"))
 }
 
-fn x11_property(
+pub(crate) fn x11_property(
     connection: &xcb::Connection,
     window: x::Window,
     property: x::Atom,

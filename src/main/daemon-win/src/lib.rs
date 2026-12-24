@@ -11,6 +11,7 @@ mod time_format;
 mod tone_map;
 pub mod trace;
 mod ui;
+pub use modules::video_pipeline;
 
 use modules::camera_preview::CameraPreviewModule;
 use modules::desktop_helper::DesktopHelperModule;

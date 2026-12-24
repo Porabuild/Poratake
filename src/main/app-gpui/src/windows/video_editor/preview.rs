@@ -78,6 +78,7 @@ pub struct Source {
     has_decoded_camera: bool,
     preview_max_size: Option<(u32, u32)>,
     applied_max_decode_size: Option<(u32, u32)>,
+    output_pool: crate::video::frame_pool::FramePool,
     last_playback_active: bool,
 }
 
@@ -155,6 +156,7 @@ impl Source {
             has_decoded_camera: false,
             preview_max_size,
             applied_max_decode_size: effective_max,
+            output_pool: crate::video::frame_pool::FramePool::new(2),
             last_playback_active: false,
         })
     }
@@ -288,8 +290,10 @@ impl Source {
         )
     }
 
-    pub(super) fn compose_render_image(
+    pub(super) fn compose_frame_image_measured(
         &mut self,
+        surface_id: gpui::ImageId,
+        revision: &std::sync::atomic::AtomicU64,
         timeline_time: f64,
         max_dimensions: Option<(u32, u32)>,
         viewport: Option<(u32, u32)>,
@@ -300,8 +304,10 @@ impl Source {
         if cancelled.is_some_and(FrameCancellation::is_closed) {
             return None;
         }
-        if self.engine.can_passthrough_video(timeline_time) {
-            let first_frame_duration = self.engine.first_frame_duration();
+        let first_frame_duration = self.engine.first_frame_duration();
+        if !(first_frame_duration > 0.0 && timeline_time < first_frame_duration)
+            && self.engine.can_passthrough_video(timeline_time)
+        {
             let adjusted = (timeline_time - first_frame_duration).max(0.0);
             let video_time = segments::map_timeline_to_video_time(adjusted, &self.video_segments)
                 .or_else(|| self.video_segments.last().map(|segment| segment.end_time))
@@ -334,20 +340,32 @@ impl Source {
                 (resolved != (decoded.width, decoded.height)).then_some(resolved)
             });
             let direct = match target {
-                Some((width, height)) => {
-                    let pool = crate::video::frame_pool::FramePool::new(1);
-                    crate::video::decoder::downscale_bgra_frame(&decoded, width, height, &pool)
-                }
+                Some((width, height)) => crate::video::decoder::downscale_bgra_frame(
+                    &decoded,
+                    width,
+                    height,
+                    &self.output_pool,
+                ),
                 None => decoded,
             };
-            let buffer = image::RgbaImage::from_raw(
-                direct.width,
-                direct.height,
-                direct.bgra.as_slice().to_vec(),
-            )?;
-            return Some(Arc::new(gpui::RenderImage::new(smallvec::smallvec![
-                image::Frame::new(buffer)
-            ])));
+            let byte_len = (direct.width as usize)
+                .saturating_mul(direct.height as usize)
+                .saturating_mul(4);
+            if direct.width > 0 && direct.height > 0 && direct.bgra.len() == byte_len {
+                self.video_frame = None;
+                let next_rev = revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let size = gpui::size(
+                    gpui::DevicePixels(direct.width as i32),
+                    gpui::DevicePixels(direct.height as i32),
+                );
+                return Some(Arc::new(gpui::RenderImage::new_streaming(
+                    surface_id,
+                    next_rev,
+                    size,
+                    Arc::new(direct.bgra),
+                )));
+            }
+            return None;
         }
         let pixmap = self.compose_measured(
             timeline_time,
@@ -357,9 +375,36 @@ impl Source {
             cancelled,
             camera_wait,
         )?;
-        let image = to_render_image_opaque(&pixmap);
+        let image = self.pixmap_to_streaming_image(surface_id, revision, &pixmap);
         crate::video::composition::recycle_scratch_pixmap(pixmap);
         image
+    }
+
+    fn pixmap_to_streaming_image(
+        &self,
+        surface_id: gpui::ImageId,
+        revision: &std::sync::atomic::AtomicU64,
+        pixmap: &Pixmap,
+    ) -> Option<Arc<gpui::RenderImage>> {
+        let width = pixmap.width();
+        let height = pixmap.height();
+        let byte_len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        let mut buffer = self.output_pool.take(byte_len);
+        crate::video::composition::opaque::bgra_into(pixmap, &mut buffer);
+        let shared = self.output_pool.share(buffer);
+        let next_rev = revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let size = gpui::size(
+            gpui::DevicePixels(width as i32),
+            gpui::DevicePixels(height as i32),
+        );
+        Some(Arc::new(gpui::RenderImage::new_streaming(
+            surface_id,
+            next_rev,
+            size,
+            Arc::new(shared),
+        )))
     }
 
     pub(super) fn compose_measured(
@@ -546,13 +591,16 @@ impl Source {
     pub(super) fn release_buffered_frames(&mut self) {
         self.video_frame = None;
         self.camera_frame = None;
+        self.output_pool.clear();
         self.park_decoders();
     }
 
     pub(super) fn park_decoders(&mut self) {
         if let Some(video) = &self.video {
+            video.set_playback_active(false);
             video.release_frames();
         }
+        self.last_playback_active = false;
         self.park_camera_decoder();
     }
 
@@ -660,6 +708,7 @@ pub fn to_render_image(pixmap: &Pixmap) -> Option<Arc<gpui::RenderImage>> {
     to_render_image_with_alpha(pixmap, true)
 }
 
+#[cfg(any(test, all(feature = "parity", any(windows, target_os = "macos"))))]
 pub fn to_render_image_opaque(pixmap: &Pixmap) -> Option<Arc<gpui::RenderImage>> {
     to_render_image_with_alpha(pixmap, false)
 }
@@ -839,6 +888,7 @@ mod tests {
             has_decoded_camera: false,
             preview_max_size: None,
             applied_max_decode_size: None,
+            output_pool: crate::video::frame_pool::FramePool::new(2),
             last_playback_active: false,
         };
         let video_time = 0.5;
@@ -930,6 +980,7 @@ mod tests {
             has_decoded_camera: false,
             preview_max_size: None,
             applied_max_decode_size: None,
+            output_pool: crate::video::frame_pool::FramePool::new(2),
             last_playback_active: false,
         };
         let screen = DecodedFrame {
@@ -1012,6 +1063,7 @@ mod tests {
             has_decoded_camera: false,
             preview_max_size: None,
             applied_max_decode_size: None,
+            output_pool: crate::video::frame_pool::FramePool::new(2),
             last_playback_active: false,
         };
         source.set_preview_max_size(Some((1600, 900)));

@@ -54,6 +54,8 @@ fn capture_gif_diagnostic(
         source_duration: 2.,
         video_frame: None,
         camera_frame: None,
+        last_video_time: None,
+        last_camera_time: None,
     };
     let composed = compose_pixmap(&mut session, first_frame_duration, time).unwrap();
     let composition = to_opaque_rgba_buffer(&composed);

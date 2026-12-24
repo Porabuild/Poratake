@@ -8,6 +8,8 @@ pub mod export;
 pub mod frame_pool;
 pub mod instant_replay;
 pub mod keyboard_audio;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_avf;
 pub mod music;
 pub mod music_retention;
 pub mod preview_audio;
