@@ -7,6 +7,8 @@ use image::{ColorType, DynamicImage, ImageDecoder, ImageReader, ImageResult, Lim
 use moxcms::{ColorProfile, DataColorSpace, Layout, Transform8BitExecutor, TransformExecutor};
 
 const CONVERSION_CHUNK_BYTES: usize = 1 << 20;
+const STANDARD_PIXELS_PER_METRE: u32 = 3780;
+const PNG_END: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
 
 pub fn open(path: impl AsRef<Path>) -> ImageResult<DynamicImage> {
     decode_reader(ImageReader::open(path)?.with_guessed_format()?, false)
@@ -41,6 +43,34 @@ pub fn load_source(source: &str) -> Option<DynamicImage> {
     } else {
         open(source).ok()
     }
+}
+
+pub fn is_plain_srgb_png(bytes: &[u8]) -> bool {
+    if !bytes.ends_with(&PNG_END) {
+        return false;
+    }
+    let Ok(reader) = png::Decoder::new(Cursor::new(bytes)).read_info() else {
+        return false;
+    };
+    let info = reader.info();
+    info.color_type == png::ColorType::Rgba
+        && info.bit_depth == png::BitDepth::Eight
+        && !info.interlaced
+        && info.srgb.is_some()
+        && info.pixel_dims.is_none_or(is_standard_density)
+        && info.icc_profile.is_none()
+        && info.coding_independent_code_points.is_none()
+        && info.animation_control.is_none()
+        && info.exif_metadata.is_none()
+        && info.uncompressed_latin1_text.is_empty()
+        && info.compressed_latin1_text.is_empty()
+        && info.utf8_text.is_empty()
+}
+
+fn is_standard_density(dimensions: png::PixelDimensions) -> bool {
+    dimensions.unit == png::Unit::Meter
+        && dimensions.xppu.abs_diff(STANDARD_PIXELS_PER_METRE) <= 1
+        && dimensions.yppu.abs_diff(STANDARD_PIXELS_PER_METRE) <= 1
 }
 
 pub fn encode_srgb_png(image: &RgbaImage) -> anyhow::Result<Vec<u8>> {
@@ -316,6 +346,69 @@ mod tests {
             .write_image(&pixel, 1, 1, ExtendedColorType::Rgba8)
             .unwrap();
         bytes
+    }
+
+    #[test]
+    fn only_complete_untransformed_srgb_pngs_are_plain() {
+        let image = RgbaImage::from_fn(9, 5, |x, y| {
+            image::Rgba([(x * 20) as u8, (y * 40) as u8, 90, 255 - x as u8])
+        });
+        let plain = encode_srgb_png(&image).unwrap();
+        assert!(is_plain_srgb_png(&plain));
+        assert_eq!(decode(&plain).unwrap().into_rgba8(), image);
+        assert!(!is_plain_srgb_png(&plain[..plain.len() - 1]));
+        assert!(!is_plain_srgb_png(b"not a png"));
+
+        let encode = |configure: &dyn Fn(&mut png::Encoder<&mut Vec<u8>>), samples: usize| {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, 9, 5);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
+            configure(&mut encoder);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&vec![7; 45 * samples]).unwrap();
+            writer.finish().unwrap();
+            bytes
+        };
+        assert!(is_plain_srgb_png(&encode(&|_| {}, 4)));
+        assert!(!is_plain_srgb_png(&encode(
+            &|encoder| encoder.set_color(png::ColorType::Rgb),
+            3
+        )));
+        assert!(!is_plain_srgb_png(&encode(
+            &|encoder| encoder.set_depth(png::BitDepth::Sixteen),
+            8
+        )));
+        assert!(!is_plain_srgb_png(&encode(
+            &|encoder| {
+                encoder
+                    .add_text_chunk("Author".into(), "someone".into())
+                    .unwrap()
+            },
+            4
+        )));
+
+        let density = |pixels_per_metre| {
+            encode(
+                &|encoder| {
+                    encoder.set_pixel_dims(Some(png::PixelDimensions {
+                        xppu: pixels_per_metre,
+                        yppu: pixels_per_metre,
+                        unit: png::Unit::Meter,
+                    }))
+                },
+                4,
+            )
+        };
+        assert!(is_plain_srgb_png(&density(3779)));
+        assert!(!is_plain_srgb_png(&density(5669)));
+
+        let mut untagged = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut Cursor::new(&mut untagged), image::ImageFormat::Png)
+            .unwrap();
+        assert!(!is_plain_srgb_png(&untagged));
     }
 
     #[test]

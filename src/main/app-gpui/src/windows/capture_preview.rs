@@ -50,6 +50,8 @@ static NEXT_PREVIEW_ID: AtomicU64 = AtomicU64::new(1);
 const UPLOAD_DONE_DISPLAY_MS: u64 = 800;
 const PREVIEW_MOVE_MS: u64 = 120;
 const VIDEO_PLAYBACK_TICK: Duration = Duration::from_millis(125);
+const VIDEO_THUMBNAIL_OVERSAMPLING: f64 = 3.0;
+const EXPORT_PROGRESS_STEP_PERMILLE: u32 = 5;
 
 #[derive(Clone)]
 struct PreviewThumbnailDecodeSlots(Arc<smol::lock::Semaphore>);
@@ -1416,7 +1418,11 @@ fn pump_video_preview(cx: &mut App, id: u64) {
                         .spawn({
                             async move {
                                 let frame = match time {
-                                    Some(time) => decoder.frame_at(time),
+                                    Some(time) => decoder.frame_at_size(
+                                        time,
+                                        video_thumbnail_decode_size(decoder.info()),
+                                        None,
+                                    ),
                                     None => decoder.first_frame(),
                                 };
                                 frame.and_then(|frame| video_thumbnails(&frame, blur))
@@ -1434,6 +1440,24 @@ fn pump_video_preview(cx: &mut App, id: u64) {
         .ok()
         .flatten();
     let _ = started;
+}
+
+fn video_thumbnail_decode_size(info: crate::video::decoder::VideoInfo) -> Option<(u32, u32)> {
+    if !info.is_valid() {
+        return None;
+    }
+    let (width, height) = (f64::from(info.width), f64::from(info.height));
+    let cover = f64::max(
+        f64::from(PREVIEW_WIDTH) / width,
+        f64::from(PREVIEW_HEIGHT) / height,
+    );
+    let scale = cover * VIDEO_THUMBNAIL_OVERSAMPLING;
+    (scale < 1.0).then(|| {
+        (
+            (width * scale).ceil() as u32,
+            (height * scale).ceil() as u32,
+        )
+    })
 }
 
 type VideoThumbnails = (Arc<gpui::RenderImage>, Option<Arc<gpui::RenderImage>>);
@@ -1548,6 +1572,18 @@ fn start_video_export(
     let Some((cancel, progress, dismiss_token)) = prepared else {
         return;
     };
+    let (progress_changed, progress_changes) = smol::channel::bounded(1);
+    cx.spawn({
+        let entity = entity.clone();
+        async move |cx| {
+            while progress_changes.recv().await.is_ok() {
+                if entity.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        }
+    })
+    .detach();
     cx.spawn(async move |cx| {
         let output = cx
             .background_executor()
@@ -1565,8 +1601,9 @@ fn start_video_export(
                         },
                         camera_segments_were_saved,
                         &mut |value| {
-                            progress
-                                .store((value.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
+                            if store_export_progress(&progress, value) {
+                                let _ = progress_changed.try_send(());
+                            }
                         },
                         &|| !cancel.load(Ordering::Relaxed),
                     );
@@ -1885,6 +1922,9 @@ pub(crate) fn prepare_screenshot_copy(
     scale_factor: f32,
 ) -> Result<Vec<u8>, String> {
     let bytes = std::fs::read(path).map_err(|_| format!("could not read {}", path.display()))?;
+    if polish.is_none() && crate::render::images::is_plain_srgb_png(&bytes) {
+        return Ok(bytes);
+    }
     let decoded =
         crate::render::images::decode(&bytes).map_err(|_| "could not decode the capture")?;
     let image = match polish {
@@ -2249,6 +2289,12 @@ fn finished_progress(started: Instant, now: Instant) -> f32 {
     (elapsed / crate::ui::preview::FINISHED_ENTER_MS as f32).clamp(0.0, 1.0)
 }
 
+fn store_export_progress(progress: &AtomicU32, fraction: f32) -> bool {
+    let permille = (fraction.clamp(0.0, 1.0) * 1000.0) as u32;
+    let previous = progress.swap(permille, Ordering::Relaxed);
+    previous / EXPORT_PROGRESS_STEP_PERMILLE != permille / EXPORT_PROGRESS_STEP_PERMILLE
+}
+
 fn export_fraction(progress: &Arc<AtomicU32>) -> f32 {
     (progress.load(Ordering::Relaxed) as f32 / 1000.0).clamp(0.0, 1.0)
 }
@@ -2397,7 +2443,7 @@ impl CapturePreviewWindow {
         let (layout_y, layout_animating) = advance_layout(preview, target_y, enter_offset, now);
         let (opacity, opacity_animating) = preview_opacity(preview, now);
         *needs_frame |= animating || layout_animating || opacity_animating;
-        *needs_frame |= finished.is_some_and(|value| value < 1.0) || export_progress.is_some();
+        *needs_frame |= finished.is_some_and(|value| value < 1.0);
         // `scale-105` over `duration-200` rather than an instant jump.
         let scale = 1.0 + (PREVIEW_HOVER_SCALE - 1.0) * progress;
         let image_w = PREVIEW_WIDTH * scale;
