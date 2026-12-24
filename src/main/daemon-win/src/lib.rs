@@ -2,6 +2,7 @@ mod com;
 mod desktop_frame;
 mod display_calibration;
 mod display_color;
+pub mod encoder_writer;
 mod mf;
 mod modules;
 mod overlay;

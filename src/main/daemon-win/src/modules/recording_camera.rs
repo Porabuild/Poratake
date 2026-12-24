@@ -2,6 +2,7 @@ use super::camera_devices::{enumerate_cameras, select_camera};
 use super::camera_preview::RecordingPreview;
 use super::recorder_types::{RecorderError, StagedAsset};
 use crate::com::retain_process_mta;
+use crate::encoder_writer::EncoderWriter;
 use crate::mf::{create_attributes, create_video_type, wide_path};
 use crate::time_format::format_system_time;
 use serde::Serialize;
@@ -15,7 +16,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFByteStream, IMFMediaEvent, IMFMediaSource, IMFMediaType, IMFSample,
-    IMFSinkWriter, IMFSourceReader, IMFSourceReaderCallback, IMFSourceReaderCallback_Impl,
+    IMFSourceReader, IMFSourceReaderCallback, IMFSourceReaderCallback_Impl,
     MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_MPEG2_PROFILE, MF_MT_SAMPLE_SIZE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SINK_WRITER_DISABLE_THROTTLING, MF_SOURCE_READER_ASYNC_CALLBACK,
@@ -626,7 +627,7 @@ struct CameraRuntime {
     source: Option<IMFMediaSource>,
     reader: Option<IMFSourceReader>,
     callback: Option<IMFSourceReaderCallback>,
-    writer: Option<IMFSinkWriter>,
+    writer: Option<EncoderWriter>,
     stream_index: u32,
     device_id: String,
     device_name: String,
@@ -813,7 +814,7 @@ impl CameraRuntime {
             source: Some(source.take()?),
             reader: Some(reader),
             callback: Some(callback),
-            writer: Some(writer),
+            writer: Some(EncoderWriter::new(writer, stream_index)),
             stream_index,
             device_id: selected.id,
             device_name: selected.name,
