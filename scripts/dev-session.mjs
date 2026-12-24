@@ -1,6 +1,8 @@
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { seedBuild } from './build-seed.mjs';
+import { privateCargoEnv } from './cargo-target.mjs';
 import {
   claimDevLock,
   clearDevLock,
@@ -11,36 +13,58 @@ import {
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-export async function buildDaemon(label, env) {
-  if (process.platform === 'win32') {
-    execSync(
-      'powershell -ExecutionPolicy Bypass -File scripts/build-daemon-win.ps1',
-      { stdio: 'inherit', cwd: root, env }
-    );
-  } else if (process.platform === 'darwin') {
-    execSync('bun scripts/build-daemon-dev.mjs', {
-      stdio: 'inherit',
-      cwd: root,
-      env,
-    });
+const CARGO_DAEMONS = {
+  win32: [
+    '--package',
+    'poratake-daemon',
+    '--package',
+    'poratake-gpui',
+    '--bin',
+    'poratake-daemon',
+  ],
+  linux: ['--package', 'poratake-daemon-linux'],
+};
 
-    const { ensureFFmpeg } = await import('./ensure-ffmpeg.mjs');
-    if (!ensureFFmpeg(root, env)) {
-      console.error(
-        `[${label}] FFmpeg setup failed — install the prerequisites above and rerun`
-      );
-      process.exit(1);
-    }
-  } else if (process.platform === 'linux') {
-    execSync(
-      'cargo build --locked --manifest-path src/main/Cargo.toml --package poratake-daemon-linux',
-      { stdio: 'inherit', cwd: root, env }
+export async function buildDaemon(label, env) {
+  const options = { stdio: 'inherit', cwd: root, env };
+  execFileSync(
+    process.execPath,
+    ['scripts/generate-daemon-contract.mjs', '--check'],
+    options
+  );
+  seedBuild(root, { env });
+
+  const cargoDaemon = CARGO_DAEMONS[process.platform];
+  if (cargoDaemon) {
+    execFileSync(
+      'cargo',
+      [
+        'build',
+        '--locked',
+        '--manifest-path',
+        'src/main/Cargo.toml',
+        ...cargoDaemon,
+      ],
+      options
     );
+    return;
+  }
+
+  if (process.platform !== 'darwin') return;
+
+  execFileSync('bun', ['scripts/build-daemon-dev.mjs'], options);
+
+  const { ensureFFmpeg } = await import('./ensure-ffmpeg.mjs');
+  if (!ensureFFmpeg(root, env)) {
+    console.error(
+      `[${label}] FFmpeg setup failed — install the prerequisites above and rerun`
+    );
+    process.exit(1);
   }
 }
 
 export async function runDevSession(label, start) {
-  const env = { ...process.env };
+  const env = privateCargoEnv(root);
 
   let stoppedPreviousSession = false;
   while (!claimDevLock(root)) {

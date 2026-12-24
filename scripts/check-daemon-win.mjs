@@ -1,6 +1,8 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { seedBuild } from './build-seed.mjs';
+import { privateCargoEnv } from './cargo-target.mjs';
 
 export const REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -102,6 +104,7 @@ export function runRustChecks({
   platform = process.platform,
   spawn = spawnSync,
   ci = process.env.CI,
+  dependencies = true,
 } = {}) {
   if (platform !== 'win32') {
     console.log('Skipping Windows native check: not running on Windows.');
@@ -120,8 +123,8 @@ export function runRustChecks({
   ensureRustfmtAndClippy(spawn);
 
   const nextest = cargoSubcommandAvailable(spawn, 'nextest');
-  const deny = cargoSubcommandAvailable(spawn, 'deny');
-  if (!deny) {
+  const deny = dependencies && cargoSubcommandAvailable(spawn, 'deny');
+  if (dependencies && !deny) {
     if (ci) {
       console.error(
         'cargo-deny is required in CI: the license and advisory gate cannot be skipped.'
@@ -136,6 +139,7 @@ export function runRustChecks({
       stdio: 'inherit',
       shell: true,
       cwd: REPO_ROOT,
+      env: privateCargoEnv(REPO_ROOT),
     });
     if ((result.status ?? 1) !== 0) {
       return result.status ?? 1;
@@ -152,5 +156,6 @@ const invokedDirectly =
       path.normalize(path.resolve(process.argv[1])));
 
 if (invokedDirectly) {
+  seedBuild(REPO_ROOT);
   process.exit(runRustChecks());
 }

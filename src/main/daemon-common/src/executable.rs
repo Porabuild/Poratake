@@ -21,7 +21,10 @@ mod tests {
 
     #[test]
     fn resolve_prefers_an_existing_override() {
-        let override_path = std::env::temp_dir().join("poratake-executable-override-check");
+        let override_path = std::env::temp_dir().join(format!(
+            "poratake-executable-override-check-{}",
+            std::process::id()
+        ));
         std::fs::write(&override_path, b"").expect("write override marker");
         assert_eq!(
             resolve(Some(override_path.as_os_str()), "poratake-missing-tool").as_deref(),

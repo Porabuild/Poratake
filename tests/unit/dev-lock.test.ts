@@ -104,4 +104,23 @@ describe('dev lock', () => {
       )
     ).toBe(false);
   });
+
+  it.each([
+    'C:\\work\\poratake\\.claude\\worktrees\\other',
+    'C:\\work\\poratake-2',
+  ])('leaves dev processes of %s running', other => {
+    const root = 'C:\\work\\poratake';
+    const commands = [
+      `node ${other}\\scripts\\dev-gpui.mjs`,
+      `cargo run --manifest-path ${other}\\src\\main\\app-gpui\\Cargo.toml`,
+      `"${other}\\src\\main\\target\\debug\\poratake-gpui.exe"`,
+      `"${other}\\src\\main\\target\\debug\\poratake-daemon.exe"`,
+      `"${other}\\src\\main\\daemon\\poratake-daemon.exe"`,
+    ];
+
+    for (const command of commands) {
+      expect(isPoratakeDevCommand(root, command)).toBe(false);
+      expect(isPoratakeDevCommand(other, command)).toBe(true);
+    }
+  });
 });

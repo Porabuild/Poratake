@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { cargoTargetDir, privateCargoEnv } from './cargo-target.mjs';
 import { stopProcessTree } from './dev-lock.mjs';
 import { buildDaemon } from './dev-session.mjs';
 
@@ -288,7 +289,8 @@ export function tailLines(text, maxLines = 40) {
 }
 
 async function build() {
-  await buildDaemon('drive', process.env);
+  const env = privateCargoEnv(root);
+  await buildDaemon('drive', env);
   execFileSync(
     'cargo',
     [
@@ -299,26 +301,8 @@ async function build() {
       '--package',
       'poratake-gpui',
     ],
-    { cwd: root, stdio: 'inherit' }
+    { cwd: root, stdio: 'inherit', env }
   );
-}
-
-function binaryPath() {
-  const metadata = JSON.parse(
-    execFileSync(
-      'cargo',
-      [
-        'metadata',
-        '--no-deps',
-        '--format-version',
-        '1',
-        '--manifest-path',
-        'src/main/Cargo.toml',
-      ],
-      { cwd: root, encoding: 'utf8' }
-    )
-  );
-  return path.join(metadata.target_directory, 'debug', BINARY);
 }
 
 async function shutdownChild(binary, child, env) {
@@ -341,7 +325,7 @@ export async function drive(options) {
   const scenario = SCENARIOS[options.scenario];
   const timeoutMs = options.timeoutMs ?? scenario.timeoutMs;
   if (options.build) await build();
-  const binary = binaryPath();
+  const binary = path.join(cargoTargetDir(root), 'debug', BINARY);
   if (!fs.existsSync(binary))
     throw new Error(`${binary} does not exist; drop --no-build`);
 

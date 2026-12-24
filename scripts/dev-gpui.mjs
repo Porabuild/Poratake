@@ -1,15 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { runDevSession } from './dev-session.mjs';
 
-const contract = spawnSync(
-  process.execPath,
-  ['scripts/generate-daemon-contract.mjs', '--check'],
-  { stdio: 'inherit' }
-);
-if (contract.status !== 0) {
-  process.exit(contract.status ?? 1);
-}
-
 const baconVersion = spawnSync('bacon', ['--version'], { encoding: 'utf8' });
 if (baconVersion.error?.code === 'ENOENT') {
   console.error(

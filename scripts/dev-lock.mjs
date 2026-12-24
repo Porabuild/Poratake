@@ -39,7 +39,7 @@ const getProcessIdentity = pid => {
   return output.trim() || null;
 };
 
-const isAlive = pid => {
+export const isAlive = pid => {
   try {
     process.kill(pid, 0);
     return true;
@@ -274,19 +274,21 @@ export const isPoratakeDevCommand = (root, command) => {
   const normalizedRoot = root.replaceAll('\\', '/').toLowerCase();
   const normalizedCommand = command.replaceAll('\\', '/').toLowerCase();
 
-  if (!normalizedCommand.includes(normalizedRoot)) return false;
-
-  if (normalizedCommand.includes('/scripts/dev-gpui.mjs')) return true;
-  if (normalizedCommand.includes('/poratake-daemon')) return true;
-  if (normalizedCommand.includes('/poratake-gpui')) return true;
-  if (
-    normalizedCommand.includes('cargo') &&
-    normalizedCommand.includes('/src/main/app-gpui/')
-  ) {
+  if (normalizedCommand.includes(`${normalizedRoot}/scripts/dev-gpui.mjs`)) {
     return true;
   }
 
-  return false;
+  return normalizedCommand
+    .split(`${normalizedRoot}/src/main/`)
+    .slice(1)
+    .some(
+      relativePath =>
+        /^(target|daemon)\/([^\s"']+\/)?poratake-(daemon|gpui)/.test(
+          relativePath
+        ) ||
+        (normalizedCommand.includes('cargo') &&
+          relativePath.startsWith('app-gpui/'))
+    );
 };
 
 const listWindowsPids = root =>

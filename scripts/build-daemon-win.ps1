@@ -4,7 +4,7 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $projectRoot = Split-Path -Parent $scriptDir
 $daemonDir = Join-Path $projectRoot 'src\main\daemon-win'
 $outputFile = Join-Path $projectRoot 'src\main\daemon\poratake-daemon.exe'
-$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $projectRoot 'src\main\target' }
+$targetDir = Join-Path $projectRoot 'src\main\target'
 $hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
 $arch = if ($env:PORATAKE_WIN_ARCH) { $env:PORATAKE_WIN_ARCH } else { $hostArch }
 
@@ -32,7 +32,7 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-cargo build --release --target $rustTarget --manifest-path (Join-Path $daemonDir 'Cargo.toml')
+cargo build --release --target $rustTarget --target-dir $targetDir --manifest-path (Join-Path $daemonDir 'Cargo.toml')
 if ($LASTEXITCODE -ne 0) {
     Write-Host 'Error: cargo build failed' -ForegroundColor Red
     exit 1

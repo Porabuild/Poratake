@@ -101,7 +101,7 @@ jobs:
             windows=true
           fi
 
-          if [ "$windows" = "true" ] || has_match '^(scripts/parity/|scripts/(drive|dev-session|dev-lock)\.mjs$)'; then
+          if [ "$windows" = "true" ] || has_match '^(scripts/parity/|scripts/(build-seed|cargo-target|drive|dev-session|dev-lock)\.mjs$)'; then
             windows_e2e=true
           fi
 

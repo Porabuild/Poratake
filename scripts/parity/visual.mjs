@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { privateCargoEnv } from '../cargo-target.mjs';
 import { PROFILE_TIMEOUT_MINUTES, runVisualProfile } from './visual-runner.mjs';
 
 const root = path.resolve(import.meta.dirname, '../..');
@@ -55,7 +56,12 @@ const build = spawnSync(
     'poratake-gpui/parity',
     '--message-format=json-render-diagnostics',
   ],
-  { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }
+  {
+    cwd: root,
+    encoding: 'utf8',
+    env: privateCargoEnv(root),
+    stdio: ['ignore', 'pipe', 'inherit'],
+  }
 );
 if (build.error) throw build.error;
 if (build.status !== 0) process.exit(build.status ?? 1);

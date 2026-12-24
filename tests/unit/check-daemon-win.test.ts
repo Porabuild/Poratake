@@ -123,6 +123,23 @@ describe('Windows native rust check', () => {
     expect(runRustChecks({ platform: 'win32', spawn, ci: 'true' })).toBe(1);
   });
 
+  it('leaves cargo-deny out when no dependency changed', () => {
+    const spawn = vi.fn(() => ({ status: 0 }));
+
+    expect(
+      runRustChecks({
+        platform: 'win32',
+        spawn,
+        ci: 'true',
+        dependencies: false,
+      })
+    ).toBe(0);
+
+    const subcommands = spawn.mock.calls.map(call => call[1][0]);
+    expect(subcommands).not.toContain('deny');
+    expect(subcommands).toContain('clippy');
+  });
+
   it('bans smol::Timer::after in Clippy config and GPUI sources', () => {
     const clippy = fs.readFileSync(
       path.join(process.cwd(), 'clippy.toml'),

@@ -80,9 +80,30 @@ how vendored patches must be forward-ported during GPUI upgrades.
 bun run dev:gpui
 ```
 
-Rebuild the daemon whenever you change anything under `src/main/daemon/` on
-macOS, `src/main/daemon-win/` on Windows, or `src/main/daemon-linux/` on Linux.
-Use `bun run build-daemon-win` for the Windows daemon.
+The command builds the platform daemon before it starts the app. Restart it
+after you change anything under `src/main/daemon/` on macOS,
+`src/main/daemon-win/` on Windows, or `src/main/daemon-linux/` on Linux.
+On Windows and Linux it uses the dev profile. `bun run build-daemon-win` builds
+the optimized Windows daemon.
+
+### Working in several worktrees
+
+Each worktree builds into its own `src/main/target`. Expect 3 to 9 GB per
+worktree. `.cargo/config.toml` keeps Cargo's intermediate files there, because
+worktrees that share them can link each other's code without a warning. Leave
+`CARGO_TARGET_DIR` unset. The Bun scripts ignore it, but `cargo` commands you
+type yourself still write their final executables to that folder. A script that
+builds into its own clean folder must set `CARGO_BUILD_BUILD_DIR` as well as
+`--target-dir`.
+
+`bun run dev`, `bun run drive`, and `bun run test:daemon-win` copy compiled
+crates.io dependencies from another worktree with the same Rust toolchain when
+the new worktree has no build yet.
+
+Dev builds share one profile and run as a single instance, so starting the app
+in a second worktree hands over to the one that is already running. To run both,
+set `PORATAKE_CONFIG_DIR` to a different folder for each. `bun run drive` always
+uses its own profile.
 
 ### Testing auto-update in dev
 
@@ -102,6 +123,10 @@ manager.
 ```bash
 bun run checks
 ```
+
+While you work, `bun run check:changed` skips the checks that your changes since
+`origin/main` cannot affect. It prints what it skipped. CI still runs the full
+suite.
 
 Write tests for new features and bug fixes. Run Cargo tests and Clippy against
 the affected crates in `src/main/Cargo.toml`. The Checks workflow also runs the
