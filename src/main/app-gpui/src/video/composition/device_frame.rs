@@ -1,6 +1,6 @@
-use tiny_skia::{Color, FillRule, LineJoin, Stroke};
+use tiny_skia::{Color, FillRule, LineJoin, Pixmap, Stroke};
 
-use crate::render::canvas::{rounded_rect_path, Canvas, Shadow};
+use crate::render::canvas::{rounded_rect_path, Canvas, Shadow, ShadowCache};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceType {
@@ -103,34 +103,75 @@ pub fn calculate_layout(video_width: f64, video_height: f64) -> Layout {
     }
 }
 
-pub fn render(
-    canvas: &mut Canvas,
+struct Body {
     layout: Layout,
-    offset_x: f64,
-    offset_y: f64,
-    shadow: Option<Shadow>,
-) {
-    let config = match layout.device_type {
+    pixels: Pixmap,
+    shadows: ShadowCache,
+}
+
+#[derive(Default)]
+pub struct Renderer {
+    body: Option<Body>,
+}
+
+impl Renderer {
+    pub fn render(
+        &mut self,
+        canvas: &mut Canvas,
+        layout: Layout,
+        offset_x: f64,
+        offset_y: f64,
+        shadow: Option<Shadow>,
+    ) {
+        if self.body.as_ref().is_none_or(|body| body.layout != layout) {
+            self.body = render_body(layout).map(|pixels| Body {
+                layout,
+                pixels,
+                shadows: ShadowCache::default(),
+            });
+        }
+        let Some(body) = self.body.as_mut() else {
+            return;
+        };
+        canvas.save();
+        canvas.set_shadow(shadow);
+        canvas.draw_pixmap_with_shadow_cache(
+            body.pixels.as_ref(),
+            (offset_x - button_pad(layout)) as f32,
+            offset_y as f32,
+            &mut body.shadows,
+        );
+        canvas.restore();
+    }
+}
+
+fn device_config(device_type: DeviceType) -> DeviceConfig {
+    match device_type {
         DeviceType::Ipad => IPAD,
         DeviceType::Iphone => IPHONE,
-    };
+    }
+}
 
+fn button_pad(layout: Layout) -> f64 {
+    let config = device_config(layout.device_type);
+    (layout.frame_width * config.side_button_width_ratio).round() / 2.0
+}
+
+fn render_body(layout: Layout) -> Option<Pixmap> {
+    let config = device_config(layout.device_type);
     let padded_width = (layout.frame_width + layout.frame_width * config.side_button_width_ratio)
         .ceil()
         .max(1.0) as u32;
     let padded_height = layout.frame_height.max(1.0) as u32;
-    let Some(mut frame) = Canvas::new(padded_width, padded_height) else {
-        return;
-    };
+    let mut frame = Canvas::new(padded_width, padded_height)?;
 
     let device_corner_radius =
         (layout.frame_width.max(layout.frame_height) * config.device_corner_ratio).round();
     let screen_corner_radius =
         (layout.frame_width.max(layout.frame_height) * config.screen_corner_ratio).round();
-    let button_pad = (layout.frame_width * config.side_button_width_ratio).round() / 2.0;
 
     frame.save();
-    frame.translate(button_pad as f32, 0.0);
+    frame.translate(button_pad(layout) as f32, 0.0);
     draw_body(
         &mut frame,
         layout.frame_width,
@@ -157,17 +198,7 @@ pub fn render(
     }
     frame.restore();
 
-    let body = frame.into_pixmap();
-    canvas.save();
-    canvas.set_shadow(shadow);
-    canvas.draw_pixmap(
-        body.as_ref(),
-        (offset_x - button_pad) as f32,
-        offset_y as f32,
-        padded_width as f32,
-        padded_height as f32,
-    );
-    canvas.restore();
+    Some(frame.into_pixmap())
 }
 
 fn draw_body(canvas: &mut Canvas, width: f64, height: f64, corner_radius: f64) {
@@ -313,7 +344,7 @@ mod tests {
     fn the_screen_cutout_is_transparent_in_the_body() {
         let mut canvas = Canvas::new(240, 480).expect("canvas");
         let layout = calculate_layout(200.0, 440.0);
-        render(&mut canvas, layout, 0.0, 0.0, None);
+        Renderer::default().render(&mut canvas, layout, 0.0, 0.0, None);
 
         let alpha_at = |x: u32, y: u32| {
             let index = ((y * canvas.width() + x) * 4 + 3) as usize;
@@ -322,5 +353,38 @@ mod tests {
         // The middle of the screen is punched out; the bezel is not.
         assert_eq!(alpha_at(120, 240), 0);
         assert!(alpha_at(120, 2) > 0);
+    }
+
+    #[test]
+    fn a_reused_frame_matches_a_fresh_one_across_layouts_and_shadows() {
+        let mut reused = Renderer::default();
+        let shadow = |offset_y| {
+            Some(Shadow {
+                color: Color::from_rgba8(0, 0, 0, 128),
+                blur: 12.0,
+                offset_x: 0.0,
+                offset_y,
+            })
+        };
+        for (width, height, x, scale, shadow) in [
+            (200.0, 440.0, 20.0, 1.0, shadow(4.0)),
+            (200.0, 440.0, 20.0, 1.0, shadow(4.0)),
+            (200.0, 440.0, 31.0, 1.0, shadow(4.0)),
+            (200.0, 440.0, 20.0, 1.3, shadow(9.0)),
+            (300.0, 200.0, 20.0, 1.0, shadow(4.0)),
+            (300.0, 200.0, 20.0, 1.0, None),
+            (200.0, 440.0, 20.0, 1.0, shadow(4.0)),
+        ] {
+            let layout = calculate_layout(width, height);
+            let draw = |renderer: &mut Renderer| {
+                let mut canvas = Canvas::new(360, 500).unwrap();
+                canvas.scale(scale, scale);
+                renderer.render(&mut canvas, layout, x, 15.0, shadow);
+                canvas.into_pixmap()
+            };
+            let actual = draw(&mut reused);
+            let expected = draw(&mut Renderer::default());
+            assert_eq!(actual.data(), expected.data(), "{width}x{height} at {x}");
+        }
     }
 }

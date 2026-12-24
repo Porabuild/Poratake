@@ -1,6 +1,6 @@
 use tiny_skia::{BlendMode, Color, FillRule, PixmapRef, Rect};
 
-use crate::render::canvas::{rounded_rect_path, Canvas, PathShadowCache};
+use crate::render::canvas::{rounded_rect_path, Canvas, ShadowCache};
 use crate::video::composition::segments::{map_timeline_to_video_time, VideoSegment};
 use crate::video::composition::wallpaper::shadow_config;
 use crate::video::composition::zoom::Position;
@@ -531,7 +531,7 @@ pub(super) fn render(
     timeline_time: f64,
     source: PixmapRef<'_>,
     config: &RenderConfig<'_>,
-    shadows: &mut PathShadowCache,
+    shadows: &mut ShadowCache,
 ) {
     if !config.camera_style.visible || config.camera_style.normalized_layout_mode() == "screen-only"
     {
@@ -588,7 +588,7 @@ pub(super) fn render_in_layout(
     offset_y: f64,
     alpha: f64,
     style: &CameraStyle,
-    shadows: &mut PathShadowCache,
+    shadows: &mut ShadowCache,
 ) {
     if source.width() == 0
         || source.height() == 0
@@ -675,7 +675,7 @@ fn render_shadow(
     top: f64,
     layout: Layout,
     shadow: f64,
-    shadows: &mut PathShadowCache,
+    shadows: &mut ShadowCache,
 ) {
     let Some(shadow) = shadow_config(shadow) else {
         return;
@@ -892,7 +892,7 @@ mod tests {
                 offset_y: 0.0,
                 zoom: None,
             },
-            &mut PathShadowCache::default(),
+            &mut ShadowCache::default(),
         );
         let layout = calculate_layout(&settings, 400.0, 400.0, None);
         let x = (layout.left + layout.width / 2.0) as u32;
