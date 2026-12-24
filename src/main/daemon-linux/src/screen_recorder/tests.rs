@@ -2,11 +2,11 @@ use super::ffmpeg::*;
 use super::pump::*;
 use super::session::*;
 use super::*;
-use crate::recording_tracks::{Track, TrackKind};
+use crate::recording_tracks::{Track, TrackKind, spawn_track};
 use crate::video_pipeline::missed_frame_slots;
 use image::Rgba;
+use poratake_daemon_common::contract::ScreenRecorderCapabilities;
 use poratake_daemon_common::ffmpeg;
-use std::io::Write;
 use std::process::Child;
 use std::process::{Command, Stdio};
 

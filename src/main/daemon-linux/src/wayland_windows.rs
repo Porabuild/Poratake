@@ -100,7 +100,7 @@ fn has_sway() -> bool {
     non_empty(std::env::var_os("SWAYSOCK").as_deref())
 }
 
-#[cfg(any(feature = "wayland", test))]
+#[cfg(feature = "wayland")]
 pub fn is_supported() -> bool {
     has_hyprland() || has_sway()
 }
@@ -148,7 +148,7 @@ pub fn window_bounds(window_id: i64) -> Option<CaptureRect> {
     )
 }
 
-#[cfg(any(feature = "wayland", test))]
+#[cfg(feature = "wayland")]
 pub fn active_window_bounds(excluded_pids: &[u32]) -> Option<CaptureRect> {
     let own_pid = std::process::id();
     if has_hyprland() {
