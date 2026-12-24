@@ -2060,6 +2060,92 @@ fn video_thumbnail_decodes_cover_the_card_at_every_aspect_ratio() {
 }
 
 #[test]
+fn video_thumbnail_initial_max_size_bounds_4k_frames() {
+    let initial = super::video_thumbnail_initial_max_size();
+    let (decoded_width, decoded_height) =
+        crate::video::decoder::resolve_decode_dimensions(3840, 2160, Some(initial));
+    assert!(decoded_width < 3840 && decoded_height < 2160);
+    assert!(f64::from(decoded_width) >= f64::from(PREVIEW_WIDTH));
+    assert!(f64::from(decoded_height) >= f64::from(PREVIEW_HEIGHT));
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(target_os = "macos", ignore = "requires development FFmpeg")]
+#[test]
+fn quick_video_export_completes_when_uncancelled() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("take.poratake");
+    std::fs::create_dir_all(&project).unwrap();
+    let recording = crate::video::project::recording_video_path(&project);
+    let mut encoder = crate::video::encoder::Encoder::create(
+        &recording,
+        crate::video::encoder::Settings {
+            width: 160,
+            height: 90,
+            frame_rate: 12,
+            bitrate: 1_000_000,
+            has_audio: false,
+        },
+    )
+    .unwrap();
+    for _ in 0..12 {
+        encoder
+            .write_frame([40u8, 120, 220, 255].repeat(160 * 90))
+            .unwrap();
+    }
+    encoder.finish().unwrap();
+
+    let progress = Arc::new(AtomicU32::new(0));
+    let (progress_changed, _progress_changes) = smol::channel::bounded(1);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (result, cancelled) =
+        super::run_quick_video_export(project, progress, progress_changed, cancel);
+    assert!(!cancelled);
+    let output = result.expect("uncancelled quick export should succeed");
+    assert!(output.is_file());
+    assert!(std::fs::metadata(&output).unwrap().len() > 0);
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(target_os = "macos", ignore = "requires development FFmpeg")]
+#[test]
+fn quick_video_export_aborts_when_cancelled_and_cleans_output() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("take.poratake");
+    std::fs::create_dir_all(&project).unwrap();
+    let recording = crate::video::project::recording_video_path(&project);
+    let mut encoder = crate::video::encoder::Encoder::create(
+        &recording,
+        crate::video::encoder::Settings {
+            width: 160,
+            height: 90,
+            frame_rate: 12,
+            bitrate: 1_000_000,
+            has_audio: false,
+        },
+    )
+    .unwrap();
+    for _ in 0..24 {
+        encoder
+            .write_frame([220u8, 80, 40, 255].repeat(160 * 90))
+            .unwrap();
+    }
+    encoder.finish().unwrap();
+
+    let (state, _) =
+        crate::windows::video_editor::model::load_state_with_camera_segments_presence(&project);
+    let expected_output = crate::video::export::default_output_path(&project, &state);
+    let progress = Arc::new(AtomicU32::new(0));
+    let (progress_changed, _progress_changes) = smol::channel::bounded(1);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (result, cancelled) =
+        super::run_quick_video_export(project, progress, progress_changed, cancel);
+    assert!(cancelled);
+    assert!(result.is_err() || !expected_output.exists());
+    assert!(!expected_output.exists());
+}
+
+#[test]
 fn a_decoded_frame_cover_fits_the_thumbnail() {
     let frame = crate::video::decoder::DecodedFrame {
         width: 4,

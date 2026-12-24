@@ -29,24 +29,31 @@ pub fn decode(path: &Path) -> Option<Pcm> {
     (ok && !samples.is_empty()).then_some(samples)
 }
 
-pub(crate) fn encode_wav(samples: &[i16], sample_rate: u32, channels: u16) -> Vec<u8> {
-    let data_len = (samples.len() * 2) as u32;
+pub(crate) fn encode_wav_header(data_len: u32, sample_rate: u32, channels: u16) -> [u8; 44] {
     let byte_rate = sample_rate * u32::from(channels) * 2;
     let block_align = channels * 2;
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&(36u32.saturating_add(data_len)).to_le_bytes());
+    header[8..12].copy_from_slice(b"WAVE");
+    header[12..16].copy_from_slice(b"fmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes());
+    header[22..24].copy_from_slice(&channels.to_le_bytes());
+    header[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    header[32..34].copy_from_slice(&block_align.to_le_bytes());
+    header[34..36].copy_from_slice(&16u16.to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_len.to_le_bytes());
+    header
+}
+
+#[cfg(test)]
+pub(crate) fn encode_wav(samples: &[i16], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
     let mut bytes = Vec::with_capacity(44 + data_len as usize);
-    bytes.extend_from_slice(b"RIFF");
-    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
-    bytes.extend_from_slice(b"WAVE");
-    bytes.extend_from_slice(b"fmt ");
-    bytes.extend_from_slice(&16u32.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&channels.to_le_bytes());
-    bytes.extend_from_slice(&sample_rate.to_le_bytes());
-    bytes.extend_from_slice(&byte_rate.to_le_bytes());
-    bytes.extend_from_slice(&block_align.to_le_bytes());
-    bytes.extend_from_slice(&16u16.to_le_bytes());
-    bytes.extend_from_slice(b"data");
-    bytes.extend_from_slice(&data_len.to_le_bytes());
+    bytes.extend_from_slice(&encode_wav_header(data_len, sample_rate, channels));
     for sample in samples {
         bytes.extend_from_slice(&sample.to_le_bytes());
     }
@@ -293,42 +300,166 @@ fn hann_window(length: usize) -> Vec<f32> {
         .collect()
 }
 
-pub fn time_stretch(samples: &[i16], speed: f64) -> Pcm {
+const STRETCH_READ_CHUNK_FRAMES: usize = 8192;
+
+pub(crate) fn time_stretch_streaming(
+    total_source_frames: usize,
+    speed: f64,
+    mut read_source: impl FnMut(usize, &mut [i16]),
+    mut on_output: impl FnMut(&[i16]) -> bool,
+) -> bool {
     let speed = speed.clamp(0.05, 20.0);
-    let total = frames(samples);
-    if total == 0 || (speed - 1.0).abs() <= f64::EPSILON {
-        return samples.to_vec();
+    if total_source_frames == 0 {
+        return true;
+    }
+    if (speed - 1.0).abs() <= f64::EPSILON {
+        let mut buf = vec![0_i16; STRETCH_READ_CHUNK_FRAMES * FRAME_SIZE];
+        let mut offset = 0usize;
+        while offset < total_source_frames {
+            let take = (total_source_frames - offset).min(STRETCH_READ_CHUNK_FRAMES);
+            let slice = &mut buf[..take * FRAME_SIZE];
+            read_source(offset, slice);
+            if !on_output(slice) {
+                return false;
+            }
+            offset += take;
+        }
+        return true;
     }
 
-    let window = STRETCH_WINDOW_FRAMES.min(total.max(1));
+    let window = STRETCH_WINDOW_FRAMES.min(total_source_frames.max(1));
     let overlap = STRETCH_OVERLAP_FRAMES.min(window.saturating_sub(1));
     let hop_out = window - overlap;
-    let output_frames = ((total as f64) / speed).round().max(1.0) as usize;
+    let output_frames = ((total_source_frames as f64) / speed).round().max(1.0) as usize;
 
-    let mut output = vec![0.0_f32; output_frames * FRAME_SIZE];
-    let mut weights = vec![0.0_f32; output_frames];
     let full_window = hann_window(window);
     let mut tail_window = Vec::new();
+
+    struct SlidingSource<F> {
+        in_buf: Vec<i16>,
+        in_start: usize,
+        in_frames: usize,
+        total_source_frames: usize,
+        read_source: F,
+    }
+
+    impl<F: FnMut(usize, &mut [i16])> SlidingSource<F> {
+        fn ensure(&mut self, keep_from: usize, need_end: usize) {
+            let keep_from = keep_from.min(self.total_source_frames);
+            let need_end = need_end.min(self.total_source_frames);
+            if keep_from > self.in_start {
+                let drop_frames = (keep_from - self.in_start).min(self.in_frames);
+                if drop_frames > 0 {
+                    let remaining = self.in_frames - drop_frames;
+                    self.in_buf
+                        .copy_within(drop_frames * FRAME_SIZE..self.in_frames * FRAME_SIZE, 0);
+                    self.in_frames = remaining;
+                    self.in_buf.truncate(remaining * FRAME_SIZE);
+                    self.in_start += drop_frames;
+                }
+                if self.in_frames == 0 {
+                    self.in_start = keep_from;
+                }
+            }
+            let current_end = self.in_start + self.in_frames;
+            if current_end < need_end {
+                let target_end =
+                    (need_end + STRETCH_READ_CHUNK_FRAMES).min(self.total_source_frames);
+                let add_frames = target_end - current_end;
+                let old_len = self.in_frames * FRAME_SIZE;
+                let new_len = (self.in_frames + add_frames) * FRAME_SIZE;
+                self.in_buf.resize(new_len, 0);
+                (self.read_source)(current_end, &mut self.in_buf[old_len..new_len]);
+                self.in_frames += add_frames;
+            }
+        }
+    }
+
+    let mut source = SlidingSource {
+        in_buf: Vec::new(),
+        in_start: 0,
+        in_frames: 0,
+        total_source_frames,
+        read_source,
+    };
+
+    let mut output = vec![0.0_f32; window * FRAME_SIZE];
+    let mut weights = vec![0.0_f32; window];
+    let mut out_chunk = Vec::with_capacity(hop_out.max(1) * FRAME_SIZE);
+
+    let mut flush_frames = |count: usize,
+                            output: &mut Vec<f32>,
+                            weights: &mut Vec<f32>,
+                            out_chunk: &mut Vec<i16>|
+     -> bool {
+        if count == 0 {
+            return true;
+        }
+        out_chunk.clear();
+        for frame in 0..count {
+            let weight = weights[frame].max(0.0001);
+            for channel in 0..FRAME_SIZE {
+                let value = output[frame * FRAME_SIZE + channel] / weight;
+                out_chunk.push(value.clamp(i16::MIN as f32, i16::MAX as f32) as i16);
+            }
+        }
+        if !on_output(out_chunk) {
+            return false;
+        }
+        let rem = window - count;
+        output.copy_within(count * FRAME_SIZE..window * FRAME_SIZE, 0);
+        output[rem * FRAME_SIZE..].fill(0.0);
+        weights.copy_within(count..window, 0);
+        weights[rem..].fill(0.0);
+        true
+    };
 
     let mut previous = None;
     let mut write = 0usize;
     while write < output_frames {
         let expected = (write as f64 * speed).round() as usize;
-        if expected >= total {
+        if expected >= total_source_frames {
             break;
         }
-        let read = previous.map_or(expected, |previous| {
-            let minimum = if speed >= 1.0 { previous } else { 0 };
-            aligned_start(
-                samples,
-                previous + hop_out,
-                expected,
-                overlap,
-                minimum,
-                previous,
-            )
+        let first = expected.saturating_sub(STRETCH_SEARCH_FRAMES);
+        let keep_from = previous
+            .map_or(first, |prev| first.min(prev))
+            .max(source.in_start);
+        let max_search_end = expected
+            .saturating_add(STRETCH_SEARCH_FRAMES)
+            .saturating_add(window);
+        let max_ref_end = previous.map_or(0, |prev| {
+            prev.saturating_add(hop_out).saturating_add(overlap)
         });
-        let length = window.min(total - read).min(output_frames - write);
+        let max_prev_end = previous.map_or(0, |prev| prev.saturating_add(window));
+        source.ensure(keep_from, max_search_end.max(max_ref_end).max(max_prev_end));
+
+        let local_total = source.in_frames;
+        let local_expected = expected.saturating_sub(source.in_start);
+        let read = previous.map_or(expected, |prev| {
+            let local_prev = prev.saturating_sub(source.in_start);
+            let local_ref = local_prev + hop_out;
+            let local_min = if speed >= 1.0 { local_prev } else { 0 };
+            if overlap == 0
+                || local_ref + overlap > local_total
+                || prev + hop_out + overlap > total_source_frames
+                || expected + overlap > total_source_frames
+            {
+                return expected.max(prev).min(total_source_frames - 1);
+            }
+            let local_read = aligned_start(
+                &source.in_buf[..local_total * FRAME_SIZE],
+                local_ref,
+                local_expected,
+                overlap,
+                local_min,
+                local_prev,
+            );
+            source.in_start + local_read
+        });
+        let length = window
+            .min(total_source_frames - read)
+            .min(output_frames - write);
         let envelopes = if length == window {
             full_window.as_slice()
         } else {
@@ -337,26 +468,57 @@ pub fn time_stretch(samples: &[i16], speed: f64) -> Pcm {
             }
             tail_window.as_slice()
         };
+        let local_read = read.saturating_sub(source.in_start);
+        source.ensure(source.in_start, read + length);
         for (frame, &envelope) in envelopes.iter().enumerate() {
-            let source = (read + frame) * FRAME_SIZE;
-            let target = (write + frame) * FRAME_SIZE;
+            let src = (local_read + frame) * FRAME_SIZE;
+            let target = frame * FRAME_SIZE;
             for channel in 0..FRAME_SIZE {
-                output[target + channel] += samples[source + channel] as f32 * envelope;
+                output[target + channel] += source.in_buf[src + channel] as f32 * envelope;
             }
-            weights[write + frame] += envelope;
+            weights[frame] += envelope;
+        }
+        let emit = hop_out.min(output_frames - write);
+        if !flush_frames(emit, &mut output, &mut weights, &mut out_chunk) {
+            return false;
         }
         previous = Some(read);
-        write += hop_out;
+        write += emit;
     }
 
-    let mut result: Pcm = Vec::with_capacity(output_frames * FRAME_SIZE);
-    for frame in 0..output_frames {
-        let weight = weights[frame].max(0.0001);
-        for channel in 0..FRAME_SIZE {
-            let value = output[frame * FRAME_SIZE + channel] / weight;
-            result.push(value.clamp(i16::MIN as f32, i16::MAX as f32) as i16);
+    let mut remaining = output_frames.saturating_sub(write);
+    while remaining > 0 {
+        let take = remaining.min(window);
+        if !flush_frames(take, &mut output, &mut weights, &mut out_chunk) {
+            return false;
         }
+        remaining -= take;
     }
+    true
+}
+
+#[cfg(test)]
+pub fn time_stretch(samples: &[i16], speed: f64) -> Pcm {
+    let speed = speed.clamp(0.05, 20.0);
+    let total = frames(samples);
+    if total == 0 || (speed - 1.0).abs() <= f64::EPSILON {
+        return samples.to_vec();
+    }
+    let output_frames = ((total as f64) / speed).round().max(1.0) as usize;
+    let mut result = Vec::with_capacity(output_frames * FRAME_SIZE);
+    time_stretch_streaming(
+        total,
+        speed,
+        |start_frame, out| {
+            let start = start_frame * FRAME_SIZE;
+            let end = start + out.len();
+            out.copy_from_slice(&samples[start..end]);
+        },
+        |chunk| {
+            result.extend_from_slice(chunk);
+            true
+        },
+    );
     result
 }
 
@@ -582,6 +744,7 @@ pub fn apply_voice_clarity_pcm(samples: &mut [f32], sample_rate: u32, channels: 
     filter.process(samples);
 }
 
+#[cfg(test)]
 pub fn apply_voice_clarity_i16(samples: &mut [i16], sample_rate: u32, channels: usize) {
     if samples.is_empty() || sample_rate == 0 || channels == 0 {
         return;
@@ -1752,5 +1915,35 @@ mod tests {
             after_peak < before_peak / 3,
             "before={before_peak}, after={after_peak}"
         );
+    }
+
+    #[test]
+    fn streaming_time_stretch_matches_across_speeds() {
+        let samples: Pcm = (0..48_000)
+            .flat_map(|i| {
+                let t = i as f64 / f64::from(AUDIO_SAMPLE_RATE);
+                let l = ((t * 220.0 * std::f64::consts::TAU).sin() * 14_000.0) as i16;
+                let r = ((t * 330.0 * std::f64::consts::TAU).sin() * 10_000.0) as i16;
+                [l, r]
+            })
+            .collect();
+        for speed in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
+            let expected = time_stretch(&samples, speed);
+            let mut streamed = Vec::new();
+            let ok = time_stretch_streaming(
+                samples.len() / FRAME_SIZE,
+                speed,
+                |start, out| {
+                    let s = start * FRAME_SIZE;
+                    out.copy_from_slice(&samples[s..s + out.len()]);
+                },
+                |chunk| {
+                    streamed.extend_from_slice(chunk);
+                    true
+                },
+            );
+            assert!(ok);
+            assert_eq!(streamed, expected, "speed={speed}");
+        }
     }
 }

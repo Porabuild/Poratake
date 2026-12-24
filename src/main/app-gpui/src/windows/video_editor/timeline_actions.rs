@@ -521,16 +521,28 @@ impl VideoEditorWindow {
             .set_title("Add Music")
             .add_filter("Audio Files", &crate::video::music::SUPPORTED_EXTENSIONS)
             .set_parent(window);
-        self.choose_file(dialog, cx, move |this, source, cx| {
-            match crate::video::music::add(&project, &source, timeline_start) {
-                Ok(track) => {
-                    this.accept_music_track(&project, track, cx);
-                }
-                Err(error) => {
-                    crate::windows::toast::Toast::show(cx, "Could not add music", &error);
-                }
-            }
-            cx.notify();
+        self.choose_file(dialog, cx, move |_this, source, cx| {
+            cx.spawn(async move |entity, cx| {
+                let background_project = project.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::video::music::add(&background_project, &source, timeline_start)
+                    })
+                    .await;
+                let _ = entity.update(cx, |this, cx| {
+                    match result {
+                        Ok(track) => {
+                            this.accept_music_track(&project, track, cx);
+                        }
+                        Err(error) => {
+                            crate::windows::toast::Toast::show(cx, "Could not add music", &error);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         });
     }
 

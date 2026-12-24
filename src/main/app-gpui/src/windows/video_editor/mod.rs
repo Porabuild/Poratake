@@ -226,6 +226,7 @@ pub struct VideoEditorWindow {
     transcription: TranscriptionStatus,
     transcription_model: String,
     transcription_prompt: String,
+    transcription_cancel: Option<Arc<crate::video::transcription::CancelSignal>>,
     prompt_field: Entity<herogpui::components::InputState>,
     rename_field: Entity<herogpui::components::InputState>,
     rename_error: Option<SharedString>,
@@ -532,6 +533,7 @@ impl VideoEditorWindow {
             transcription: TranscriptionStatus::Idle,
             transcription_model: "base".to_string(),
             transcription_prompt: String::new(),
+            transcription_cancel: None,
             prompt_field: cx.new(|cx| herogpui::components::InputState::new(cx)),
             rename_field,
             rename_error: None,
@@ -588,6 +590,12 @@ impl VideoEditorWindow {
 
 impl Drop for VideoEditorWindow {
     fn drop(&mut self) {
+        if let Some(cancel) = self.transcription_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(flag) = self.keyboard_demo.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
         let saved = self.flush_pending_state();
         self.source = None;
         self.preview_image = None;

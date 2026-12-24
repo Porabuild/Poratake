@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use tiny_skia::{Color, FillRule, LineJoin, Pixmap, Stroke};
 
 use crate::render::canvas::{rounded_rect_path, Canvas, Shadow, ShadowCache};
@@ -103,18 +105,30 @@ pub fn calculate_layout(video_width: f64, video_height: f64) -> Layout {
     }
 }
 
+#[derive(Clone)]
 struct Body {
     layout: Layout,
-    pixels: Pixmap,
+    pixels: Arc<Pixmap>,
     shadows: ShadowCache,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Renderer {
     body: Option<Body>,
 }
 
 impl Renderer {
+    #[cfg(test)]
+    pub(crate) fn shares_body(&self, other: &Self) -> bool {
+        match (&self.body, &other.body) {
+            (Some(a), Some(b)) => {
+                Arc::ptr_eq(&a.pixels, &b.pixels) && a.shadows.shares_entries(&b.shadows)
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     pub fn render(
         &mut self,
         canvas: &mut Canvas,
@@ -126,7 +140,7 @@ impl Renderer {
         if self.body.as_ref().is_none_or(|body| body.layout != layout) {
             self.body = render_body(layout).map(|pixels| Body {
                 layout,
-                pixels,
+                pixels: Arc::new(pixels),
                 shadows: ShadowCache::default(),
             });
         }
@@ -136,7 +150,7 @@ impl Renderer {
         canvas.save();
         canvas.set_shadow(shadow);
         canvas.draw_pixmap_with_shadow_cache(
-            body.pixels.as_ref(),
+            Pixmap::as_ref(&body.pixels),
             (offset_x - button_pad(layout)) as f32,
             offset_y as f32,
             &mut body.shadows,

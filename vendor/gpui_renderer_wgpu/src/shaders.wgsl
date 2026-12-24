@@ -1420,6 +1420,7 @@ struct PolychromeSprite {
     bounds: Bounds,
     content_mask: Bounds,
     corner_radii: Corners,
+    source_bounds: Bounds,
 }
 
 
@@ -1438,7 +1439,8 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     var out = PolySpriteVarying();
     let clipped = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
     out.position = to_device_position_impl(clipped.position);
-    out.tile_position = to_tile_position(clipped.unit_vertex, sprite.tile);
+    let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
+    out.tile_position = (sprite.source_bounds.origin + clipped.unit_vertex * sprite.source_bounds.size) / atlas_size;
     let simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
     out.sprite_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
     out.opacity = sprite.opacity;
@@ -1447,12 +1449,33 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
-    var color = textureSample(t_sprite, s_sprite, input.tile_position);
+    let sprite = load_poly_sprite(input.sprite_id & ~SIMPLE_PRIMITIVE_FLAG);
+    let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
+    let tile_origin = vec2<f32>(sprite.tile.bounds.origin);
+    let tile_size = vec2<f32>(sprite.tile.bounds.size);
+    let pixel_min = tile_origin;
+    let pixel_max = tile_origin + tile_size - vec2<f32>(1.0);
+    let pixel = clamp(input.tile_position * atlas_size - vec2<f32>(0.5), pixel_min, pixel_max);
+    let base = floor(pixel);
+    let weight = pixel - base;
+    let p00 = vec2<i32>(clamp(base, pixel_min, pixel_max));
+    let p11 = vec2<i32>(clamp(base + vec2<f32>(1.0), pixel_min, pixel_max));
+    var a = textureLoad(t_sprite, p00, 0);
+    var b = textureLoad(t_sprite, vec2<i32>(p11.x, p00.y), 0);
+    var c = textureLoad(t_sprite, vec2<i32>(p00.x, p11.y), 0);
+    var d = textureLoad(t_sprite, p11, 0);
+    a = vec4<f32>(a.rgb * a.a, a.a);
+    b = vec4<f32>(b.rgb * b.a, b.a);
+    c = vec4<f32>(c.rgb * c.a, c.a);
+    d = vec4<f32>(d.rgb * d.a, d.a);
+    var color = mix(mix(a, b, weight.x), mix(c, d, weight.x), weight.y);
+    if (color.a > 0.0) {
+        color = vec4<f32>(color.rgb / color.a, color.a);
+    }
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return blend_color(color, input.opacity);
     }
 
-    let sprite = load_poly_sprite(input.sprite_id);
     if (sprite.grayscale != 0u) {
         color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
     }

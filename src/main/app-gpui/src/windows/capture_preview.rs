@@ -1280,9 +1280,31 @@ fn pump_video_preview(cx: &mut App, id: u64) {
             }
             let video_path = crate::video::project::recording_video_path(&preview.path);
             cx.spawn(async move |entity, cx| {
+                let initial_max_size = video_thumbnail_initial_max_size();
                 let decoder = cx
                     .background_executor()
-                    .spawn(async move { crate::video::decoder::VideoDecoder::open(&video_path) })
+                    .spawn(async move {
+                        let decoder = crate::video::decoder::VideoDecoder::open_with_max_size(
+                            &video_path,
+                            Some(initial_max_size),
+                        )?;
+                        let info = decoder.info();
+                        let target_size = video_thumbnail_decode_size(info);
+                        let initial_resolved = crate::video::decoder::resolve_decode_dimensions(
+                            info.width,
+                            info.height,
+                            Some(initial_max_size),
+                        );
+                        let target_resolved = crate::video::decoder::resolve_decode_dimensions(
+                            info.width,
+                            info.height,
+                            target_size,
+                        );
+                        if target_resolved != initial_resolved {
+                            decoder.set_preview_max_size(target_size);
+                        }
+                        Some(decoder)
+                    })
                     .await;
                 let Some(decoder) = decoder else {
                     cx.update(|cx| apply_video_preview_frame(handle.into(), &entity, id, None, cx));
@@ -1442,6 +1464,12 @@ fn pump_video_preview(cx: &mut App, id: u64) {
     let _ = started;
 }
 
+fn video_thumbnail_initial_max_size() -> (u32, u32) {
+    let side =
+        (f64::from(PREVIEW_HEIGHT) * VIDEO_THUMBNAIL_OVERSAMPLING * (16.0 / 9.0)).ceil() as u32;
+    (side, side)
+}
+
 fn video_thumbnail_decode_size(info: crate::video::decoder::VideoInfo) -> Option<(u32, u32)> {
     if !info.is_valid() {
         return None;
@@ -1542,6 +1570,38 @@ fn video_thumbnails(
     Some((render_thumbnail(buffer), blurred))
 }
 
+fn run_quick_video_export(
+    project: PathBuf,
+    progress: Arc<AtomicU32>,
+    progress_changed: smol::channel::Sender<()>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) -> (Result<PathBuf, String>, bool) {
+    let (state, camera_segments_were_saved) =
+        crate::windows::video_editor::model::load_state_with_camera_segments_presence(&project);
+    let output = crate::video::export::default_output_path(&project, &state);
+    let result = crate::video::export::run_with_camera_segments_presence(
+        crate::video::export::Request {
+            project,
+            output,
+            state,
+        },
+        camera_segments_were_saved,
+        &mut |value| {
+            if store_export_progress(&progress, value) {
+                let _ = progress_changed.try_send(());
+            }
+        },
+        &|| cancel.load(Ordering::Relaxed),
+    );
+    let cancelled = cancel.load(Ordering::Relaxed);
+    if cancelled {
+        if let Ok(path) = &result {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    (result, cancelled)
+}
+
 fn start_video_export(
     id: u64,
     project: PathBuf,
@@ -1589,26 +1649,7 @@ fn start_video_export(
             .background_executor()
             .spawn({
                 let project = project.clone();
-                async move {
-                    let (state, camera_segments_were_saved) = crate::windows::video_editor::model::
-                        load_state_with_camera_segments_presence(&project);
-                    let output = crate::video::export::default_output_path(&project, &state);
-                    let result = crate::video::export::run_with_camera_segments_presence(
-                        crate::video::export::Request {
-                            project,
-                            output,
-                            state,
-                        },
-                        camera_segments_were_saved,
-                        &mut |value| {
-                            if store_export_progress(&progress, value) {
-                                let _ = progress_changed.try_send(());
-                            }
-                        },
-                        &|| !cancel.load(Ordering::Relaxed),
-                    );
-                    (result, cancel.load(Ordering::Relaxed))
-                }
+                async move { run_quick_video_export(project, progress, progress_changed, cancel) }
             })
             .await;
         cx.update(|cx| {

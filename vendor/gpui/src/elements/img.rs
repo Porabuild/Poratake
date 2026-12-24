@@ -897,15 +897,21 @@ mod tests {
                 .into_any_element()
         });
 
-        let (rendered_bounds, rendered_tile_bounds, scale_factor) = window.update(|window, _| {
-            let sprite = window
-                .rendered_frame
-                .scene
-                .polychrome_sprites
-                .last()
-                .expect("cover image should paint a sprite");
-            (sprite.bounds, sprite.tile.bounds, window.scale_factor())
-        });
+        let (rendered_bounds, rendered_tile_bounds, rendered_source_bounds, scale_factor) = window
+            .update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .expect("cover image should paint a sprite");
+                (
+                    sprite.bounds,
+                    sprite.tile.bounds,
+                    sprite.source_bounds,
+                    window.scale_factor(),
+                )
+            });
         assert_eq!(
             rendered_bounds,
             Bounds {
@@ -913,14 +919,15 @@ mod tests {
                 size: size(px(100.).scale(scale_factor), px(100.).scale(scale_factor)),
             }
         );
+        assert_eq!(rendered_tile_bounds, full_tile_bounds);
         assert_eq!(
             (
-                rendered_tile_bounds.origin.x.0 - full_tile_bounds.origin.x.0,
-                rendered_tile_bounds.origin.y.0 - full_tile_bounds.origin.y.0,
-                rendered_tile_bounds.size.width.0,
-                rendered_tile_bounds.size.height.0,
+                rendered_source_bounds.origin.x.0 - full_tile_bounds.origin.x.0 as f32,
+                rendered_source_bounds.origin.y.0 - full_tile_bounds.origin.y.0 as f32,
+                rendered_source_bounds.size.width.0,
+                rendered_source_bounds.size.height.0,
             ),
-            (50, 0, 100, 100),
+            (50.0, 0.0, 100.0, 100.0),
         );
     }
 

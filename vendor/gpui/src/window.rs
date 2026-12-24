@@ -5842,7 +5842,6 @@ impl Window {
                 content_mask,
                 tile,
                 opacity,
-                #[cfg(any(target_os = "macos", target_os = "ios", windows))]
                 source_bounds: tile.bounds.map(ScaledPixels::from),
             });
         }
@@ -6019,7 +6018,6 @@ impl Window {
 
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
-        #[cfg(any(target_os = "macos", target_os = "ios", windows))]
         let source_bounds = {
             let left = ((visible_bounds.origin.x - image_bounds.origin.x)
                 / image_bounds.size.width)
@@ -6047,65 +6045,6 @@ impl Window {
             }
         };
 
-        #[cfg(any(target_os = "macos", target_os = "ios", windows))]
-        let sub_tile = tile;
-        #[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
-        let sub_tile = if visible_bounds == image_bounds {
-            tile
-        } else {
-            let x_offset_ratio =
-                (visible_bounds.origin.x - image_bounds.origin.x) / image_bounds.size.width;
-            let y_offset_ratio =
-                (visible_bounds.origin.y - image_bounds.origin.y) / image_bounds.size.height;
-            let width_ratio = visible_bounds.size.width / image_bounds.size.width;
-            let height_ratio = visible_bounds.size.height / image_bounds.size.height;
-
-            let tile_origin_x = tile.bounds.origin.x.0;
-            let tile_origin_y = tile.bounds.origin.y.0;
-            let tile_width = tile.bounds.size.width.0;
-            let tile_height = tile.bounds.size.height.0;
-
-            let sub_origin_x = tile_origin_x + (x_offset_ratio * tile_width as f32).round() as i32;
-            let sub_origin_y = tile_origin_y + (y_offset_ratio * tile_height as f32).round() as i32;
-            let sub_width = (width_ratio * tile_width as f32).round() as i32;
-            let sub_height = (height_ratio * tile_height as f32).round() as i32;
-
-            let max_x = tile_origin_x + tile_width;
-            let max_y = tile_origin_y + tile_height;
-
-            let clamped_origin_x = if tile_width == 1 {
-                tile_origin_x
-            } else {
-                sub_origin_x.clamp(tile_origin_x, max_x)
-            };
-            let clamped_origin_y = if tile_height == 1 {
-                tile_origin_y
-            } else {
-                sub_origin_y.clamp(tile_origin_y, max_y)
-            };
-            let clamped_width = if tile_width == 1 {
-                1
-            } else {
-                sub_width.min(max_x - clamped_origin_x).max(0)
-            };
-            let clamped_height = if tile_height == 1 {
-                1
-            } else {
-                sub_height.min(max_y - clamped_origin_y).max(0)
-            };
-
-            AtlasTile {
-                bounds: Bounds {
-                    origin: point(
-                        DevicePixels(clamped_origin_x),
-                        DevicePixels(clamped_origin_y),
-                    ),
-                    size: size(DevicePixels(clamped_width), DevicePixels(clamped_height)),
-                },
-                ..tile
-            }
-        };
-
         let content_mask = self.snapped_content_mask();
         let corner_radii = corner_radii
             .clamp_radii_for_quad_size(visible_bounds.size)
@@ -6119,9 +6058,8 @@ impl Window {
             bounds: visible_bounds_snapped,
             content_mask,
             corner_radii,
-            tile: sub_tile,
+            tile,
             opacity,
-            #[cfg(any(target_os = "macos", target_os = "ios", windows))]
             source_bounds,
         });
         Ok(())

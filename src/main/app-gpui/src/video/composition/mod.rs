@@ -11,7 +11,7 @@ pub mod subtitle;
 pub mod wallpaper;
 pub mod zoom;
 
-use tiny_skia::{BlendMode, Color, FillRule, Pixmap, PixmapRef};
+use tiny_skia::{Color, FillRule, Pixmap, PixmapRef};
 
 use crate::render::canvas::{rounded_rect_path, Canvas, ShadowCache};
 use crate::video::sidecars::{CursorData, KeyboardData, SubtitleData};
@@ -194,9 +194,9 @@ impl Engine {
         Self {
             config: self.config.clone(),
             zoom_cache: ZoomCache::default(),
-            video_shadows: ShadowCache::default(),
-            camera_shadows: ShadowCache::default(),
-            device_frame: device_frame::Renderer::default(),
+            video_shadows: self.video_shadows.clone(),
+            camera_shadows: self.camera_shadows.clone(),
+            device_frame: self.device_frame.clone(),
             wallpaper_cache: self.wallpaper_cache.clone(),
             clip_mask_cache: self.clip_mask_cache.clone(),
             video_segments: self.video_segments.clone(),
@@ -700,16 +700,19 @@ impl Engine {
             target.border_radius as f32,
         );
         canvas.save();
-        if let (Some(shadow), Some(path)) = (shadow, clip.as_ref()) {
-            canvas.set_shadow(Some(shadow));
-            canvas.fill_path_with_shadow_cache(
-                path,
+        if let Some(shadow) = shadow {
+            canvas.paint_rounded_rect_shadow_with_cache(
+                (
+                    target.left as f32,
+                    target.top as f32,
+                    target.width as f32,
+                    target.height as f32,
+                ),
+                target.border_radius as f32,
+                shadow,
                 Color::TRANSPARENT,
-                FillRule::Winding,
-                BlendMode::SourceOver,
-                Some(&mut self.video_shadows),
+                &mut self.video_shadows,
             );
-            canvas.set_shadow(None);
         }
         if let Some(path) = clip.as_ref() {
             canvas.clip_path(path, FillRule::Winding);
@@ -818,30 +821,20 @@ impl Engine {
         layout: &wallpaper::Layout,
     ) {
         let needs_clip = layout.video_clip_radius > 0.0;
-        let clip = layout
-            .shadow
-            .is_some()
-            .then(|| {
-                rounded_rect_path(
+        canvas.save();
+        if let Some(shadow) = layout.shadow {
+            canvas.paint_rounded_rect_shadow_with_cache(
+                (
                     x as f32,
                     y as f32,
                     self.config.video_width as f32,
                     self.config.video_height as f32,
-                    layout.video_clip_radius as f32,
-                )
-            })
-            .flatten();
-        canvas.save();
-        if let (Some(shadow), Some(path)) = (layout.shadow, clip.as_ref()) {
-            canvas.set_shadow(Some(shadow));
-            canvas.fill_path_with_shadow_cache(
-                path,
+                ),
+                layout.video_clip_radius as f32,
+                shadow,
                 Color::TRANSPARENT,
-                FillRule::Winding,
-                BlendMode::SourceOver,
-                Some(&mut self.video_shadows),
+                &mut self.video_shadows,
             );
-            canvas.set_shadow(None);
         }
         if needs_clip {
             self.apply_cached_rounded_clip(
@@ -1789,5 +1782,64 @@ mod tests {
         let frame_b = engine.render_frame(0.5, frames).expect("frame b");
         assert_eq!(frame_b.data(), expected.as_slice());
         recycle_scratch_pixmap(frame_b);
+    }
+
+    #[test]
+    fn forked_workers_share_cached_shadows_and_device_frame_for_1080p_video() {
+        let mut editor_state = state();
+        editor_state.wallpaper.enabled = true;
+        editor_state.wallpaper.padding = 40.0;
+        editor_state.wallpaper.corners = 18.0;
+        editor_state.wallpaper.shadow = 45.0;
+
+        let mut engine = Engine::new(Config::new(1920.0, 1080.0, editor_state));
+        let video = source(1920, 1080, Color::from_rgba8(64, 128, 220, 255));
+        let frames = Frames {
+            video: Some(video.as_ref()),
+            camera: None,
+        };
+        let first = engine.render_frame(0.0, frames).expect("first 1080p frame");
+        assert_eq!(engine.video_shadows.nine_slice_entries(), 1);
+        assert_eq!(engine.video_shadows.full_entries(), 0);
+
+        let mut worker = engine.fork_for_worker();
+        assert!(engine.video_shadows.shares_entries(&worker.video_shadows));
+        assert!(engine.camera_shadows.shares_entries(&worker.camera_shadows));
+        assert!(engine.device_frame.shares_body(&worker.device_frame));
+
+        let second = worker
+            .render_frame(0.0, frames)
+            .expect("worker 1080p frame");
+        assert_eq!(first.data(), second.data());
+        assert_eq!(worker.video_shadows.nine_slice_entries(), 1);
+        assert_eq!(worker.video_shadows.full_entries(), 0);
+        assert!(engine.video_shadows.shares_entries(&worker.video_shadows));
+        recycle_scratch_pixmap(first);
+        recycle_scratch_pixmap(second);
+    }
+
+    #[test]
+    fn preview_and_export_shadow_frames_match_for_1080p_rounded_rect() {
+        let mut editor_state = state();
+        editor_state.wallpaper.enabled = true;
+        editor_state.wallpaper.padding = 40.0;
+        editor_state.wallpaper.corners = 20.0;
+        editor_state.wallpaper.shadow = 40.0;
+
+        let mut engine = Engine::new(Config::new(1920.0, 1080.0, editor_state));
+        let (full_w, full_h) = engine.dimensions();
+        let video = source(1920, 1080, Color::from_rgba8(24, 160, 112, 255));
+        let frames = Frames {
+            video: Some(video.as_ref()),
+            camera: None,
+        };
+        let exported = engine
+            .render_frame_at(0.0, frames, full_w, full_h)
+            .expect("export");
+        let preview = engine.render_frame(0.0, frames).expect("preview");
+        assert_eq!(exported.data(), preview.data());
+        assert_eq!(engine.video_shadows.nine_slice_entries(), 1);
+        recycle_scratch_pixmap(exported);
+        recycle_scratch_pixmap(preview);
     }
 }
