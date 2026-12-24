@@ -1,23 +1,40 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
+use block2::RcBlock;
 use objc2::msg_send;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2_foundation::{NSArray, NSString, NSURL};
 
 use crate::video::decoder::{DecodedFrame, VideoInfo};
-use crate::video::encoder::{AUDIO_BITS_PER_SAMPLE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
+use crate::video::encoder::{
+    AUDIO_BITS_PER_SAMPLE, AUDIO_BYTES_PER_SECOND, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE,
+    UNITS_PER_SECOND,
+};
 use crate::video::frame_pool::FramePool;
 
 const K_CV_PIXEL_FORMAT_TYPE_32_BGRA: u32 = 0x4247_5241;
 const K_AUDIO_FORMAT_LINEAR_PCM: u32 = 0x6C70_636D;
+const K_AUDIO_FORMAT_MPEG4_AAC: u32 = 0x6161_6320;
+const K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER: u32 = 1 << 2;
+const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 1 << 3;
 const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
+const K_CM_BLOCK_BUFFER_ASSURE_MEMORY_NOW_FLAG: u32 = 1;
 const K_VIMAGE_DO_NOT_TILE: u32 = 16;
 const MAX_CACHE_FRAMES: usize = 6;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const K_AV_ASSET_READER_STATUS_READING: isize = 1;
+const K_AV_ASSET_WRITER_STATUS_WRITING: isize = 1;
+const K_AV_ASSET_WRITER_STATUS_COMPLETED: isize = 2;
+const K_AV_ASSET_WRITER_STATUS_FAILED: isize = 3;
+const K_AV_ASSET_WRITER_STATUS_CANCELLED: isize = 4;
+const WRITER_READY_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITER_FINISH_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -95,6 +112,26 @@ unsafe impl objc2::RefEncode for OpaqueCMSampleBuffer {
 }
 
 #[repr(C)]
+struct OpaqueCVBuffer {
+    _private: [u8; 0],
+}
+
+unsafe impl objc2::RefEncode for OpaqueCVBuffer {
+    const ENCODING_REF: objc2::Encoding =
+        objc2::Encoding::Pointer(&objc2::Encoding::Struct("__CVBuffer", &[]));
+}
+
+#[repr(C)]
+struct OpaqueCVPixelBufferPool {
+    _private: [u8; 0],
+}
+
+unsafe impl objc2::RefEncode for OpaqueCVPixelBufferPool {
+    const ENCODING_REF: objc2::Encoding =
+        objc2::Encoding::Pointer(&objc2::Encoding::Struct("__CVPixelBufferPool", &[]));
+}
+
+#[repr(C)]
 struct VImageBuffer {
     data: *mut c_void,
     height: usize,
@@ -102,10 +139,43 @@ struct VImageBuffer {
     row_bytes: usize,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AudioStreamBasicDescription {
+    sample_rate: f64,
+    format_id: u32,
+    format_flags: u32,
+    bytes_per_packet: u32,
+    frames_per_packet: u32,
+    bytes_per_frame: u32,
+    channels_per_frame: u32,
+    bits_per_channel: u32,
+    reserved: u32,
+}
+
 #[link(name = "AVFoundation", kind = "framework")]
 unsafe extern "C" {
     static AVMediaTypeVideo: *const AnyObject;
     static AVMediaTypeAudio: *const AnyObject;
+    static AVFileTypeMPEG4: *const AnyObject;
+    static AVFileTypeQuickTimeMovie: *const AnyObject;
+    static AVVideoCodecKey: *const AnyObject;
+    static AVVideoCodecTypeH264: *const AnyObject;
+    static AVVideoWidthKey: *const AnyObject;
+    static AVVideoHeightKey: *const AnyObject;
+    static AVVideoCompressionPropertiesKey: *const AnyObject;
+    static AVVideoAverageBitRateKey: *const AnyObject;
+    static AVVideoProfileLevelKey: *const AnyObject;
+    static AVVideoProfileLevelH264HighAutoLevel: *const AnyObject;
+    static AVVideoMaxKeyFrameIntervalKey: *const AnyObject;
+    static AVVideoAllowFrameReorderingKey: *const AnyObject;
+    static AVVideoColorPropertiesKey: *const AnyObject;
+    static AVVideoColorPrimariesKey: *const AnyObject;
+    static AVVideoColorPrimaries_ITU_R_709_2: *const AnyObject;
+    static AVVideoTransferFunctionKey: *const AnyObject;
+    static AVVideoTransferFunction_ITU_R_709_2: *const AnyObject;
+    static AVVideoYCbCrMatrixKey: *const AnyObject;
+    static AVVideoYCbCrMatrix_ITU_R_709_2: *const AnyObject;
 }
 
 #[link(name = "AVFAudio", kind = "framework")]
@@ -113,6 +183,7 @@ unsafe extern "C" {
     static AVFormatIDKey: *const AnyObject;
     static AVSampleRateKey: *const AnyObject;
     static AVNumberOfChannelsKey: *const AnyObject;
+    static AVEncoderBitRateKey: *const AnyObject;
     static AVLinearPCMBitDepthKey: *const AnyObject;
     static AVLinearPCMIsBigEndianKey: *const AnyObject;
     static AVLinearPCMIsFloatKey: *const AnyObject;
@@ -124,9 +195,25 @@ unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
 }
 
+#[link(name = "System")]
+unsafe extern "C" {
+    fn dispatch_queue_create(label: *const std::ffi::c_char, attr: *const c_void)
+        -> *mut AnyObject;
+    fn dispatch_sync_f(
+        queue: *mut AnyObject,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+    fn dispatch_release(object: *mut AnyObject);
+}
+
+extern "C" fn noop_dispatch(_: *mut c_void) {}
+
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {
     static kCMTimePositiveInfinity: CMTime;
+    static kCMTimeZero: CMTime;
+    fn CMTimeMake(value: i64, timescale: i32) -> CMTime;
     fn CMTimeGetSeconds(time: CMTime) -> f64;
     fn CMTimeMakeWithSeconds(seconds: f64, preferred_timescale: i32) -> CMTime;
     fn CMSampleBufferGetImageBuffer(sbuf: *mut c_void) -> *mut c_void;
@@ -139,11 +226,62 @@ unsafe extern "C" {
         data_length: usize,
         destination: *mut c_void,
     ) -> i32;
+    fn CMAudioFormatDescriptionCreate(
+        allocator: *const c_void,
+        asbd: *const AudioStreamBasicDescription,
+        layout_size: usize,
+        layout: *const c_void,
+        magic_cookie_size: usize,
+        magic_cookie: *const c_void,
+        extensions: *const c_void,
+        format_description_out: *mut *mut c_void,
+    ) -> i32;
+    fn CMBlockBufferCreateWithMemoryBlock(
+        allocator: *const c_void,
+        memory_block: *mut c_void,
+        block_length: usize,
+        block_allocator: *const c_void,
+        custom_block_source: *const c_void,
+        offset_to_data: usize,
+        data_length: usize,
+        flags: u32,
+        block_buffer_out: *mut *mut c_void,
+    ) -> i32;
+    fn CMBlockBufferReplaceDataBytes(
+        source_bytes: *const c_void,
+        destination_buffer: *mut c_void,
+        offset_into_destination: usize,
+        data_length: usize,
+    ) -> i32;
+    fn CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+        allocator: *const c_void,
+        data_buffer: *mut c_void,
+        format_description: *mut c_void,
+        num_samples: isize,
+        presentation_time_stamp: CMTime,
+        packet_descriptions: *const c_void,
+        sample_buffer_out: *mut *mut c_void,
+    ) -> i32;
 }
 
 #[link(name = "CoreVideo", kind = "framework")]
 unsafe extern "C" {
     static kCVPixelBufferPixelFormatTypeKey: *const AnyObject;
+    static kCVPixelBufferWidthKey: *const AnyObject;
+    static kCVPixelBufferHeightKey: *const AnyObject;
+    fn CVPixelBufferCreate(
+        allocator: *const c_void,
+        width: usize,
+        height: usize,
+        pixel_format_type: u32,
+        pixel_buffer_attributes: *const c_void,
+        pixel_buffer_out: *mut *mut c_void,
+    ) -> i32;
+    fn CVPixelBufferPoolCreatePixelBuffer(
+        allocator: *const c_void,
+        pixel_buffer_pool: *mut c_void,
+        pixel_buffer_out: *mut *mut c_void,
+    ) -> i32;
     fn CVPixelBufferLockBaseAddress(pixel_buffer: *mut c_void, lock_flags: u64) -> i32;
     fn CVPixelBufferUnlockBaseAddress(pixel_buffer: *mut c_void, unlock_flags: u64) -> i32;
     fn CVPixelBufferGetWidth(pixel_buffer: *mut c_void) -> usize;
@@ -573,45 +711,73 @@ impl AvfVideoDecoder {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn decode_audio(path: &Path) -> Option<Vec<i16>> {
+    let mut samples = Vec::new();
+    let ok = decode_audio_streaming(path, &mut |chunk| {
+        samples.extend_from_slice(chunk);
+        true
+    });
+    (ok && !samples.is_empty()).then_some(samples)
+}
+
+pub(crate) fn decode_audio_streaming(
+    path: &Path,
+    on_chunk: &mut dyn FnMut(&[i16]) -> bool,
+) -> bool {
     autoreleasepool(|_| unsafe {
-        let asset = create_url_asset(path)?;
-        let track = first_track(&asset, AVMediaTypeAudio)?;
-        let reader_cls = AnyClass::get(c"AVAssetReader")?;
+        let Some(asset) = create_url_asset(path) else {
+            return false;
+        };
+        let Some(track) = first_track(&asset, AVMediaTypeAudio) else {
+            return false;
+        };
+        let Some(reader_cls) = AnyClass::get(c"AVAssetReader") else {
+            return false;
+        };
         let mut error: *mut AnyObject = std::ptr::null_mut();
         let reader: *mut AnyObject = msg_send![
             reader_cls,
             assetReaderWithAsset: &*asset,
             error: &mut error
         ];
-        let reader = Retained::retain(reader)?;
+        let Some(reader) = Retained::retain(reader) else {
+            return false;
+        };
 
-        let settings = pcm_audio_settings()?;
-        let output_cls = AnyClass::get(c"AVAssetReaderTrackOutput")?;
+        let Some(settings) = pcm_audio_settings() else {
+            return false;
+        };
+        let Some(output_cls) = AnyClass::get(c"AVAssetReaderTrackOutput") else {
+            return false;
+        };
         let output: *mut AnyObject = msg_send![
             output_cls,
             assetReaderTrackOutputWithTrack: &*track,
             outputSettings: &*settings
         ];
-        let output = Retained::retain(output)?;
+        let Some(output) = Retained::retain(output) else {
+            return false;
+        };
         let _: () = msg_send![&*output, setAlwaysCopiesSampleData: Bool::NO];
 
         let can_add: Bool = msg_send![&*reader, canAddOutput: &*output];
         if !can_add.as_bool() {
-            return None;
+            return false;
         }
         let _: () = msg_send![&*reader, addOutput: &*output];
         let started: Bool = msg_send![&*reader, startReading];
         if !started.as_bool() {
-            return None;
+            return false;
         }
         let _active = ActiveReader {
             reader: reader.clone(),
             output: output.clone(),
         };
 
-        let mut samples: Vec<i16> = Vec::new();
         let mut scratch: Vec<u8> = Vec::new();
+        let mut pcm_chunk: Vec<i16> = Vec::new();
+        let mut emitted = false;
         loop {
             let status: isize = msg_send![&*reader, status];
             if status != K_AV_ASSET_READER_STATUS_READING {
@@ -624,6 +790,7 @@ pub(crate) fn decode_audio(path: &Path) -> Option<Vec<i16>> {
             }
             let sample_ptr = sample_buffer.cast::<c_void>();
             let block = CMSampleBufferGetDataBuffer(sample_ptr);
+            let mut keep_going = true;
             if !block.is_null() {
                 let len = CMBlockBufferGetDataLength(block);
                 if len >= 2 {
@@ -631,18 +798,860 @@ pub(crate) fn decode_audio(path: &Path) -> Option<Vec<i16>> {
                     let copy_status =
                         CMBlockBufferCopyDataBytes(block, 0, len, scratch.as_mut_ptr().cast());
                     if copy_status == 0 {
-                        samples.reserve(len / 2);
+                        pcm_chunk.clear();
+                        pcm_chunk.reserve(len / 2);
                         for pair in scratch[..len].as_chunks::<2>().0 {
-                            samples.push(i16::from_le_bytes(*pair));
+                            pcm_chunk.push(i16::from_le_bytes(*pair));
+                        }
+                        if !pcm_chunk.is_empty() {
+                            emitted = true;
+                            keep_going = on_chunk(&pcm_chunk);
                         }
                     }
                 }
             }
             CFRelease(sample_ptr);
+            if !keep_going {
+                return true;
+            }
         }
 
-        (!samples.is_empty()).then_some(samples)
+        emitted
     })
+}
+
+struct SendRetained(Retained<AnyObject>);
+unsafe impl Send for SendRetained {}
+unsafe impl Sync for SendRetained {}
+
+struct SendCf(*mut c_void);
+unsafe impl Send for SendCf {}
+
+impl Drop for SendCf {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+enum PendingMedia {
+    Video { buffer: SendCf, pts: CMTime },
+    Audio { buffer: SendCf },
+}
+
+unsafe fn writer_failed(writer: &AnyObject) -> Option<String> {
+    let status: isize = msg_send![writer, status];
+    if status == K_AV_ASSET_WRITER_STATUS_WRITING {
+        None
+    } else {
+        Some(writer_error_message(writer))
+    }
+}
+
+struct CancelOnDrop<'a> {
+    writer: &'a AnyObject,
+    active: bool,
+}
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                let _: () = msg_send![self.writer, cancelWriting];
+            }
+        }
+    }
+}
+
+unsafe fn add_writer_input(
+    writer: &AnyObject,
+    input_cls: &AnyClass,
+    media_type: *const AnyObject,
+    output_settings: &AnyObject,
+    label: &str,
+) -> Result<Retained<AnyObject>, String> {
+    let input: *mut AnyObject = msg_send![
+        input_cls,
+        assetWriterInputWithMediaType: media_type,
+        outputSettings: output_settings
+    ];
+    let input =
+        Retained::retain(input).ok_or_else(|| format!("could not create {label} writer input"))?;
+    let _: () = msg_send![&*input, setExpectsMediaDataInRealTime: Bool::NO];
+    let can_add: Bool = msg_send![writer, canAddInput: &*input];
+    if !can_add.as_bool() {
+        return Err(format!("AVAssetWriter rejected {label} input"));
+    }
+    let _: () = msg_send![writer, addInput: &*input];
+    Ok(input)
+}
+
+struct PumpShared {
+    queue: VecDeque<PendingMedia>,
+    finishing: bool,
+    done: bool,
+    aborted: bool,
+    error: Option<String>,
+}
+
+struct InputPump {
+    shared: Arc<(Mutex<PumpShared>, Condvar)>,
+    writer: SendRetained,
+    dispatch_queue: *mut AnyObject,
+    drained: AtomicBool,
+}
+
+impl InputPump {
+    fn start(
+        label: &std::ffi::CStr,
+        writer: Retained<AnyObject>,
+        input: Retained<AnyObject>,
+        adaptor: Option<Retained<AnyObject>>,
+    ) -> Result<Self, String> {
+        let dispatch_queue = unsafe { dispatch_queue_create(label.as_ptr(), std::ptr::null()) };
+        if dispatch_queue.is_null() {
+            return Err("could not create AVAssetWriter dispatch queue".to_string());
+        }
+        let shared = Arc::new((
+            Mutex::new(PumpShared {
+                queue: VecDeque::with_capacity(4),
+                finishing: false,
+                done: false,
+                aborted: false,
+                error: None,
+            }),
+            Condvar::new(),
+        ));
+        let shared_cb = shared.clone();
+        let writer_cb = SendRetained(writer.clone());
+        let writer = SendRetained(writer);
+        let input = SendRetained(input);
+        let adaptor = adaptor.map(SendRetained);
+        let input_raw = Retained::as_ptr(&input.0).cast_mut();
+        let block = RcBlock::new(move || {
+            autoreleasepool(|_| unsafe {
+                let (lock, cvar) = &*shared_cb;
+                loop {
+                    {
+                        let guard = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.aborted {
+                            return;
+                        }
+                    }
+                    let ready: Bool = msg_send![&*input.0, isReadyForMoreMediaData];
+                    if !ready.as_bool() {
+                        if let Some(message) = writer_failed(&writer_cb.0) {
+                            let mut guard = lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if !guard.aborted {
+                                guard.error.get_or_insert(message);
+                                guard.done = true;
+                                cvar.notify_all();
+                            }
+                        }
+                        return;
+                    }
+                    let mut guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard.aborted {
+                        return;
+                    }
+                    if guard.error.is_some() || guard.done {
+                        let _: () = msg_send![&*input.0, markAsFinished];
+                        guard.done = true;
+                        cvar.notify_all();
+                        return;
+                    }
+                    let Some(item) = guard.queue.pop_front() else {
+                        if guard.finishing {
+                            let _: () = msg_send![&*input.0, markAsFinished];
+                            guard.done = true;
+                            cvar.notify_all();
+                            return;
+                        }
+                        let next = cvar
+                            .wait(guard)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        drop(next);
+                        continue;
+                    };
+                    cvar.notify_all();
+                    drop(guard);
+
+                    let appended: Bool = match (&item, &adaptor) {
+                        (PendingMedia::Video { buffer, pts }, Some(adaptor)) => {
+                            msg_send![
+                                &*adaptor.0,
+                                appendPixelBuffer: buffer.0.cast::<OpaqueCVBuffer>(),
+                                withPresentationTime: *pts
+                            ]
+                        }
+                        (PendingMedia::Audio { buffer }, None) => {
+                            msg_send![
+                                &*input.0,
+                                appendSampleBuffer: buffer.0.cast::<OpaqueCMSampleBuffer>()
+                            ]
+                        }
+                        _ => Bool::NO,
+                    };
+                    if !appended.as_bool() {
+                        let message = writer_error_message(&writer_cb.0);
+                        let mut guard = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !guard.aborted {
+                            guard.error.get_or_insert(message);
+                            guard.done = true;
+                            let _: () = msg_send![&*input.0, markAsFinished];
+                            cvar.notify_all();
+                        }
+                        return;
+                    }
+                }
+            });
+        });
+        unsafe {
+            let _: () = msg_send![
+                input_raw,
+                requestMediaDataWhenReadyOnQueue: dispatch_queue,
+                usingBlock: &*block
+            ];
+        }
+        Ok(Self {
+            shared,
+            writer,
+            dispatch_queue,
+            drained: AtomicBool::new(false),
+        })
+    }
+
+    fn push(
+        &self,
+        item: PendingMedia,
+        capacity: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + WRITER_READY_TIMEOUT;
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.queue.len() >= capacity {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("the export was cancelled".to_string());
+            }
+            if let Some(error) = guard.error.as_ref() {
+                return Err(format!("AVAssetWriter failed: {error}"));
+            }
+            if guard.done {
+                return Err("AVAssetWriter input closed unexpectedly".to_string());
+            }
+            if let Some(message) = unsafe { writer_failed(&self.writer.0) } {
+                guard.error.get_or_insert_with(|| message.clone());
+                guard.done = true;
+                cvar.notify_all();
+                return Err(format!("AVAssetWriter failed: {message}"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("AVAssetWriter timed out waiting for input readiness".to_string());
+            }
+            let (next, _) = cvar
+                .wait_timeout(guard, remaining.min(Duration::from_millis(25)))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next;
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Err("the export was cancelled".to_string());
+        }
+        if let Some(error) = guard.error.as_ref() {
+            return Err(format!("AVAssetWriter failed: {error}"));
+        }
+        if guard.done {
+            return Err("AVAssetWriter input closed unexpectedly".to_string());
+        }
+        if let Some(message) = unsafe { writer_failed(&self.writer.0) } {
+            guard.error.get_or_insert_with(|| message.clone());
+            guard.done = true;
+            cvar.notify_all();
+            return Err(format!("AVAssetWriter failed: {message}"));
+        }
+        guard.queue.push_back(item);
+        cvar.notify_all();
+        Ok(())
+    }
+
+    fn signal_finish(&self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.finishing = true;
+            cvar.notify_all();
+        }
+    }
+
+    fn wait_finished(&self, cancelled: &AtomicBool) -> Result<(), String> {
+        let deadline = Instant::now() + WRITER_FINISH_TIMEOUT;
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.finishing = true;
+        cvar.notify_all();
+        while !guard.done {
+            if cancelled.load(Ordering::Acquire) {
+                guard.error = Some("the export was cancelled".to_string());
+                cvar.notify_all();
+                return Err("the export was cancelled".to_string());
+            }
+            if let Some(message) = unsafe { writer_failed(&self.writer.0) } {
+                guard.error.get_or_insert_with(|| message.clone());
+                guard.done = true;
+                cvar.notify_all();
+                return Err(format!("AVAssetWriter failed: {message}"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                guard.error = Some("timed out".to_string());
+                cvar.notify_all();
+                return Err("AVAssetWriter input did not finish".to_string());
+            }
+            let (next, _) = cvar
+                .wait_timeout(guard, remaining.min(Duration::from_millis(25)))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next;
+        }
+        match guard.error.as_ref() {
+            Some(error) => Err(format!("AVAssetWriter failed: {error}")),
+            None => Ok(()),
+        }
+    }
+
+    fn abort(&self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.aborted = true;
+            guard.finishing = true;
+            guard.done = true;
+            guard.queue.clear();
+            cvar.notify_all();
+        }
+        if !self.drained.swap(true, Ordering::AcqRel) && !self.dispatch_queue.is_null() {
+            unsafe {
+                dispatch_sync_f(self.dispatch_queue, std::ptr::null_mut(), noop_dispatch);
+            }
+        }
+    }
+}
+
+impl Drop for InputPump {
+    fn drop(&mut self) {
+        self.abort();
+        if !self.dispatch_queue.is_null() {
+            unsafe { dispatch_release(self.dispatch_queue) };
+            self.dispatch_queue = std::ptr::null_mut();
+        }
+    }
+}
+
+pub(crate) struct AvfVideoEncoder {
+    writer: Retained<AnyObject>,
+    video_pump: InputPump,
+    audio_pump: Option<InputPump>,
+    adaptor: Retained<AnyObject>,
+    audio_format: Option<SendCf>,
+    width: u32,
+    height: u32,
+    frame_duration_hns: i64,
+    last_video_pts_hns: i64,
+    video_frames: u64,
+    finished: bool,
+}
+
+impl Drop for AvfVideoEncoder {
+    fn drop(&mut self) {
+        self.video_pump.abort();
+        if let Some(audio_pump) = self.audio_pump.as_ref() {
+            audio_pump.abort();
+        }
+        let _ = self.audio_pump.take();
+        let _ = self.audio_format.take();
+        autoreleasepool(|_| unsafe {
+            if !self.finished {
+                let _: () = msg_send![&*self.writer, cancelWriting];
+            }
+        });
+    }
+}
+
+impl AvfVideoEncoder {
+    pub(crate) fn create(
+        path: &Path,
+        settings: crate::video::encoder::Settings,
+    ) -> Result<Self, String> {
+        if settings.width == 0 || settings.height == 0 {
+            return Err("invalid video dimensions".to_string());
+        }
+        let _ = std::fs::remove_file(path);
+        autoreleasepool(|_| unsafe {
+            let path_str = path
+                .to_str()
+                .ok_or_else(|| "export path is not valid UTF-8".to_string())?;
+            let ns_path = NSString::from_str(path_str);
+            let url = NSURL::fileURLWithPath(&ns_path);
+            let file_type = match path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("mov") => AVFileTypeQuickTimeMovie,
+                _ => AVFileTypeMPEG4,
+            };
+
+            let writer_cls = AnyClass::get(c"AVAssetWriter")
+                .ok_or_else(|| "AVAssetWriter is unavailable".to_string())?;
+            let mut error: *mut AnyObject = std::ptr::null_mut();
+            let writer: *mut AnyObject = msg_send![
+                writer_cls,
+                assetWriterWithURL: &*url,
+                fileType: file_type,
+                error: &mut error
+            ];
+            let writer = Retained::retain(writer)
+                .ok_or_else(|| format!("AVAssetWriter init failed: {}", ns_error_message(error)))?;
+            let _: () = msg_send![&*writer, setShouldOptimizeForNetworkUse: Bool::YES];
+
+            let bitrate = ns_number_u32(settings.bitrate.max(100_000))
+                .ok_or_else(|| "could not allocate bitrate".to_string())?;
+            let keyframe_interval = ns_number_u32(settings.frame_rate.max(1).saturating_mul(2))
+                .ok_or_else(|| "could not allocate keyframe interval".to_string())?;
+            let allow_reordering = ns_number_bool(false)
+                .ok_or_else(|| "could not allocate reordering flag".to_string())?;
+            let compression = ns_dictionary(&[
+                (AVVideoAverageBitRateKey, &*bitrate),
+                (
+                    AVVideoProfileLevelKey,
+                    &*AVVideoProfileLevelH264HighAutoLevel,
+                ),
+                (AVVideoMaxKeyFrameIntervalKey, &*keyframe_interval),
+                (AVVideoAllowFrameReorderingKey, &*allow_reordering),
+            ])
+            .ok_or_else(|| "could not build H.264 compression settings".to_string())?;
+            let color_props = ns_dictionary(&[
+                (
+                    AVVideoColorPrimariesKey,
+                    &*AVVideoColorPrimaries_ITU_R_709_2,
+                ),
+                (
+                    AVVideoTransferFunctionKey,
+                    &*AVVideoTransferFunction_ITU_R_709_2,
+                ),
+                (AVVideoYCbCrMatrixKey, &*AVVideoYCbCrMatrix_ITU_R_709_2),
+            ])
+            .ok_or_else(|| "could not build video color properties".to_string())?;
+            let width_num = ns_number_u32(settings.width)
+                .ok_or_else(|| "could not allocate width".to_string())?;
+            let height_num = ns_number_u32(settings.height)
+                .ok_or_else(|| "could not allocate height".to_string())?;
+            let video_settings = ns_dictionary(&[
+                (AVVideoCodecKey, &*AVVideoCodecTypeH264),
+                (AVVideoWidthKey, &*width_num),
+                (AVVideoHeightKey, &*height_num),
+                (AVVideoCompressionPropertiesKey, &*compression),
+                (AVVideoColorPropertiesKey, &*color_props),
+            ])
+            .ok_or_else(|| "could not build video output settings".to_string())?;
+
+            let input_cls = AnyClass::get(c"AVAssetWriterInput")
+                .ok_or_else(|| "AVAssetWriterInput is unavailable".to_string())?;
+            let video_input = add_writer_input(
+                &writer,
+                input_cls,
+                AVMediaTypeVideo,
+                &video_settings,
+                "video",
+            )?;
+
+            let pixel_format = ns_number_u32(K_CV_PIXEL_FORMAT_TYPE_32_BGRA)
+                .ok_or_else(|| "could not allocate pixel format".to_string())?;
+            let buffer_attrs = ns_dictionary(&[
+                (kCVPixelBufferPixelFormatTypeKey, &*pixel_format),
+                (kCVPixelBufferWidthKey, &*width_num),
+                (kCVPixelBufferHeightKey, &*height_num),
+            ])
+            .ok_or_else(|| "could not build pixel buffer attributes".to_string())?;
+            let adaptor_cls = AnyClass::get(c"AVAssetWriterInputPixelBufferAdaptor")
+                .ok_or_else(|| "AVAssetWriterInputPixelBufferAdaptor is unavailable".to_string())?;
+            let adaptor: *mut AnyObject = msg_send![
+                adaptor_cls,
+                assetWriterInputPixelBufferAdaptorWithAssetWriterInput: &*video_input,
+                sourcePixelBufferAttributes: &*buffer_attrs
+            ];
+            let adaptor = Retained::retain(adaptor)
+                .ok_or_else(|| "could not create pixel buffer adaptor".to_string())?;
+
+            let mut audio_input = None;
+            let mut audio_format = None;
+            if settings.has_audio {
+                let format_id = ns_number_u32(K_AUDIO_FORMAT_MPEG4_AAC)
+                    .ok_or_else(|| "could not allocate AAC format id".to_string())?;
+                let sample_rate = ns_number_f64(f64::from(AUDIO_SAMPLE_RATE))
+                    .ok_or_else(|| "could not allocate audio sample rate".to_string())?;
+                let channels = ns_number_u32(AUDIO_CHANNELS)
+                    .ok_or_else(|| "could not allocate audio channels".to_string())?;
+                let audio_bitrate = ns_number_u32(AUDIO_BYTES_PER_SECOND * 8)
+                    .ok_or_else(|| "could not allocate audio bitrate".to_string())?;
+                let audio_settings = ns_dictionary(&[
+                    (AVFormatIDKey, &*format_id),
+                    (AVSampleRateKey, &*sample_rate),
+                    (AVNumberOfChannelsKey, &*channels),
+                    (AVEncoderBitRateKey, &*audio_bitrate),
+                ])
+                .ok_or_else(|| "could not build AAC output settings".to_string())?;
+                let input = add_writer_input(
+                    &writer,
+                    input_cls,
+                    AVMediaTypeAudio,
+                    &audio_settings,
+                    "audio",
+                )?;
+
+                let bytes_per_frame = AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8);
+                let asbd = AudioStreamBasicDescription {
+                    sample_rate: f64::from(AUDIO_SAMPLE_RATE),
+                    format_id: K_AUDIO_FORMAT_LINEAR_PCM,
+                    format_flags: K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER
+                        | K_AUDIO_FORMAT_FLAG_IS_PACKED,
+                    bytes_per_packet: bytes_per_frame,
+                    frames_per_packet: 1,
+                    bytes_per_frame,
+                    channels_per_frame: AUDIO_CHANNELS,
+                    bits_per_channel: AUDIO_BITS_PER_SAMPLE,
+                    reserved: 0,
+                };
+                let mut raw_audio_format: *mut c_void = std::ptr::null_mut();
+                let status = CMAudioFormatDescriptionCreate(
+                    std::ptr::null(),
+                    &asbd,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut raw_audio_format,
+                );
+                if status != 0 || raw_audio_format.is_null() {
+                    return Err(format!(
+                        "could not create PCM format description (status {status})"
+                    ));
+                }
+                audio_format = Some(SendCf(raw_audio_format));
+                audio_input = Some(input);
+            }
+
+            let started: Bool = msg_send![&*writer, startWriting];
+            if !started.as_bool() {
+                return Err(format!(
+                    "AVAssetWriter failed to start: {}",
+                    writer_error_message(&writer)
+                ));
+            }
+            let mut cancel_guard = CancelOnDrop {
+                writer: &writer,
+                active: true,
+            };
+            let _: () = msg_send![&*writer, startSessionAtSourceTime: kCMTimeZero];
+
+            let video_pump = InputPump::start(
+                c"com.poratake.avf-video-writer",
+                writer.clone(),
+                video_input,
+                Some(adaptor.clone()),
+            )?;
+            let audio_pump = match audio_input {
+                Some(input) => Some(InputPump::start(
+                    c"com.poratake.avf-audio-writer",
+                    writer.clone(),
+                    input,
+                    None,
+                )?),
+                None => None,
+            };
+            cancel_guard.active = false;
+            drop(cancel_guard);
+            let frame_duration_hns = UNITS_PER_SECOND / i64::from(settings.frame_rate.max(1));
+
+            Ok(Self {
+                writer,
+                video_pump,
+                audio_pump,
+                adaptor,
+                audio_format,
+                width: settings.width,
+                height: settings.height,
+                frame_duration_hns,
+                last_video_pts_hns: 0,
+                video_frames: 0,
+                finished: false,
+            })
+        })
+    }
+
+    pub(crate) fn has_audio(&self) -> bool {
+        self.audio_pump.is_some()
+    }
+
+    pub(crate) fn write_video(
+        &mut self,
+        bgra: &[u8],
+        time_hns: i64,
+        cancelled: &AtomicBool,
+    ) -> Result<(), String> {
+        let row_bytes = (self.width as usize)
+            .checked_mul(4)
+            .ok_or_else(|| "video row size overflow".to_string())?;
+        let expected = row_bytes
+            .checked_mul(self.height as usize)
+            .ok_or_else(|| "video frame size overflow".to_string())?;
+        if bgra.len() != expected {
+            return Err(format!(
+                "frame is {} bytes, expected {expected}",
+                bgra.len()
+            ));
+        }
+        autoreleasepool(|_| unsafe {
+            let mut pixel_buffer: *mut c_void = std::ptr::null_mut();
+            let pool: *mut OpaqueCVPixelBufferPool = msg_send![&*self.adaptor, pixelBufferPool];
+            let pool_status = if !pool.is_null() {
+                CVPixelBufferPoolCreatePixelBuffer(std::ptr::null(), pool.cast(), &mut pixel_buffer)
+            } else {
+                -1
+            };
+            if pool_status != 0 || pixel_buffer.is_null() {
+                let create_status = CVPixelBufferCreate(
+                    std::ptr::null(),
+                    self.width as usize,
+                    self.height as usize,
+                    K_CV_PIXEL_FORMAT_TYPE_32_BGRA,
+                    std::ptr::null(),
+                    &mut pixel_buffer,
+                );
+                if create_status != 0 || pixel_buffer.is_null() {
+                    return Err(format!(
+                        "could not allocate CVPixelBuffer (status {create_status})"
+                    ));
+                }
+            }
+
+            let pixel_buffer = SendCf(pixel_buffer);
+            let lock_status = CVPixelBufferLockBaseAddress(pixel_buffer.0, 0);
+            if lock_status != 0 {
+                return Err(format!(
+                    "could not lock CVPixelBuffer (status {lock_status})"
+                ));
+            }
+            let dst = CVPixelBufferGetBaseAddress(pixel_buffer.0);
+            let dst_stride = CVPixelBufferGetBytesPerRow(pixel_buffer.0);
+            let height = self.height as usize;
+            if dst.is_null() || dst_stride < row_bytes {
+                CVPixelBufferUnlockBaseAddress(pixel_buffer.0, 0);
+                return Err("CVPixelBuffer has invalid layout".to_string());
+            }
+            if dst_stride == row_bytes {
+                std::ptr::copy_nonoverlapping(bgra.as_ptr(), dst, expected);
+            } else {
+                for row in 0..height {
+                    std::ptr::copy_nonoverlapping(
+                        bgra.as_ptr().add(row * row_bytes),
+                        dst.add(row * dst_stride),
+                        row_bytes,
+                    );
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pixel_buffer.0, 0);
+
+            let clamped_pts = time_hns.max(0);
+            let pts = CMTimeMake(clamped_pts, UNITS_PER_SECOND as i32);
+            self.video_pump.push(
+                PendingMedia::Video {
+                    buffer: pixel_buffer,
+                    pts,
+                },
+                4,
+                cancelled,
+            )?;
+            self.last_video_pts_hns = clamped_pts;
+            self.video_frames += 1;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn write_audio(
+        &mut self,
+        pcm_le_bytes: &[u8],
+        time_hns: i64,
+        cancelled: &AtomicBool,
+    ) -> Result<(), String> {
+        let (Some(audio_pump), Some(audio_format)) =
+            (self.audio_pump.as_ref(), self.audio_format.as_ref())
+        else {
+            return Ok(());
+        };
+        let bytes_per_frame = (AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8)) as usize;
+        let aligned_len = pcm_le_bytes.len() - (pcm_le_bytes.len() % bytes_per_frame);
+        if aligned_len == 0 {
+            return Ok(());
+        }
+        let num_frames = (aligned_len / bytes_per_frame) as isize;
+        autoreleasepool(|_| unsafe {
+            let mut raw_block_buffer: *mut c_void = std::ptr::null_mut();
+            let block_status = CMBlockBufferCreateWithMemoryBlock(
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                aligned_len,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                aligned_len,
+                K_CM_BLOCK_BUFFER_ASSURE_MEMORY_NOW_FLAG,
+                &mut raw_block_buffer,
+            );
+            if block_status != 0 || raw_block_buffer.is_null() {
+                return Err(format!(
+                    "could not allocate audio CMBlockBuffer (status {block_status})"
+                ));
+            }
+            let block_buffer = SendCf(raw_block_buffer);
+            let copy_status = CMBlockBufferReplaceDataBytes(
+                pcm_le_bytes.as_ptr().cast(),
+                block_buffer.0,
+                0,
+                aligned_len,
+            );
+            if copy_status != 0 {
+                return Err(format!(
+                    "could not copy PCM audio bytes (status {copy_status})"
+                ));
+            }
+            let pts = CMTimeMake(time_hns.max(0), UNITS_PER_SECOND as i32);
+            let mut sample_buffer: *mut c_void = std::ptr::null_mut();
+            let sample_status = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                std::ptr::null(),
+                block_buffer.0,
+                audio_format.0,
+                num_frames,
+                pts,
+                std::ptr::null(),
+                &mut sample_buffer,
+            );
+            drop(block_buffer);
+            if sample_status != 0 || sample_buffer.is_null() {
+                return Err(format!(
+                    "could not create audio CMSampleBuffer (status {sample_status})"
+                ));
+            }
+            audio_pump.push(
+                PendingMedia::Audio {
+                    buffer: SendCf(sample_buffer),
+                },
+                8,
+                cancelled,
+            )
+        })
+    }
+
+    pub(crate) fn finish(mut self, cancelled: &AtomicBool) -> Result<(), String> {
+        if self.video_frames == 0 {
+            return Err("no video frames were written".to_string());
+        }
+        self.video_pump.signal_finish();
+        if let Some(audio_pump) = self.audio_pump.as_ref() {
+            audio_pump.signal_finish();
+        }
+        self.video_pump.wait_finished(cancelled)?;
+        if let Some(audio_pump) = self.audio_pump.as_ref() {
+            audio_pump.wait_finished(cancelled)?;
+        }
+        autoreleasepool(|_| unsafe {
+            if self.video_frames == 1 && self.audio_pump.is_none() {
+                let end_time = CMTimeMake(
+                    self.last_video_pts_hns
+                        .saturating_add(self.frame_duration_hns),
+                    UNITS_PER_SECOND as i32,
+                );
+                let _: () = msg_send![&*self.writer, endSessionAtSourceTime: end_time];
+            }
+            let signal = Arc::new((Mutex::new(false), Condvar::new()));
+            let signal_cb = signal.clone();
+            let block = RcBlock::new(move || {
+                let (lock, cvar) = &*signal_cb;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                    cvar.notify_all();
+                }
+            });
+            let _: () = msg_send![&*self.writer, finishWritingWithCompletionHandler: &*block];
+
+            let deadline = Instant::now() + WRITER_FINISH_TIMEOUT;
+            let (lock, cvar) = &*signal;
+            let mut done = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*done {
+                if cancelled.load(Ordering::Acquire) {
+                    drop(done);
+                    let _: () = msg_send![&*self.writer, cancelWriting];
+                    self.finished = true;
+                    return Err("the export was cancelled".to_string());
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    drop(done);
+                    let _: () = msg_send![&*self.writer, cancelWriting];
+                    self.finished = true;
+                    return Err("AVAssetWriter did not finish".to_string());
+                }
+                let (next_done, _) = cvar
+                    .wait_timeout(done, remaining.min(Duration::from_millis(25)))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                done = next_done;
+            }
+            drop(done);
+            self.finished = true;
+
+            let status: isize = msg_send![&*self.writer, status];
+            match status {
+                K_AV_ASSET_WRITER_STATUS_COMPLETED => Ok(()),
+                K_AV_ASSET_WRITER_STATUS_CANCELLED => Err("the export was cancelled".to_string()),
+                K_AV_ASSET_WRITER_STATUS_FAILED => Err(format!(
+                    "AVAssetWriter failed: {}",
+                    writer_error_message(&self.writer)
+                )),
+                other => Err(format!("AVAssetWriter ended in unexpected status {other}")),
+            }
+        })
+    }
+}
+
+unsafe fn ns_error_message(error: *mut AnyObject) -> String {
+    if error.is_null() {
+        return "unknown error".to_string();
+    }
+    let desc: *mut NSString = msg_send![error, localizedDescription];
+    match Retained::retain(desc) {
+        Some(text) => text.to_string(),
+        None => "unknown error".to_string(),
+    }
+}
+
+unsafe fn writer_error_message(writer: &AnyObject) -> String {
+    let error: *mut AnyObject = msg_send![writer, error];
+    ns_error_message(error)
 }
 
 fn create_url_asset(path: &Path) -> Option<Retained<AnyObject>> {
@@ -1027,5 +2036,210 @@ mod tests {
         let pcm = decode_audio(&audio_path).expect("decode m4a with avf");
         assert!(!pcm.is_empty());
         assert_eq!(pcm.len() % 2, 0);
+    }
+
+    #[test]
+    fn avf_encoder_writes_h264_and_aac_with_exact_frame_order_and_audio_offset() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let output = dir.path().join("native-export.mp4");
+        let cancelled = AtomicBool::new(false);
+        let settings = crate::video::encoder::Settings {
+            width: 320,
+            height: 180,
+            frame_rate: 12,
+            bitrate: 1_500_000,
+            has_audio: true,
+        };
+        let mut encoder = AvfVideoEncoder::create(&output, settings).expect("create avf encoder");
+        let frame_duration = UNITS_PER_SECOND / 12;
+        let audio_offset = frame_duration;
+
+        let pcm: Vec<i16> = (0..AUDIO_SAMPLE_RATE as usize)
+            .flat_map(|i| {
+                let phase = i as f64 * 440.0 * std::f64::consts::TAU / f64::from(AUDIO_SAMPLE_RATE);
+                let sample = (phase.sin() * 8_000.0) as i16;
+                [sample, sample]
+            })
+            .collect();
+        let pcm_bytes = crate::video::audio::to_bytes(&pcm);
+        let silence_frames = ((audio_offset as u128 * u128::from(AUDIO_SAMPLE_RATE)
+            + UNITS_PER_SECOND as u128 / 2)
+            / UNITS_PER_SECOND as u128) as usize;
+        let silence_bytes = vec![0u8; silence_frames * AUDIO_CHANNELS as usize * 2];
+        let colors = [
+            [48_u8, 32, 240, 255],
+            [32, 64, 192, 255],
+            [32, 192, 64, 255],
+            [192, 64, 32, 255],
+        ];
+        encoder
+            .write_audio(&silence_bytes, 0, &cancelled)
+            .expect("write leading silence");
+        encoder
+            .write_audio(&pcm_bytes, audio_offset, &cancelled)
+            .expect("write audio");
+        for i in 0..12 {
+            let color = match i {
+                0 => colors[0],
+                1..=3 => colors[1],
+                4..=7 => colors[2],
+                _ => colors[3],
+            };
+            encoder
+                .write_video(&color.repeat(320 * 180), i * frame_duration, &cancelled)
+                .expect("write video frame");
+        }
+        encoder.finish(&cancelled).expect("finish avf encoder");
+
+        let mut decoder = AvfVideoDecoder::open(&output).expect("reopen exported mp4");
+        let info = decoder.info();
+        assert_eq!((info.width, info.height), (320, 180));
+        assert!(
+            info.duration >= 0.9 && info.duration <= 1.2,
+            "{}",
+            info.duration
+        );
+        for (time, expected) in [
+            (0.0, [48_u8, 32, 240]),
+            (1.0 / 12.0, [32, 64, 192]),
+            (5.0 / 12.0, [32, 192, 64]),
+            (10.0 / 12.0, [192, 64, 32]),
+        ] {
+            let frame = decoder
+                .read_frame(time, None, || false)
+                .expect("decoded frame");
+            let center = (90 * 320 + 160) * 4;
+            for ch in 0..3 {
+                assert!(
+                    frame.bgra[center + ch].abs_diff(expected[ch]) <= 12,
+                    "color mismatch at {time}s ch={ch}: got {:?}, expected {:?}",
+                    &frame.bgra[center..center + 3],
+                    expected
+                );
+            }
+        }
+        let mut streamed = Vec::new();
+        assert!(decode_audio_streaming(&output, &mut |chunk| {
+            streamed.extend_from_slice(chunk);
+            true
+        }));
+        assert!(!streamed.is_empty());
+        assert_eq!(streamed.len() % 2, 0);
+        let quiet_end = (silence_frames / 2) * AUDIO_CHANNELS as usize;
+        let tone_start =
+            (silence_frames + (AUDIO_SAMPLE_RATE as usize / 10)) * AUDIO_CHANNELS as usize;
+        let tone_end = tone_start + (AUDIO_SAMPLE_RATE as usize / 5) * AUDIO_CHANNELS as usize;
+        let quiet: f64 = streamed[..quiet_end]
+            .iter()
+            .map(|sample| f64::from(sample.unsigned_abs()))
+            .sum::<f64>()
+            / quiet_end as f64;
+        let tone = &streamed[tone_start..tone_end];
+        let active: f64 = tone
+            .iter()
+            .map(|sample| f64::from(sample.unsigned_abs()))
+            .sum::<f64>()
+            / tone.len() as f64;
+        assert!(
+            quiet < active / 20.0,
+            "intro not silent: {quiet} vs {active}"
+        );
+        assert!(crate::video::audio::tone_strength(tone, 440.0) > 0.5);
+
+        let mut stopped_chunks = 0_usize;
+        assert!(decode_audio_streaming(&output, &mut |_| {
+            stopped_chunks += 1;
+            false
+        }));
+        assert_eq!(stopped_chunks, 1);
+    }
+
+    #[test]
+    fn avf_encoder_handles_single_frame_mov_errors_and_early_drop() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cancelled = AtomicBool::new(false);
+        let mov_path = dir.path().join("single.mov");
+        let settings = crate::video::encoder::Settings {
+            width: 160,
+            height: 120,
+            frame_rate: 10,
+            bitrate: 500_000,
+            has_audio: false,
+        };
+        let mut encoder = AvfVideoEncoder::create(&mov_path, settings).expect("create mov encoder");
+        assert!(encoder.write_video(&[0u8; 8], 0, &cancelled).is_err());
+        encoder
+            .write_video(&[64u8; 160 * 120 * 4], 0, &cancelled)
+            .expect("single frame");
+        encoder.finish(&cancelled).expect("finish mov");
+        let decoder = AvfVideoDecoder::open(&mov_path).expect("open mov");
+        assert!(decoder.info().duration > 0.0, "single frame duration was 0");
+
+        let empty_path = dir.path().join("empty.mp4");
+        let empty = AvfVideoEncoder::create(&empty_path, settings).expect("create empty encoder");
+        assert!(empty.finish(&cancelled).is_err());
+
+        for iteration in 0..5 {
+            let cancel = AtomicBool::new(false);
+            let path = dir.path().join(format!("aborted-{iteration}.mp4"));
+            let mut enc = AvfVideoEncoder::create(
+                &path,
+                crate::video::encoder::Settings {
+                    width: 160,
+                    height: 120,
+                    frame_rate: 15,
+                    bitrate: 500_000,
+                    has_audio: true,
+                },
+            )
+            .expect("create abortable encoder");
+            let frame = [32u8; 160 * 120 * 4];
+            let _ = enc.write_video(&frame, 0, &cancel);
+            cancel.store(true, Ordering::Release);
+            drop(enc);
+        }
+
+        let cancel_finish = AtomicBool::new(true);
+        let path = dir.path().join("cancel-finish.mp4");
+        let mut enc = AvfVideoEncoder::create(&path, settings).expect("create cancel finish");
+        enc.write_video(&[12u8; 160 * 120 * 4], 0, &cancelled)
+            .expect("frame");
+        let err = enc.finish(&cancel_finish).unwrap_err();
+        assert_eq!(err, "the export was cancelled");
+    }
+
+    #[test]
+    fn avf_encoder_surfaces_async_writer_failure_without_hanging() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let output = dir.path().join("fail-fast.mp4");
+        let cancelled = AtomicBool::new(false);
+        let mut encoder = AvfVideoEncoder::create(
+            &output,
+            crate::video::encoder::Settings {
+                width: 160,
+                height: 120,
+                frame_rate: 15,
+                bitrate: 500_000,
+                has_audio: true,
+            },
+        )
+        .expect("create encoder");
+        let frame = [40u8; 160 * 120 * 4];
+        let pcm = vec![0u8; AUDIO_SAMPLE_RATE as usize * 4 / 10];
+        encoder.write_video(&frame, 0, &cancelled).expect("first");
+        let _ = encoder.write_video(&frame, 0, &cancelled);
+        let start = Instant::now();
+        let result = (0..12)
+            .try_for_each(|i| encoder.write_audio(&pcm, i * (UNITS_PER_SECOND / 10), &cancelled));
+        let outcome = result.and_then(|_| encoder.finish(&cancelled));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(
+            matches!(outcome, Err(ref msg) if msg.contains("AVAssetWriter failed:")),
+            "unexpected outcome: {outcome:?}"
+        );
     }
 }

@@ -38,9 +38,10 @@ use crate::capture::{
 use crate::gtk_runtime::GtkRuntime;
 use crate::pipewire_audio::DirectAudioPipeline;
 use crate::replay_hud::{HudConfig, ReplayHud, format_replay_label, normalize_hex_color};
-use crate::screen_recorder::{
-    MAX_CATCHUP_REPEATS, missed_frame_slots, reply_error, resolve_recording_encoder,
-    resolve_video_rate, should_fallback_video_to_software, x264_encoder,
+use crate::video_pipeline::{
+    MAX_CATCHUP_REPEATS, RepeatOutcome, emit_repeat_frames, missed_frame_slots, reply_error,
+    resolve_recording_encoder, resolve_video_rate, should_fallback_video_to_software,
+    spawn_ffmpeg_piped, x264_encoder,
 };
 
 const FINALIZE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -859,19 +860,8 @@ fn spawn_replay_ffmpeg(
     ring: Arc<Mutex<Fmp4ReplayRing>>,
 ) -> Option<(Child, ChildStdin, JoinHandle<()>)> {
     let args = build_fmp4_replay_args(spec);
-    let mut command = Command::new(binary);
-    command
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = command.spawn().ok()?;
-    let stdin = child.stdin.take()?;
-    let stdout = child.stdout.take()?;
-    let stderr = child.stderr.take()?;
-    ffmpeg::spawn_stderr_tail(stderr, |line| eprintln!("[instant-replay] ffmpeg: {line}"));
-    let reader = spawn_stdout_reader(stdout, ring);
+    let (child, stdin, stdout) = spawn_ffmpeg_piped(binary, &args, None, true, "instant-replay")?;
+    let reader = spawn_stdout_reader(stdout?, ring);
     Some((child, stdin, reader))
 }
 
@@ -1475,39 +1465,6 @@ fn run_replay_watcher(
     }
 }
 
-enum RepeatWriteOutcome {
-    Continue,
-    Stopped,
-    WriteFailed,
-}
-
-fn emit_repeat_frames(
-    repeats: u64,
-    frame: &RgbaImage,
-    stdin: &Mutex<Option<ChildStdin>>,
-    control: &ReplayPumpControl,
-    frame_interval: Duration,
-) -> RepeatWriteOutcome {
-    for _ in 0..repeats {
-        if control.stop.load(Ordering::Acquire) {
-            return RepeatWriteOutcome::Stopped;
-        }
-        let wrote = {
-            let mut pipe_guard = stdin.lock().unwrap();
-            match pipe_guard.as_mut() {
-                Some(pipe) => pipe.write_all(frame.as_raw()).is_ok(),
-                None => return RepeatWriteOutcome::Stopped,
-            }
-        };
-        if !wrote {
-            return RepeatWriteOutcome::WriteFailed;
-        }
-        control.frames.fetch_add(1, Ordering::SeqCst);
-        *control.pace.lock().unwrap() += frame_interval;
-    }
-    RepeatWriteOutcome::Continue
-}
-
 fn run_replay_pump(
     mut grab_frame: FrameGrabber,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
@@ -1567,10 +1524,19 @@ fn run_replay_pump(
         if missed_repeats > 0
             && let Some(prev) = last_frame.as_ref()
         {
-            match emit_repeat_frames(missed_repeats, prev, &stdin, &control, frame_interval) {
-                RepeatWriteOutcome::Continue => {}
-                RepeatWriteOutcome::Stopped => break,
-                RepeatWriteOutcome::WriteFailed => {
+            match emit_repeat_frames(
+                missed_repeats,
+                prev,
+                &stdin,
+                || control.stop.load(Ordering::Acquire),
+                || {
+                    control.frames.fetch_add(1, Ordering::SeqCst);
+                    *control.pace.lock().unwrap() += frame_interval;
+                },
+            ) {
+                RepeatOutcome::Continue => {}
+                RepeatOutcome::Interrupted | RepeatOutcome::Closed => break,
+                RepeatOutcome::WriteFailed => {
                     if !control.stop.load(Ordering::Acquire) {
                         let _ = fatal.send("the replay encoder stopped unexpectedly".into());
                     }

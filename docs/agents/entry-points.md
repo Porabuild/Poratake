@@ -138,7 +138,7 @@ installed app's profile and lock, so the installed app receives it.
 - `PORATAKE_NATIVE_SMOKE_START_DELAY`: `src/main/app-gpui/src/ui/native_smoke.rs`
 - `PORATAKE_NATIVE_SMOKE_SYSTEM_AUDIO`: `src/main/app-gpui/src/ui/native_smoke.rs`
 - `PORATAKE_NATIVE_SMOKE_TARGET`: `src/main/app-gpui/src/ui/native_smoke.rs`
-- `PORATAKE_NATIVE_SMOKE_VIDEO_PLAYBACK`: `src/main/app-gpui/src/video/decoder.rs`, `src/main/app-gpui/src/windows/video_editor/preview.rs`, `src/main/app-gpui/src/windows/video_editor/preview_controller.rs`
+- `PORATAKE_NATIVE_SMOKE_VIDEO_PLAYBACK`: `src/main/app-gpui/src/video/decoder/unix.rs`, `src/main/app-gpui/src/windows/video_editor/preview.rs`, `src/main/app-gpui/src/windows/video_editor/preview_controller.rs`
 - `PORATAKE_NATIVE_SMOKE_WINDOW`: `src/main/app-gpui/src/ui/native_smoke.rs`
 
 ### macOS native UI probe (`--native-ui-probe`)
@@ -162,7 +162,7 @@ installed app's profile and lock, so the installed app receives it.
 - `PORATAKE_NATIVE_SCROLL_FIXTURE_WIDTH`: `src/main/app-gpui/src/windows/scroll_capture.rs`
 - `PORATAKE_NATIVE_TOOLTIP_PARITY_PROOF`: `scripts/parity/windows-recording-tooltip-test.ps1`, `src/main/app-gpui/src/system/native_tooltip.rs`
 - `PORATAKE_NATIVE_TOOLTIP_PROOF`: `src/main/app-gpui/src/system/native_tooltip.rs`
-- `PORATAKE_NATIVE_TOOLTIP_VIDEO_PROOF`: `scripts/parity/windows-recording-tooltip-test.ps1`, `src/main/app-gpui/src/video/decoder.rs`, `src/main/app-gpui/src/video/export/tests_parity.rs`
+- `PORATAKE_NATIVE_TOOLTIP_VIDEO_PROOF`: `scripts/parity/windows-recording-tooltip-test.ps1`, `src/main/app-gpui/src/video/decoder/tests.rs`, `src/main/app-gpui/src/video/export/tests_parity.rs`
 
 ### Test-only switches
 

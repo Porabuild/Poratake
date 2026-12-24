@@ -21,7 +21,46 @@ pub fn decode(path: &Path) -> Option<Pcm> {
     if !path.is_file() {
         return None;
     }
-    backend::decode(path)
+    let mut samples = Vec::new();
+    let ok = backend::decode_streaming(path, &mut |chunk| {
+        samples.extend_from_slice(chunk);
+        true
+    });
+    (ok && !samples.is_empty()).then_some(samples)
+}
+
+pub(crate) fn encode_wav(samples: &[i16], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let byte_rate = sample_rate * u32::from(channels) * 2;
+    let block_align = channels * 2;
+    let mut bytes = Vec::with_capacity(44 + data_len as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&channels.to_le_bytes());
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&byte_rate.to_le_bytes());
+    bytes.extend_from_slice(&block_align.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    bytes
+}
+
+pub(crate) fn decode_streaming(
+    path: &Path,
+    on_chunk: &mut (dyn FnMut(&[i16]) -> bool + Send),
+) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    backend::decode_streaming(path, on_chunk)
 }
 
 fn frames(samples: &[i16]) -> usize {
@@ -586,29 +625,40 @@ mod backend {
 
     /// Media Foundation interfaces are not agile, so decoding runs entirely on
     /// one short-lived thread and only the samples cross back.
-    pub fn decode(path: &Path) -> Option<Pcm> {
+    pub fn decode_streaming(
+        path: &Path,
+        on_chunk: &mut (dyn FnMut(&[i16]) -> bool + Send),
+    ) -> bool {
         let owned = path.to_path_buf();
-        std::thread::Builder::new()
-            .name("audio-decoder".into())
-            .spawn(move || unsafe { decode_on_thread(&owned) })
-            .ok()?
-            .join()
-            .ok()?
+        std::thread::scope(|scope| {
+            let handle = std::thread::Builder::new()
+                .name("audio-decoder".into())
+                .spawn_scoped(scope, || unsafe {
+                    decode_streaming_on_thread(&owned, on_chunk)
+                });
+            match handle {
+                Ok(handle) => handle.join().unwrap_or(false),
+                Err(_) => false,
+            }
+        })
     }
 
-    unsafe fn decode_on_thread(path: &Path) -> Option<Pcm> {
+    unsafe fn decode_streaming_on_thread(
+        path: &Path,
+        on_chunk: &mut dyn FnMut(&[i16]) -> bool,
+    ) -> bool {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
             CoUninitialize();
-            return None;
+            return false;
         }
-        let samples = read_all(path);
+        let ok = read_all_streaming(path, on_chunk);
         let _ = MFShutdown();
         CoUninitialize();
-        samples
+        ok
     }
 
-    unsafe fn read_all(path: &Path) -> Option<Pcm> {
+    unsafe fn read_all_streaming(path: &Path, on_chunk: &mut dyn FnMut(&[i16]) -> bool) -> bool {
         use poratake_daemon_common::audio_dsp::StereoResampler;
 
         struct DecodedFormat {
@@ -729,51 +779,69 @@ mod backend {
         }
 
         let wide = HSTRING::from(path.as_os_str());
-        let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).ok()?;
+        let Ok(reader) = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None) else {
+            return false;
+        };
 
-        reader
+        if reader
             .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
-            .ok()?;
-        reader
+            .is_err()
+        {
+            return false;
+        }
+        if reader
             .SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, true)
-            .ok()?;
+            .is_err()
+        {
+            return false;
+        }
 
         let block_align = AUDIO_CHANNELS * AUDIO_BITS_PER_SAMPLE / 8;
-        let output = MFCreateMediaType().ok()?;
-        output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).ok()?;
-        output.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).ok()?;
-        output
-            .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, AUDIO_BITS_PER_SAMPLE)
-            .ok()?;
-        output
-            .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)
-            .ok()?;
-        output
-            .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AUDIO_CHANNELS)
-            .ok()?;
-        output
-            .SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align)
-            .ok()?;
-        output
-            .SetUINT32(
-                &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-                AUDIO_SAMPLE_RATE * block_align,
-            )
-            .ok()?;
-        reader
-            .SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, None, &output)
-            .ok()?;
+        let Ok(output) = MFCreateMediaType() else {
+            return false;
+        };
+        if output
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+            .is_err()
+            || output.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).is_err()
+            || output
+                .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, AUDIO_BITS_PER_SAMPLE)
+                .is_err()
+            || output
+                .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)
+                .is_err()
+            || output
+                .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AUDIO_CHANNELS)
+                .is_err()
+            || output
+                .SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align)
+                .is_err()
+            || output
+                .SetUINT32(
+                    &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                    AUDIO_SAMPLE_RATE * block_align,
+                )
+                .is_err()
+            || reader
+                .SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, None, &output)
+                .is_err()
+        {
+            return false;
+        }
 
-        let mut format = describe_audio_format(&reader)?;
+        let Some(mut format) = describe_audio_format(&reader) else {
+            return false;
+        };
         let mut resampler = StereoResampler::new(format.sample_rate, AUDIO_SAMPLE_RATE);
         let mut stereo_scratch = Vec::new();
         let mut resampled_scratch = Vec::new();
-        let mut samples: Pcm = Vec::new();
+        let mut pcm_chunk: Pcm = Vec::new();
+        let mut emitted = false;
 
         loop {
             let mut flags = 0u32;
             let mut sample: Option<IMFSample> = None;
-            reader
+            if reader
                 .ReadSample(
                     MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
                     0,
@@ -782,9 +850,12 @@ mod backend {
                     None,
                     Some(&mut sample),
                 )
-                .ok()?;
+                .is_err()
+            {
+                return emitted;
+            }
             if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
-                return (!samples.is_empty()).then_some(samples);
+                return emitted;
             }
             if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
                 if let Some(updated) = describe_audio_format(&reader) {
@@ -798,18 +869,23 @@ mod backend {
             let Some(sample) = sample else {
                 continue;
             };
-            let buffer = sample.ConvertToContiguousBuffer().ok()?;
+            let Ok(buffer) = sample.ConvertToContiguousBuffer() else {
+                return emitted;
+            };
             let mut data = std::ptr::null_mut();
             let mut length = 0u32;
-            buffer.Lock(&mut data, None, Some(&mut length)).ok()?;
+            if buffer.Lock(&mut data, None, Some(&mut length)).is_err() {
+                return emitted;
+            }
             let bytes = std::slice::from_raw_parts(data, length as usize);
 
+            pcm_chunk.clear();
             let fast_pcm16_stereo = !format.floating_point
                 && format.bits_per_sample == 16
                 && format.channels == AUDIO_CHANNELS
                 && format.sample_rate == AUDIO_SAMPLE_RATE;
             if fast_pcm16_stereo {
-                samples.extend(
+                pcm_chunk.extend(
                     bytes
                         .as_chunks::<2>()
                         .0
@@ -819,20 +895,26 @@ mod backend {
             } else {
                 decode_chunk_to_stereo(bytes, &format, &mut stereo_scratch);
                 resampler.process(&stereo_scratch, &mut resampled_scratch);
-                samples.reserve(resampled_scratch.len() * 2);
+                pcm_chunk.reserve(resampled_scratch.len() * 2);
                 for &(left, right) in &resampled_scratch {
-                    samples.push(poratake_daemon_common::audio_dsp::soft_limit_f32_to_i16(
+                    pcm_chunk.push(poratake_daemon_common::audio_dsp::soft_limit_f32_to_i16(
                         left,
                     ));
-                    samples.push(poratake_daemon_common::audio_dsp::soft_limit_f32_to_i16(
+                    pcm_chunk.push(poratake_daemon_common::audio_dsp::soft_limit_f32_to_i16(
                         right,
                     ));
                 }
             }
             let _ = buffer.Unlock();
+            if !pcm_chunk.is_empty() {
+                emitted = true;
+                if !on_chunk(&pcm_chunk) {
+                    return true;
+                }
+            }
         }
 
-        (!samples.is_empty()).then_some(samples)
+        emitted
     }
 }
 
@@ -842,42 +924,73 @@ mod backend {
     use std::path::Path;
     use std::process::Stdio;
 
+    #[cfg(test)]
     use super::Pcm;
 
     const PCM_READ_CHUNK_BYTES: usize = 64 * 1024;
 
-    pub fn decode(path: &Path) -> Option<Pcm> {
-        if let Some(samples) = decode_wav_pcm_s16le(path) {
-            return Some(samples);
+    pub fn decode_streaming(
+        path: &Path,
+        on_chunk: &mut (dyn FnMut(&[i16]) -> bool + Send),
+    ) -> bool {
+        let emitted = std::sync::atomic::AtomicBool::new(false);
+        let mut tracked = |chunk: &[i16]| {
+            if !chunk.is_empty() {
+                emitted.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            on_chunk(chunk)
+        };
+        if decode_wav_streaming(path, &mut tracked) {
+            return true;
+        }
+        if emitted.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
         }
         #[cfg(target_os = "macos")]
-        if let Some(samples) = crate::video::macos_avf::decode_audio(path) {
-            return Some(samples);
+        {
+            if crate::video::macos_avf::decode_audio_streaming(path, &mut tracked) {
+                return true;
+            }
+            if emitted.load(std::sync::atomic::Ordering::Relaxed) {
+                return false;
+            }
         }
-        decode_with_ffmpeg(&crate::video::ffmpeg_path(), path)
+        decode_with_ffmpeg_streaming(&crate::video::ffmpeg_path(), path, &mut tracked)
     }
 
-    fn decode_wav_pcm_s16le(path: &Path) -> Option<Pcm> {
+    fn decode_wav_streaming(path: &Path, on_chunk: &mut dyn FnMut(&[i16]) -> bool) -> bool {
         use std::io::{Seek, SeekFrom};
 
-        let mut file = std::fs::File::open(path).ok()?;
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return false;
+        };
         let mut header = [0u8; 12];
-        file.read_exact(&mut header).ok()?;
+        if file.read_exact(&mut header).is_err() {
+            return false;
+        }
         if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
-            return None;
+            return false;
         }
         let mut chunk_header = [0u8; 8];
         let mut format_ok = false;
         while file.read_exact(&mut chunk_header).is_ok() {
             let id = &chunk_header[0..4];
-            let size = u32::from_le_bytes(chunk_header[4..8].try_into().ok()?) as u64;
+            let Ok(size_bytes) = chunk_header[4..8].try_into() else {
+                return false;
+            };
+            let size = u32::from_le_bytes(size_bytes) as u64;
             match id {
                 b"fmt " if size >= 16 => {
                     let mut fmt = [0u8; 16];
-                    file.read_exact(&mut fmt).ok()?;
+                    if file.read_exact(&mut fmt).is_err() {
+                        return false;
+                    }
                     let audio_format = u16::from_le_bytes([fmt[0], fmt[1]]);
                     let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
-                    let sample_rate = u32::from_le_bytes(fmt[4..8].try_into().ok()?);
+                    let Ok(sr_bytes) = fmt[4..8].try_into() else {
+                        return false;
+                    };
+                    let sample_rate = u32::from_le_bytes(sr_bytes);
                     let bits_per_sample = u16::from_le_bytes([fmt[14], fmt[15]]);
                     if audio_format != 1
                         || u32::from(channels) != crate::video::encoder::AUDIO_CHANNELS
@@ -885,32 +998,37 @@ mod backend {
                         || u32::from(bits_per_sample)
                             != crate::video::encoder::AUDIO_BITS_PER_SAMPLE
                     {
-                        return None;
+                        return false;
                     }
                     let remaining = (size - 16).saturating_add(size & 1);
-                    if remaining > 0 {
-                        file.seek(SeekFrom::Current(remaining as i64)).ok()?;
+                    if remaining > 0 && file.seek(SeekFrom::Current(remaining as i64)).is_err() {
+                        return false;
                     }
                     format_ok = true;
                 }
                 b"data" if format_ok => {
                     let mut limited = file.take(size);
-                    let samples = read_pcm_s16le(&mut limited).ok()?;
-                    return (!samples.is_empty()).then_some(samples);
+                    return read_pcm_s16le_streaming(&mut limited, on_chunk).unwrap_or(false);
                 }
                 _ => {
                     let skip = size.saturating_add(size & 1);
-                    file.seek(SeekFrom::Current(skip as i64)).ok()?;
+                    if file.seek(SeekFrom::Current(skip as i64)).is_err() {
+                        return false;
+                    }
                 }
             }
         }
-        None
+        false
     }
 
-    fn read_pcm_s16le(reader: &mut impl Read) -> io::Result<Pcm> {
-        let mut samples = Vec::new();
+    fn read_pcm_s16le_streaming(
+        reader: &mut impl Read,
+        on_chunk: &mut dyn FnMut(&[i16]) -> bool,
+    ) -> io::Result<bool> {
         let mut buffer = vec![0u8; PCM_READ_CHUNK_BYTES];
+        let mut chunk_samples = Vec::with_capacity(PCM_READ_CHUNK_BYTES / 2);
         let mut carry = 0usize;
+        let mut emitted = false;
         loop {
             let read = match reader.read(&mut buffer[carry..]) {
                 Ok(0) => break,
@@ -920,7 +1038,8 @@ mod backend {
             };
             let total = carry + read;
             let even = total & !1;
-            samples.extend(
+            chunk_samples.clear();
+            chunk_samples.extend(
                 buffer[..even]
                     .as_chunks::<2>()
                     .0
@@ -931,39 +1050,148 @@ mod backend {
             if carry == 1 {
                 buffer[0] = buffer[even];
             }
+            if !chunk_samples.is_empty() {
+                emitted = true;
+                if !on_chunk(&chunk_samples) {
+                    return Ok(true);
+                }
+            }
         }
+        Ok(emitted)
+    }
+
+    #[cfg(test)]
+    fn read_pcm_s16le(reader: &mut impl Read) -> io::Result<Pcm> {
+        let mut samples = Vec::new();
+        let _ = read_pcm_s16le_streaming(reader, &mut |chunk| {
+            samples.extend_from_slice(chunk);
+            true
+        })?;
         Ok(samples)
     }
 
+    #[cfg(test)]
     fn decode_with_ffmpeg(ffmpeg: &Path, path: &Path) -> Option<Pcm> {
-        let output = crate::video::command_stdout(
-            crate::util::process::command(ffmpeg)
-                .args(["-hide_banner", "-loglevel", "error", "-threads", "0", "-i"])
-                .arg(path)
-                .args([
-                    "-vn",
-                    "-sn",
-                    "-dn",
-                    "-f",
-                    "s16le",
-                    "-acodec",
-                    "pcm_s16le",
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    "2",
-                    "pipe:1",
-                ])
-                .stdin(Stdio::null()),
+        let mut samples = Vec::new();
+        let ok = decode_with_ffmpeg_streaming(ffmpeg, path, &mut |chunk| {
+            samples.extend_from_slice(chunk);
+            true
+        });
+        (ok && !samples.is_empty()).then_some(samples)
+    }
+
+    fn decode_with_ffmpeg_streaming(
+        ffmpeg: &Path,
+        path: &Path,
+        on_chunk: &mut dyn FnMut(&[i16]) -> bool,
+    ) -> bool {
+        decode_with_ffmpeg_streaming_with_timeout(
+            ffmpeg,
+            path,
             std::time::Duration::from_secs(120),
-            None,
-            |mut stdout| read_pcm_s16le(&mut stdout),
+            on_chunk,
         )
-        .ok()?;
-        if !output.status.success() || output.stdout.is_empty() {
-            return None;
+    }
+
+    fn decode_with_ffmpeg_streaming_with_timeout(
+        ffmpeg: &Path,
+        path: &Path,
+        timeout: std::time::Duration,
+        on_chunk: &mut dyn FnMut(&[i16]) -> bool,
+    ) -> bool {
+        use std::os::unix::process::CommandExt as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Condvar, Mutex};
+
+        let mut command = crate::util::process::command(ffmpeg);
+        command
+            .args(["-hide_banner", "-loglevel", "error", "-threads", "0", "-i"])
+            .arg(path)
+            .args([
+                "-vn",
+                "-sn",
+                "-dn",
+                "-f",
+                "s16le",
+                "-acodec",
+                "pcm_s16le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => return false,
+        };
+        let pid = child.id();
+        let Some(mut stdout) = child.stdout.take() else {
+            crate::video::kill_process_group(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        };
+        let done = (Mutex::new(false), Condvar::new());
+        let timed_out = AtomicBool::new(false);
+        let mut caller_stopped = false;
+        let (read_result, status) = std::thread::scope(|scope| {
+            let watchdog = scope.spawn(|| {
+                let (lock, cvar) = &done;
+                let mut finished = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !*finished {
+                    let (next, wait_result) = cvar
+                        .wait_timeout(finished, timeout)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    finished = next;
+                    if !*finished && wait_result.timed_out() {
+                        timed_out.store(true, Ordering::Release);
+                        crate::video::kill_process_group(pid);
+                    }
+                }
+            });
+            let read_result = read_pcm_s16le_streaming(&mut stdout, &mut |chunk| {
+                if timed_out.load(Ordering::Acquire) {
+                    return false;
+                }
+                if !on_chunk(chunk) {
+                    caller_stopped = true;
+                    return false;
+                }
+                true
+            });
+            drop(stdout);
+            if caller_stopped {
+                crate::video::kill_process_group(pid);
+                let _ = child.kill();
+            }
+            let status = child.wait();
+            {
+                let (lock, cvar) = &done;
+                let mut finished = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *finished = true;
+                cvar.notify_all();
+            }
+            let _ = watchdog.join();
+            (read_result, status)
+        });
+        let was_timed_out = timed_out.load(Ordering::Acquire);
+        if was_timed_out {
+            return false;
         }
-        Some(output.stdout)
+        let emitted = read_result.unwrap_or(false);
+        if caller_stopped {
+            return emitted;
+        }
+        matches!(status, Ok(status) if status.success()) && emitted
     }
 
     #[cfg(test)]
@@ -971,6 +1199,59 @@ mod backend {
         use std::os::unix::fs::PermissionsExt as _;
 
         use super::*;
+
+        #[test]
+        fn streaming_ffmpeg_timeout_kills_hung_process_promptly() {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let fake = dir.path().join("fake-ffmpeg.sh");
+            std::fs::write(&fake, "#!/bin/sh\nsleep 5\n").expect("write script");
+            let mut perms = std::fs::metadata(&fake).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake, perms).expect("chmod");
+            let media = dir.path().join("input.mp4");
+            std::fs::write(&media, b"fake").expect("write media");
+
+            let start = std::time::Instant::now();
+            let ok = decode_with_ffmpeg_streaming_with_timeout(
+                &fake,
+                &media,
+                std::time::Duration::from_millis(200),
+                &mut |_| true,
+            );
+            assert!(!ok);
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        }
+
+        #[test]
+        fn streaming_ffmpeg_early_stop_reaps_child_and_returns_true() {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let fake = dir.path().join("fake-ffmpeg-pcm.sh");
+            std::fs::write(
+                &fake,
+                "#!/bin/sh\nwhile true; do head -c 8192 /dev/zero; done\n",
+            )
+            .expect("write script");
+            let mut perms = std::fs::metadata(&fake).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake, perms).expect("chmod");
+            let media = dir.path().join("input.mp4");
+            std::fs::write(&media, b"fake").expect("write media");
+
+            let mut chunks = 0_usize;
+            let start = std::time::Instant::now();
+            let ok = decode_with_ffmpeg_streaming_with_timeout(
+                &fake,
+                &media,
+                std::time::Duration::from_secs(5),
+                &mut |_| {
+                    chunks += 1;
+                    false
+                },
+            );
+            assert!(ok);
+            assert_eq!(chunks, 1);
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        }
 
         struct OddChunkReader<'a> {
             bytes: &'a [u8],
@@ -1015,6 +1296,23 @@ mod backend {
 
             assert_eq!(decode_with_ffmpeg(&ffmpeg, &source), Some(vec![1, -1]));
         }
+
+        #[test]
+        fn unix_streaming_decoder_stops_early_when_callback_returns_false() {
+            let raw = [0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00];
+            let mut reader = OddChunkReader {
+                bytes: &raw,
+                offset: 0,
+            };
+            let mut collected = Vec::new();
+            let ok = read_pcm_s16le_streaming(&mut reader, &mut |chunk| {
+                collected.extend_from_slice(chunk);
+                false
+            })
+            .expect("streaming read");
+            assert!(ok);
+            assert_eq!(collected, vec![1]);
+        }
     }
 }
 
@@ -1022,10 +1320,11 @@ mod backend {
 mod backend {
     use std::path::Path;
 
-    use super::Pcm;
-
-    pub fn decode(_path: &Path) -> Option<Pcm> {
-        None
+    pub fn decode_streaming(
+        _path: &Path,
+        _on_chunk: &mut (dyn FnMut(&[i16]) -> bool + Send),
+    ) -> bool {
+        false
     }
 }
 

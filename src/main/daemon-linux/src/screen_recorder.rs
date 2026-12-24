@@ -30,7 +30,7 @@ use poratake_daemon_common::protocol::{
 use poratake_daemon_common::router::{Module, Reply, method_not_found};
 use serde_json::json;
 use std::io::Write;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1472,51 +1472,11 @@ fn swap_to_software_encoder(fallback: SoftwareFallback) -> Option<ChildStdin> {
     new_stdin.lock().unwrap().take()
 }
 
-pub(crate) const MAX_CATCHUP_REPEATS: u64 = 5;
-
-enum RepeatOutcome {
-    Continue,
-    Interrupted,
-    Closed,
-    WriteFailed,
-}
-
-pub(crate) fn missed_frame_slots(behind: Duration, frame_interval: Duration) -> u64 {
-    let interval_nanos = frame_interval.as_nanos();
-    if interval_nanos == 0 {
-        return 0;
-    }
-    (behind.as_nanos() / interval_nanos) as u64
-}
-
-fn emit_repeat_frames(
-    repeats: u64,
-    frame: &RgbaImage,
-    stdin: &Mutex<Option<ChildStdin>>,
-    control: &PumpControl,
-    frame_interval: Duration,
-) -> RepeatOutcome {
-    for _ in 0..repeats {
-        if control.stop.load(Ordering::SeqCst)
-            || control.state.load(Ordering::SeqCst) == STATE_PAUSED
-        {
-            return RepeatOutcome::Interrupted;
-        }
-        let wrote = {
-            let mut pipe_guard = stdin.lock().unwrap();
-            match pipe_guard.as_mut() {
-                Some(pipe) => pipe.write_all(frame.as_raw()).is_ok(),
-                None => return RepeatOutcome::Closed,
-            }
-        };
-        if !wrote {
-            return RepeatOutcome::WriteFailed;
-        }
-        control.frames.fetch_add(1, Ordering::SeqCst);
-        *control.pace.lock().unwrap() += frame_interval;
-    }
-    RepeatOutcome::Continue
-}
+use crate::video_pipeline::{
+    MAX_CATCHUP_REPEATS, RepeatOutcome, emit_repeat_frames, missed_frame_slots, reply_error,
+    resolve_container, resolve_recording_encoder, resolve_video_rate,
+    should_fallback_video_to_software, spawn_ffmpeg_stdin_shared, x264_encoder,
+};
 
 /// Drives one recording session's frame pump: grabs a frame, feeds it to the
 /// encoder pipe, and paces or pauses on the shared control state. Runs on the
@@ -1574,7 +1534,19 @@ fn run_pump(
         if missed_repeats > 0
             && let Some(prev) = last_frame.as_ref()
         {
-            match emit_repeat_frames(missed_repeats, prev, &stdin, &control, frame_interval) {
+            match emit_repeat_frames(
+                missed_repeats,
+                prev,
+                &stdin,
+                || {
+                    control.stop.load(Ordering::SeqCst)
+                        || control.state.load(Ordering::SeqCst) == STATE_PAUSED
+                },
+                || {
+                    control.frames.fetch_add(1, Ordering::SeqCst);
+                    *control.pace.lock().unwrap() += frame_interval;
+                },
+            ) {
                 RepeatOutcome::Continue => {}
                 RepeatOutcome::Interrupted => continue,
                 RepeatOutcome::Closed => break,
@@ -1788,68 +1760,6 @@ fn capabilities_for_binary(binary: Option<&std::path::Path>) -> ScreenRecorderCa
     }
 }
 
-fn resolve_container(requested: Option<&str>, output_path: &std::path::Path) -> &'static str {
-    if let Some(container) = requested {
-        return match container {
-            "mkv" => "mkv",
-            "mov" => "mov",
-            _ => "mp4",
-        };
-    }
-    match output_path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("mkv") => "mkv",
-        Some("mov") => "mov",
-        _ => "mp4",
-    }
-}
-
-pub(crate) fn resolve_video_rate(
-    rate_control: Option<&str>,
-    bitrate_kbps: Option<u32>,
-    quality_level: Option<u32>,
-) -> ffmpeg::VideoRate {
-    match (rate_control, bitrate_kbps) {
-        (Some("cq"), _) => ffmpeg::VideoRate::Crf(quality_level.unwrap_or(23)),
-        (_, Some(kbps)) => ffmpeg::VideoRate::Bitrate(kbps.saturating_mul(1000)),
-        (_, None) => ffmpeg::VideoRate::Crf(quality_level.unwrap_or(23)),
-    }
-}
-
-pub(crate) fn x264_encoder() -> ffmpeg::LinuxVideoEncoder {
-    ffmpeg::LinuxVideoEncoder {
-        codec: ffmpeg::LinuxVideoCodec::H264,
-        backend: ffmpeg::LinuxVideoBackend::X264,
-    }
-}
-
-pub(crate) fn should_fallback_video_to_software(
-    encoder: &ffmpeg::LinuxVideoEncoder,
-    frames_written: u64,
-    x264_available: bool,
-) -> bool {
-    x264_available && frames_written == 0 && encoder.is_hardware()
-}
-
-pub(crate) fn resolve_recording_encoder(
-    binary: &std::path::Path,
-    requested_codec: &str,
-) -> Option<ffmpeg::LinuxVideoEncoder> {
-    ffmpeg::resolve_linux_video_encoder(binary, requested_codec).or_else(|| {
-        if requested_codec == "auto" {
-            return None;
-        }
-        eprintln!(
-            "[recorder] requested codec {requested_codec} is unavailable; falling back to auto"
-        );
-        ffmpeg::resolve_linux_video_encoder(binary, "auto")
-    })
-}
-
 fn split_video_input_and_output(video_args: &[String]) -> (&[String], &[String]) {
     let pipe_end = video_args
         .windows(2)
@@ -1948,20 +1858,7 @@ fn spawn_ffmpeg_with_encoder(
     output_path: &std::path::Path,
 ) -> Option<(Child, Arc<Mutex<Option<ChildStdin>>>)> {
     let args = build_recording_ffmpeg_args(encoder, config);
-    let mut command = Command::new(binary);
-    command
-        .args(&args)
-        .arg(output_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-    let mut child = command.spawn().ok()?;
-    let stdin = child.stdin.take()?;
-    let stderr = child.stderr.take()?;
-    let stdin = Arc::new(Mutex::new(Some(stdin)));
-    ffmpeg::spawn_stderr_tail(stderr, |line| eprintln!("[recorder] ffmpeg: {line}"));
-    Some((child, stdin))
+    spawn_ffmpeg_stdin_shared(binary, &args, output_path, "recorder")
 }
 
 fn state_str(state: u8) -> &'static str {
@@ -1981,14 +1878,11 @@ fn toggle_reply(enabled: bool) -> Reply {
     Reply::Now(Ok(Some(json!({ "success": true, "enabled": enabled }))))
 }
 
-pub(crate) fn reply_error(code: &str, message: &str) -> Reply {
-    Reply::Now(Err((code.to_string(), message.to_string())))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use image::Rgba;
+    use std::process::{Command, Stdio};
 
     #[test]
     fn states_render_like_the_windows_contract() {

@@ -44,6 +44,8 @@ mod screenshot;
 mod scroll_capture;
 #[cfg(target_os = "linux")]
 mod timer_control;
+#[cfg(target_os = "linux")]
+mod video_pipeline;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 mod wayland_overlay;
 #[cfg(target_os = "linux")]

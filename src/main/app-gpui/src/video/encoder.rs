@@ -48,6 +48,7 @@ pub struct Encoder {
     commands: Option<mpsc::SyncSender<Command>>,
     spare_rx: Receiver<Vec<u8>>,
     settings: Settings,
+    prefers_staged_audio: bool,
     frames_written: u64,
     cancelled: Arc<AtomicBool>,
     child: ChildSlot,
@@ -82,20 +83,26 @@ impl Encoder {
             })
             .map_err(|error| format!("could not start the encoder: {error}"))?;
 
-        let encoder = Self {
+        let mut encoder = Self {
             commands: Some(command_tx),
             spare_rx,
             settings,
+            prefers_staged_audio: true,
             frames_written: 0,
             cancelled,
             child,
             worker: Some(worker),
         };
-        ready_rx
+        let prefers_staged_audio = ready_rx
             .recv_timeout(std::time::Duration::from_secs(30))
             .map_err(|_| "the encoder did not start".to_string())??;
+        encoder.prefers_staged_audio = prefers_staged_audio;
 
         Ok(encoder)
+    }
+
+    pub(crate) fn prefers_staged_audio(&self) -> bool {
+        self.prefers_staged_audio
     }
 
     pub fn take_reusable_buffer(&self) -> Vec<u8> {
@@ -389,7 +396,7 @@ mod backend {
         settings: Settings,
         commands: Receiver<Command>,
         spare_tx: mpsc::SyncSender<Vec<u8>>,
-        ready: Sender<Result<(), String>>,
+        ready: Sender<Result<bool, String>>,
         cancelled: Arc<AtomicBool>,
         _child: ChildSlot,
     ) {
@@ -403,7 +410,7 @@ mod backend {
 
             match open_writer(&path, settings) {
                 Ok((writer, video_stream, audio_stream, d3d_pool)) => {
-                    let _ = ready.send(Ok(()));
+                    let _ = ready.send(Ok(false));
                     pump(
                         writer,
                         video_stream,
@@ -773,6 +780,7 @@ mod backend {
 #[cfg(target_os = "macos")]
 mod backend {
     use super::*;
+    use std::collections::VecDeque;
     use std::io::{Read, Write};
     use std::process::{Child, ChildStdin, Stdio};
 
@@ -781,7 +789,97 @@ mod backend {
         settings: Settings,
         commands: Receiver<Command>,
         spare_tx: mpsc::SyncSender<Vec<u8>>,
-        ready: Sender<Result<(), String>>,
+        ready: Sender<Result<bool, String>>,
+        cancelled: Arc<AtomicBool>,
+        child: ChildSlot,
+    ) {
+        if let Ok(avf) = crate::video::macos_avf::AvfVideoEncoder::create(&path, settings) {
+            let _ = ready.send(Ok(false));
+            run_avf(avf, commands, spare_tx, &cancelled);
+            return;
+        }
+        run_ffmpeg(path, settings, commands, spare_tx, ready, cancelled, child);
+    }
+
+    fn run_avf(
+        mut writer: crate::video::macos_avf::AvfVideoEncoder,
+        commands: Receiver<Command>,
+        spare_tx: mpsc::SyncSender<Vec<u8>>,
+        cancelled: &AtomicBool,
+    ) {
+        let mut audio_queue: VecDeque<(Vec<u8>, i64)> = VecDeque::new();
+        let mut failure = None;
+        let interleave_lead = UNITS_PER_SECOND;
+        while let Ok(command) = commands.recv() {
+            if cancelled.load(Ordering::Acquire) {
+                break;
+            }
+            match command {
+                Command::Audio {
+                    pcm,
+                    time,
+                    duration,
+                } => {
+                    let _ = duration;
+                    if writer.has_audio() && failure.is_none() {
+                        audio_queue.push_back((pcm, time));
+                    }
+                }
+                Command::Video {
+                    bgra,
+                    time,
+                    duration,
+                } => {
+                    let _ = duration;
+                    if failure.is_none() {
+                        while let Some((_, audio_time)) = audio_queue.front() {
+                            if *audio_time > time.saturating_add(interleave_lead) {
+                                break;
+                            }
+                            let Some((pcm, audio_time)) = audio_queue.pop_front() else {
+                                break;
+                            };
+                            if let Err(error) = writer.write_audio(&pcm, audio_time, cancelled) {
+                                failure = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    if failure.is_none() {
+                        failure = writer.write_video(&bgra, time, cancelled).err();
+                    }
+                    let _ = spare_tx.try_send(bgra);
+                }
+                Command::Finish { reply } => {
+                    if failure.is_none() {
+                        while let Some((pcm, audio_time)) = audio_queue.pop_front() {
+                            if let Err(error) = writer.write_audio(&pcm, audio_time, cancelled) {
+                                failure = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    let result = match failure.take() {
+                        Some(error) => {
+                            drop(writer);
+                            Err(error)
+                        }
+                        None => writer.finish(cancelled),
+                    };
+                    let _ = reply.send(result);
+                    return;
+                }
+            }
+        }
+        drop(writer);
+    }
+
+    fn run_ffmpeg(
+        path: PathBuf,
+        settings: Settings,
+        commands: Receiver<Command>,
+        spare_tx: mpsc::SyncSender<Vec<u8>>,
+        ready: Sender<Result<bool, String>>,
         cancelled: Arc<AtomicBool>,
         child: ChildSlot,
     ) {
@@ -798,7 +896,7 @@ mod backend {
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0)
         ));
-        let _ = ready.send(Ok(()));
+        let _ = ready.send(Ok(true));
 
         let mut input = None;
         let mut audio_file: Option<(std::fs::File, u64)> = None;
@@ -1358,7 +1456,7 @@ mod backend {
         settings: Settings,
         commands: Receiver<Command>,
         spare_tx: mpsc::SyncSender<Vec<u8>>,
-        ready: Sender<Result<(), String>>,
+        ready: Sender<Result<bool, String>>,
         cancelled: Arc<AtomicBool>,
         child: ChildSlot,
     ) {
@@ -1411,7 +1509,7 @@ mod backend {
                 return;
             }
         };
-        let _ = ready.send(Ok(()));
+        let _ = ready.send(Ok(true));
         let mut frames_written = 0_u64;
 
         while let Ok(command) = commands.recv() {
@@ -1657,6 +1755,7 @@ mod backend {
                 commands: Some(commands),
                 spare_rx,
                 settings,
+                prefers_staged_audio: true,
                 frames_written: 0,
                 cancelled,
                 child,
@@ -1762,6 +1861,7 @@ mod backend {
                 commands: Some(commands),
                 spare_rx,
                 settings,
+                prefers_staged_audio: true,
                 frames_written: 0,
                 cancelled,
                 child,
@@ -1823,6 +1923,7 @@ mod tests {
             commands: Some(commands),
             spare_rx,
             settings,
+            prefers_staged_audio: false,
             frames_written: 0,
             cancelled,
             child: Arc::new(Mutex::new(None)),
@@ -1944,6 +2045,7 @@ mod tests {
                 bitrate: 1_000_000,
                 has_audio: false,
             },
+            prefers_staged_audio: false,
             frames_written: 0,
             cancelled,
             child: Arc::new(Mutex::new(None)),
@@ -2023,5 +2125,38 @@ mod tests {
             assert!(audio[..offset].iter().all(|sample| *sample == 0));
             assert_eq!(&audio[offset..], [samples, samples].concat());
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_encoder_streams_interleaved_audio_and_video() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("interleaved.mp4");
+        let fps = 12_u32;
+        let mut encoder = Encoder::create(
+            &output,
+            Settings {
+                width: 160,
+                height: 120,
+                frame_rate: fps,
+                bitrate: 800_000,
+                has_audio: true,
+            },
+        )
+        .expect("create macos encoder");
+        assert!(!encoder.prefers_staged_audio());
+        let chunk = vec![0u8; AUDIO_SAMPLE_RATE as usize * 4 / 2];
+        let frame = vec![48u8; 160 * 120 * 4];
+        for i in 0..24_i64 {
+            if i % 6 == 0 {
+                let time_hns = (i / 6) * (UNITS_PER_SECOND / 2);
+                encoder
+                    .write_audio(chunk.clone(), time_hns)
+                    .expect("write audio chunk");
+            }
+            encoder.write_frame(frame.clone()).expect("write frame");
+        }
+        encoder.finish().expect("finish interleaved export");
+        assert!(std::fs::metadata(&output).unwrap().len() > 0);
     }
 }

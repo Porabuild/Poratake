@@ -137,13 +137,15 @@ pub fn recycle_scratch_pixmap(pixmap: Pixmap) {
     PIXMAP_SCRATCH.with(|scratch| scratch.borrow_mut().recycle_pixmap(pixmap));
 }
 
+#[derive(Clone)]
 struct CachedWallpaper {
     width: u32,
     height: u32,
     transform: tiny_skia::Transform,
-    pixmap: Pixmap,
+    pixmap: std::sync::Arc<Pixmap>,
 }
 
+#[derive(Clone)]
 struct CachedClipMask {
     canvas_w: u32,
     canvas_h: u32,
@@ -154,7 +156,7 @@ struct CachedClipMask {
 }
 
 pub struct Engine {
-    config: Config,
+    config: std::sync::Arc<Config>,
     zoom_cache: ZoomCache,
     video_shadows: PathShadowCache,
     camera_shadows: PathShadowCache,
@@ -175,7 +177,7 @@ impl Engine {
         let video_segments = segments::to_video_segments(&config.state.segments);
         let cached_dimensions = composition_dimensions(&config);
         Self {
-            config,
+            config: std::sync::Arc::new(config),
             zoom_cache: ZoomCache::default(),
             video_shadows: PathShadowCache::default(),
             camera_shadows: PathShadowCache::default(),
@@ -186,8 +188,26 @@ impl Engine {
         }
     }
 
+    pub(crate) fn fork_for_worker(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            zoom_cache: ZoomCache::default(),
+            video_shadows: PathShadowCache::default(),
+            camera_shadows: PathShadowCache::default(),
+            wallpaper_cache: self.wallpaper_cache.clone(),
+            clip_mask_cache: self.clip_mask_cache.clone(),
+            video_segments: self.video_segments.clone(),
+            cached_dimensions: self.cached_dimensions,
+        }
+    }
+
+    fn config_mut(&mut self) -> &mut Config {
+        std::sync::Arc::get_mut(&mut self.config)
+            .expect("composition engine config cannot be mutated while shared")
+    }
+
     pub fn set_subtitle_data(&mut self, subtitle_data: Option<SubtitleData>) {
-        self.config.subtitle_data = subtitle_data;
+        self.config_mut().subtitle_data = subtitle_data;
     }
 
     pub fn can_passthrough_video(&mut self, timeline_time: f64) -> bool {
@@ -308,7 +328,9 @@ impl Engine {
 
     fn clear_wallpaper_cache(&mut self) {
         if let Some(cached) = self.wallpaper_cache.take() {
-            recycle_scratch_pixmap(cached.pixmap);
+            if let Ok(pixmap) = std::sync::Arc::try_unwrap(cached.pixmap) {
+                recycle_scratch_pixmap(pixmap);
+            }
         }
     }
 
@@ -321,7 +343,7 @@ impl Engine {
             self.clear_wallpaper_cache();
         }
         self.video_segments = segments::to_video_segments(&state.segments);
-        self.config.state = state;
+        self.config_mut().state = state;
         self.zoom_cache.clear();
         let next_dimensions = composition_dimensions(&self.config);
         if self.cached_dimensions != next_dimensions {
@@ -331,16 +353,16 @@ impl Engine {
     }
 
     pub fn set_background_image(&mut self, image: Option<Pixmap>) {
-        self.config.background_image = image;
+        self.config_mut().background_image = image;
         self.clear_wallpaper_cache();
     }
 
     pub fn set_first_frame_image(&mut self, image: Option<Pixmap>) {
-        self.config.first_frame_image = image;
+        self.config_mut().first_frame_image = image;
     }
 
     pub fn set_frame_rate(&mut self, frame_rate: f64) {
-        self.config.fps = frame_rate.max(1.0);
+        self.config_mut().fps = frame_rate.max(1.0);
     }
 
     fn device_frame_enabled(&self) -> bool {
@@ -487,7 +509,7 @@ impl Engine {
                 width,
                 height,
                 transform,
-                pixmap: cached_pixmap,
+                pixmap: std::sync::Arc::new(cached_pixmap),
             });
         }
         layout

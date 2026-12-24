@@ -299,7 +299,7 @@ impl BlurPool {
     }
 }
 
-fn parallel_chunks<F>(target: &mut [u8], chunk_size: usize, work: F)
+pub(crate) fn parallel_chunks<F>(target: &mut [u8], chunk_size: usize, work: F)
 where
     F: Fn(usize, &mut [u8]) + Sync,
 {

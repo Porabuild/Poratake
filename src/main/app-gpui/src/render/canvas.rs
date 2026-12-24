@@ -497,6 +497,9 @@ impl Canvas {
             quality,
         };
         let combined = self.state.transform.pre_concat(placement);
+        if self.try_blit_aligned(source, combined, &paint) {
+            return;
+        }
         draw_pixmap_parallel(
             &mut self.pixmap,
             source,
@@ -504,6 +507,73 @@ impl Canvas {
             combined,
             self.state.clip.as_deref(),
         );
+    }
+
+    fn try_blit_aligned(
+        &mut self,
+        source: PixmapRef<'_>,
+        combined: Transform,
+        paint: &PixmapPaint,
+    ) -> bool {
+        if paint.opacity != 1.0
+            || paint.blend_mode != BlendMode::SourceOver
+            || self.state.clip.is_some()
+        {
+            return false;
+        }
+        let sw = source.width();
+        let sh = source.height();
+        if sw == 0 || sh == 0 {
+            return false;
+        }
+        let sw_f = sw as f32;
+        let sh_f = sh as f32;
+        if !((combined.sx - 1.0).abs() * sw_f <= 1e-3
+            && (combined.sy - 1.0).abs() * sh_f <= 1e-3
+            && combined.kx.abs() * sh_f <= 1e-3
+            && combined.ky.abs() * sw_f <= 1e-3)
+        {
+            return false;
+        }
+        let dx_f = combined.tx.round();
+        let dy_f = combined.ty.round();
+        if !((combined.tx - dx_f).abs() <= 1e-3
+            && (combined.ty - dy_f).abs() <= 1e-3
+            && dx_f >= 0.0
+            && dy_f >= 0.0)
+        {
+            return false;
+        }
+        let dx = dx_f as u32;
+        let dy = dy_f as u32;
+        let canvas_w = self.pixmap.width();
+        let canvas_h = self.pixmap.height();
+        if dx.saturating_add(sw) > canvas_w || dy.saturating_add(sh) > canvas_h {
+            return false;
+        }
+        let src = source.data();
+        let src_row_bytes = sw as usize * 4;
+        let dst_row_bytes = canvas_w as usize * 4;
+        let dst_x_bytes = dx as usize * 4;
+        for row in 0..sh as usize {
+            let src_start = row * src_row_bytes;
+            let src_row = &src[src_start..src_start + src_row_bytes];
+            if src_row.as_chunks::<4>().0.iter().all(|p| p[3] == 255) {
+                let dst_start = (dy as usize + row) * dst_row_bytes + dst_x_bytes;
+                let dst = self.pixmap.data_mut();
+                dst[dst_start..dst_start + src_row_bytes].copy_from_slice(src_row);
+            } else if let Some(row_ref) = PixmapRef::from_bytes(src_row, sw, 1) {
+                self.pixmap.draw_pixmap(
+                    dx as i32,
+                    (dy + row as u32) as i32,
+                    row_ref,
+                    paint,
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+        true
     }
 
     fn draw_pixmap_excluding_raw(
@@ -1655,5 +1725,60 @@ mod tests {
             }
             assert!(alpha_at(&actual, 40 + (width as u32) / 2, 40 + height as u32 + 5) > 0);
         }
+    }
+
+    #[test]
+    fn try_blit_aligned_matches_draw_pixmap_and_rejects_invalid_transforms() {
+        let mut src = Pixmap::new(6, 4).unwrap();
+        for (i, px) in src.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let alpha = if i / 6 == 1 { 128 } else { 255 };
+            let r = ((i * 29) % 256) as u8;
+            let g = ((i * 47) % 256) as u8;
+            let b = ((i * 71) % 256) as u8;
+            *px = [
+                ((r as u16 * alpha as u16) / 255) as u8,
+                ((g as u16 * alpha as u16) / 255) as u8,
+                ((b as u16 * alpha as u16) / 255) as u8,
+                alpha,
+            ];
+        }
+        let paint = PixmapPaint {
+            opacity: 1.0,
+            blend_mode: BlendMode::SourceOver,
+            quality: FilterQuality::Nearest,
+        };
+
+        let mut fast = Canvas::new(10, 8).unwrap();
+        let mut ref_canvas = Canvas::new(10, 8).unwrap();
+        fast.pixmap_mut().fill(Color::from_rgba8(10, 20, 30, 255));
+        ref_canvas
+            .pixmap_mut()
+            .fill(Color::from_rgba8(10, 20, 30, 255));
+        assert!(fast.try_blit_aligned(src.as_ref(), Transform::from_translate(2.0, 3.0), &paint));
+        ref_canvas
+            .pixmap
+            .draw_pixmap(2, 3, src.as_ref(), &paint, Transform::identity(), None);
+        assert_eq!(fast.pixmap().data(), ref_canvas.pixmap().data());
+
+        let mut full = Canvas::new(6, 4).unwrap();
+        assert!(full.try_blit_aligned(src.as_ref(), Transform::identity(), &paint));
+
+        let mut rejected = Canvas::new(4000, 40).unwrap();
+        let wide = Pixmap::new(3840, 2).unwrap();
+        assert!(!rejected.try_blit_aligned(
+            wide.as_ref(),
+            Transform::from_scale(1.00009, 1.0),
+            &paint
+        ));
+        assert!(!fast.try_blit_aligned(
+            src.as_ref(),
+            Transform::from_translate(f32::NAN, 0.0),
+            &paint
+        ));
+        assert!(!fast.try_blit_aligned(src.as_ref(), Transform::from_translate(1.5, 0.0), &paint));
+        assert!(!fast.try_blit_aligned(src.as_ref(), Transform::from_translate(-1.0, 0.0), &paint));
+        let clip = Rect::from_xywh(0.0, 0.0, 4.0, 4.0).unwrap();
+        fast.clip_rect(clip);
+        assert!(!fast.try_blit_aligned(src.as_ref(), Transform::identity(), &paint));
     }
 }

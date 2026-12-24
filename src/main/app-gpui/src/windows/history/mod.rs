@@ -398,37 +398,80 @@ impl HistoryWindow {
     }
 
     fn load_media(&mut self, cx: &mut Context<Self>) {
-        let pending: Vec<(String, PathBuf, HistoryItemType)> = self
-            .items
-            .iter()
-            .filter(|item| !self.media.contains_key(&item.id))
-            .map(|item| {
-                (
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = Vec::new();
+        for item in self.visible(cx) {
+            if !self.media.contains_key(&item.id) && seen.insert(item.id.clone()) {
+                pending.push((
                     item.id.clone(),
                     PathBuf::from(&item.original_path),
                     item.r#type,
-                )
-            })
-            .collect();
+                ));
+            }
+        }
+        for item in &self.items {
+            if !self.media.contains_key(&item.id) && seen.insert(item.id.clone()) {
+                pending.push((
+                    item.id.clone(),
+                    PathBuf::from(&item.original_path),
+                    item.r#type,
+                ));
+            }
+        }
         if pending.is_empty() {
             return;
         }
 
         let (cancel, canceled) = smol::channel::bounded(1);
+        let (batch_tx, batch_rx) = smol::channel::unbounded();
         self.media_cancel = Some(cancel);
-        let task = cx
-            .background_executor()
-            .spawn(async move { load_media_batch(pending, canceled) });
+        cx.background_executor()
+            .spawn(async move {
+                const FIRST_BATCH: usize = 24;
+                const SUBSEQUENT_BATCH: usize = 32;
+                let mut iter = pending.into_iter().peekable();
+                let mut first = true;
+                while !canceled.is_closed() && iter.peek().is_some() {
+                    let limit = if first { FIRST_BATCH } else { SUBSEQUENT_BATCH };
+                    first = false;
+                    let resolved = load_media_batch(iter.by_ref().take(limit), canceled.clone());
+                    if !resolved.is_empty() && batch_tx.send(resolved).await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
 
         cx.spawn(async move |entity, cx| {
-            let resolved = task.await;
-            let _ = entity.update(cx, |this, cx| {
-                if this.closing {
-                    return;
+            while let Ok(resolved) = batch_rx.recv().await {
+                let keep_going = entity
+                    .update(cx, |this, cx| {
+                        if this.closing {
+                            return false;
+                        }
+                        let active_ids: std::collections::HashSet<_> =
+                            this.items.iter().map(|item| item.id.as_str()).collect();
+                        let mut changed = false;
+                        for (id, media) in resolved {
+                            if active_ids.contains(id.as_str()) {
+                                this.media.insert(id, media);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
                 }
-                this.media_cancel.take();
-                this.media.extend(resolved);
-                cx.notify();
+            }
+            let _ = entity.update(cx, |this, _| {
+                if !this.closing {
+                    this.media_cancel.take();
+                }
             });
         })
         .detach();
@@ -861,6 +904,9 @@ impl HistoryWindow {
                 let retained_ids: std::collections::HashSet<_> =
                     retained.iter().map(|item| item.id.clone()).collect();
                 this.items = retained;
+                if this.items.is_empty() {
+                    this.media_cancel.take();
+                }
                 this.media.retain(|id, _| retained_ids.contains(id));
                 this.selected_index = 0;
                 this.scroll_to_top();
