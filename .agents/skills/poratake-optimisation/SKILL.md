@@ -26,6 +26,14 @@ A faster build that shows the wrong frame, or that breaks a platform you did not
 - Before changing a stored file, cache or protocol format, check what older versions do with the new data.
 - Treat a failing test as a finding. Change its expectation only when the behaviour change is intended, and tell the user which expectation moved and why.
 
+## Patterns that cost time or memory here
+
+- Filling a new, empty `Pixmap` with a translucent colour: set `BlendMode::Source`. The default blends every pixel and took 86 ms at 4K.
+- Requesting an animation frame to follow a background value: notify from a bounded channel when the visible value changes. `needs_frame` redraws at the display rate, up to 360 times a second.
+- Streaming a request body with a fixed `Content-Length`: return an error if the source ends early. `ureq` spins forever on a short body.
+- Passing an image through without re-encoding it: check the profile, bit depth, text chunks and DPI, because the re-encode used to normalise them.
+- Holding decoded media in a function that then waits for another process: prepare it in its own function so the memory is freed first.
+
 ## Media pipeline
 
 Your GPU hides failures. Media Foundation picks a hardware encoder and decoder when one exists. CI runners and some users get Microsoft's software ones, which react differently to the same attributes.
