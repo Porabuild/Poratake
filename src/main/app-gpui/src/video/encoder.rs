@@ -289,6 +289,7 @@ fn write_padded_audio(
 mod backend {
     use super::*;
 
+    use poratake_daemon::encoder_writer::EncoderWriter;
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -333,7 +334,7 @@ mod backend {
     }
 
     unsafe fn pump(
-        writer: IMFSinkWriter,
+        writer: EncoderWriter,
         video_stream: u32,
         audio_stream: Option<u32>,
         commands: Receiver<Command>,
@@ -386,7 +387,7 @@ mod backend {
     unsafe fn open_writer(
         path: &Path,
         settings: Settings,
-    ) -> Result<(IMFSinkWriter, u32, Option<u32>), String> {
+    ) -> Result<(EncoderWriter, u32, Option<u32>), String> {
         let wide = HSTRING::from(path.as_os_str());
 
         let mut attributes: Option<IMFAttributes> = None;
@@ -412,6 +413,7 @@ mod backend {
         };
 
         writer.BeginWriting().map_err(mf_error)?;
+        let writer = EncoderWriter::new(writer, video_stream);
         Ok((writer, video_stream, audio_stream))
     }
 

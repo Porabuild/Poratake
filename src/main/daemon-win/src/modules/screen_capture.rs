@@ -13,6 +13,7 @@ use super::recording_input::{InputTracker, TrackerBounds, TrackerSource};
 use crate::com::retain_process_mta;
 use crate::display_calibration::transfer_for_blocking;
 use crate::display_color::{DisplayTransfer, capture_pixel_format};
+use crate::encoder_writer::EncoderWriter;
 use crate::mf::{create_attributes, create_video_type, retain_media_foundation};
 use crate::tone_map::{FitStage, ToneMapStage, source_view, target_view};
 use poratake_daemon_common::contract::resolve_scaled_dimensions;
@@ -53,8 +54,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode, IMF2DBuffer,
     IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes, IMFByteStream,
-    IMFDXGIDeviceManager, IMFSample, IMFSinkWriter, MF_MT_ALL_SAMPLES_INDEPENDENT,
-    MF_MT_FIXED_SIZE_SAMPLES, MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_SAMPLE_SIZE,
+    IMFDXGIDeviceManager, IMFSample, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_FIXED_SIZE_SAMPLES,
+    MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_SAMPLE_SIZE,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateSinkWriterFromURL, MFCreateTrackedSample, MFGetSystemTime,
     MFVideoFormat_ARGB32, eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality,
@@ -2357,7 +2358,7 @@ struct VideoEncoderConfig {
 }
 
 struct MediaFoundationEncoder {
-    writer: Option<IMFSinkWriter>,
+    writer: Option<EncoderWriter>,
     pending_sample: Option<IMFSample>,
     stream_index: u32,
     audio_stream_index: Option<u32>,
@@ -2964,7 +2965,7 @@ fn open_sink_writer_for_codec(
     codec: WindowsVideoCodec,
     config: &VideoEncoderConfig,
     bitrate: u32,
-) -> Result<(IMFSinkWriter, u32, Option<u32>), RecorderError> {
+) -> Result<(EncoderWriter, u32, Option<u32>), RecorderError> {
     let attributes = create_attributes(2)?;
     unsafe {
         attributes
@@ -3074,7 +3075,11 @@ fn open_sink_writer_for_codec(
         })?;
     }
 
-    Ok((writer, stream_index, audio_stream_index))
+    Ok((
+        EncoderWriter::new(writer, stream_index),
+        stream_index,
+        audio_stream_index,
+    ))
 }
 
 fn build_encoding_parameters(

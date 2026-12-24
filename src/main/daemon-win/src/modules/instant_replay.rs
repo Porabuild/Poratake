@@ -13,6 +13,7 @@ use super::screen_capture::{
     enumerate_monitors, frame_time, h264_level_override, mf_attribute_error,
 };
 use crate::display_color::DisplayTransfer;
+use crate::encoder_writer::EncoderWriter;
 use crate::mf::{create_attributes, create_video_type, retain_media_foundation};
 use crate::protocol::{
     Request, params as parse_params, respond_error, respond_success, send_event,
@@ -1597,7 +1598,7 @@ struct ReplayEncoderConfig {
 }
 
 struct OpenedWriter {
-    writer: IMFSinkWriter,
+    writer: EncoderWriter,
     sink: MediaSinkGuard,
     muxer: Option<HevcMuxer>,
     video_stream_index: u32,
@@ -1605,7 +1606,7 @@ struct OpenedWriter {
 }
 
 struct ReplayEncoder {
-    writer: Option<IMFSinkWriter>,
+    writer: Option<EncoderWriter>,
     muxer: Option<HevcMuxer>,
     media_sink: Option<IMFMediaSink>,
     byte_stream: Option<IMFByteStream>,
@@ -1820,7 +1821,7 @@ impl ReplayEncoder {
             .muxer
             .as_ref()
             .map(HevcMuxer::writer)
-            .or(self.writer.as_ref())
+            .or(self.writer.as_deref())
             .ok_or_else(|| RecorderError::capture("Replay sink writer is unavailable"))?;
         write_pcm16_audio_sample(writer, stream_index, data, frames, timestamp)
     }
@@ -2259,6 +2260,7 @@ fn open_fmp4_sink_writer(
         })?;
     }
 
+    let writer = EncoderWriter::new(writer, video_stream_index);
     let muxer = hevc_frames
         .map(|frames| {
             HevcMuxer::open(
