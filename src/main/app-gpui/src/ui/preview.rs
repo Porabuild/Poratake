@@ -277,28 +277,6 @@ fn chip(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::theme::presets::{ThemeMode, APP_THEME_PRESETS};
-
-    #[test]
-    fn hovered_preview_controls_stay_readable_in_every_theme() {
-        for preset in APP_THEME_PRESETS {
-            for mode in [ThemeMode::Light, ThemeMode::Dark] {
-                let theme = ThemeVars::for_preset(preset, mode, false);
-                for fill in [theme.primary, theme.destructive] {
-                    let ratio = contrast_ratio(
-                        Srgba::from_hsla(readable_on(fill, &theme)),
-                        Srgba::from_hsla(fill),
-                    );
-                    assert!(ratio >= 3.0, "{} {mode:?}: {ratio}", preset.id);
-                }
-            }
-        }
-    }
-}
-
 #[cfg(target_os = "macos")]
 #[derive(gpui::IntoElement)]
 struct PreviewFocusReveal<T: PreviewFocusRevealHost> {
@@ -380,5 +358,27 @@ impl<T: PreviewFocusRevealHost> RenderOnce for PreviewFocusReveal<T> {
                 }
             })
             .child(self.button)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::presets::{ThemeMode, APP_THEME_PRESETS};
+
+    #[test]
+    fn hovered_preview_controls_stay_readable_in_every_theme() {
+        for preset in APP_THEME_PRESETS {
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                let theme = ThemeVars::for_preset(preset, mode, false);
+                for fill in [theme.primary, theme.destructive] {
+                    let ratio = contrast_ratio(
+                        Srgba::from_hsla(readable_on(fill, &theme)),
+                        Srgba::from_hsla(fill),
+                    );
+                    assert!(ratio >= 3.0, "{} {mode:?}: {ratio}", preset.id);
+                }
+            }
+        }
     }
 }
