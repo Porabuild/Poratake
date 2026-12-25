@@ -625,8 +625,7 @@ impl VideoEditorWindow {
             &self.state,
             self.preview_audio.cache(),
             self.has_system_audio != Some(false),
-        )
-        .with_open_device(false);
+        );
         let task = cx
             .background_executor()
             .spawn(async move { crate::video::preview_audio::build_stems(inputs) });

@@ -30,7 +30,7 @@ struct StagedOutput {
 }
 
 impl StagedOutput {
-    fn new(destination: &Path) -> Self {
+    fn new(destination: &Path) -> Result<Self, String> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
@@ -47,14 +47,22 @@ impl StagedOutput {
         let path = loop {
             let seq = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
             let candidate = parent.join(format!(".poratake-export-{pid}-{seq}.{ext}"));
-            if !candidate.exists() {
-                break candidate;
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(_) => break candidate,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(format!("could not create export staging file: {error}"));
+                }
             }
         };
-        Self {
+        Ok(Self {
             path,
             committed: false,
-        }
+        })
     }
 
     fn path(&self) -> &Path {
@@ -160,7 +168,7 @@ pub fn run_with_camera_segments_presence(
     };
 
     let destination = request.output.clone();
-    let staged = StagedOutput::new(&destination);
+    let staged = StagedOutput::new(&destination)?;
     request.output = staged.path().to_path_buf();
 
     let result = match request.state.export_settings.format.as_str() {
@@ -1444,5 +1452,22 @@ mod tests {
             &|| false,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn staged_output_exclusively_reserves_and_cleans_up_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("out.mp4");
+        let first = StagedOutput::new(&destination).expect("first stage");
+        let second = StagedOutput::new(&destination).expect("second stage");
+        assert_ne!(first.path(), second.path());
+        assert!(first.path().is_file());
+        assert!(second.path().is_file());
+        let first_path = first.path().to_path_buf();
+        let second_path = second.path().to_path_buf();
+        drop(first);
+        drop(second);
+        assert!(!first_path.exists());
+        assert!(!second_path.exists());
     }
 }

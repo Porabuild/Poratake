@@ -220,8 +220,67 @@ describe('release asset validation', () => {
   });
 
   it('validates Windows Velopack SHA256 digests and delta filenames', () => {
+    const nupkgPaths = [
+      'lib/net45/poratake-gpui.exe',
+      'lib/net45/binaries/whisper/whisper.exe',
+      'lib/net45/sounds/capture.wav',
+      'lib/net45/licenses/Poratake-AGPL-3.0.txt',
+      'lib/net45/licenses/THIRD_PARTY_NOTICES.md',
+      'lib/net45/licenses/FFmpeg-LGPL-2.1.txt',
+      'lib/net45/licenses/HeroGPUI-Apache-2.0.txt',
+      'lib/net45/licenses/ZXing-LICENSE.txt',
+      'lib/net45/licenses/Geist-OFL-1.1.txt',
+    ];
+    const createMinimalZip = (
+      entries: Array<{ name: string; content: string }>,
+      comment: Buffer = Buffer.alloc(0)
+    ) => {
+      const localParts: Buffer[] = [];
+      const centralParts: Buffer[] = [];
+      let offset = 0;
+      for (const entry of entries) {
+        const nameBuf = Buffer.from(entry.name, 'utf8');
+        const dataBuf = Buffer.from(entry.content, 'utf8');
+        const local = Buffer.alloc(30 + nameBuf.length + dataBuf.length);
+        local.writeUInt32LE(0x04034b50, 0);
+        local.writeUInt16LE(20, 4);
+        local.writeUInt32LE(dataBuf.length, 18);
+        local.writeUInt32LE(dataBuf.length, 22);
+        local.writeUInt16LE(nameBuf.length, 26);
+        nameBuf.copy(local, 30);
+        dataBuf.copy(local, 30 + nameBuf.length);
+        localParts.push(local);
+
+        const central = Buffer.alloc(46 + nameBuf.length);
+        central.writeUInt32LE(0x02014b50, 0);
+        central.writeUInt16LE(20, 4);
+        central.writeUInt16LE(20, 6);
+        central.writeUInt32LE(dataBuf.length, 20);
+        central.writeUInt32LE(dataBuf.length, 24);
+        central.writeUInt16LE(nameBuf.length, 28);
+        central.writeUInt32LE(offset, 42);
+        nameBuf.copy(central, 46);
+        centralParts.push(central);
+        offset += local.length;
+      }
+      const centralSize = centralParts.reduce((sum, b) => sum + b.length, 0);
+      const eocd = Buffer.alloc(22 + comment.length);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(entries.length, 8);
+      eocd.writeUInt16LE(entries.length, 10);
+      eocd.writeUInt32LE(centralSize, 12);
+      eocd.writeUInt32LE(offset, 16);
+      eocd.writeUInt16LE(comment.length, 20);
+      comment.copy(eocd, 22);
+      return Buffer.concat([...localParts, ...centralParts, eocd]);
+    };
+    const defaultFullZip = createMinimalZip(
+      nupkgPaths.map(name => ({ name, content: 'zip-entry' }))
+    );
+
     const createWinFixture = (options: {
       fullSha?: string | null;
+      fullBytes?: Buffer;
       deltaFileName?: string;
       deltaSha?: string | null;
       includeDelta?: boolean;
@@ -233,7 +292,7 @@ describe('release asset validation', () => {
       const root = mkdtempSync(path.join(tmpdir(), 'poratake-win-release-'));
       roots.push(root);
       const setupBytes = Buffer.from('setup-bytes');
-      const fullBytes = Buffer.from('full-bytes');
+      const fullBytes = options.fullBytes ?? defaultFullZip;
       const deltaBytes = Buffer.from('delta-bytes');
       const setupName = `Poratake-${version}-${channel}.exe`;
       const fullName = `Poratake-${version}-${channel}-full.nupkg`;
@@ -369,6 +428,34 @@ describe('release asset validation', () => {
     );
     expect(missingWhisper.status).toBe(1);
     expect(missingWhisper.stderr).toContain('whisper.exe');
+
+    expect(
+      run(
+        createWinFixture({
+          fullBytes: createMinimalZip(
+            nupkgPaths.map(name => ({ name, content: 'zip-entry' })),
+            Buffer.from([0x50, 0x4b, 0x05, 0x06, 0x00, 0x00])
+          ),
+        })
+      ).status
+    ).toBe(0);
+    expect(
+      run(createWinFixture({ fullBytes: Buffer.from('full-bytes') })).status
+    ).toBe(1);
+    expect(
+      run(createWinFixture({ fullBytes: createMinimalZip([]) })).status
+    ).toBe(1);
+    const missingFromZip = run(
+      createWinFixture({
+        fullBytes: createMinimalZip(
+          nupkgPaths
+            .filter(name => !name.endsWith('Poratake-AGPL-3.0.txt'))
+            .map(name => ({ name, content: 'zip-entry' }))
+        ),
+      })
+    );
+    expect(missingFromZip.status).toBe(1);
+    expect(missingFromZip.stderr).toContain('Poratake-AGPL-3.0.txt');
   });
 
   it('uses exact license checks and single release lookup in release workflow', () => {

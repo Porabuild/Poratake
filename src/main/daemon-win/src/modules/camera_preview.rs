@@ -13,15 +13,15 @@ use poratake_daemon_common::contract::{
 };
 use serde_json::json;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleBitmap,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, COLORONCOLOR, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateRoundRectRgn, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, EndPaint, FillRect, HALFTONE, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject,
-    SetStretchBltMode, StretchDIBits,
+    DeleteObject, EndPaint, FillRect, HALFTONE, HBITMAP, HBRUSH, HDC, HGDIOBJ, InvalidateRect,
+    PAINTSTRUCT, SRCCOPY, SelectObject, SetStretchBltMode, StretchDIBits,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaSource, IMFSample, IMFSourceReader, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
@@ -35,8 +35,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GetClientRect, GetWindowRect, HTCAPTION, HWND_TOPMOST, LWA_ALPHA, PostMessageW,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SetLayeredWindowAttributes,
     SetWindowDisplayAffinity, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP,
-    WM_DPICHANGED, WM_EXITSIZEMOVE, WM_NCHITTEST, WM_PAINT, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WM_DESTROY, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_NCHITTEST, WM_PAINT, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 const CLASS_NAME: &str = "PoratakeCameraPreview";
@@ -44,6 +44,58 @@ const PREVIEW_SIZE: i32 = 230;
 const SHADOW_PADDING: i32 = 20;
 const TOTAL_SIZE: i32 = PREVIEW_SIZE + SHADOW_PADDING * 2;
 const WM_CAMERA_FRAME: u32 = WM_APP + 32;
+const MAX_POOLED_FRAMES: usize = 2;
+const MAX_POOLED_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+type FramePool = Arc<Mutex<Vec<Vec<u8>>>>;
+
+struct PooledPixels {
+    data: Vec<u8>,
+    pool: FramePool,
+}
+
+impl Drop for PooledPixels {
+    fn drop(&mut self) {
+        let data = std::mem::take(&mut self.data);
+        if data.capacity() == 0 || data.capacity() > MAX_POOLED_FRAME_BYTES {
+            return;
+        }
+        if let Ok(mut pool) = self.pool.lock()
+            && pool.len() < MAX_POOLED_FRAMES
+        {
+            pool.push(data);
+        }
+    }
+}
+
+#[derive(Clone)]
+enum FramePixels {
+    Shared(Arc<[u8]>),
+    Pooled(Arc<PooledPixels>),
+}
+
+impl FramePixels {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Shared(pixels) => pixels,
+            Self::Pooled(pixels) => &pixels.data,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        self.as_slice().as_ptr()
+    }
+}
+
+impl From<Arc<[u8]>> for FramePixels {
+    fn from(pixels: Arc<[u8]>) -> Self {
+        Self::Shared(pixels)
+    }
+}
 
 #[derive(Clone, PartialEq)]
 struct CameraConfig {
@@ -68,7 +120,7 @@ impl Default for CameraConfig {
 
 #[derive(Clone)]
 struct CameraFrame {
-    pixels: Arc<[u8]>,
+    pixels: FramePixels,
     width: i32,
     height: i32,
 }
@@ -79,6 +131,7 @@ pub(crate) struct CameraRuntime {
     transition: Mutex<()>,
     position: Mutex<Option<(i32, i32)>>,
     frame: Arc<Mutex<Option<CameraFrame>>>,
+    preview_edge: Arc<AtomicI32>,
     config: Mutex<CameraConfig>,
     ownership: Mutex<Option<RecordingOwnership>>,
     next_token: AtomicU64,
@@ -184,6 +237,7 @@ impl CameraRuntime {
             transition: Mutex::new(()),
             position: Mutex::new(None),
             frame: Arc::new(Mutex::new(None)),
+            preview_edge: Arc::new(AtomicI32::new(PREVIEW_SIZE)),
             config: Mutex::new(CameraConfig::default()),
             ownership: Mutex::new(None),
             next_token: AtomicU64::new(1),
@@ -505,7 +559,7 @@ impl RecordingPreview {
                 return;
             }
             self.runtime.set_frame(Some(CameraFrame {
-                pixels,
+                pixels: pixels.into(),
                 width,
                 height,
             }));
@@ -584,9 +638,68 @@ impl Drop for RecordingPreview {
     }
 }
 
+struct PreviewSurface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous_bitmap: HGDIOBJ,
+    brush: HBRUSH,
+    width: i32,
+    height: i32,
+}
+
+impl PreviewSurface {
+    unsafe fn new(reference_dc: HDC, width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let dc = unsafe { CreateCompatibleDC(Some(reference_dc)) };
+        if dc.is_invalid() {
+            return None;
+        }
+        let bitmap = unsafe { CreateCompatibleBitmap(reference_dc, width, height) };
+        if bitmap.is_invalid() {
+            unsafe {
+                let _ = DeleteDC(dc);
+            }
+            return None;
+        }
+        let brush = unsafe { CreateSolidBrush(COLORREF(0)) };
+        if brush.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(bitmap.into());
+                let _ = DeleteDC(dc);
+            }
+            return None;
+        }
+        let previous_bitmap = unsafe { SelectObject(dc, bitmap.into()) };
+        Some(Self {
+            dc,
+            bitmap,
+            previous_bitmap,
+            brush,
+            width,
+            height,
+        })
+    }
+}
+
+impl Drop for PreviewSurface {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.previous_bitmap.is_invalid() {
+                let _ = SelectObject(self.dc, self.previous_bitmap);
+            }
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteObject(self.brush.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
 struct CameraUiState {
     window: Option<HWND>,
     runtime: Option<Arc<CameraRuntime>>,
+    surface: Option<PreviewSurface>,
     flipped: bool,
     content_protected: bool,
 }
@@ -595,6 +708,7 @@ thread_local! {
     static STATE: RefCell<CameraUiState> = const { RefCell::new(CameraUiState {
         window: None,
         runtime: None,
+        surface: None,
         flipped: false,
         content_protected: false,
     }) };
@@ -636,17 +750,32 @@ unsafe extern "system" fn wndproc(
                 );
             }
             update_region(window);
+            let dpi = unsafe { GetDpiForWindow(window) };
+            STATE.with(|state| {
+                if let Some(runtime) = &state.borrow().runtime {
+                    sync_preview_edge_for_dpi(runtime, dpi);
+                }
+            });
             emit_position(window);
             LRESULT(0)
+        }
+        WM_DESTROY => {
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                if state.window == Some(window) {
+                    state.surface = None;
+                }
+            });
+            default_wndproc(window, message, wparam, lparam)
         }
         _ => default_wndproc(window, message, wparam, lparam),
     }
 }
 
 fn paint(window: HWND) {
-    let (runtime, flipped) = STATE.with(|state| {
-        let state = state.borrow();
-        (state.runtime.clone(), state.flipped)
+    let (runtime, flipped, mut cached_surface) = STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        (state.runtime.clone(), state.flipped, state.surface.take())
     });
     let frame = runtime.and_then(|runtime| runtime.frame());
 
@@ -655,73 +784,85 @@ fn paint(window: HWND) {
         let dc = BeginPaint(window, &mut paint);
         let mut bounds = RECT::default();
         let _ = GetClientRect(window, &mut bounds);
-        let buffer_dc = CreateCompatibleDC(Some(dc));
-        let buffer = CreateCompatibleBitmap(dc, bounds.right, bounds.bottom);
-        let previous_bitmap = SelectObject(buffer_dc, buffer.into());
-        let black = CreateSolidBrush(COLORREF(0));
-        FillRect(buffer_dc, &bounds, black);
-        let _ = DeleteObject(black.into());
+        let needs_new_surface = cached_surface
+            .as_ref()
+            .is_none_or(|surface| surface.width != bounds.right || surface.height != bounds.bottom);
+        if needs_new_surface {
+            cached_surface = PreviewSurface::new(dc, bounds.right, bounds.bottom);
+        }
+        if let Some(surface) = cached_surface.as_ref() {
+            FillRect(surface.dc, &bounds, surface.brush);
 
-        if let Some(frame) = frame
-            && has_valid_rgb_frame(&frame)
-        {
-            let dpi = GetDpiForWindow(window).max(96);
-            let padding = scale_for_dpi(SHADOW_PADDING, dpi);
-            let preview = scale_for_dpi(PREVIEW_SIZE, dpi);
-            let crop = frame.width.min(frame.height);
-            let source_x = (frame.width - crop) / 2;
-            let source_y = (frame.height - crop) / 2;
-            let (destination_x, destination_width) = if flipped {
-                (padding + preview, -preview)
-            } else {
-                (padding, preview)
-            };
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: frame.width,
-                    biHeight: -frame.height,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    biSizeImage: frame.pixels.len() as u32,
+            if let Some(frame) = frame
+                && has_valid_rgb_frame(&frame)
+            {
+                let dpi = GetDpiForWindow(window).max(96);
+                let padding = scale_for_dpi(SHADOW_PADDING, dpi);
+                let preview = scale_for_dpi(PREVIEW_SIZE, dpi);
+                let crop = frame.width.min(frame.height);
+                let source_x = (frame.width - crop) / 2;
+                let source_y = (frame.height - crop) / 2;
+                let (destination_x, destination_width) = if flipped {
+                    (padding + preview, -preview)
+                } else {
+                    (padding, preview)
+                };
+                let info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: frame.width,
+                        biHeight: -frame.height,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        biSizeImage: frame.pixels.len() as u32,
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
-            };
-            let _ = SetStretchBltMode(buffer_dc, HALFTONE);
-            let _ = StretchDIBits(
-                buffer_dc,
-                destination_x,
-                padding,
-                destination_width,
-                preview,
-                source_x,
-                source_y,
-                crop,
-                crop,
-                Some(frame.pixels.as_ptr().cast()),
-                &info,
-                DIB_RGB_COLORS,
+                };
+                let stretch_mode = if crop == preview {
+                    COLORONCOLOR
+                } else {
+                    HALFTONE
+                };
+                let _ = SetStretchBltMode(surface.dc, stretch_mode);
+                let _ = StretchDIBits(
+                    surface.dc,
+                    destination_x,
+                    padding,
+                    destination_width,
+                    preview,
+                    source_x,
+                    source_y,
+                    crop,
+                    crop,
+                    Some(frame.pixels.as_ptr().cast()),
+                    &info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            }
+            let _ = BitBlt(
+                dc,
+                0,
+                0,
+                bounds.right,
+                bounds.bottom,
+                Some(surface.dc),
+                0,
+                0,
                 SRCCOPY,
             );
         }
-        let _ = BitBlt(
-            dc,
-            0,
-            0,
-            bounds.right,
-            bounds.bottom,
-            Some(buffer_dc),
-            0,
-            0,
-            SRCCOPY,
-        );
-        SelectObject(buffer_dc, previous_bitmap);
-        let _ = DeleteObject(buffer.into());
-        let _ = DeleteDC(buffer_dc);
         let _ = EndPaint(window, &paint);
     }
+
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.window == Some(window) {
+            state.surface = cached_surface;
+        }
+    });
 }
 
 fn update_region(window: HWND) {
@@ -783,6 +924,12 @@ fn default_position(size: i32) -> (i32, i32) {
     )
 }
 
+fn sync_preview_edge_for_dpi(runtime: &CameraRuntime, dpi: u32) {
+    runtime
+        .preview_edge
+        .store(scale_for_dpi(PREVIEW_SIZE, dpi.max(96)), Ordering::Release);
+}
+
 fn create_or_update_window(
     runtime: Arc<CameraRuntime>,
     x: Option<i32>,
@@ -810,6 +957,7 @@ fn create_or_update_window(
                 *position = Some((x, y));
             }
         }
+        sync_preview_edge_for_dpi(&runtime, unsafe { GetDpiForWindow(window) });
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             state.runtime = Some(runtime);
@@ -859,6 +1007,7 @@ fn create_or_update_window(
         return Err(CameraWindowError::ContentProtection);
     }
     update_region(window);
+    sync_preview_edge_for_dpi(&runtime, unsafe { GetDpiForWindow(window) });
     if let Ok(mut stored) = runtime.position.lock() {
         *stored = Some(position);
     }
@@ -916,6 +1065,7 @@ fn destroy_preview_panel(runtime: &CameraRuntime) {
     let window = STATE.with(|state| {
         let mut state = state.borrow_mut();
         state.runtime = None;
+        state.surface = None;
         state.window.take()
     });
     if let Some(window) = window {
@@ -991,7 +1141,88 @@ fn has_valid_rgb_frame(frame: &CameraFrame) -> bool {
         .is_some_and(|expected| frame.pixels.len() >= expected)
 }
 
-fn sample_frame(sample: IMFSample, width: i32, height: i32) -> Result<CameraFrame, String> {
+fn crop_and_downscale_bgra(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    target_edge: usize,
+    dst: &mut Vec<u8>,
+) -> Option<(i32, i32)> {
+    let expected = src_w.checked_mul(src_h)?.checked_mul(4)?;
+    if src_w == 0 || src_h == 0 || src.len() < expected {
+        return None;
+    }
+    let crop = src_w.min(src_h);
+    let out_edge = target_edge.max(1).min(crop);
+    let out_len = out_edge.checked_mul(out_edge)?.checked_mul(4)?;
+    let out_i32 = i32::try_from(out_edge).ok()?;
+    dst.resize(out_len, 0);
+
+    let src_x0 = (src_w - crop) / 2;
+    let src_y0 = (src_h - crop) / 2;
+    let src_stride = src_w * 4;
+    let dst_stride = out_edge * 4;
+
+    if out_edge == crop {
+        for y in 0..crop {
+            let src_row = (src_y0 + y) * src_stride + src_x0 * 4;
+            let dst_row = y * dst_stride;
+            dst[dst_row..dst_row + dst_stride].copy_from_slice(&src[src_row..src_row + dst_stride]);
+        }
+        return Some((out_i32, out_i32));
+    }
+
+    for oy in 0..out_edge {
+        let sy0 = src_y0 + (oy * crop) / out_edge;
+        let sy1 = (src_y0 + ((oy + 1) * crop) / out_edge)
+            .max(sy0 + 1)
+            .min(src_y0 + crop);
+        let dst_row = oy * dst_stride;
+        for ox in 0..out_edge {
+            let sx0 = src_x0 + (ox * crop) / out_edge;
+            let sx1 = (src_x0 + ((ox + 1) * crop) / out_edge)
+                .max(sx0 + 1)
+                .min(src_x0 + crop);
+            let mut sum_b = 0u32;
+            let mut sum_g = 0u32;
+            let mut sum_r = 0u32;
+            let mut sum_a = 0u32;
+            let mut count = 0u32;
+            for sy in sy0..sy1 {
+                let row = sy * src_stride;
+                for sx in sx0..sx1 {
+                    let idx = row + sx * 4;
+                    sum_b += u32::from(src[idx]);
+                    sum_g += u32::from(src[idx + 1]);
+                    sum_r += u32::from(src[idx + 2]);
+                    sum_a += u32::from(src[idx + 3]);
+                    count += 1;
+                }
+            }
+            let out_idx = dst_row + ox * 4;
+            dst[out_idx] = (sum_b / count) as u8;
+            dst[out_idx + 1] = (sum_g / count) as u8;
+            dst[out_idx + 2] = (sum_r / count) as u8;
+            dst[out_idx + 3] = (sum_a / count) as u8;
+        }
+    }
+    Some((out_i32, out_i32))
+}
+
+fn take_pooled_buffer(pool: &FramePool) -> Vec<u8> {
+    pool.lock()
+        .ok()
+        .and_then(|mut buffers| buffers.pop())
+        .unwrap_or_default()
+}
+
+fn sample_frame(
+    sample: IMFSample,
+    width: i32,
+    height: i32,
+    target_edge: i32,
+    pool: &FramePool,
+) -> Result<CameraFrame, String> {
     let expected = rgb_frame_byte_len(width, height)
         .ok_or_else(|| "Camera returned invalid frame dimensions".to_string())?;
     let buffer =
@@ -1004,12 +1235,20 @@ fn sample_frame(sample: IMFSample, width: i32, height: i32) -> Result<CameraFram
         let _ = unsafe { buffer.Unlock() };
         return Err("Camera returned an incomplete frame".to_string());
     }
-    let pixels: Arc<[u8]> = Arc::from(unsafe { std::slice::from_raw_parts(pointer, expected) });
+    let src = unsafe { std::slice::from_raw_parts(pointer, expected) };
+    let mut data = take_pooled_buffer(pool);
+    let edge = usize::try_from(target_edge.max(PREVIEW_SIZE)).unwrap_or(PREVIEW_SIZE as usize);
+    let scaled = crop_and_downscale_bgra(src, width as usize, height as usize, edge, &mut data);
     let _ = unsafe { buffer.Unlock() };
+    let (out_width, out_height) =
+        scaled.ok_or_else(|| "Camera returned invalid frame dimensions".to_string())?;
     Ok(CameraFrame {
-        pixels,
-        width,
-        height,
+        pixels: FramePixels::Pooled(Arc::new(PooledPixels {
+            data,
+            pool: pool.clone(),
+        })),
+        width: out_width,
+        height: out_height,
     })
 }
 
@@ -1028,6 +1267,7 @@ fn capture_loop(
     stop: Arc<AtomicBool>,
     interrupt: Arc<Mutex<Option<CaptureInterrupt>>>,
     frame: Arc<Mutex<Option<CameraFrame>>>,
+    preview_edge: Arc<AtomicI32>,
     window_value: isize,
     ready: impl FnOnce(Result<(), String>),
 ) {
@@ -1115,6 +1355,7 @@ fn capture_loop(
 
     ready(Ok(()));
     let window = HWND(window_value as *mut core::ffi::c_void);
+    let pool: FramePool = Arc::new(Mutex::new(Vec::with_capacity(MAX_POOLED_FRAMES)));
     while !stop.load(Ordering::Acquire) {
         let mut flags = 0u32;
         let mut sample = None;
@@ -1134,7 +1375,8 @@ fn capture_loop(
         let Some(sample) = sample else {
             continue;
         };
-        let Ok(next_frame) = sample_frame(sample, width, height) else {
+        let target_edge = preview_edge.load(Ordering::Acquire);
+        let Ok(next_frame) = sample_frame(sample, width, height, target_edge, &pool) else {
             continue;
         };
         if let Ok(mut current) = frame.lock() {
@@ -1374,6 +1616,7 @@ fn start_capture(
             thread_stop,
             thread_interrupt,
             frame,
+            thread_runtime.preview_edge.clone(),
             window_value,
             move |result| match result {
                 Ok(()) => {
@@ -1799,7 +2042,7 @@ mod handoff_tests {
         let generation = runtime.advance_generation();
         runtime.update_lifecycle(generation, Some(true), Some(true));
         runtime.set_frame(Some(CameraFrame {
-            pixels: Arc::from(vec![9u8; 16]),
+            pixels: FramePixels::Shared(Arc::from(vec![9u8; 16])),
             width: 2,
             height: 2,
         }));
@@ -2010,29 +2253,84 @@ mod handoff_tests {
     #[test]
     fn rgb_frame_validation_rejects_short_or_invalid_dimensions() {
         assert!(has_valid_rgb_frame(&CameraFrame {
-            pixels: Arc::from(vec![0u8; 4 * 2 * 4]),
+            pixels: FramePixels::Shared(Arc::from(vec![0u8; 4 * 2 * 4])),
             width: 4,
             height: 2,
         }));
         assert!(!has_valid_rgb_frame(&CameraFrame {
-            pixels: Arc::from(vec![0u8; 4 * 2 * 4 - 1]),
+            pixels: FramePixels::Shared(Arc::from(vec![0u8; 4 * 2 * 4 - 1])),
             width: 4,
             height: 2,
         }));
         assert!(!has_valid_rgb_frame(&CameraFrame {
-            pixels: Arc::from(vec![0u8; 16]),
+            pixels: FramePixels::Shared(Arc::from(vec![0u8; 16])),
             width: 0,
             height: 2,
         }));
         assert!(!has_valid_rgb_frame(&CameraFrame {
-            pixels: Arc::from(vec![0u8; 16]),
+            pixels: FramePixels::Shared(Arc::from(vec![0u8; 16])),
             width: -4,
             height: 2,
         }));
         assert!(!has_valid_rgb_frame(&CameraFrame {
-            pixels: Arc::from(vec![0u8; 16]),
+            pixels: FramePixels::Shared(Arc::from(vec![0u8; 16])),
             width: i32::MAX,
             height: i32::MAX,
         }));
+    }
+
+    #[test]
+    fn crop_and_downscale_bgra_center_crops_and_averages() {
+        let mut src = vec![0u8; 8 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..8 {
+                let idx = (y * 8 + x) * 4;
+                if (2..6).contains(&x) {
+                    src[idx..idx + 4].copy_from_slice(&[20, 40, 80, 255]);
+                } else {
+                    src[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        let mut dst = Vec::new();
+        assert_eq!(
+            crop_and_downscale_bgra(&src, 8, 4, 2, &mut dst),
+            Some((2, 2))
+        );
+        assert_eq!(dst.len(), 2 * 2 * 4);
+        assert!(
+            dst.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| *pixel == [20, 40, 80, 255])
+        );
+    }
+
+    #[test]
+    fn preview_edge_tracks_post_move_dpi() {
+        let runtime = CameraRuntime::new();
+        sync_preview_edge_for_dpi(&runtime, 0);
+        assert_eq!(runtime.preview_edge.load(Ordering::Acquire), PREVIEW_SIZE);
+        sync_preview_edge_for_dpi(&runtime, 192);
+        assert_eq!(
+            runtime.preview_edge.load(Ordering::Acquire),
+            PREVIEW_SIZE * 2
+        );
+    }
+
+    #[test]
+    fn pooled_pixels_return_buffer_to_pool_on_drop() {
+        let pool: FramePool = Arc::new(Mutex::new(Vec::new()));
+        let mut data = take_pooled_buffer(&pool);
+        data.resize(64, 7);
+        let original_ptr = data.as_ptr();
+        let frame = FramePixels::Pooled(Arc::new(PooledPixels {
+            data,
+            pool: pool.clone(),
+        }));
+        assert_eq!(frame.len(), 64);
+        drop(frame);
+        let recycled = take_pooled_buffer(&pool);
+        assert_eq!(recycled.as_ptr(), original_ptr);
     }
 }

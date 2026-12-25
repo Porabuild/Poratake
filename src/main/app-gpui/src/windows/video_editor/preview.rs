@@ -110,7 +110,8 @@ impl Source {
     ) -> Option<Self> {
         let effective_max = (!needs_native_decode(&state))
             .then_some(preview_max_size)
-            .flatten();
+            .flatten()
+            .map(|size| zoomed_decode_ceiling(&state, size));
         let video =
             VideoDecoder::open_with_max_size(&project::recording_video_path(path), effective_max);
         let info = video.as_ref().map(VideoDecoder::info).unwrap_or_default();

@@ -11,15 +11,17 @@ use super::recording_codecs::{
 };
 use super::recording_input::{InputTracker, TrackerBounds, TrackerSource};
 #[cfg(test)]
+use super::video_pipeline::pool_needs_recreation;
+#[cfg(test)]
 use super::video_pipeline::{
     BoundedViewCache, HNS_PER_SECOND_I64, TextureSlotPool, effective_video_bitrate,
     h264_level_override,
 };
 use super::video_pipeline::{
-    VideoFrameSurfacePool, VideoTimeline, WindowPoolRefresh, apply_bt709_colorimetry,
-    apply_h264_profile_and_level, capture_update_interval, create_d3d_device,
-    create_dxgi_device_manager, display_refresh_rate, effective_video_bitrate_for_codec,
-    mf_attribute_error, monitor_contains, pool_needs_recreation,
+    VideoFrameSurfacePool, VideoTimeline, WindowPoolRefresh, WindowPoolState,
+    apply_bt709_colorimetry, apply_h264_profile_and_level, apply_window_pool_refresh,
+    capture_update_interval, create_d3d_device, create_dxgi_device_manager, display_refresh_rate,
+    effective_video_bitrate_for_codec, mf_attribute_error, monitor_contains,
 };
 use crate::com::WinRtMtaGuard;
 #[cfg(test)]
@@ -42,6 +44,7 @@ use windows::Graphics::Capture::{
     GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+#[cfg(test)]
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
@@ -1177,17 +1180,15 @@ impl RecordingRuntime {
             return Ok(false);
         };
         let refresh = capture.refresh_window_pool(content)?;
-        if !refresh.recreated {
-            return Ok(false);
-        }
-
         if let Some(encoder) = self.encoder.as_mut() {
-            if refresh.transfer_changed {
-                encoder.set_fit_transfer(refresh.transfer)?;
-            }
-            encoder.forget_source_views();
+            return apply_window_pool_refresh(
+                encoder,
+                refresh,
+                |target, transfer| target.set_fit_transfer(transfer),
+                |target| target.forget_source_views(),
+            );
         }
-        Ok(true)
+        Ok(refresh.recreated)
     }
 
     fn set_microphone(&mut self, device: Option<AudioDevice>) -> Result<(), RecorderError> {
@@ -1844,14 +1845,11 @@ pub(super) struct WindowsCapture {
     session: GraphicsCaptureSession,
     item: GraphicsCaptureItem,
     device: IDirect3DDevice,
-    format: DirectXPixelFormat,
-    pool_size: SizeInt32,
+    pool_state: WindowPoolState,
     target_window: Option<isize>,
-    monitor_handle: isize,
     monitor_origin: POINT,
     frame_rate: u32,
     dirty_regions_enabled: bool,
-    transfer: Option<Arc<DisplayTransfer>>,
     frame_token: i64,
     closed_token: i64,
 }
@@ -2003,20 +2001,25 @@ impl WindowsCapture {
         setup_guard.armed = false;
         drop(setup_guard);
 
+        crate::ui::init();
+        let display_generation = crate::ui::display_change_generation();
         Ok((
             Self {
                 pool,
                 session,
                 item,
                 device,
-                format,
-                pool_size: content_size,
+                pool_state: WindowPoolState {
+                    monitor_handle,
+                    display_generation,
+                    format,
+                    pool_size: content_size,
+                    transfer,
+                },
                 target_window,
-                monitor_handle,
                 monitor_origin,
                 frame_rate,
                 dirty_regions_enabled,
-                transfer,
                 frame_token,
                 closed_token,
             },
@@ -2045,66 +2048,56 @@ impl WindowsCapture {
         content: SizeInt32,
     ) -> Result<WindowPoolRefresh, RecorderError> {
         let Some(handle) = self.target_window else {
-            return Ok(WindowPoolRefresh::unchanged(self.transfer.clone()));
+            return Ok(WindowPoolRefresh::unchanged(
+                self.pool_state.transfer.clone(),
+            ));
         };
         if content.Width < 1 || content.Height < 1 {
-            return Ok(WindowPoolRefresh::unchanged(self.transfer.clone()));
+            return Ok(WindowPoolRefresh::unchanged(
+                self.pool_state.transfer.clone(),
+            ));
         }
 
         let monitor =
             unsafe { MonitorFromWindow(HWND(handle as *mut c_void), MONITOR_DEFAULTTONEAREST) };
         let next_monitor = monitor.0 as isize;
-        let monitor_changed = next_monitor != self.monitor_handle;
-        let (next_transfer, next_origin) = if monitor_changed {
-            let monitors = enumerate_monitors()?;
-            let target = monitors
-                .iter()
-                .find(|candidate| candidate.handle == next_monitor)
-                .ok_or_else(|| {
-                    RecorderError::capture("Failed to resolve the window's current display")
-                })?;
-            let _ = self.session.SetMinUpdateInterval(capture_update_interval(
-                self.frame_rate,
-                target.refresh_rate,
-            ));
-            (
-                transfer_for_blocking(&target.device),
-                POINT {
+        let current_display_generation = crate::ui::display_change_generation();
+        let session = &self.session;
+        let frame_rate = self.frame_rate;
+        let pool = &self.pool;
+        let device = &self.device;
+        let mut next_origin = self.monitor_origin;
+        let refresh = self.pool_state.refresh(
+            next_monitor,
+            current_display_generation,
+            content,
+            || {
+                let monitors = enumerate_monitors()?;
+                let target = monitors
+                    .iter()
+                    .find(|candidate| candidate.handle == next_monitor)
+                    .ok_or_else(|| {
+                        RecorderError::capture("Failed to resolve the window's current display")
+                    })?;
+                let _ = session
+                    .SetMinUpdateInterval(capture_update_interval(frame_rate, target.refresh_rate));
+                next_origin = POINT {
                     x: target.rect.left,
                     y: target.rect.top,
-                },
-            )
-        } else {
-            (self.transfer.clone(), self.monitor_origin)
-        };
-        let next_format = capture_pixel_format(next_transfer.as_deref());
-        if !pool_needs_recreation(
-            self.monitor_handle,
-            self.pool_size,
-            self.format,
-            next_monitor,
-            content,
-            next_format,
-        ) {
-            return Ok(WindowPoolRefresh::unchanged(self.transfer.clone()));
-        }
-
-        self.pool
-            .Recreate(&self.device, next_format, 4, content)
-            .map_err(|error| {
-                RecorderError::capture(format!("Failed to refresh the capture frame pool: {error}"))
-            })?;
-        let transfer_changed = next_transfer != self.transfer;
-        self.monitor_handle = next_monitor;
+                };
+                Ok(transfer_for_blocking(&target.device))
+            },
+            |next_format, next_size| {
+                pool.Recreate(device, next_format, 4, next_size)
+                    .map_err(|error| {
+                        RecorderError::capture(format!(
+                            "Failed to refresh the capture frame pool: {error}"
+                        ))
+                    })
+            },
+        )?;
         self.monitor_origin = next_origin;
-        self.format = next_format;
-        self.pool_size = content;
-        self.transfer = next_transfer.clone();
-        Ok(WindowPoolRefresh {
-            recreated: true,
-            transfer: next_transfer,
-            transfer_changed,
-        })
+        Ok(refresh)
     }
 
     pub(super) fn close(self) {
@@ -2898,6 +2891,14 @@ mod tests {
             1,
             size,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
+        ));
+        assert!(pool_needs_recreation(
+            1,
+            size,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            1,
+            size,
+            DirectXPixelFormat::R16G16B16A16Float,
         ));
     }
 

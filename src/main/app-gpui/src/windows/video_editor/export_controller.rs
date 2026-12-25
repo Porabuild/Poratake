@@ -285,26 +285,37 @@ impl VideoEditorWindow {
 
     pub(super) fn poll_export_progress(&mut self, cx: &mut Context<Self>) {
         let progress = self.export_progress_permille.clone();
-        cx.spawn(async move |entity, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(100))
-                .await;
-            let running = entity.update(cx, |this, cx| {
-                if !this.is_exporting
-                    || !Arc::ptr_eq(&progress, &this.export_progress_permille)
-                    || this.export_cancelled.load(Ordering::Relaxed)
-                {
-                    return false;
+        cx.spawn(async move |entity, cx| {
+            let mut last_rendered: Option<(u32, u64, Option<u64>)> = None;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let running = entity.update(cx, |this, cx| {
+                    if !this.is_exporting
+                        || !Arc::ptr_eq(&progress, &this.export_progress_permille)
+                        || this.export_cancelled.load(Ordering::Relaxed)
+                    {
+                        return false;
+                    }
+                    this.export_progress = progress.load(Ordering::Relaxed) as f32 / 1000.0;
+                    this.displayed_progress =
+                        tween_progress(this.displayed_progress, this.export_progress, 100);
+                    this.update_export_eta(cx);
+                    let rendered = (
+                        (this.displayed_progress * 1000.0).round() as u32,
+                        this.export_elapsed_secs(cx),
+                        this.export_remaining_secs(),
+                    );
+                    if last_rendered != Some(rendered) {
+                        last_rendered = Some(rendered);
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(running, Ok(true)) {
+                    break;
                 }
-                this.export_progress = progress.load(Ordering::Relaxed) as f32 / 1000.0;
-                this.displayed_progress =
-                    tween_progress(this.displayed_progress, this.export_progress, 100);
-                this.update_export_eta(cx);
-                cx.notify();
-                true
-            });
-            if !matches!(running, Ok(true)) {
-                break;
             }
         })
         .detach();
