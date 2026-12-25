@@ -370,3 +370,88 @@ fn crop_overlay_paints_above_annotations_with_thin_neutral_chrome(cx: &mut gpui:
         );
     });
 }
+
+#[cfg(any(target_os = "macos", windows))]
+#[herogpui::test]
+fn stage_patch_bounds_preserves_edges_at_fractional_scale(cx: &mut gpui::TestAppContext) {
+    let image = std::sync::Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+        image::Frame::new(image::RgbaImage::from_pixel(
+            140,
+            157,
+            image::Rgba([0, 255, 0, 255]),
+        ))
+    ]));
+    let (_, cx) = herogpui::test::open_window(cx, |window, _| {
+        window.set_scale_factor(1.333_333_3);
+        CropOverlaySurface {
+            snapshot: Rc::new(RefCell::new(CanvasSnapshot {
+                image: None,
+                image_tiles: Vec::new(),
+                redact_patches: std::collections::HashMap::new(),
+                image_width: 140.0,
+                image_height: 157.0,
+                image_opaque: true,
+                zoom: 1.0,
+                annotations: Vec::new(),
+                draft: None,
+                tool: Tool::Select,
+                color_hex: "#ff0000".into(),
+                stroke_width: 4.0,
+                crop: None,
+                wallpaper: crate::editor::wallpaper::WallpaperSettings::default(),
+                frame_scale: 1.0,
+                backdrop: None,
+                backdrop_composite: false,
+                rounded_matte: None,
+                backdrop_tiles: Vec::new(),
+                preview_edges: Vec::new(),
+                live_background: LiveBackground::None,
+                inset_color: None,
+                selected: Vec::new(),
+                moving: false,
+                resizing: false,
+                editing_text: None,
+                marquee: None,
+                balance_crop: None,
+                layers: Vec::new(),
+                spacing: 0.0,
+                extra_annotations: Vec::new(),
+                draft_extra: None,
+                editing_callout: None,
+            })),
+            bounds: Rc::new(RefCell::new(None)),
+            scroll: ScrollHandle::new(),
+        }
+    });
+    cx.update(|window, _| {
+        window.set_scale_factor(1.333_333_3);
+        let scale = window.scale_factor();
+        let patch = crate::editor::preview_raster::PatchImage {
+            image: image.clone(),
+            x: 0.0,
+            y: 0.0,
+            width: 140.0,
+            height: 157.0,
+        };
+        for dev_left in [1i32, 7, 13, 100, 571, 787] {
+            let left = px(dev_left as f32 / scale);
+            let width = px(140.0 / scale);
+            let top = px(200.0 / scale);
+            let height = px(157.0 / scale);
+            let stage = gpui::Bounds::new(gpui::point(left, top), gpui::size(width, height));
+            let (visible, _) =
+                annotations::stage_patch_bounds(window, stage, (0.0, 0.0, 140.0, 157.0), &patch)
+                    .expect("visible patch bounds");
+            assert_eq!(
+                (f32::from(visible.left()) * scale).round() as i32,
+                dev_left,
+                "left edge clipped at dev_left={dev_left}"
+            );
+            assert_eq!(
+                (f32::from(visible.right()) * scale).round() as i32,
+                dev_left + 140,
+                "right edge clipped at dev_left={dev_left}"
+            );
+        }
+    });
+}

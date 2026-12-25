@@ -29,6 +29,8 @@ use super::{
     MAX_PATCH_DIMENSION,
 };
 
+const MAX_COMPOSITE_PIXELS: f64 = 33_554_432.0;
+
 fn reads_background(paint: ScreenshotPaint<'_>) -> bool {
     match paint.annotation() {
         Annotation::Highlight { .. } => true,
@@ -229,9 +231,9 @@ fn draw_paint_onto_composite(
             }
             renderer::draw_screenshot_paint(canvas, paint, surface.native_scale);
         }
-        Annotation::Redact { style, .. }
-            if (style == "blur" || style == "pixelate") && surface.pixels.is_some() =>
-        {
+        Annotation::Redact {
+            style, intensity, ..
+        } if (style == "blur" || style == "pixelate") && surface.pixels.is_some() => {
             let Some(sample) = raster_bounds(annotation, surface, scale) else {
                 return;
             };
@@ -253,6 +255,22 @@ fn draw_paint_onto_composite(
                 target.3.min(sample.3),
             );
             if target.2 <= target.0 || target.3 <= target.1 {
+                return;
+            }
+            if scale < 1.0 {
+                draw_scaled_redact_strips(
+                    canvas,
+                    ScaledRedactStrip {
+                        paint,
+                        style,
+                        intensity: *intensity,
+                        surface,
+                        canvas_device: (canvas_device_x, canvas_device_y),
+                        scale,
+                        sample,
+                        target,
+                    },
+                );
                 return;
             }
             let (sx0, sy0, sw, sh) = surface.device_rect(sample, scale);
@@ -278,24 +296,7 @@ fn draw_paint_onto_composite(
                 return;
             };
             if let Some(mut cropped) = scratch.into_pixmap().clone_rect(rect) {
-                if let Some([red, green, blue]) = surface.matte {
-                    if let Some(fill_rect) = tiny_skia::Rect::from_xywh(
-                        0.,
-                        0.,
-                        cropped.width() as f32,
-                        cropped.height() as f32,
-                    ) {
-                        let mut matte_paint = tiny_skia::Paint::default();
-                        matte_paint.set_color_rgba8(red, green, blue, 255);
-                        matte_paint.blend_mode = tiny_skia::BlendMode::DestinationOver;
-                        cropped.fill_rect(
-                            fill_rect,
-                            &matte_paint,
-                            tiny_skia::Transform::identity(),
-                            None,
-                        );
-                    }
-                }
+                apply_surface_matte(&mut cropped, surface.matte);
                 blit_pixmap_region(
                     &cropped,
                     (tx0, ty0),
@@ -305,6 +306,125 @@ fn draw_paint_onto_composite(
             }
         }
         _ => renderer::draw_screenshot_paint(canvas, paint, surface.native_scale),
+    }
+}
+
+fn apply_surface_matte(pixmap: &mut Pixmap, matte: Option<[u8; 3]>) {
+    let Some([red, green, blue]) = matte else {
+        return;
+    };
+    let Some(fill_rect) =
+        tiny_skia::Rect::from_xywh(0., 0., pixmap.width() as f32, pixmap.height() as f32)
+    else {
+        return;
+    };
+    let mut matte_paint = tiny_skia::Paint::default();
+    matte_paint.set_color_rgba8(red, green, blue, 255);
+    matte_paint.blend_mode = tiny_skia::BlendMode::DestinationOver;
+    pixmap.fill_rect(
+        fill_rect,
+        &matte_paint,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+}
+
+struct ScaledRedactStrip<'a> {
+    paint: ScreenshotPaint<'a>,
+    style: &'a str,
+    intensity: f64,
+    surface: &'a Surface<'a>,
+    canvas_device: (f64, f64),
+    scale: f64,
+    sample: (f64, f64, f64, f64),
+    target: (f64, f64, f64, f64),
+}
+
+fn draw_scaled_redact_strips(canvas: &mut Canvas, strip: ScaledRedactStrip<'_>) {
+    let ScaledRedactStrip {
+        paint,
+        style,
+        intensity,
+        surface,
+        canvas_device: (canvas_device_x, canvas_device_y),
+        scale,
+        sample,
+        target,
+    } = strip;
+    let (block, radius) = crate::editor::annotations::redact_intensity(intensity);
+    let pad = if style == "pixelate" {
+        (block * surface.native_scale).round().max(1.0) + 2.0
+    } else {
+        (radius * surface.native_scale * 4.0).ceil().max(1.0) + 4.0
+    };
+    let strip_width = (sample.2 - sample.0).ceil().max(1.0);
+    let max_band_height =
+        ((super::MAX_PATCH_PIXELS / strip_width).floor() - pad * 2.0).clamp(64.0, 1024.0);
+    let inv_scale = (1.0 / scale) as f32;
+    let source_paint = tiny_skia::PixmapPaint {
+        opacity: 1.0,
+        blend_mode: tiny_skia::BlendMode::Source,
+        quality: tiny_skia::FilterQuality::Bilinear,
+    };
+    let prior_canvas = canvas
+        .pixmap()
+        .data()
+        .iter()
+        .skip(3)
+        .step_by(4)
+        .any(|&alpha| alpha != 0)
+        .then(|| canvas.pixmap().clone());
+    let mut y0 = target.1;
+    while y0 < target.3 {
+        let y1 = (y0 + max_band_height).min(target.3);
+        let strip_sample = (
+            sample.0,
+            (y0 - pad).max(sample.1),
+            sample.2,
+            (y1 + pad).min(sample.3),
+        );
+        let (sx0, sy0, sw, sh) = surface.device_rect(strip_sample, 1.0);
+        let Some(mut scratch) = Canvas::new(sw, sh) else {
+            return;
+        };
+        if let Some(prior) = &prior_canvas {
+            let prior_transform = tiny_skia::Transform::from_translate(
+                canvas_device_x as f32 * inv_scale - sx0 as f32,
+                canvas_device_y as f32 * inv_scale - sy0 as f32,
+            )
+            .pre_scale(inv_scale, inv_scale);
+            scratch.pixmap_mut().draw_pixmap(
+                0,
+                0,
+                prior.as_ref(),
+                &source_paint,
+                prior_transform,
+                None,
+            );
+        }
+        configure_composite_canvas(&mut scratch, surface, sx0, sy0, 1.0);
+        seed_surface_pixels(&mut scratch, surface, strip_sample);
+        renderer::draw_screenshot_paint(&mut scratch, paint, surface.native_scale);
+        let mut finished = scratch.into_pixmap();
+        apply_surface_matte(&mut finished, surface.matte);
+        let (tx0, ty0, tw, th) = surface.device_rect((target.0, y0, target.2, y1), scale);
+        let Some(mut scaled_strip) = Pixmap::new(tw, th) else {
+            return;
+        };
+        let scale_f = scale as f32;
+        let down_transform = tiny_skia::Transform::from_translate(
+            sx0 as f32 * scale_f - tx0 as f32,
+            sy0 as f32 * scale_f - ty0 as f32,
+        )
+        .pre_scale(scale_f, scale_f);
+        scaled_strip.draw_pixmap(0, 0, finished.as_ref(), &source_paint, down_transform, None);
+        blit_pixmap_region(
+            &scaled_strip,
+            (tx0, ty0),
+            canvas.pixmap_mut(),
+            (canvas_device_x, canvas_device_y),
+        );
+        y0 = y1;
     }
 }
 
@@ -385,7 +505,13 @@ fn composite_rect_geometry(
 ) -> Option<(f64, f64, f64, u32, u32)> {
     let raw_w = (region.2 - region.0).max(1.0);
     let raw_h = (region.3 - region.1).max(1.0);
-    let composite_scale = fit_scale(raw_w, raw_h, 1.0)
+    let pixels = raw_w * raw_h;
+    let area_scale = if pixels <= MAX_COMPOSITE_PIXELS {
+        1.0
+    } else {
+        (MAX_COMPOSITE_PIXELS / pixels).sqrt()
+    };
+    let composite_scale = area_scale
         .min((MAX_PATCH_DIMENSION - 1.0) / raw_w)
         .min((MAX_PATCH_DIMENSION - 1.0) / raw_h);
     if composite_scale <= 0.0 {

@@ -1616,7 +1616,12 @@ pub fn open(cx: &mut App) {
                 }
                 if command == "area selector" {
                     return crate::capture::overlay::active_intents_for_test(cx)
-                        == [crate::capture::intent::CaptureIntent::Screenshot];
+                        == [crate::capture::intent::CaptureIntent::Screenshot]
+                        && cx
+                            .windows()
+                            .into_iter()
+                            .filter_map(|window| window.downcast::<AreaOverlay>())
+                            .any(|handle| handle.read(cx).is_ok_and(|view| view.rendered_active));
                 }
                 if command == "analysis selector" {
                     use crate::capture::intent::CaptureIntent;

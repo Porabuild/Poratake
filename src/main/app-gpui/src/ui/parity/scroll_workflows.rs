@@ -77,7 +77,7 @@ pub(super) fn preview_corners(cx: &mut HeadlessAppContext, output: &Path, scale:
                 &format!("scroll-control-{name}-auto-scroll"),
             );
             let image = cx.capture_screenshot(control).unwrap();
-            let glyph = image.get_pixel(physical(50.), physical(26.));
+            let glyph = image.get_pixel(physical(46.), physical(26.));
             let background = image.get_pixel(physical(61.), physical(26.));
             let contrast = super::pixel_contrast(glyph, background);
             println!("{name} auto-scroll icon contrast: {contrast:.2}:1");

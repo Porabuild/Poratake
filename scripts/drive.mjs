@@ -164,10 +164,16 @@ function watchUntil(dir, check, timeoutMs, timeoutMessage, child = null) {
       if (found) finish(null, found);
     });
     watcher.on('error', err => finish(err));
-    const timer = setTimeout(
-      () => finish(new Error(timeoutMessage)),
-      timeoutMs
-    );
+    const timer = setTimeout(() => {
+      const found = check();
+      if (found) finish(null, found);
+      else finish(new Error(timeoutMessage));
+    }, timeoutMs);
+    const immediate = setImmediate(() => {
+      if (settled) return;
+      const found = check();
+      if (found) finish(null, found);
+    });
     if (child) {
       if (child.exitCode !== null) {
         onExit(child.exitCode);
@@ -180,6 +186,7 @@ function watchUntil(dir, check, timeoutMs, timeoutMessage, child = null) {
       if (settled) return;
       settled = true;
       watcher.close();
+      clearImmediate(immediate);
       clearTimeout(timer);
       child?.off('exit', onExit);
       child?.off('error', onChildError);

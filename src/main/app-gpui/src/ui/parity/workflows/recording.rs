@@ -619,6 +619,7 @@ fn recorded_screen_handoff(
             config.recording.start_delay,
             config.recording.show_preview,
             config.history.enabled,
+            config.recording.mode,
         )
     });
     let mut fixture = serde_json::json!({"freeze": "live"});
@@ -638,6 +639,7 @@ fn recorded_screen_handoff(
             config.storage.recordings_path = recordings.to_string_lossy().into_owned();
             config.recording.start_delay = 0.0;
             config.recording.show_preview = false;
+            config.recording.mode = "studio".into();
             config.history.enabled = true;
         })
     });
@@ -706,6 +708,7 @@ fn recorded_screen_handoff(
             config.recording.start_delay = previous.1;
             config.recording.show_preview = previous.2;
             config.history.enabled = previous.3;
+            config.recording.mode = previous.4;
         })
     });
     std::fs::write(
@@ -753,6 +756,7 @@ fn recording_failure_preserves_project(
     let control = cx.update(|cx| {
         crate::state::state(cx).config.update(|config| {
             config.storage.recordings_path = recordings.to_string_lossy().into_owned();
+            config.recording.mode = "studio".into();
             config.recording.start_delay = 0.0;
             config.recording.camera.enabled = false;
             config.recording.mic_enabled = false;
@@ -896,6 +900,7 @@ fn recording_start_timeout_handoff(
     let control = cx.update(|cx| {
         crate::state::state(cx).config.update(|config| {
             config.storage.recordings_path = recordings.to_string_lossy().into_owned();
+            config.recording.mode = "studio".into();
             config.recording.start_delay = 0.;
             config.recording.camera.enabled = false;
             config.recording.mic_enabled = false;
@@ -1151,6 +1156,7 @@ fn recording_stop_timeout_handoff(
     let control = cx.update(|cx| {
         crate::state::state(cx).config.update(|config| {
             config.storage.recordings_path = recordings.to_string_lossy().into_owned();
+            config.recording.mode = "studio".into();
             config.recording.start_delay = 0.;
             config.recording.camera.enabled = false;
             config.recording.mic_enabled = false;
@@ -1381,6 +1387,7 @@ fn recording_project_failure_and_retry(cx: &mut HeadlessAppContext, output: &Pat
     let control = cx.update(|cx| {
         crate::state::state(cx).config.update(|config| {
             config.storage.recordings_path = recordings.to_string_lossy().into_owned();
+            config.recording.mode = "studio".into();
             config.recording.start_delay = 0.;
             config.recording.camera.enabled = false;
             config.recording.mic_enabled = false;
@@ -1672,6 +1679,7 @@ pub(in crate::ui::parity) fn recording_preference_handoffs(
                     config.recording.start_delay,
                     config.recording.show_preview,
                     config.history.enabled,
+                    config.recording.mode,
                 )
             });
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1692,6 +1700,7 @@ pub(in crate::ui::parity) fn recording_preference_handoffs(
                     config.storage.recordings_path = recordings.to_string_lossy().into_owned();
                     config.recording.start_delay = 0.0;
                     config.recording.show_preview = false;
+                    config.recording.mode = "studio".into();
                     config.history.enabled = true;
                 })
             });
@@ -1890,6 +1899,7 @@ pub(in crate::ui::parity) fn recording_preference_handoffs(
                     config.recording.start_delay = previous.1;
                     config.recording.show_preview = previous.2;
                     config.history.enabled = previous.3;
+                    config.recording.mode = previous.4;
                 })
             });
             std::fs::write(
@@ -1909,6 +1919,7 @@ pub(in crate::ui::parity) fn recording_preference_handoffs(
                     config.recording.start_delay,
                     config.recording.show_preview,
                     config.history.enabled,
+                    config.recording.mode,
                 )
             });
             let fixture = serde_json::json!({
@@ -1933,6 +1944,7 @@ pub(in crate::ui::parity) fn recording_preference_handoffs(
                     config.storage.recordings_path = recordings.to_string_lossy().into_owned();
                     config.recording.start_delay = 0.0;
                     config.recording.show_preview = false;
+                    config.recording.mode = "studio".into();
                     config.history.enabled = true;
                     config.all_in_one.remember_choices = true;
                     config.all_in_one.last_mode = "record".into();
@@ -2103,6 +2115,7 @@ pub(in crate::ui::parity) fn recording_preference_handoffs(
                     config.recording.start_delay = previous_settings.1;
                     config.recording.show_preview = previous_settings.2;
                     config.history.enabled = previous_settings.3;
+                    config.recording.mode = previous_settings.4;
                 });
             });
             std::fs::write(

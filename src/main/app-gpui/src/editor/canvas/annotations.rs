@@ -946,8 +946,8 @@ pub(super) fn stage_patch_bounds(
         let filter_inset = |inside: bool| if inside { step / 2. } else { Pixels::ZERO };
         let sampled_start = first + filter_inset(offset > 0.);
         let sampled_end = last - filter_inset(offset + extent < length);
-        let inner_start = px((f32::from(sampled_start) * scale).ceil() / scale);
-        let inner_end = px((f32::from(sampled_end) * scale).floor() / scale);
+        let inner_start = px((f32::from(sampled_start) * scale - 1e-3).ceil() / scale);
+        let inner_end = px((f32::from(sampled_end) * scale + 1e-3).floor() / scale);
         (first, last, inner_start, inner_end)
     };
     let (left, right, x1, x2) = axis(
