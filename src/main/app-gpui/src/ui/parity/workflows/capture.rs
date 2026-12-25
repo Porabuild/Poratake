@@ -352,6 +352,15 @@ pub(in crate::ui::parity) fn selection_captures(
             None,
             "{name}: a newly opened selector must not carry a previous rectangle"
         );
+        event(
+            cx,
+            picker,
+            PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position: point(px(0.), px(0.)),
+                pressed_button: None,
+                modifiers: Modifiers::none(),
+            }),
+        );
         let overlay = cx.capture_screenshot(picker).unwrap();
         if let Some(first_overlay) = &first_overlay {
             if first_overlay != &overlay {

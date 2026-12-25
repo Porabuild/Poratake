@@ -613,3 +613,158 @@ fn image_backed_layers_match_the_export_and_stay_transparent_past_the_image() {
     let corner = &outside.image.as_bytes(0).unwrap()[..4];
     assert_eq!(corner[3], 0);
 }
+
+#[test]
+fn large_redaction_layers_match_export_at_4k_and_when_scaled() {
+    let width = 4096u32;
+    let height = 2160u32;
+    let mut base = Pixmap::new(width, height).unwrap();
+    for y in 0..height {
+        for x in 0..width {
+            let red = if (x / 3 + y / 5).is_multiple_of(2) {
+                24
+            } else {
+                224
+            };
+            let green = (y % 32 * 6) as u8;
+            let offset = ((y * width + x) * 4) as usize;
+            base.data_mut()[offset..offset + 4].copy_from_slice(&[red, green, 80, 255]);
+        }
+    }
+    let source = render_image(&base);
+    let surface = Surface {
+        image_id: Some(source.id),
+        width,
+        height,
+        offset_x: 0.,
+        offset_y: 0.,
+        source_is_composed: false,
+        align_to_composition_grid: false,
+        native_scale: 1.,
+        rounded_clip: None,
+        pixels: source.as_bytes(0),
+        matte: None,
+        matte_image: None,
+        composite_backdrop: false,
+    };
+    for style in ["pixelate", "blur"] {
+        let redact = Annotation::Redact {
+            id: format!("large-{style}"),
+            x: 0.,
+            y: 0.,
+            width: f64::from(width),
+            height: f64::from(height),
+            style: style.into(),
+            intensity: 5.,
+        };
+        let _ = begin_frame(&[]);
+        let patch = composite_layer(
+            Some(source.id),
+            LayerSlot::Committed,
+            &renderer::screenshot_paints([&redact].into_iter()),
+            &surface,
+            (0., 0., f64::from(width), f64::from(height)),
+            LayerBacking::Image,
+        )
+        .unwrap();
+        let mut expected = Canvas::from_pixmap(base.clone());
+        renderer::draw_all_screenshot(&mut expected, std::slice::from_ref(&redact), 1.0);
+        let expected_rgba = crate::editor::export::to_rgba(expected.pixmap());
+        let patch_size = patch.image.size(0);
+        let pw = u32::from(patch_size.width);
+        let ph = u32::from(patch_size.height);
+        assert_eq!((pw, ph), (width, height));
+        let patch_bytes = patch.image.as_bytes(0).unwrap();
+        for sy in [0u32, 52, 516, 1028, 1540, 2052, 2159] {
+            for sx in [0u32, 52, 1004, 2044, 3076, 4052, 4095] {
+                let off = ((sy * pw + sx) * 4) as usize;
+                let actual = [
+                    patch_bytes[off + 2],
+                    patch_bytes[off + 1],
+                    patch_bytes[off],
+                    patch_bytes[off + 3],
+                ];
+                let exp = expected_rgba.get_pixel(sx, sy).0;
+                assert!(
+                    actual.iter().zip(exp).all(|(a, e)| a.abs_diff(e) <= 1),
+                    "{style} mismatch at ({sx},{sy}): actual={actual:?} expected={exp:?}"
+                );
+            }
+        }
+    }
+
+    let (tall_w, tall_h) = (128u32, 16_640u32);
+    let mut tall_base = Pixmap::new(tall_w, tall_h).unwrap();
+    for y in 0..tall_h {
+        for x in 0..tall_w {
+            let red = if (x / 3 + y / 5).is_multiple_of(2) {
+                24
+            } else {
+                224
+            };
+            let green = (y % 32 * 6) as u8;
+            let offset = ((y * tall_w + x) * 4) as usize;
+            tall_base.data_mut()[offset..offset + 4].copy_from_slice(&[red, green, 80, 255]);
+        }
+    }
+    let tall_source = render_image(&tall_base);
+    let tall_surface = Surface {
+        image_id: Some(tall_source.id),
+        width: tall_w,
+        height: tall_h,
+        offset_x: 0.,
+        offset_y: 0.,
+        source_is_composed: false,
+        align_to_composition_grid: false,
+        native_scale: 1.,
+        rounded_clip: None,
+        pixels: tall_source.as_bytes(0),
+        matte: None,
+        matte_image: None,
+        composite_backdrop: false,
+    };
+    let tall_redact = Annotation::Redact {
+        id: "tall-pixelate".into(),
+        x: 0.,
+        y: 0.,
+        width: f64::from(tall_w),
+        height: f64::from(tall_h),
+        style: "pixelate".into(),
+        intensity: 5.,
+    };
+    let _ = begin_frame(&[]);
+    let tall_patch = composite_layer(
+        Some(tall_source.id),
+        LayerSlot::Committed,
+        &renderer::screenshot_paints([&tall_redact].into_iter()),
+        &tall_surface,
+        (0., 0., f64::from(tall_w), f64::from(tall_h)),
+        LayerBacking::Image,
+    )
+    .unwrap();
+    let mut tall_expected = Canvas::from_pixmap(tall_base);
+    renderer::draw_all_screenshot(&mut tall_expected, std::slice::from_ref(&tall_redact), 1.0);
+    let tall_expected_rgba = crate::editor::export::to_rgba(tall_expected.pixmap());
+    let tall_size = tall_patch.image.size(0);
+    let (tpw, tph) = (u32::from(tall_size.width), u32::from(tall_size.height));
+    assert!(tph < tall_h);
+    let tall_bytes = tall_patch.image.as_bytes(0).unwrap();
+    for sy in [55u32, 4105, 8205, 12305, 16505] {
+        let py = ((f64::from(sy) + 0.5) * f64::from(tph) / f64::from(tall_h)) as u32;
+        for sx in [25u32, 65, 105] {
+            let px = ((f64::from(sx) + 0.5) * f64::from(tpw) / f64::from(tall_w)) as u32;
+            let off = ((py * tpw + px) * 4) as usize;
+            let actual = [
+                tall_bytes[off + 2],
+                tall_bytes[off + 1],
+                tall_bytes[off],
+                tall_bytes[off + 3],
+            ];
+            let exp = tall_expected_rgba.get_pixel(sx, sy).0;
+            assert!(
+                actual.iter().zip(exp).all(|(a, e)| a.abs_diff(e) <= 3),
+                "scaled mismatch at ({sx},{sy}) -> ({px},{py}): actual={actual:?} expected={exp:?}"
+            );
+        }
+    }
+}

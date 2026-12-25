@@ -231,31 +231,45 @@ pub(super) fn pixelate_screenshot_region(
     };
     let width = region.device_width as usize;
     let height = region.device_height as usize;
-    let block_width = ((block as f32 * region.scale_x).round() as usize).max(1);
-    let block_height = ((block as f32 * region.scale_y).round() as usize).max(1);
-    let phase_x =
-        (i64::from(region.device_x) - i64::from(origin.0)).rem_euclid(block_width as i64) as usize;
-    let phase_y =
-        (i64::from(region.device_y) - i64::from(origin.1)).rem_euclid(block_height as i64) as usize;
+    let step_x = (block * f64::from(region.scale_x)).max(1.0);
+    let step_y = (block * f64::from(region.scale_y)).max(1.0);
+    let origin_x = f64::from(origin.0);
+    let origin_y = f64::from(origin.1);
+    let region_x = i64::from(region.device_x);
+    let region_y = i64::from(region.device_y);
+    let mut rows = Vec::new();
+    let mut row_idx = ((f64::from(region.device_y) - origin_y) / step_y).floor() as i64;
+    loop {
+        let top = ((origin_y + row_idx as f64 * step_y).round() as i64 - region_y)
+            .clamp(0, height as i64) as usize;
+        if top >= height {
+            break;
+        }
+        let bottom = ((origin_y + (row_idx + 1) as f64 * step_y).round() as i64 - region_y)
+            .clamp(0, height as i64) as usize;
+        if bottom > top {
+            rows.push((top, bottom));
+        }
+        row_idx += 1;
+    }
+    let mut cols = Vec::new();
+    let mut col_idx = ((f64::from(region.device_x) - origin_x) / step_x).floor() as i64;
+    loop {
+        let left = ((origin_x + col_idx as f64 * step_x).round() as i64 - region_x)
+            .clamp(0, width as i64) as usize;
+        if left >= width {
+            break;
+        }
+        let right = ((origin_x + (col_idx + 1) as f64 * step_x).round() as i64 - region_x)
+            .clamp(0, width as i64) as usize;
+        if right > left {
+            cols.push((left, right));
+        }
+        col_idx += 1;
+    }
     let pixels = source.data_mut();
-    let mut top = 0;
-    while top < height {
-        let bottom = (top
-            + if top == 0 {
-                block_height - phase_y
-            } else {
-                block_height
-            })
-        .min(height);
-        let mut left = 0;
-        while left < width {
-            let right = (left
-                + if left == 0 {
-                    block_width - phase_x
-                } else {
-                    block_width
-                })
-            .min(width);
+    for &(top, bottom) in &rows {
+        for &(left, right) in &cols {
             let count = ((bottom - top) * (right - left)) as u64;
             let mut sums = [0_u64; 4];
             for y in top..bottom {
@@ -292,9 +306,7 @@ pub(super) fn pixelate_screenshot_region(
                     pixels[offset..offset + 4].copy_from_slice(&color);
                 }
             }
-            left = right;
         }
-        top = bottom;
     }
     let target_width = canvas.width() as usize;
     let target = canvas.pixmap_mut().data_mut();

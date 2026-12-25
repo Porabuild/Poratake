@@ -152,6 +152,8 @@ pub struct AreaOverlay {
     park_generation: u64,
     #[cfg(windows)]
     surface_state: PooledSurfaceState,
+    #[cfg(all(feature = "parity", target_os = "macos"))]
+    pub(crate) rendered_active: bool,
     service: CaptureService,
 }
 
@@ -203,6 +205,8 @@ impl AreaOverlay {
             park_generation: 0,
             #[cfg(windows)]
             surface_state: PooledSurfaceState::Clean,
+            #[cfg(all(feature = "parity", target_os = "macos"))]
+            rendered_active: false,
             service,
         }
     }
@@ -232,6 +236,10 @@ impl AreaOverlay {
         #[cfg(target_os = "macos")]
         {
             self.pointer_inside = false;
+        }
+        #[cfg(all(feature = "parity", target_os = "macos"))]
+        {
+            self.rendered_active = false;
         }
         self.cursor = gpui::CursorStyle::Crosshair;
         self.parked = true;

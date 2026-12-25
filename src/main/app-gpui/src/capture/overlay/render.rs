@@ -8,6 +8,10 @@ impl Render for AreaOverlay {
         if self.parked {
             return div().size_full().into_any_element();
         }
+        #[cfg(all(feature = "parity", target_os = "macos"))]
+        {
+            self.rendered_active = true;
+        }
         #[cfg(windows)]
         if self.surface_state == PooledSurfaceState::Clean {
             self.surface_state = PooledSurfaceState::Live;

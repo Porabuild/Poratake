@@ -140,6 +140,16 @@ pub(super) fn open_overlay_window(
                     #[cfg(not(test))]
                     if crate::windows::set_macos_window_bounds(window, display_bounds) {
                         window.bounds_changed(cx);
+                    } else {
+                        #[cfg(feature = "parity")]
+                        if std::env::var_os(crate::ui::parity::daemon_fixture::PROCESS_ENV)
+                            .is_some()
+                        {
+                            let scale = window.scale_factor();
+                            window.resize(display_bounds.size);
+                            window.bounds_changed(cx);
+                            window.set_scale_factor(scale);
+                        }
                     }
                 }
                 let scale = window.scale_factor();

@@ -75,6 +75,19 @@ def fixture_daemon():
             shutil.copyfile(clip, path)
         elif method == ("screen-recorder", "stop"):
             result = {"duration": 2.0}
+        elif method == ("screen-recorder", "capabilities"):
+            result = {
+                "encoders": [
+                    {"codec": "hevc", "backend": "videotoolbox", "hardware": True, "canDecodeLocally": True},
+                    {"codec": "h264", "backend": "videotoolbox", "hardware": True, "canDecodeLocally": True},
+                    {"codec": "prores", "backend": "videotoolbox", "hardware": True, "canDecodeLocally": True},
+                ],
+                "supportsMuxedAudio": True,
+                "supportsOutputScaling": True,
+                "supportsCursorCapture": True,
+                "supportsFragmentedMp4": True,
+                "supportsMkv": False,
+            }
         elif method == ("recording-overlay", "show"):
             result = {"visible": True}
         elif method == ("camera-preview", "setContentProtection"):
@@ -95,6 +108,7 @@ def fixture_daemon():
             assert method in {
                 ("freeze-screen", "prewarm"),
                 ("recording-overlay", "hide"),
+                ("recording-control", "setTooltip"),
                 ("camera-preview", "hide"),
                 ("desktop-icons", "show"),
             }, method
@@ -147,6 +161,7 @@ def verify(executable, recording=False, opening=None, mutation=None, copy=False,
             },
             "shortcuts": {},
             **({"screenshot": {"freezeScreen": startup_freeze}} if startup_freeze is not None else {}),
+            **({"recording": {"mode": "studio"}} if recording else {}),
             "appearance": {"mode": os.environ.get("PORATAKE_HISTORY_PROBE_THEME", "system")},
             "history": {"enabled": True},
         }))
@@ -205,6 +220,7 @@ def verify(executable, recording=False, opening=None, mutation=None, copy=False,
 
         def capture_area():
             assert command("capture area")
+            eventually("area selector")
             eventually("pointer down 650 410")
             assert command("pointer move 950 630")
             assert command("pointer up 950 630")
