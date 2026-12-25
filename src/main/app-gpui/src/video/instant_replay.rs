@@ -58,6 +58,8 @@ struct ReplayCoordinatorState {
     unexpected_exits: u32,
     status: InstantReplayStatus,
     last_synced: Option<SyncedReplaySnapshot>,
+    last_confirmed_synced: Option<SyncedReplaySnapshot>,
+    configure_generation: u64,
     signal_tx: Option<smol::channel::Sender<CoordinatorSignal>>,
 }
 
@@ -79,6 +81,8 @@ impl ReplayCoordinatorState {
                 saving: false,
             },
             last_synced: None,
+            last_confirmed_synced: None,
+            configure_generation: 0,
             signal_tx: None,
         }
     }
@@ -87,6 +91,8 @@ impl ReplayCoordinatorState {
         self.phase = Phase::Idle;
         self.status = InstantReplayStatus::default();
         self.last_synced = None;
+        self.last_confirmed_synced = None;
+        self.configure_generation = self.configure_generation.wrapping_add(1);
     }
 
     fn apply_daemon_status(&mut self, status: InstantReplayStatus) {
@@ -285,7 +291,6 @@ fn capture_pipeline_changed(
         || previous.container != next.container
         || previous.quality_preset != next.quality_preset
         || previous.bitrate_kbps != next.bitrate_kbps
-        || previous.quality_preset != next.quality_preset
         || previous.output_width != next.output_width
         || previous.output_height != next.output_height
         || previous.capture_cursor != next.capture_cursor
@@ -528,7 +533,9 @@ fn finish_start(
         Ok(status) => {
             state.phase = Phase::Active;
             state.status = with_target_duration(status, target_duration);
-            state.last_synced = Some(snapshot);
+            state.last_synced = Some(snapshot.clone());
+            state.last_confirmed_synced = Some(snapshot);
+            state.configure_generation = state.configure_generation.wrapping_add(1);
             return;
         }
         Err(error) => error,
@@ -771,7 +778,12 @@ fn configure(snapshot: SyncedReplaySnapshot, cx: &mut App) {
     let daemon = crate::state::state(cx).daemon;
     let request = snapshot.configure.clone();
     let target_duration = request.buffer_duration_seconds.unwrap_or_default();
-    STATE.lock().last_synced = Some(snapshot);
+    let generation = {
+        let mut state = STATE.lock();
+        state.configure_generation = state.configure_generation.wrapping_add(1);
+        state.last_synced.replace(snapshot.clone());
+        state.configure_generation
+    };
     if daemon_unavailable_in_tests(&daemon) {
         return;
     }
@@ -783,10 +795,21 @@ fn configure(snapshot: SyncedReplaySnapshot, cx: &mut App) {
         cx.update(|cx| match result {
             Ok(status) => {
                 let status = with_target_duration(status, target_duration);
-                STATE.lock().apply_daemon_status(status);
+                let mut state = STATE.lock();
+                if state.configure_generation == generation {
+                    state.last_synced = Some(snapshot.clone());
+                    state.last_confirmed_synced = Some(snapshot);
+                    state.apply_daemon_status(status);
+                }
+                drop(state);
                 refresh_ui(cx);
             }
             Err(error) => {
+                let mut state = STATE.lock();
+                if state.configure_generation == generation {
+                    state.last_synced = state.last_confirmed_synced.clone();
+                }
+                drop(state);
                 eprintln!("[instant-replay] configure failed: {error}");
                 crate::windows::toast::Toast::show(
                     cx,
@@ -1161,5 +1184,17 @@ mod tests {
         let mut changed = config;
         changed.recording.selected_mic_id = Some("mic-2".into());
         assert_eq!(action(true, &snapshot(&changed)), SyncAction::Restart);
+    }
+
+    #[test]
+    fn capture_pipeline_changed_detects_quality_preset_and_bitrate() {
+        let base = InstantReplayStartRequest::default();
+        let mut preset = base.clone();
+        preset.quality_preset = Some("high".into());
+        assert!(capture_pipeline_changed(&base, &preset));
+        assert!(!capture_pipeline_changed(&preset, &preset));
+        let mut bitrate = base.clone();
+        bitrate.bitrate_kbps = Some(12_000);
+        assert!(capture_pipeline_changed(&base, &bitrate));
     }
 }

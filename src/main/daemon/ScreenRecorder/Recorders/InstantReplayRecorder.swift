@@ -1159,8 +1159,9 @@ final class InstantReplayRecorder: NSObject, SCStreamDelegate, SCStreamOutput, A
         case .fatal:
             cancelRecovery()
         case .interrupted:
-            recovery.interrupted(at: ProcessInfo.processInfo.systemUptime)
-            systemChanges.start { [weak self] in self?.handleSystemChange() }
+            let isActiveWindow = config.captureMode == "active-window"
+            recovery.interrupted(at: ProcessInfo.processInfo.systemUptime, bypassCooldown: isActiveWindow)
+            systemChanges.start(includeAppActivation: isActiveWindow) { [weak self] in self?.handleSystemChange() }
         }
         onError?("CAPTURE_ERROR", error.localizedDescription, disposition == .fatal)
         recoveryTask = Task { @MainActor in

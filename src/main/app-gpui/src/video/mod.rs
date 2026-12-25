@@ -252,7 +252,8 @@ pub fn ffmpeg_path() -> std::path::PathBuf {
             .expect("app-gpui manifest directory")
             .join("binaries/ffmpeg/ffmpeg");
         #[cfg(target_os = "linux")]
-        let fallback = std::path::PathBuf::from("ffmpeg");
+        let fallback = poratake_daemon_common::ffmpeg::resolve()
+            .unwrap_or_else(|| std::path::PathBuf::from("ffmpeg"));
         fallback
     })
 }

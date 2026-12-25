@@ -92,10 +92,11 @@ PLIST
 
 if [[ -n "${PORATAKE_CODESIGN_IDENTITY:-}" ]]; then
   ENTITLEMENTS="$ROOT_DIR/build/entitlements.mac.dist"
-  for bin in "$RESOURCES/daemon/poratake-daemon" "$RESOURCES/binaries/ffmpeg/ffmpeg" "$RESOURCES/binaries/whisper/whisper"; do
+  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$PORATAKE_CODESIGN_IDENTITY" "$RESOURCES/daemon/poratake-daemon"
+  for bin in "$RESOURCES/binaries/ffmpeg/ffmpeg" "$RESOURCES/binaries/whisper/whisper"; do
     codesign --force --options runtime --timestamp --sign "$PORATAKE_CODESIGN_IDENTITY" "$bin"
   done
-  codesign --force --deep --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$PORATAKE_CODESIGN_IDENTITY" "$APP"
+  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$PORATAKE_CODESIGN_IDENTITY" "$APP"
   codesign --verify --deep --strict --verbose=2 "$APP"
   if [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
     NOTARY_ZIP="$OUTPUT_DIR/Poratake-${VERSION}-notary.zip"
@@ -115,10 +116,21 @@ ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_PATH"
 DMG_PATH="$OUTPUT_DIR/Poratake-${VERSION}-universal.dmg"
 rm -f "$DMG_PATH"
 DMG_STAGING="$(mktemp -d "${TMPDIR:-/tmp}/poratake-dmg-XXXXXX")"
+trap 'rm -rf "$DMG_STAGING"' EXIT
 cp -R "$APP" "$DMG_STAGING/Poratake.app"
 ln -s /Applications "$DMG_STAGING/Applications"
 hdiutil create -volname "Poratake" -srcfolder "$DMG_STAGING" -ov -format UDZO "$DMG_PATH" >/dev/null
 rm -rf "$DMG_STAGING"
+trap - EXIT
+
+if [[ -n "${PORATAKE_CODESIGN_IDENTITY:-}" ]]; then
+  codesign --force --timestamp --sign "$PORATAKE_CODESIGN_IDENTITY" "$DMG_PATH"
+  if [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+    xcrun notarytool submit "$DMG_PATH" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+    xcrun stapler staple "$DMG_PATH"
+    xcrun stapler validate "$DMG_PATH"
+  fi
+fi
 
 node -e "
 const fs = require('node:fs');

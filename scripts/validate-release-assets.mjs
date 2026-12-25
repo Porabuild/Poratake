@@ -3,6 +3,7 @@ import {
   accessSync,
   constants,
   createReadStream,
+  readdirSync,
   readFileSync,
   statSync,
 } from 'node:fs';
@@ -62,6 +63,37 @@ for (const nativePath of nativePaths) {
   } catch {
     fail(`Native release asset is not executable: ${nativePath}`);
   }
+}
+
+const licenseFiles = [
+  'Poratake-AGPL-3.0.txt',
+  'THIRD_PARTY_NOTICES.md',
+  'FFmpeg-LGPL-2.1.txt',
+  'HeroGPUI-Apache-2.0.txt',
+  'ZXing-LICENSE.txt',
+  'Geist-OFL-1.1.txt',
+];
+for (const fileName of licenseFiles) {
+  requireFile(path.join(resourcesPath, 'licenses', fileName));
+}
+
+const soundsDir = path.join(resourcesPath, 'sounds');
+let soundEntries;
+try {
+  soundEntries = readdirSync(soundsDir);
+} catch {
+  fail(`Missing release sounds directory: ${soundsDir}`);
+}
+const hasSoundFile = soundEntries.some(entry => {
+  try {
+    const stats = statSync(path.join(soundsDir, entry));
+    return stats.isFile() && stats.size > 0;
+  } catch {
+    return false;
+  }
+});
+if (!hasSoundFile) {
+  fail(`Empty release sounds directory: ${soundsDir}`);
 }
 
 const metadata = readFileSync(metadataPath, 'utf8');

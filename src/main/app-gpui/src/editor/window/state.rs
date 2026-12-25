@@ -10,7 +10,12 @@ use crate::editor::annotations::{Annotation, Point, ResizeHandle};
 use crate::editor::base_image::BaseImage;
 use crate::editor::effects::{ExtraAnnotation, ExtraHandle};
 
-pub(super) fn finish_delete_file(path: &Path, window: &mut Window, cx: &mut App) {
+pub(super) fn finish_delete_file(
+    editor: &mut super::EditorWindow,
+    path: &Path,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let (history_update_error, backup_warning) = match crate::history_store::delete_path(
         path,
         crate::history_store::HistoryItemType::Screenshot,
@@ -34,7 +39,7 @@ pub(super) fn finish_delete_file(path: &Path, window: &mut Window, cx: &mut App)
         .get()
         .general
         .show_deletion_notifications;
-    window.remove_window();
+    editor.close_window(false, window);
     if let Some(path) = backup_warning {
         crate::windows::toast::Toast::show(
             cx,
@@ -140,20 +145,28 @@ impl PersistedEditorState {
     }
 
     pub(super) fn to_json_value(&self) -> Option<serde_json::Value> {
+        let dir = crate::config::store::config_dir().join("editor-assets");
+        self.to_json_value_in(&dir)
+    }
+
+    fn to_json_value_in(&self, dir: &Path) -> Option<serde_json::Value> {
         let mut wallpaper = self.wallpaper.clone();
         if let Some(source) = wallpaper.background_image.as_deref() {
-            if !source.starts_with("data:") {
-                if let Ok(bytes) = std::fs::read(source) {
-                    wallpaper.background_image =
-                        Some(encode_image_data_url(Path::new(source), &bytes));
-                }
+            if let Some(stored) = persist_editor_asset_source_in(source, dir) {
+                wallpaper.background_image = Some(stored);
+            }
+        }
+        let mut layers = self.layers.clone();
+        for layer in &mut layers {
+            if let Some(stored) = persist_editor_asset_source_in(&layer.image_url, dir) {
+                layer.image_url = stored;
             }
         }
         serde_json::to_value(PersistedEditorState {
             annotations: self.annotations.clone(),
             extra_annotations: self.extra_annotations.clone(),
             wallpaper,
-            layers: self.layers.clone(),
+            layers,
         })
         .ok()
     }
@@ -285,6 +298,73 @@ pub(super) enum CropDrag {
 }
 
 pub(super) const CROP_MIN_SIZE: f64 = 20.0;
+
+pub(super) fn persist_editor_asset_source_in(source: &str, dir: &Path) -> Option<String> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    if source.trim().is_empty() {
+        return None;
+    }
+    let (bytes, ext) = if let Some(rest) = source.strip_prefix("data:") {
+        let (meta, payload) = rest.split_once(";base64,")?;
+        let mime = meta.split(';').next().unwrap_or(meta).trim();
+        let ext = match mime {
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            "image/svg+xml" => "svg",
+            _ => "png",
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload.trim())
+            .ok()?;
+        (bytes, ext)
+    } else {
+        let path = Path::new(source);
+        let has_parent_dir = path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir));
+        if !has_parent_dir && path.starts_with(dir) {
+            return Some(source.to_string());
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let ext = match path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("jpg" | "jpeg") => "jpg",
+            Some("gif") => "gif",
+            Some("webp") => "webp",
+            Some("svg") => "svg",
+            _ => "png",
+        };
+        (bytes, ext)
+    };
+    let hash = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in hash {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    let target = dir.join(format!("{hex}.{ext}"));
+    if !target.is_file() {
+        std::fs::create_dir_all(dir).ok()?;
+        static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!("{hex}.{ext}.{}.{seq}.tmp", std::process::id()));
+        std::fs::write(&tmp, &bytes).ok()?;
+        if std::fs::rename(&tmp, &target).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            if !target.is_file() {
+                return None;
+            }
+        }
+    }
+    Some(target.to_string_lossy().into_owned())
+}
 
 pub(super) fn encode_image_data_url(path: &Path, bytes: &[u8]) -> String {
     use base64::Engine;
@@ -559,5 +639,47 @@ impl ScreenshotComposition {
         #[cfg(unix)]
         let warning = crate::editor::screenshot_save_unix::write(path, &bytes)?;
         Ok(warning)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+
+    #[test]
+    fn persisted_editor_state_externalizes_and_deduplicates_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("editor-assets");
+        let payload = vec![0xABu8; 8192];
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&payload);
+        let data_uri = format!("data:image/png;base64,{encoded}");
+        let file_src = dir.path().join("wall.png");
+        std::fs::write(&file_src, &payload).unwrap();
+
+        let state = PersistedEditorState {
+            wallpaper: crate::editor::wallpaper::WallpaperSettings {
+                background_image: Some(data_uri),
+                ..Default::default()
+            },
+            layers: vec![crate::editor::layers::ImageLayer {
+                id: "l1".into(),
+                image_url: file_src.to_string_lossy().into_owned(),
+                natural_width: 100.0,
+                natural_height: 100.0,
+                edge: crate::editor::layers::Edge::Right,
+            }],
+            ..Default::default()
+        };
+
+        let json = state.to_json_value_in(&assets).unwrap();
+        let text = serde_json::to_string(&json).unwrap();
+        assert!(text.len() < 4096, "json len was {}", text.len());
+        let bg = json["wallpaper"]["backgroundImage"].as_str().unwrap();
+        let layer = json["layers"][0]["imageUrl"].as_str().unwrap();
+        assert_eq!(bg, layer);
+        assert!(Path::new(bg).starts_with(&assets));
+        assert_eq!(std::fs::read(bg).unwrap(), payload);
+        assert_eq!(std::fs::read_dir(&assets).unwrap().count(), 1);
     }
 }

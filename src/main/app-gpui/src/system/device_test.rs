@@ -37,6 +37,12 @@ pub fn camera_active() -> bool {
     CAMERA_ACTIVE.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub(crate) fn set_active_for_test(mic: bool, camera: bool) {
+    MIC_ACTIVE.store(mic, Ordering::Relaxed);
+    CAMERA_ACTIVE.store(camera, Ordering::Relaxed);
+}
+
 /// `forwardMicLevel` drops levels once the session is over, so the meter reads
 /// zero rather than freezing on its last value.
 fn subscribe(daemon: &DaemonHandle) {

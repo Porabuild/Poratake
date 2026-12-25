@@ -8,6 +8,8 @@ impl VideoEditorWindow {
     pub(super) fn clear_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing_text(window, cx) {
             window.blur(cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
         }
         self.selected_clip = None;
         self.clip_drag = None;
@@ -38,6 +40,16 @@ impl VideoEditorWindow {
         if self.data_editor.is_some() {
             return;
         }
+        let context_stack = window.context_stack();
+        let has_context = |names: &[&str]| {
+            context_stack
+                .iter()
+                .any(|ctx| names.iter().any(|name| ctx.contains(name)))
+        };
+        let overlay_focused = has_context(&["Select", "Menu", "Popover", "ListBox", "Input"]);
+        if self.editing_text(window, cx) || overlay_focused {
+            return;
+        }
         if event.keystroke.key.as_str() == "escape" {
             if self.menu.is_present(cx) {
                 cx.stop_propagation();
@@ -48,11 +60,10 @@ impl VideoEditorWindow {
             return;
         }
         let editor_focused = self.focus_handle.is_focused(window);
-        let button_focused = window
-            .context_stack()
-            .last()
-            .is_some_and(|context| context.contains("Button"));
-        if self.editing_text(window, cx) || (!editor_focused && !button_focused) {
+        let activatable_control_focused =
+            has_context(&["Button", "Switch", "Checkbox", "Radio", "Toggle"]);
+        let arrow_control_focused = has_context(&["Slider", "Tabs"]);
+        if !editor_focused && !activatable_control_focused && !arrow_control_focused {
             return;
         }
 
@@ -60,7 +71,10 @@ impl VideoEditorWindow {
         let primary = modifiers.control || modifiers.platform;
         let shortcuts = crate::state::state(cx).config.get().shortcuts;
         let key = event.keystroke.key.as_str();
-        if button_focused && !editor_focused && matches!(key, "space" | "enter") {
+        if activatable_control_focused && !editor_focused && matches!(key, "space" | "enter") {
+            return;
+        }
+        if arrow_control_focused && !primary && matches!(key, "left" | "right" | "home" | "end") {
             return;
         }
 

@@ -135,14 +135,7 @@ impl VideoEditorWindow {
                     }
                     let saved = editor.flush_pending_state();
                     if saved {
-                        if let Some(image) = editor.preview_image.take() {
-                            let _ = window.drop_image(image);
-                        }
-                        if let Some(preview) = editor.draft_redact_preview.take() {
-                            let _ = window.drop_image(preview.image);
-                        }
-                        editor.source = None;
-                        editor.preview_audio = crate::video::preview_audio::PreviewAudio::new();
+                        editor.teardown_for_close(window);
                     }
                     (saved, !saved)
                 })

@@ -35,7 +35,7 @@ class AudioLevelMonitor {
             try engine.start()
             isRunning = true
         } catch {
-            print("AudioLevelMonitor: Failed to start engine: \(error)")
+            fputs("AudioLevelMonitor: Failed to start engine: \(error)\n", stderr)
             stop()
         }
     }
@@ -118,8 +118,12 @@ class AudioLevelMonitor {
         }
         
         if targetDeviceID != 0 {
+            guard let audioUnit = engine.inputNode.audioUnit else {
+                fputs("AudioLevelMonitor: Input audio unit unavailable\n", stderr)
+                return
+            }
             let result = AudioUnitSetProperty(
-                engine.inputNode.audioUnit!,
+                audioUnit,
                 kAudioOutputUnitProperty_CurrentDevice,
                 kAudioUnitScope_Global,
                 0,
@@ -127,7 +131,7 @@ class AudioLevelMonitor {
                 UInt32(MemoryLayout<AudioDeviceID>.size)
             )
             if result != noErr {
-                print("AudioLevelMonitor: Failed to set input device: \(result)")
+                fputs("AudioLevelMonitor: Failed to set input device: \(result)\n", stderr)
             }
         }
     }

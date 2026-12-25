@@ -11,8 +11,6 @@ use crate::video::composition::opaque::rgba as to_rgba;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::pipeline::{encode, EncodeOptions};
 use super::pipeline::{run_composed_frames, PixelFormat, Session};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use super::spec::gif_width;
 use super::spec::{gif_dimensions, Request};
 
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
@@ -35,6 +33,36 @@ pub(super) fn run_gif(
     run_gif_direct(request, session, progress, should_cancel)
 }
 
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+pub(super) fn gif_intermediate_dimensions(
+    composition_width: u32,
+    composition_height: u32,
+    resolution: &str,
+) -> super::spec::Dimensions {
+    let raw = gif_dimensions(composition_width, composition_height, resolution);
+    let even = |value: u32| {
+        if value <= 2 {
+            2
+        } else {
+            value & !1
+        }
+    };
+    let width = even(raw.width);
+    let height = even(raw.height);
+    super::spec::Dimensions {
+        width,
+        height,
+        scale: height as f64 / composition_height.max(1) as f64,
+    }
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+pub(super) fn gif_filter_complex(fps: u32) -> String {
+    format!(
+        "[0:v]fps={fps},split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle[out]"
+    )
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run_gif_with_ffmpeg(
     request: &Request,
@@ -48,8 +76,11 @@ fn run_gif_with_ffmpeg(
     }
     let intermediate = request.output.with_extension("gif-temp.mp4");
     let duration = session.total_duration;
-    let width = gif_width(&request.state.export_settings.resolution);
     let fps = session.fps;
+    let (cw, ch) = session.engine.dimensions();
+    let original_dimensions = session.dimensions;
+    session.dimensions =
+        gif_intermediate_dimensions(cw, ch, &request.state.export_settings.resolution);
     let result = (|| -> Result<(), String> {
         encode(
             request,
@@ -68,13 +99,13 @@ fn run_gif_with_ffmpeg(
             &ffmpeg,
             &intermediate,
             &request.output,
-            width,
             fps,
             duration,
             progress,
             should_cancel,
         )
     })();
+    session.dimensions = original_dimensions;
     let _ = std::fs::remove_file(&intermediate);
     if let Err(error) = result {
         let _ = std::fs::remove_file(&request.output);
@@ -108,15 +139,12 @@ pub(super) fn convert_to_gif(
     ffmpeg: &Path,
     input: &Path,
     output: &Path,
-    width: u32,
     fps: u32,
     duration: f64,
     progress: &mut dyn FnMut(f32),
     should_cancel: &(dyn Fn() -> bool + Sync),
 ) -> Result<(), String> {
-    let filter = format!(
-        "[0:v]fps={fps},scale={width}:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle[out]"
-    );
+    let filter = gif_filter_complex(fps);
     let mut command = crate::util::process::command(ffmpeg);
     command
         .args([
@@ -385,5 +413,16 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("cancelled"), "{err}");
         assert!(!cancel_out.exists());
+    }
+
+    #[test]
+    fn gif_intermediate_dimensions_align_even_without_upscaling() {
+        let narrow = gif_intermediate_dimensions(801, 451, "720p");
+        assert_eq!((narrow.width, narrow.height), (800, 450));
+        let wide = gif_intermediate_dimensions(1920, 1080, "720p");
+        assert_eq!((wide.width, wide.height), (1280, 720));
+        let tiny = gif_intermediate_dimensions(1, 1, "480p");
+        assert_eq!((tiny.width, tiny.height), (2, 2));
+        assert!(!gif_filter_complex(30).contains(",scale="));
     }
 }

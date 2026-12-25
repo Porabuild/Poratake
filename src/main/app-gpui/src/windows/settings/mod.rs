@@ -63,6 +63,7 @@ pub struct SettingsWindow {
     cloud_test_error: Option<String>,
     cloud_test_task: Option<gpui::Task<()>>,
     devices: device_cache::DeviceCache,
+    daemon: Option<crate::daemon::DaemonHandle>,
     focus_handle: FocusHandle,
     backdrop_state: Option<(bool, bool)>,
     backdrop_translucent: bool,
@@ -85,6 +86,7 @@ impl SettingsWindow {
         }
         crate::state::prefetch_recorder_capabilities(cx);
         let (config_revision, config) = store.snapshot();
+        let daemon = crate::state::try_state(cx).map(|state| state.daemon);
 
         Self {
             config,
@@ -101,6 +103,7 @@ impl SettingsWindow {
             cloud_test_error: None,
             cloud_test_task: None,
             devices: device_cache::DeviceCache::default(),
+            daemon,
             update: crate::state::update_cell(cx),
             extras_open: std::collections::HashSet::new(),
             content_scroll: gpui::ScrollHandle::new(),
@@ -498,7 +501,22 @@ impl SettingsWindow {
         .detach();
     }
 
+    pub(crate) fn stop_active_device_tests(&self) {
+        let Some(daemon) = self.daemon.as_ref() else {
+            return;
+        };
+        if crate::system::device_test::mic_active() {
+            crate::system::device_test::stop_mic_test(daemon);
+        }
+        if crate::system::device_test::camera_active() {
+            crate::system::device_test::stop_camera_test(daemon);
+        }
+    }
+
     pub fn select_category(&mut self, category: Category, cx: &mut Context<Self>) {
+        if self.active == Category::Devices && category != Category::Devices {
+            self.stop_active_device_tests();
+        }
         self.active = category;
         self.recording_shortcut = None;
         self.search.update(cx, |field, cx| {
@@ -631,9 +649,7 @@ impl SettingsWindow {
 
     pub(crate) fn remove_rest_header(&mut self, index: usize, cx: &mut Context<Self>) {
         self.fields
-            .remove(&format!("cloud.rest.headers.{index}.key"));
-        self.fields
-            .remove(&format!("cloud.rest.headers.{index}.value"));
+            .retain(|key, _| !key.starts_with("cloud.rest.headers."));
         self.mutate(cx, move |config| {
             if index < config.cloud.rest.headers.len() {
                 config.cloud.rest.headers.remove(index);
@@ -668,7 +684,9 @@ impl Render for SettingsWindow {
         let query = self.search_query(cx);
         let searching = !query.is_empty();
 
-        if crate::system::device_test::mic_active() {
+        if crate::system::device_test::mic_active()
+            && (self.active == Category::Devices || searching)
+        {
             crate::ui::primitives::request_animation_frame(window);
         }
 
@@ -1232,6 +1250,12 @@ fn editor_keymap_changed(
     before.editor != after.editor || before.editor_actions != after.editor_actions
 }
 
+impl Drop for SettingsWindow {
+    fn drop(&mut self) {
+        self.stop_active_device_tests();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1642,6 +1666,63 @@ mod render_tests {
         dispatch(cx, -40.0);
         assert_eq!(notes_scroll.offset().y, -notes_scroll.max_offset().y);
         assert_eq!(content_scroll.offset().y, px(-40.0));
+    }
+
+    #[herogpui::test]
+    fn removing_rest_header_clears_cached_fields_and_shifts_remaining(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ConfigStore::load_at(dir.path().join("config.json")).unwrap());
+        store.update(|config| {
+            config.cloud.rest.headers = vec![
+                crate::config::schema::RestHeader {
+                    key: "X-First".into(),
+                    value: "1".into(),
+                },
+                crate::config::schema::RestHeader {
+                    key: "X-Second".into(),
+                    value: "2".into(),
+                },
+            ];
+        });
+        cx.update(|cx| crate::state::set_test_state(cx, store.clone()));
+        let (settings, cx) =
+            cx.add_window_view(|_, cx| SettingsWindow::new(store.clone(), Category::Cloud, cx));
+        cx.update(|_, cx| {
+            settings.update(cx, |settings, cx| {
+                let _ = settings.rest_header_fields(0, cx);
+                let _ = settings.rest_header_fields(1, cx);
+                assert!(settings.fields.contains_key("cloud.rest.headers.0.key"));
+                assert!(settings.fields.contains_key("cloud.rest.headers.1.key"));
+                settings.remove_rest_header(0, cx);
+                assert!(settings
+                    .fields
+                    .keys()
+                    .all(|key| !key.starts_with("cloud.rest.headers.")));
+                assert_eq!(settings.config.cloud.rest.headers.len(), 1);
+                assert_eq!(settings.config.cloud.rest.headers[0].key, "X-Second");
+                assert_eq!(settings.config.cloud.rest.headers[0].value, "2");
+            });
+        });
+    }
+
+    #[herogpui::test]
+    fn leaving_devices_category_stops_active_device_tests(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ConfigStore::load_at(dir.path().join("config.json")).unwrap());
+        cx.update(|cx| crate::state::set_test_state(cx, store.clone()));
+        let (settings, cx) =
+            cx.add_window_view(|_, cx| SettingsWindow::new(store, Category::Devices, cx));
+        cx.update(|_, cx| {
+            crate::system::device_test::set_active_for_test(true, true);
+            settings.update(cx, |settings, cx| {
+                settings.select_category(Category::General, cx);
+                assert_eq!(settings.active, Category::General);
+                assert!(!crate::system::device_test::mic_active());
+                assert!(!crate::system::device_test::camera_active());
+            });
+        });
     }
 }
 

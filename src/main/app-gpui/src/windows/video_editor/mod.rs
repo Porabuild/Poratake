@@ -269,8 +269,72 @@ impl VideoEditorWindow {
     }
 
     pub fn open_with_focus(cx: &mut App, path: Option<String>, focus: bool) {
-        if !focus && registry::is_open(RegistryKind::VideoEditor, cx) {
-            return;
+        if let Some(existing) = registry::handle(RegistryKind::VideoEditor, cx) {
+            if !focus {
+                return;
+            }
+            let Some(requested) = path.as_deref() else {
+                let _ = existing.update(cx, |_, window, _| window.activate_window());
+                return;
+            };
+            let requested_path = PathBuf::from(requested);
+            let Some(existing_editor) = existing.downcast::<Self>() else {
+                let _ = existing.update(cx, |_, window, _| window.activate_window());
+                return;
+            };
+            let action = existing_editor
+                .update(cx, |editor, window, _| {
+                    if editor.path.as_ref() == Some(&requested_path) {
+                        window.activate_window();
+                        return Ok(false);
+                    }
+                    if editor.is_file_dialog_open {
+                        window.activate_window();
+                        return Err("dialog_open");
+                    }
+                    if editor.is_exporting {
+                        window.activate_window();
+                        return Err("exporting");
+                    }
+                    if !editor.flush_pending_state() {
+                        window.activate_window();
+                        return Err("save_failed");
+                    }
+                    editor.teardown_for_close(window);
+                    window.remove_window();
+                    Ok(true)
+                })
+                .unwrap_or(Ok(true));
+            match action {
+                Ok(false) => return,
+                Err("dialog_open") => {
+                    crate::windows::toast::Toast::show(
+                        cx,
+                        "Dialog open",
+                        "Close the open file dialog before opening another recording",
+                    );
+                    return;
+                }
+                Err("exporting") => {
+                    crate::windows::toast::Toast::show(
+                        cx,
+                        "Export in progress",
+                        "Finish or cancel the active export before opening another recording",
+                    );
+                    return;
+                }
+                Err(_) => {
+                    crate::windows::toast::Toast::show(
+                        cx,
+                        "Could not switch recordings",
+                        "Could not save changes to the open recording",
+                    );
+                    return;
+                }
+                Ok(true) => {
+                    registry::forget(RegistryKind::VideoEditor, cx);
+                }
+            }
         }
         registry::open_or_activate(RegistryKind::VideoEditor, cx, move |cx| {
             let music_session = match path.as_deref() {
@@ -586,10 +650,30 @@ impl VideoEditorWindow {
         self.state.ui.sidebar_tab = tab.id().to_string();
         cx.notify();
     }
+    pub(super) fn teardown_for_close(&mut self, window: &mut Window) {
+        if self.is_exporting {
+            self.export_cancelled.store(true, Ordering::Relaxed);
+        }
+        if let Some(cancel) = self.transcription_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(flag) = self.keyboard_demo.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(image) = self.preview_image.take() {
+            let _ = window.drop_image(image);
+        }
+        if let Some(preview) = self.draft_redact_preview.take() {
+            let _ = window.drop_image(preview.image);
+        }
+        self.source = None;
+        self.preview_audio = crate::video::preview_audio::PreviewAudio::new();
+    }
 }
 
 impl Drop for VideoEditorWindow {
     fn drop(&mut self) {
+        self.export_cancelled.store(true, Ordering::Relaxed);
         if let Some(cancel) = self.transcription_cancel.take() {
             cancel.cancel();
         }
