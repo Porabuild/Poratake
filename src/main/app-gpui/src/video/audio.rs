@@ -1302,18 +1302,22 @@ mod backend {
         let (read_result, status) = std::thread::scope(|scope| {
             let watchdog = scope.spawn(|| {
                 let (lock, cvar) = &done;
+                let deadline = std::time::Instant::now() + timeout;
                 let mut finished = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !*finished {
-                    let (next, wait_result) = cvar
-                        .wait_timeout(finished, timeout)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    finished = next;
-                    if !*finished && wait_result.timed_out() {
+                while !*finished {
+                    let Some(remaining) =
+                        deadline.checked_duration_since(std::time::Instant::now())
+                    else {
                         timed_out.store(true, Ordering::Release);
                         crate::video::kill_process_group(pid);
-                    }
+                        break;
+                    };
+                    let (next, _) = cvar
+                        .wait_timeout(finished, remaining)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    finished = next;
                 }
             });
             let read_result = read_pcm_s16le_streaming(&mut stdout, &mut |chunk| {

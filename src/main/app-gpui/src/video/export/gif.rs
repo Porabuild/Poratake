@@ -74,7 +74,14 @@ fn run_gif_with_ffmpeg(
     if !ffmpeg.is_file() {
         return None;
     }
-    let intermediate = request.output.with_extension("gif-temp.mp4");
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let intermediate = TempFileGuard(request.output.with_extension("gif-temp.mp4"));
     let duration = session.total_duration;
     let fps = session.fps;
     let (cw, ch) = session.engine.dimensions();
@@ -84,7 +91,7 @@ fn run_gif_with_ffmpeg(
     let result = (|| -> Result<(), String> {
         encode(
             request,
-            &intermediate,
+            &intermediate.0,
             session,
             EncodeOptions {
                 include_audio: false,
@@ -97,7 +104,7 @@ fn run_gif_with_ffmpeg(
         }
         convert_to_gif(
             &ffmpeg,
-            &intermediate,
+            &intermediate.0,
             &request.output,
             fps,
             duration,
@@ -106,7 +113,7 @@ fn run_gif_with_ffmpeg(
         )
     })();
     session.dimensions = original_dimensions;
-    let _ = std::fs::remove_file(&intermediate);
+    drop(intermediate);
     if let Err(error) = result {
         let _ = std::fs::remove_file(&request.output);
         return Some(Err(error));

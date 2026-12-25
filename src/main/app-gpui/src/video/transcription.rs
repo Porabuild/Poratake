@@ -668,7 +668,7 @@ pub fn import_from(project: &Path, source: &Path) -> Result<SubtitleData, String
     let path = crate::video::project::subtitle_path(project);
     let serialized = serde_json::to_string_pretty(&data)
         .map_err(|error| format!("the transcript could not be saved: {error}"))?;
-    std::fs::write(&path, serialized)
+    crate::util::atomic_file::write(&path, serialized.as_bytes())
         .map_err(|error| format!("the transcript could not be saved: {error}"))?;
     Ok(data)
 }
@@ -899,7 +899,7 @@ pub fn transcribe_cancellable(
     let path = crate::video::project::subtitle_path(project);
     let serialized = serde_json::to_string_pretty(&data)
         .map_err(|error| format!("the transcript could not be saved: {error}"))?;
-    std::fs::write(&path, serialized)
+    crate::util::atomic_file::write(&path, serialized.as_bytes())
         .map_err(|error| format!("the transcript could not be saved: {error}"))?;
 
     on_progress(100);

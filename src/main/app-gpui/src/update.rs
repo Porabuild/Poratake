@@ -1523,7 +1523,6 @@ if ! mv "$src" "$dst"; then
   exit 1
 fi
 rm -rf "$backup" "$staging"
-rm -f "$0"
 exec open "$dst"
 "#;
 
@@ -1579,46 +1578,108 @@ fn verify_mac_update_signature(
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct StagingDirGuard(Option<std::path::PathBuf>);
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl StagingDirGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.0.as_deref().expect("staging directory still owned")
+    }
+
+    fn disarm(&mut self) -> std::path::PathBuf {
+        self.0.take().expect("staging directory still owned")
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
+fn create_private_update_dir(
+    base: &std::path::Path,
+    prefix: &str,
+) -> Result<std::path::PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    for _ in 0..32 {
+        let seq = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let candidate = base.join(format!("{prefix}-{}-{seq}-{nanos}", std::process::id()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("failed to create a private update directory".to_string())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
+fn write_private_update_script(
+    dir: &std::path::Path,
+    contents: &str,
+) -> Result<std::path::PathBuf, String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let script = dir.join("apply.sh");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&script)
+        .map_err(|error| error.to_string())?;
+    file.write_all(contents.as_bytes())
+        .map_err(|error| error.to_string())?;
+    file.sync_all().map_err(|error| error.to_string())?;
+    Ok(script)
+}
+
 #[cfg(target_os = "macos")]
 fn launch_macos(path: &std::path::Path) -> Result<(), String> {
-    use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
-
     if path.extension().is_some_and(|ext| ext == "zip") {
         if let Some((staging, app)) = extract_mac_app(path)? {
+            let mut staging_guard = StagingDirGuard::new(staging);
             if let Ok(exe) = std::env::current_exe() {
                 if let Some(installed) = current_app_bundle_from_exe(&exe) {
                     verify_mac_update_signature(&app, &installed)?;
-                    let script = std::env::temp_dir()
-                        .join(format!("poratake-apply-{}.sh", std::process::id()));
-                    let mut file =
-                        std::fs::File::create(&script).map_err(|error| error.to_string())?;
-                    file.write_all(MACOS_APPLY_SH.as_bytes())
-                        .map_err(|error| error.to_string())?;
-                    file.sync_all().map_err(|error| error.to_string())?;
-                    drop(file);
-                    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                        .map_err(|error| error.to_string())?;
-                    return std::process::Command::new("nohup")
+                    let script = write_private_update_script(staging_guard.path(), MACOS_APPLY_SH)?;
+                    std::process::Command::new("nohup")
                         .arg("sh")
                         .arg(&script)
                         .arg(std::process::id().to_string())
                         .arg(&app)
                         .arg(&installed)
-                        .arg(&staging)
+                        .arg(staging_guard.path())
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .spawn()
-                        .map(|_| ())
-                        .map_err(|error| error.to_string());
+                        .map_err(|error| error.to_string())?;
+                    staging_guard.disarm();
+                    return Ok(());
                 }
             }
-            return std::process::Command::new("open")
-                .arg(app)
+            std::process::Command::new("open")
+                .arg(&app)
                 .spawn()
-                .map(|_| ())
-                .map_err(|error| error.to_string());
+                .map_err(|error| error.to_string())?;
+            staging_guard.disarm();
+            return Ok(());
         }
     }
     std::process::Command::new("open")
@@ -1632,21 +1693,20 @@ fn launch_macos(path: &std::path::Path) -> Result<(), String> {
 fn extract_mac_app(
     zip: &std::path::Path,
 ) -> Result<Option<(std::path::PathBuf, std::path::PathBuf)>, String> {
-    let dest = std::env::temp_dir().join(format!("poratake-update-{}", std::process::id()));
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest).map_err(|error| error.to_string())?;
-    }
-    std::fs::create_dir_all(&dest).map_err(|error| error.to_string())?;
+    let mut guard = StagingDirGuard::new(create_private_update_dir(
+        &std::env::temp_dir(),
+        "poratake-update",
+    )?);
     let status = std::process::Command::new("ditto")
         .args(["-xk", "--"])
         .arg(zip)
-        .arg(&dest)
+        .arg(guard.path())
         .status()
         .map_err(|error| error.to_string())?;
     if !status.success() {
         return Err("failed to unpack the macOS update".to_string());
     }
-    Ok(find_app_bundle(&dest).map(|app| (dest, app)))
+    Ok(find_app_bundle(guard.path()).map(|app| (guard.disarm(), app)))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1677,57 +1737,51 @@ pub fn find_app_bundle(root: &std::path::Path) -> Option<std::path::PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn launch_linux(path: &std::path::Path) -> Result<(), String> {
-    use std::io::Write as _;
-
     let install_dir = current_install_dir()?;
-    let staging = std::env::temp_dir().join(format!("poratake-update-{}", std::process::id()));
-    if staging.exists() {
-        std::fs::remove_dir_all(&staging).map_err(|error| error.to_string())?;
-    }
-    std::fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
+    let mut staging_guard = StagingDirGuard::new(create_private_update_dir(
+        &std::env::temp_dir(),
+        "poratake-update",
+    )?);
+    let payload = staging_guard.path().join("payload");
+    std::fs::create_dir(&payload).map_err(|error| error.to_string())?;
     let status = std::process::Command::new("tar")
         .arg("-xzf")
         .arg(path)
         .arg("-C")
-        .arg(&staging)
+        .arg(&payload)
         .status()
         .map_err(|error| error.to_string())?;
     if !status.success() {
         return Err("failed to unpack the Linux update".to_string());
     }
-    if !staging.join("poratake-gpui").is_file() {
+    if !payload.join("poratake-gpui").is_file() {
         return Err("the Linux update is missing poratake-gpui".to_string());
     }
-    let script = std::env::temp_dir().join(format!("poratake-apply-{}.sh", std::process::id()));
-    let mut file = std::fs::File::create(&script).map_err(|error| error.to_string())?;
-    file.write_all(LINUX_APPLY_SH.as_bytes())
-        .map_err(|error| error.to_string())?;
-    file.sync_all().map_err(|error| error.to_string())?;
-    drop(file);
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-        .map_err(|error| error.to_string())?;
+    let script = write_private_update_script(staging_guard.path(), LINUX_APPLY_SH)?;
     std::process::Command::new("nohup")
         .arg("sh")
         .arg(&script)
         .arg(std::process::id().to_string())
-        .arg(&staging)
+        .arg(&payload)
         .arg(&install_dir)
         .arg("poratake-gpui")
+        .arg(staging_guard.path())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    staging_guard.disarm();
+    Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const LINUX_APPLY_SH: &str = r#"#!/bin/sh
 pid="$1"
 src="$2"
 dst="$3"
 bin="$4"
+cleanup="$5"
 i=0
 while kill -0 "$pid" 2>/dev/null; do
   i=$((i + 1))
@@ -1736,8 +1790,8 @@ while kill -0 "$pid" 2>/dev/null; do
   fi
   sleep 0.2
 done
-cp -a "$src"/. "$dst"/
-rm -rf "$src"
+cp -a "$src"/. "$dst"/ || exit 1
+rm -rf "$cleanup"
 exec "$dst/$bin"
 "#;
 
@@ -1899,5 +1953,35 @@ mod artifact_tests {
             Some("ABC123XYZ0")
         );
         assert!(parse_team_identifier("TeamIdentifier=not set\n").is_none());
+    }
+
+    #[test]
+    fn linux_apply_script_aborts_before_deleting_staging_on_copy_failure() {
+        let copy_idx = LINUX_APPLY_SH
+            .find("cp -a \"$src\"/. \"$dst\"/ || exit 1")
+            .expect("copy failure guard");
+        let rm_idx = LINUX_APPLY_SH
+            .find("rm -rf \"$cleanup\"")
+            .expect("staging cleanup");
+        assert!(copy_idx < rm_idx);
+        assert!(LINUX_APPLY_SH.contains("cleanup=\"$5\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_update_dir_and_script_use_restricted_modes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = create_private_update_dir(root.path(), "poratake-update").unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let script = write_private_update_script(&dir, "#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(
+            std::fs::metadata(&script).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 }

@@ -352,15 +352,8 @@ pub(super) fn persist_editor_asset_source_in(source: &str, dir: &Path) -> Option
     let target = dir.join(format!("{hex}.{ext}"));
     if !target.is_file() {
         std::fs::create_dir_all(dir).ok()?;
-        static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = dir.join(format!("{hex}.{ext}.{}.{seq}.tmp", std::process::id()));
-        std::fs::write(&tmp, &bytes).ok()?;
-        if std::fs::rename(&tmp, &target).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            if !target.is_file() {
-                return None;
-            }
+        if crate::util::atomic_file::write(&target, &bytes).is_err() && !target.is_file() {
+            return None;
         }
     }
     Some(target.to_string_lossy().into_owned())
