@@ -161,15 +161,16 @@ impl AtlasBackend for DirectXAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> anyhow::Result<AtlasTile> {
-        let row_bytes = validate_upload_bytes(size, bytes_per_pixel(kind), bytes)?;
-        let tile = self
-            .allocate(size, kind, is_image)
-            .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
-        let texture = self
-            .texture(tile.texture_id)
-            .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
-        texture.upload_validated(&self.device_context, tile.bounds, row_bytes, bytes);
-        Ok(tile)
+        self.insert_with_policy(kind, is_image, false, size, bytes)
+    }
+
+    fn insert_streaming(
+        &mut self,
+        kind: AtlasTextureKind,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+    ) -> anyhow::Result<AtlasTile> {
+        self.insert_with_policy(kind, true, true, size, bytes)
     }
 
     fn update_in_place(
@@ -227,11 +228,31 @@ impl AtlasBackend for DirectXAtlasTextures {
 }
 
 impl DirectXAtlasTextures {
+    fn insert_with_policy(
+        &mut self,
+        kind: AtlasTextureKind,
+        is_image: bool,
+        force_dedicated: bool,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+    ) -> anyhow::Result<AtlasTile> {
+        let row_bytes = validate_upload_bytes(size, bytes_per_pixel(kind), bytes)?;
+        let tile = self
+            .allocate(size, kind, is_image, force_dedicated)
+            .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
+        let texture = self
+            .texture(tile.texture_id)
+            .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
+        texture.upload_validated(&self.device_context, tile.bounds, row_bytes, bytes);
+        Ok(tile)
+    }
+
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
         texture_kind: AtlasTextureKind,
         is_image: bool,
+        force_dedicated: bool,
     ) -> Option<AtlasTile> {
         if size.width.0 <= 0
             || size.height.0 <= 0
@@ -240,7 +261,7 @@ impl DirectXAtlasTextures {
         {
             return None;
         }
-        let dedicated = is_dedicated_size(size);
+        let dedicated = force_dedicated || is_dedicated_size(size);
         if !dedicated {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -615,6 +636,39 @@ mod tests {
         assert_eq!(first.texture_id, second.texture_id);
         assert_eq!(second.texture_id, third.texture_id);
         assert_eq!(atlas.stats(), (1, 2));
+    }
+
+    #[test]
+    fn test_update_or_insert_allocates_dedicated_textures_below_threshold() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+
+        let size = Size {
+            width: DevicePixels(200),
+            height: DevicePixels(140),
+        };
+        let byte_len = 200 * 140 * 4;
+        let key_a = make_image_key(1101);
+        let key_b = make_image_key(1102);
+        let frame_a = vec![10u8; byte_len];
+        let frame_b = vec![20u8; byte_len];
+
+        let first_a = atlas
+            .update_or_insert(key_a.clone(), size, &frame_a)
+            .unwrap();
+        let first_b = atlas
+            .update_or_insert(key_b.clone(), size, &frame_a)
+            .unwrap();
+        assert_ne!(first_a.texture_id, first_b.texture_id);
+        assert_eq!(atlas.texture_bytes(first_a.texture_id), byte_len);
+        assert_eq!(atlas.texture_bytes(first_b.texture_id), byte_len);
+
+        let second_a = atlas.update_or_insert(key_a, size, &frame_b).unwrap();
+        let second_b = atlas.update_or_insert(key_b, size, &frame_b).unwrap();
+        assert_eq!(first_a.texture_id, second_a.texture_id);
+        assert_eq!(first_b.texture_id, second_b.texture_id);
+        assert_eq!(atlas.stats(), (2, 2));
     }
 
     #[test]
