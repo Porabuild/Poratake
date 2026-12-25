@@ -80,13 +80,27 @@ fn get_dwm_interval() -> Result<Duration> {
 
 #[inline]
 fn retrieve_duration(counts: u64, ticks_per_second: u64) -> Duration {
-    let ticks_per_microsecond = ticks_per_second / 1_000_000;
-    Duration::from_micros(counts / ticks_per_microsecond)
+    if ticks_per_second == 0 {
+        return DEFAULT_VSYNC_INTERVAL;
+    }
+    let micros = (counts as u128) * 1_000_000 / ticks_per_second as u128;
+    Duration::from_micros(micros.min(u64::MAX as u128) as u64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retrieve_duration_handles_refresh_rates_and_zero() {
+        assert_eq!(retrieve_duration(1, 60), Duration::from_micros(16_666));
+        assert_eq!(retrieve_duration(1, 144), Duration::from_micros(6_944));
+        assert_eq!(retrieve_duration(1, 0), DEFAULT_VSYNC_INTERVAL);
+        assert_eq!(
+            retrieve_duration(166_667, 10_000_000),
+            Duration::from_micros(16_666)
+        );
+    }
 
     #[test]
     fn successful_compositor_wait_reports_native_callback() {

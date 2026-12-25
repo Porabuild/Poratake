@@ -25,11 +25,15 @@ pub fn init_com<T, F: FnOnce() -> T>(f: F) -> Result<T, HRESULT> {
         return Err(res);
     }
 
-    let out = f();
-
-    unsafe {
-        CoUninitialize();
+    struct ComUninitGuard;
+    impl Drop for ComUninitGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CoUninitialize();
+            }
+        }
     }
+    let _guard = ComUninitGuard;
 
-    Ok(out)
+    Ok(f())
 }
