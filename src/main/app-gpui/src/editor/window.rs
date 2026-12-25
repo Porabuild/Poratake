@@ -956,6 +956,19 @@ impl Render for EditorWindow {
     }
 }
 
+impl EditorWindow {
+    pub(super) fn close_window(&mut self, persist: bool, window: &mut Window) {
+        if persist {
+            self.force_persist_editor_state();
+        } else {
+            self.file_path.clear();
+        }
+        self.release_gpu_resources(window);
+        crate::system::memory::reclaim_idle_memory();
+        window.remove_window();
+    }
+}
+
 impl Drop for EditorWindow {
     fn drop(&mut self) {
         self.force_persist_editor_state();

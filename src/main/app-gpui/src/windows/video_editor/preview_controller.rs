@@ -620,14 +620,13 @@ impl VideoEditorWindow {
             return;
         }
         let generation = self.audio_generation;
-        let open_device = !self.preview_audio.has_device();
         let inputs = crate::video::preview_audio::RebuildInputs::capture(
             &project,
             &self.state,
             self.preview_audio.cache(),
             self.has_system_audio != Some(false),
         )
-        .with_open_device(open_device);
+        .with_open_device(false);
         let task = cx
             .background_executor()
             .spawn(async move { crate::video::preview_audio::build_stems(inputs) });

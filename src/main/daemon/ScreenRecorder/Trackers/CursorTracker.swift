@@ -62,7 +62,7 @@ class CursorTracker: SyncableTracker {
         recordMove(at: currentPos, force: true)
     }
 
-    private func initializeSession(bounds: CGRect, videoPath: String, windowID: CGWindowID?, now: TimeInterval) {
+    func initializeSession(bounds: CGRect, videoPath: String, windowID: CGWindowID?, now: TimeInterval) {
         self.bounds = bounds
         self.trackedWindowID = windowID
         self.recordingWidth = Int(bounds.width)
@@ -269,41 +269,41 @@ class CursorTracker: SyncableTracker {
             let leftButtonDown = (pressedButtons & (1 << 0)) != 0
             let rightButtonDown = (pressedButtons & (1 << 1)) != 0
 
-            if leftButtonDown != self.lastLeftButtonDown {
-                self.lastLeftButtonDown = leftButtonDown
-                if leftButtonDown {
-                    self.recordClick(at: currentPos, type: "down", button: "left")
-                } else {
-                    self.recordClick(at: currentPos, type: "up", button: "left")
-                }
-            }
-
-            if rightButtonDown != self.lastRightButtonDown {
-                self.lastRightButtonDown = rightButtonDown
-                if rightButtonDown {
-                    self.recordClick(at: currentPos, type: "down", button: "right")
-                } else {
-                    self.recordClick(at: currentPos, type: "up", button: "right")
-                }
-            }
+            self.handleButtonState(button: "left", isDown: leftButtonDown, at: currentPos)
+            self.handleButtonState(button: "right", isDown: rightButtonDown, at: currentPos)
 
             self.recordMove(at: currentPos, force: false)
         }
     }
 
+    func handleButtonState(button: String, isDown: Bool, at position: NSPoint) {
+        guard !isPaused else { return }
+        switch button {
+        case "left":
+            guard isDown != lastLeftButtonDown else { return }
+            lastLeftButtonDown = isDown
+        case "right":
+            guard isDown != lastRightButtonDown else { return }
+            lastRightButtonDown = isDown
+        default:
+            return
+        }
+        recordClick(at: position, type: isDown ? "down" : "up", button: button)
+    }
+
     private func setupClickMonitors() {
         leftMouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
-            self?.recordClick(at: NSEvent.mouseLocation, type: "down", button: "left")
+            self?.handleButtonState(button: "left", isDown: true, at: NSEvent.mouseLocation)
         }
         leftMouseUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] _ in
-            self?.recordClick(at: NSEvent.mouseLocation, type: "up", button: "left")
+            self?.handleButtonState(button: "left", isDown: false, at: NSEvent.mouseLocation)
         }
 
         rightMouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .rightMouseDown) { [weak self] _ in
-            self?.recordClick(at: NSEvent.mouseLocation, type: "down", button: "right")
+            self?.handleButtonState(button: "right", isDown: true, at: NSEvent.mouseLocation)
         }
         rightMouseUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: .rightMouseUp) { [weak self] _ in
-            self?.recordClick(at: NSEvent.mouseLocation, type: "up", button: "right")
+            self?.handleButtonState(button: "right", isDown: false, at: NSEvent.mouseLocation)
         }
     }
 

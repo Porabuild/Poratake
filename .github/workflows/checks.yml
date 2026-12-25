@@ -309,6 +309,19 @@ jobs:
 
           swiftc -target "$arch-apple-macosx13.0" \
             src/main/daemon/Core/Protocol.swift \
+            src/main/daemon/Core/ModuleProtocol.swift \
+            src/main/daemon/Core/DaemonContract.generated.swift \
+            src/main/daemon/ScreenRecorder/Types/RecorderTypes.swift \
+            src/main/daemon/ScreenRecorder/Trackers/CursorTypeDetector.swift \
+            src/main/daemon/ScreenRecorder/Trackers/CursorTracker.swift \
+            src/main/daemon/ScreenRecorder/Recorders/InstantReplayRecovery.swift \
+            src/main/daemon/Modules/PrintModule.swift \
+            tests/native/cursor-and-print-regression.swift \
+            -o "$RUNNER_TEMP/cursor-and-print-regression-test" &
+          pids+=($!)
+
+          swiftc -target "$arch-apple-macosx13.0" \
+            src/main/daemon/Core/Protocol.swift \
             src/main/daemon/ScreenRecorder/Types/RecorderTypes.swift \
             src/main/daemon/ScreenRecorder/Trackers/KeyboardTracker.swift \
             tests/native/protocol-and-keyboard-tracker.swift \
@@ -428,6 +441,7 @@ jobs:
           run_parallel "$RUNNER_TEMP/instant-replay-recovery-test"
           run_parallel "$RUNNER_TEMP/ocr-bounding-boxes-test"
           run_parallel "$RUNNER_TEMP/protocol-and-keyboard-tracker-test"
+          run_parallel "$RUNNER_TEMP/cursor-and-print-regression-test"
           run_parallel "$RUNNER_TEMP/recording-display-selection-test"
           run_parallel "$RUNNER_TEMP/recording-empty-video-test"
           run_parallel "$RUNNER_TEMP/recording-module-error-order-test"

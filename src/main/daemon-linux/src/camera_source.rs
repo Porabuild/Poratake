@@ -387,12 +387,13 @@ fn spawn_reader(
     sinks: Arc<Mutex<Sinks>>,
 ) -> Result<ReaderState, String> {
     let fps = clamp_camera_frame_rate(spec.frame_rate);
-    let mut child = Command::new(&ffmpeg_binary)
+    let mut command = Command::new(&ffmpeg_binary);
+    command
         .args(reader_args(&spec))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    let mut child = crate::child_lifetime::spawn_with_daemon_lifetime(command)
         .map_err(|error| format!("could not start camera reader: {error}"))?;
 
     let child_pid = Arc::new(Mutex::new(Some(child.id())));
@@ -557,8 +558,7 @@ fn spawn_encoder_child(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    command
-        .spawn()
+    crate::child_lifetime::spawn_with_daemon_lifetime(command)
         .map_err(|error| eprintln!("[recorder] could not spawn camera encoder: {error}"))
         .ok()
 }

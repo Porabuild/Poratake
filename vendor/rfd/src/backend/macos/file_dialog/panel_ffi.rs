@@ -39,6 +39,11 @@ impl InnerModal for NSSavePanel {
         unsafe { self.beginSheetModalForWindow_completionHandler(window, handler) }
     }
 
+    fn begin_windowless(&self, handler: &Block<dyn Fn(NSModalResponse)>) -> bool {
+        self.beginWithCompletionHandler(handler);
+        true
+    }
+
     fn run_modal(&self) -> NSModalResponse {
         unsafe { self.runModal() }
     }

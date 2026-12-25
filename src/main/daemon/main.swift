@@ -17,7 +17,8 @@ router.register(RecordingControlModule())
 router.register(TimerControlModule())
 router.register(CameraPreviewModule())
 router.register(MediaDevicesModule())
-router.register(PrintModule())
+let printModule = PrintModule()
+router.register(printModule)
 router.register(ScrollCaptureModule())
 if #available(macOS 12.3, *) {
     router.register(ScreenRecorderModule())
@@ -54,6 +55,21 @@ func startStdinReader() {
                         code: "PARSE_ERROR",
                         message: "Failed to parse request"
                     ))
+                }
+                continue
+            }
+
+            if request.module == DaemonContract.Print.module && request.method == DaemonContract.Print.Method.image.rawValue {
+                guard printModule.tryBeginPrinting() else {
+                    sendResponse(.error(
+                        id: request.id,
+                        code: "PRINT_BUSY",
+                        message: "A print dialog is already open"
+                    ))
+                    continue
+                }
+                DispatchQueue.main.async {
+                    printModule.handlePreparedPrint(request: request)
                 }
                 continue
             }

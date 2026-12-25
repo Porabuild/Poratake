@@ -898,14 +898,15 @@ impl PipeWireAudioTrack {
         let sink: PcmSink = Arc::new(move |samples| sink_queue.push_s16(samples));
         let stream =
             PipeWireAudioStream::open(target.clone(), paused.clone(), muted.clone(), sink)?;
-        let mut child = Command::new(ffmpeg_binary)
+        let mut command = Command::new(ffmpeg_binary);
+        command
             .args(pcm_aac_args())
             .arg("-y")
             .arg(output_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        let mut child = crate::child_lifetime::spawn_with_daemon_lifetime(command)
             .map_err(|error| format!("could not spawn AAC encoder for PipeWire audio: {error}"))?;
         let Some(stdin) = child.stdin.take() else {
             let _ = child.kill();

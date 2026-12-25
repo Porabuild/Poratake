@@ -1010,7 +1010,6 @@ fn cancelling_during_gif_conversion_stops_the_process() {
         &ffmpeg,
         &directory.path().join("input.mp4"),
         &directory.path().join("output.gif"),
-        160,
         30,
         1.,
         &mut |_| cancelled.store(true, Ordering::Relaxed),

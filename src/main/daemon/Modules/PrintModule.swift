@@ -5,6 +5,8 @@ class PrintableImageView: NSView {
     var image: NSImage?
     private var scale: CGFloat = 1.0
     private var pageHeight: CGFloat = 0
+
+    override var isFlipped: Bool { true }
     
     func configure(with printInfo: NSPrintInfo) {
         guard let image = image else { return }
@@ -24,7 +26,14 @@ class PrintableImageView: NSView {
         guard let image = image else { return }
         
         NSGraphicsContext.current?.imageInterpolation = .high
-        image.draw(in: bounds, from: NSRect(origin: .zero, size: image.size), operation: .sourceOver, fraction: 1.0)
+        image.draw(
+            in: bounds,
+            from: NSRect(origin: .zero, size: image.size),
+            operation: .sourceOver,
+            fraction: 1.0,
+            respectFlipped: true,
+            hints: nil
+        )
     }
     
     override func knowsPageRange(_ range: NSRangePointer) -> Bool {
@@ -47,6 +56,22 @@ class PrintableImageView: NSView {
 
 class PrintModule: Module {
     let name = DaemonContract.Print.module
+    private let stateLock = NSLock()
+    private var isPrinting = false
+
+    func tryBeginPrinting() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !isPrinting else { return false }
+        isPrinting = true
+        return true
+    }
+
+    private func endPrinting() {
+        stateLock.lock()
+        isPrinting = false
+        stateLock.unlock()
+    }
     
     func handle(method: String, params: [String: AnyCodable]?, requestId: String) {
         guard let method = DaemonContract.Print.Method(rawValue: method) else {
@@ -60,6 +85,23 @@ class PrintModule: Module {
         }
     }
     
+    func handlePreparedPrint(request: Request) {
+        guard let imageBase64 = request.params?["imageBase64"]?.string() else {
+            endPrinting()
+            respondError(id: request.id, code: "INVALID_PARAMS", message: "Missing imageBase64 parameter")
+            return
+        }
+
+        guard let imageData = Data(base64Encoded: imageBase64),
+              let image = NSImage(data: imageData) else {
+            endPrinting()
+            respondError(id: request.id, code: "INVALID_IMAGE", message: "Failed to decode image data")
+            return
+        }
+
+        showPrintDialog(for: image, requestId: request.id)
+    }
+
     private func handlePrintImage(params: [String: AnyCodable]?, requestId: String) {
         guard let imageBase64 = params?["imageBase64"]?.string() else {
             respondError(id: requestId, code: "INVALID_PARAMS", message: "Missing imageBase64 parameter")
@@ -72,12 +114,19 @@ class PrintModule: Module {
             return
         }
         
+        guard tryBeginPrinting() else {
+            respondError(id: requestId, code: "PRINT_BUSY", message: "A print dialog is already open")
+            return
+        }
+
         DispatchQueue.main.async { [weak self] in
-            self?.showPrintDialog(for: image, requestId: requestId)
+            guard let self else { return }
+            self.showPrintDialog(for: image, requestId: requestId)
         }
     }
     
     private func showPrintDialog(for image: NSImage, requestId: String) {
+        defer { endPrinting() }
         respond(id: requestId, result: ["success": true])
         
         let printInfo = NSPrintInfo.shared.copy() as! NSPrintInfo

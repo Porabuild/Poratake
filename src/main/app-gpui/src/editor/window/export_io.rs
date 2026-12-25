@@ -76,7 +76,11 @@ impl EditorWindow {
             };
             cx.update(|cx| {
                 if PinWindow::open_for_editor(cx, image, path, state) {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    let _ = handle.update(cx, |_, window, cx| {
+                        let _ = editor.update(cx, |editor, _| {
+                            editor.close_window(true, window);
+                        });
+                    });
                 } else {
                     crate::windows::toast::Toast::show(
                         cx,
@@ -140,7 +144,11 @@ impl EditorWindow {
                 return;
             }
             if close_on_copy {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = editor.update(cx, |editor, _| {
+                        editor.close_window(true, window);
+                    });
+                });
                 return;
             }
             cx.background_executor()
@@ -277,7 +285,7 @@ impl EditorWindow {
                 if !confirmed || this.file_path != path {
                     return;
                 }
-                finish_delete_file(Path::new(&path), window, cx);
+                finish_delete_file(this, Path::new(&path), window, cx);
             });
         })
         .detach();
@@ -362,7 +370,10 @@ impl EditorWindow {
                         cx.notify();
                     });
                     if close_on_save {
-                        let _ = window_handle.update(cx, |_, window, _| window.remove_window());
+                        let _ = window_handle.update(cx, |_, window, cx| {
+                            let _ =
+                                editor.update(cx, |editor, _| editor.close_window(true, window));
+                        });
                     }
                     if let Some(warning) = cleanup_warning {
                         cx.update(|cx| {

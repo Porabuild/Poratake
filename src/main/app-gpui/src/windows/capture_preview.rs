@@ -662,7 +662,9 @@ impl CapturePreviewWindow {
                                 if let Some(oldest) = view
                                     .previews
                                     .iter()
-                                    .find(|preview| preview.dismiss_animation.is_none())
+                                    .find(|preview| {
+                                        preview.dismiss_animation.is_none() && !preview.busy
+                                    })
                                     .map(|preview| preview.id)
                                 {
                                     begin_remove_preview(
@@ -1649,7 +1651,17 @@ fn start_video_export(
             .background_executor()
             .spawn({
                 let project = project.clone();
-                async move { run_quick_video_export(project, progress, progress_changed, cancel) }
+                async move {
+                    let (result, cancelled) =
+                        run_quick_video_export(project, progress, progress_changed, cancel.clone());
+                    let copied = match &result {
+                        Ok(path) if !cancelled && !cancel.load(Ordering::Relaxed) => {
+                            crate::system::clipboard::ClipboardService::write_file(path)
+                        }
+                        _ => false,
+                    };
+                    (result, cancelled || cancel.load(Ordering::Relaxed), copied)
+                }
             })
             .await;
         cx.update(|cx| {
@@ -1662,23 +1674,16 @@ fn start_video_export(
                 }
                 cx.notify();
             });
-            let (result, cancelled) = output;
-            let copied = match result {
-                Ok(path) if !cancelled => {
-                    let copied = crate::system::clipboard::ClipboardService::write_file(&path);
-                    if !copied {
-                        report_copy_failure(cx, "could not put the recording on the clipboard");
-                    }
-                    copied
+            let (result, cancelled, copied) = output;
+            match result {
+                Ok(_) if !cancelled && !copied => {
+                    report_copy_failure(cx, "could not put the recording on the clipboard");
                 }
-                Ok(_) => false,
-                Err(error) => {
-                    if !cancelled {
-                        crate::windows::toast::Toast::show(cx, "Export failed", error);
-                    }
-                    false
+                Err(error) if !cancelled => {
+                    crate::windows::toast::Toast::show(cx, "Export failed", error);
                 }
-            };
+                _ => {}
+            }
             let Some(handle) = handle else {
                 return;
             };
@@ -2217,6 +2222,9 @@ fn begin_remove_preview(
         return;
     }
     cancel_thumbnail_load(&mut view.previews[index]);
+    if let Some(cancel) = view.previews[index].export_cancel.take() {
+        cancel.store(true, Ordering::Relaxed);
+    }
     if view
         .display_menu
         .is_open_for(&format!("preview-display-menu-{id}"), cx)
@@ -2312,6 +2320,9 @@ fn remove_preview_now(
 ) {
     if let Some(preview) = view.previews.iter_mut().find(|preview| preview.id == id) {
         cancel_thumbnail_load(preview);
+        if let Some(cancel) = preview.export_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         release_preview_images(preview, cx, Some(window));
     }
     view.previews.retain(|preview| preview.id != id);
@@ -3353,6 +3364,17 @@ impl CapturePreviewWindow {
             root
         };
         root
+    }
+}
+
+impl Drop for CapturePreviewWindow {
+    fn drop(&mut self) {
+        for preview in &mut self.previews {
+            cancel_thumbnail_load(preview);
+            if let Some(cancel) = preview.export_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
     }
 }
 

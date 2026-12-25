@@ -384,13 +384,24 @@ pub fn open_settings(category: Category, cx: &mut App) {
         cx.open_window_sync(options, move |window, cx| {
             crate::system::native::register_dock_window(window.window_handle().window_id(), cx);
             #[cfg(not(windows))]
-            let _ = (window, translucent);
+            let _ = translucent;
             #[cfg(windows)]
             if translucent {
                 if let Some(hwnd) = crate::windows::window_hwnd(window) {
                     crate::system::window_composition::configure_acrylic_surface(hwnd, dark);
                 }
             }
+            window.on_window_should_close(cx, |_, cx| {
+                if let Some(state) = crate::state::try_state(cx) {
+                    if crate::system::device_test::mic_active() {
+                        crate::system::device_test::stop_mic_test(&state.daemon);
+                    }
+                    if crate::system::device_test::camera_active() {
+                        crate::system::device_test::stop_camera_test(&state.daemon);
+                    }
+                }
+                true
+            });
             cx.new(|cx| SettingsWindow::new(store, category, cx))
         })
         .ok()
