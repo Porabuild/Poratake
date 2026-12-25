@@ -90,7 +90,6 @@ fn failed_preview_deletion_reports_error_and_keeps_the_preview(cx: &mut gpui::Te
             display_menu: crate::ui::menu::MenuHandle::new(),
             tooltip_presenter: crate::ui::tooltip::NativeTooltipPresenter::new("capture-preview"),
             _display_observer: None,
-            #[cfg(target_os = "macos")]
             _visibility_observer: None,
         })
     });
@@ -1940,7 +1939,6 @@ fn newer_layout_invalidates_an_older_region_completion() {
         display_menu: crate::ui::menu::MenuHandle::new(),
         tooltip_presenter: crate::ui::tooltip::NativeTooltipPresenter::new("capture-preview"),
         _display_observer: None,
-        #[cfg(target_os = "macos")]
         _visibility_observer: None,
     };
     let first = start_layout_transition(&mut view, true, Instant::now());
@@ -2240,6 +2238,39 @@ fn video_hover_blur_matches_the_screenshot_thumbnail() {
         assert_ne!(native_thumb.as_bytes(0), native_blur.as_bytes(0));
         assert!(super::video_thumbnails(&frame, false).unwrap().1.is_none());
     }
+}
+
+#[test]
+fn video_thumbnails_streaming_reuses_surface_ids_with_monotonic_revisions() {
+    let source = crate::video::decoder::DecodedFrame {
+        width: 320,
+        height: 180,
+        bgra: vec![100u8; 320 * 180 * 4].into(),
+    };
+    let surface_id = gpui::RenderImage::allocate_id();
+    let blurred_surface_id = gpui::RenderImage::allocate_id();
+    let revision = AtomicU64::new(0);
+
+    let (first, first_blur) = super::video_thumbnails_streaming(
+        &source,
+        false,
+        surface_id,
+        blurred_surface_id,
+        &revision,
+    )
+    .unwrap();
+    assert_eq!(first.id, surface_id);
+    assert_eq!(first.revision(), 1);
+    assert!(first_blur.is_none());
+
+    let (second, second_blur) =
+        super::video_thumbnails_streaming(&source, true, surface_id, blurred_surface_id, &revision)
+            .unwrap();
+    assert_eq!(second.id, surface_id);
+    assert_eq!(second.revision(), 2);
+    let second_blur = second_blur.unwrap();
+    assert_eq!(second_blur.id, blurred_surface_id);
+    assert_eq!(second_blur.revision(), 2);
 }
 
 #[test]
@@ -3361,7 +3392,6 @@ fn direct_video_preview_renders_cloud_upload_and_avoids_export_pills_during_uplo
             display_menu: crate::ui::menu::MenuHandle::new(),
             tooltip_presenter: crate::ui::tooltip::NativeTooltipPresenter::new("capture-preview"),
             _display_observer: None,
-            #[cfg(target_os = "macos")]
             _visibility_observer: None,
         })
     });
