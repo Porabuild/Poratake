@@ -101,6 +101,9 @@ pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
     let mut format = 0;
     for _ in 0..count {
         format = unsafe { EnumClipboardFormats(format) };
+        if format == 0 {
+            break;
+        }
 
         if !have_text && format == CF_UNICODETEXT.0 as u32 {
             if let Some(entry) = read_string() {
@@ -424,6 +427,9 @@ fn log_unsupported_clipboard_formats() {
     let mut format = 0;
     for _ in 0..count {
         format = unsafe { EnumClipboardFormats(format) };
+        if format == 0 {
+            break;
+        }
         let mut buffer = [0u16; 64];
         unsafe { GetClipboardFormatNameW(format, &mut buffer) };
         let format_name = String::from_utf16_lossy(&buffer);

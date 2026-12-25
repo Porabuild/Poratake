@@ -76,6 +76,8 @@ pub struct WindowsWindowState {
     /// and when a forced render was requested while another draw was in
     /// progress and had to be deferred.
     pub force_render_pending: Cell<bool>,
+    #[cfg(feature = "d3d11")]
+    pub(crate) pending_device_recovery: RefCell<Option<GraphicsSession>>,
 
     pub click_state: ClickState,
     pub current_cursor: Cell<Option<HCURSOR>>,
@@ -184,6 +186,8 @@ impl WindowsWindowState {
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
+            #[cfg(feature = "d3d11")]
+            pending_device_recovery: RefCell::new(None),
             click_state,
             current_cursor: Cell::new(current_cursor),
             cursor_visible,
@@ -263,6 +267,13 @@ impl WindowsWindowInner {
         if let Some(platform) = self.platform.upgrade() {
             platform.unregister_window(self.hwnd);
         }
+    }
+
+    #[cfg(feature = "d3d11")]
+    pub(crate) fn is_active_graphics_session(&self, graphics: &GraphicsSession) -> bool {
+        self.platform
+            .upgrade()
+            .is_some_and(|platform| platform.is_active_graphics_session(graphics))
     }
 
     /// Whether the window is being presented: shown and not minimized. Windows
@@ -1254,7 +1265,10 @@ impl accesskit::ActionHandler for A11yActionHandler {
 }
 
 #[implement(IDropTarget)]
-struct WindowsDragDropHandler(pub Weak<WindowsWindowInner>);
+struct WindowsDragDropHandler {
+    window: Weak<WindowsWindowInner>,
+    accepted: Cell<bool>,
+}
 
 impl WindowsDragDropHandler {
     fn handle_drag_drop(window: &WindowsWindowInner, input: PlatformInput) {
@@ -1274,7 +1288,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let Some(window) = self.0.upgrade() else {
+        self.accepted.set(false);
+        let Some(window) = self.window.upgrade() else {
             unsafe { *pdweffect = DROPEFFECT_NONE };
             return Ok(());
         };
@@ -1299,6 +1314,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                 if let Some(idata) = idata_obj.GetData(&config as _).log_err() {
                     let guard = StgMediumGuard(idata);
                     if guard.0.tymed == TYMED_HGLOBAL.0 as u32 && !guard.0.u.hGlobal.is_invalid() {
+                        self.accepted.set(true);
                         *pdweffect = DROPEFFECT_COPY;
                         let hdrop = HDROP(guard.0.u.hGlobal.0);
                         let mut paths = SmallVec::<[PathBuf; 2]>::new();
@@ -1339,11 +1355,22 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let Some(window) = self.0.upgrade() else {
+        let Some(window) = self.window.upgrade() else {
+            self.accepted.set(false);
             unsafe { *pdweffect = DROPEFFECT_NONE };
             return Ok(());
         };
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
+        if !self.accepted.get() {
+            unsafe {
+                *pdweffect = DROPEFFECT_NONE;
+                window
+                    .drop_target_helper
+                    .DragOver(&cursor_position, *pdweffect)
+                    .log_err();
+            }
+            return Ok(());
+        }
         unsafe {
             *pdweffect = DROPEFFECT_COPY;
             window
@@ -1368,14 +1395,17 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
-        let Some(window) = self.0.upgrade() else {
+        let was_accepted = self.accepted.replace(false);
+        let Some(window) = self.window.upgrade() else {
             return Ok(());
         };
         unsafe {
             window.drop_target_helper.DragLeave().log_err();
         }
-        let input = PlatformInput::FileDrop(FileDropEvent::Exited);
-        WindowsDragDropHandler::handle_drag_drop(&window, input);
+        if was_accepted {
+            let input = PlatformInput::FileDrop(FileDropEvent::Exited);
+            WindowsDragDropHandler::handle_drag_drop(&window, input);
+        }
 
         Ok(())
     }
@@ -1387,12 +1417,23 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let Some(window) = self.0.upgrade() else {
+        let was_accepted = self.accepted.replace(false);
+        let Some(window) = self.window.upgrade() else {
             unsafe { *pdweffect = DROPEFFECT_NONE };
             return Ok(());
         };
         let idata_obj = pdataobj.ok()?;
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
+        if !was_accepted {
+            unsafe {
+                *pdweffect = DROPEFFECT_NONE;
+                window
+                    .drop_target_helper
+                    .Drop(idata_obj, &cursor_position, *pdweffect)
+                    .log_err();
+            }
+            return Ok(());
+        }
         unsafe {
             *pdweffect = DROPEFFECT_COPY;
             window
@@ -1646,7 +1687,10 @@ fn get_module_handle() -> HMODULE {
 
 fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
     let window_handle = window.hwnd;
-    let handler = WindowsDragDropHandler(Rc::downgrade(window));
+    let handler = WindowsDragDropHandler {
+        window: Rc::downgrade(window),
+        accepted: Cell::new(false),
+    };
     // The lifetime of `IDropTarget` is handled by Windows, it won't release until
     // we call `RevokeDragDrop`.
     // So, it's safe to drop it here.
