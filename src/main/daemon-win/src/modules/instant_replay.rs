@@ -1396,16 +1396,32 @@ impl ReplayRuntime {
         ) else {
             return false;
         };
-        if let Some(encoder) = self.encoder.as_mut()
-            && let Err(error) = encoder.set_fit_transfer(layout.transfer)
-        {
-            eprintln!("[instant-replay] failed to update transfer on window switch: {error:?}");
+        let encoder = &mut self.encoder;
+        let Some((next_capture, next_frames, next_controls)) = apply_window_switch(
+            (next_capture, next_frames, next_controls),
+            |(capture, _, _)| capture.start().is_ok(),
+            || {
+                let Some(encoder) = encoder.as_mut() else {
+                    return true;
+                };
+                match encoder.set_fit_transfer(layout.transfer) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        eprintln!(
+                            "[instant-replay] failed to update transfer on window switch: {error:?}"
+                        );
+                        false
+                    }
+                }
+            },
+            |(capture, frames, controls)| {
+                drop(frames);
+                drop(controls);
+                capture.close();
+            },
+        ) else {
             return false;
-        }
-        if next_capture.start().is_err() {
-            next_capture.close();
-            return false;
-        }
+        };
         if let Some(previous) = self.capture.replace(next_capture) {
             previous.close();
         }
@@ -1451,6 +1467,32 @@ impl ReplayRuntime {
             .unwrap_or_else(|| ("h264".to_string(), false))
     }
 
+    fn refresh_window_capture(&mut self, content: SizeInt32) -> Result<bool, RecorderError> {
+        if self.current_window_hwnd.is_none() {
+            return Ok(false);
+        }
+        let Some(capture) = self.capture.as_mut() else {
+            return Ok(false);
+        };
+        let refresh = match capture.refresh_window_pool(content) {
+            Ok(refresh) => refresh,
+            Err(error) => {
+                eprintln!("[instant-replay] failed to refresh window capture pool: {error:?}");
+                return Ok(true);
+            }
+        };
+        if !refresh.recreated {
+            return Ok(false);
+        }
+        if let Some(encoder) = self.encoder.as_mut() {
+            if refresh.transfer_changed {
+                encoder.set_fit_transfer(refresh.transfer)?;
+            }
+            encoder.forget_source_views();
+        }
+        Ok(true)
+    }
+
     fn write_frame(
         &mut self,
         frame: &Direct3D11CaptureFrame,
@@ -1463,21 +1505,13 @@ impl ReplayRuntime {
             self.timeline.observe(source_time);
             return Ok(false);
         }
+        if self.refresh_window_capture(content)? {
+            self.timeline.observe(source_time);
+            return Ok(false);
+        }
         let Some(timestamp) = self.timeline.timestamp_for(source_time) else {
             return Ok(false);
         };
-        if self.current_window_hwnd.is_some()
-            && let Some(capture) = self.capture.as_mut()
-            && let Ok(refresh) = capture.refresh_window_pool(content)
-            && let Some(encoder) = self.encoder.as_mut()
-        {
-            if refresh.recreated {
-                encoder.forget_source_views();
-            }
-            if refresh.transfer_changed {
-                encoder.set_fit_transfer(refresh.transfer)?;
-            }
-        }
         let encoder = self
             .encoder
             .as_mut()
@@ -2448,6 +2482,19 @@ fn active_window_canvas_size(
     ((w & !1).max(2), (h & !1).max(2))
 }
 
+fn apply_window_switch<T>(
+    capture: T,
+    start_capture: impl FnOnce(&T) -> bool,
+    update_transfer: impl FnOnce() -> bool,
+    close_capture: impl FnOnce(T),
+) -> Option<T> {
+    if !start_capture(&capture) || !update_transfer() {
+        close_capture(capture);
+        return None;
+    }
+    Some(capture)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2776,5 +2823,44 @@ mod tests {
             active_window_canvas_size(display, Some(1280), Some(720)),
             (1280, 720)
         );
+    }
+
+    #[test]
+    fn window_switch_closes_capture_and_preserves_transfer_on_failure() {
+        let mut closed = false;
+        let mut transfer_updated = false;
+        let result = apply_window_switch(
+            7,
+            |_| false,
+            || {
+                transfer_updated = true;
+                true
+            },
+            |_| closed = true,
+        );
+        assert_eq!(result, None);
+        assert!(closed);
+        assert!(!transfer_updated);
+
+        let mut closed = false;
+        let result = apply_window_switch(7, |_| true, || false, |_| closed = true);
+        assert_eq!(result, None);
+        assert!(closed);
+
+        let events = std::cell::RefCell::new(Vec::new());
+        let result = apply_window_switch(
+            7,
+            |_| {
+                events.borrow_mut().push("start");
+                true
+            },
+            || {
+                events.borrow_mut().push("transfer");
+                true
+            },
+            |_| events.borrow_mut().push("close"),
+        );
+        assert_eq!(result, Some(7));
+        assert_eq!(events.into_inner(), vec!["start", "transfer"]);
     }
 }
