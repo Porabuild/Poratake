@@ -6,6 +6,7 @@ use crate::ui::run_on_ui;
 use poratake_daemon_common::contract::{normalize_replay_hud_corner, normalize_replay_hud_mode};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::sync::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
@@ -14,22 +15,21 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, HTTRANSPARENT, SetTimer, SetWindowDisplayAffinity, ULW_ALPHA,
-    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCHITTEST,
-    WM_SETTINGCHANGE, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT,
+    DestroyWindow, HTTRANSPARENT, PostMessageW, SetWindowDisplayAffinity, ULW_ALPHA,
+    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_NCHITTEST, WM_SETTINGCHANGE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 const HUD_CLASS_NAME: &str = "PoratakeInstantReplayHud";
-const PULSE_TIMER_ID: usize = 1;
-const PULSE_INTERVAL_MS: u32 = 80;
-const PULSE_STEPS: u32 = 30;
-const MIN_OPACITY: f32 = 0.2;
-const MAX_OPACITY: f32 = 0.8;
+const WM_REFRESH_PLACEMENT: u32 = WM_APP + 2;
+const INDICATOR_OPACITY: u8 = 204;
 const DOT_SIZE: i32 = 10;
 const DOT_MARGIN: i32 = 14;
 const DOT_COLOR: [f32; 3] = [239.0, 68.0, 68.0];
 const DEFAULT_DPI: u32 = 96;
+
+static INDICATOR_BOUNDS: Mutex<Option<RECT>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HudCorner {
@@ -62,7 +62,7 @@ struct Indicator {
     corner: HudCorner,
     monitor_point: POINT,
     placement: Option<(RECT, u32)>,
-    step: u32,
+    drawn_placement: Option<(POINT, i32)>,
     bitmap: Option<(i32, DotBitmap)>,
 }
 
@@ -145,6 +145,25 @@ pub fn hide() {
     run_on_ui(teardown_on_ui);
 }
 
+pub fn indicator_bounds() -> Option<RECT> {
+    INDICATOR_BOUNDS.lock().ok().and_then(|bounds| *bounds)
+}
+
+fn set_indicator_bounds(bounds: Option<RECT>) {
+    if let Ok(mut slot) = INDICATOR_BOUNDS.lock() {
+        *slot = bounds;
+    }
+}
+
+fn bounds_for_origin(origin: POINT, size: i32) -> RECT {
+    RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x.saturating_add(size),
+        bottom: origin.y.saturating_add(size),
+    }
+}
+
 fn dot_pixels(size: usize) -> Vec<u8> {
     let radius = size as f32 / 2.0;
     let mut pixels = Vec::with_capacity(size * size * 4);
@@ -157,12 +176,6 @@ fn dot_pixels(size: usize) -> Vec<u8> {
         }
     }
     pixels
-}
-
-fn pulse_opacity(step: u32) -> u8 {
-    let phase = step as f32 / PULSE_STEPS as f32 * std::f32::consts::TAU;
-    let level = (1.0 + phase.cos()) / 2.0;
-    ((MIN_OPACITY + (MAX_OPACITY - MIN_OPACITY) * level) * 255.0).round() as u8
 }
 
 fn dot_origin(work_area: RECT, corner: HudCorner, size: i32, margin: i32) -> POINT {
@@ -201,35 +214,38 @@ unsafe extern "system" fn hud_wndproc(
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
             PLACEMENT_DIRTY.with(|dirty| dirty.set(true));
+            if !window.is_invalid() {
+                unsafe {
+                    let _ = PostMessageW(Some(window), WM_REFRESH_PLACEMENT, WPARAM(0), LPARAM(0));
+                }
+            }
             default_wndproc(window, message, wparam, lparam)
         }
-        WM_TIMER if wparam.0 == PULSE_TIMER_ID => {
-            let _ = draw_next_step();
+        WM_REFRESH_PLACEMENT => {
+            let _ = draw_indicator();
             LRESULT(0)
         }
         _ => default_wndproc(window, message, wparam, lparam),
     }
 }
 
-fn draw_next_step() -> Result<(), String> {
+fn draw_indicator() -> Result<(), String> {
     let dirty = PLACEMENT_DIRTY.with(|dirty| dirty.replace(false));
-    let next = INDICATOR.with(|indicator| {
+    let target = INDICATOR.with(|indicator| {
         let mut indicator = indicator.borrow_mut();
         let indicator = indicator.as_mut()?;
         if dirty {
             indicator.placement = None;
         }
-        let step = indicator.step;
-        indicator.step = (step + 1) % PULSE_STEPS;
         Some((
             indicator.window,
             indicator.corner,
             indicator.monitor_point,
             indicator.placement,
-            step,
+            indicator.drawn_placement,
         ))
     });
-    let Some((window, corner, monitor_point, cached_placement, step)) = next else {
+    let Some((window, corner, monitor_point, cached_placement, drawn_placement)) = target else {
         return Ok(());
     };
     let (work_area, dpi) = match cached_placement {
@@ -247,7 +263,9 @@ fn draw_next_step() -> Result<(), String> {
     };
     let size = scale_for_dpi(DOT_SIZE, dpi);
     let origin = dot_origin(work_area, corner, size, scale_for_dpi(DOT_MARGIN, dpi));
-    let opacity = pulse_opacity(step);
+    if drawn_placement == Some((origin, size)) {
+        return Ok(());
+    }
     INDICATOR.with(|indicator| {
         let mut indicator = indicator.borrow_mut();
         let Some(indicator) = indicator.as_mut() else {
@@ -264,7 +282,10 @@ fn draw_next_step() -> Result<(), String> {
         let Some((_, dot)) = indicator.bitmap.as_ref() else {
             return Ok(());
         };
-        draw_with_bitmap(window, origin, size, opacity, dot)
+        draw_with_bitmap(window, origin, size, INDICATOR_OPACITY, dot)?;
+        indicator.drawn_placement = Some((origin, size));
+        set_indicator_bounds(Some(bounds_for_origin(origin, size)));
+        Ok(())
     })
 }
 
@@ -329,7 +350,7 @@ fn apply_on_ui(update: HudUpdate) -> Result<bool, String> {
         Some(indicator.window)
     });
     if existing.is_some() {
-        draw_next_step()?;
+        draw_indicator()?;
         return Ok(true);
     }
 
@@ -341,22 +362,20 @@ fn apply_on_ui(update: HudUpdate) -> Result<bool, String> {
             corner: update.corner,
             monitor_point: update.monitor_point,
             placement: None,
-            step: 0,
+            drawn_placement: None,
             bitmap: None,
         });
     });
-    if let Err(error) = draw_next_step() {
+    if let Err(error) = draw_indicator() {
         teardown_on_ui();
         return Err(error);
     }
     show_window_topmost(window);
-    unsafe {
-        SetTimer(Some(window), PULSE_TIMER_ID, PULSE_INTERVAL_MS, None);
-    }
     Ok(true)
 }
 
 fn teardown_on_ui() {
+    set_indicator_bounds(None);
     let Some(indicator) = INDICATOR.with(|indicator| indicator.borrow_mut().take()) else {
         return;
     };
@@ -403,17 +422,17 @@ mod tests {
     }
 
     #[test]
-    fn the_pulse_is_slow_translucent_and_continuous() {
-        let levels: Vec<u8> = (0..=PULSE_STEPS).map(pulse_opacity).collect();
-        assert_eq!(levels.iter().max(), Some(&204));
-        assert_eq!(levels.iter().min(), Some(&51));
-        assert_eq!(levels.first(), levels.last());
-        assert!(
-            levels
-                .windows(2)
-                .all(|pair| pair[0].abs_diff(pair[1]) <= 17)
+    fn the_indicator_uses_static_translucent_opacity_and_reports_bounds() {
+        assert_eq!(INDICATOR_OPACITY, 204);
+        assert_eq!(
+            bounds_for_origin(POINT { x: 1996, y: 64 }, 10),
+            RECT {
+                left: 1996,
+                top: 64,
+                right: 2006,
+                bottom: 74,
+            }
         );
-        assert!((2_000..=4_000).contains(&(PULSE_STEPS * PULSE_INTERVAL_MS)));
     }
 
     #[test]

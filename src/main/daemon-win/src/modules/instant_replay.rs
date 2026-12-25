@@ -11,9 +11,10 @@ use super::screen_capture::{
     MonitorTarget, WindowsCapture, effective_frame_rate, enumerate_monitors, frame_time,
 };
 use super::video_pipeline::{
-    VideoFrameSurfacePool, VideoTimeline, apply_bt709_colorimetry, apply_h264_profile_and_level,
-    codec_api_for_stream, create_d3d_device, create_dxgi_device_manager,
-    effective_video_bitrate_for_codec, mf_attribute_error,
+    VideoFrameSurfacePool, VideoTimeline, apply_bt709_colorimetry, apply_bt709_nv12_colorimetry,
+    apply_h264_profile_and_level, codec_api_for_stream, create_d3d_device,
+    create_dxgi_device_manager, effective_video_bitrate_for_codec, mf_attribute_error,
+    nv12_surface_supported,
 };
 use crate::display_color::DisplayTransfer;
 use crate::encoder_writer::EncoderWriter;
@@ -39,16 +40,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Graphics::Capture::Direct3D11CaptureFrame;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
-use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, E_POINTER, HWND, POINT};
+use windows::Graphics::{RectInt32, SizeInt32};
+use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, E_POINTER, HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Device, ID3D11DeviceContext};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMFAsyncCallback, IMFAsyncResult, IMFAttributes,
-    IMFByteStream, IMFByteStream_Impl, IMFDXGIDeviceManager, IMFMediaSink, IMFMediaType, IMFSample,
-    IMFSinkWriter, MF_MPEG4SINK_MIN_FRAGMENT_DURATION, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
+    CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonQualityVsSpeed,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+    ICodecAPI, IMFAsyncCallback, IMFAsyncResult, IMFAttributes, IMFByteStream, IMFByteStream_Impl,
+    IMFDXGIDeviceManager, IMFMediaSink, IMFMediaType, IMFSample, IMFSinkWriter,
+    MF_MPEG4SINK_MIN_FRAGMENT_DURATION, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
     MF_MT_AAC_PAYLOAD_TYPE, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
     MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_FIXED_SIZE_SAMPLES, MF_MT_MAJOR_TYPE,
@@ -57,8 +59,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFAudioFormat_PCM, MFBYTESTREAM_IS_WRITABLE, MFBYTESTREAM_SEEK_ORIGIN, MFCreateAsyncResult,
     MFCreateFMPEG4MediaSink, MFCreateMediaType, MFCreateSinkWriterFromMediaSink, MFGetSystemTime,
     MFInvokeCallback, MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_ARGB32,
-    eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR, msoBegin,
-    msoCurrent,
+    MFVideoFormat_NV12, eAVEncCommonRateControlMode_Quality,
+    eAVEncCommonRateControlMode_UnconstrainedVBR, msoBegin, msoCurrent,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
@@ -72,10 +74,12 @@ const AAC_BIT_RATE: u32 = 192_000;
 const AAC_BITS_PER_SAMPLE: u32 = 16;
 const AAC_BLOCK_ALIGN: u32 = AAC_CHANNELS * AAC_BITS_PER_SAMPLE / 8;
 const REPLAY_GOP_SECONDS: u32 = 2;
+const REPLAY_HARDWARE_QUALITY_VS_SPEED: u32 = 0;
 use super::video_pipeline::HNS_PER_SECOND_I64 as HNS_PER_SECOND;
 const KEYFRAME_INTERVAL_HNS: i64 = REPLAY_GOP_SECONDS as i64 * HNS_PER_SECOND;
 const IDLE_FRAME_INTERVAL_HNS: i64 = HNS_PER_SECOND / 2;
 const LATE_FRAME_ALLOWANCE_HNS: i64 = HNS_PER_SECOND / 10;
+const HUD_DIRTY_MARGIN_PX: i32 = 2;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ControllerPhase {
@@ -982,13 +986,15 @@ fn run_replay_worker(
             continue;
         }
 
-        let frame_message = match runtime.capture_controls.try_recv() {
-            Ok(message) => Ok(message),
+        let (frame_message, dropped_prior) = match runtime.capture_controls.try_recv() {
+            Ok(message) => (Ok(message), false),
             Err(std::sync::mpsc::TryRecvError::Empty)
-            | Err(std::sync::mpsc::TryRecvError::Disconnected) => runtime
-                .frames
-                .recv_timeout(FRAME_WAIT)
-                .map(FrameMessage::Frame),
+            | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                match runtime.frames.recv_timeout_with_dropped(FRAME_WAIT) {
+                    Ok((frame, dropped)) => (Ok(FrameMessage::Frame(frame)), dropped),
+                    Err(error) => (Err(error), false),
+                }
+            }
         };
 
         match frame_message {
@@ -1007,7 +1013,7 @@ fn run_replay_worker(
                         break;
                     }
                 };
-                match runtime.write_frame(&frame, source_time) {
+                match runtime.write_frame(&frame, dropped_prior, source_time) {
                     Ok(true) => {
                         if let Some(sender) = start_sender.take() {
                             runtime.sync_with_first_frame(source_time);
@@ -1031,19 +1037,18 @@ fn run_replay_worker(
                         }
                     }
                     Ok(false) => {
-                        if start_sender.is_none() {
-                            runtime.timeline.observe(source_time);
-                            if let Err(error) = runtime.drain_live_muxed_audio() {
-                                fail_worker(
-                                    error,
-                                    &mut runtime,
-                                    &shared,
-                                    &mut start_sender,
-                                    &mut failure_sender,
-                                    generation,
-                                );
-                                break;
-                            }
+                        if start_sender.is_none()
+                            && let Err(error) = runtime.advance_idle_timeline(source_time)
+                        {
+                            fail_worker(
+                                error,
+                                &mut runtime,
+                                &shared,
+                                &mut start_sender,
+                                &mut failure_sender,
+                                generation,
+                            );
+                            break;
                         }
                     }
                     Err(error) => {
@@ -1182,6 +1187,91 @@ fn idle_frame_source(last_source: i64, now: i64) -> Option<i64> {
     (now >= next.saturating_add(LATE_FRAME_ALLOWANCE_HNS)).then_some(next)
 }
 
+fn hud_excluded_rect(monitor_origin: POINT, hud_bounds: RECT, margin: i32) -> Option<RectInt32> {
+    let width = hud_bounds.right.saturating_sub(hud_bounds.left);
+    let height = hud_bounds.bottom.saturating_sub(hud_bounds.top);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(RectInt32 {
+        X: hud_bounds
+            .left
+            .saturating_sub(monitor_origin.x)
+            .saturating_sub(margin),
+        Y: hud_bounds
+            .top
+            .saturating_sub(monitor_origin.y)
+            .saturating_sub(margin),
+        Width: width.saturating_add(margin.saturating_mul(2)),
+        Height: height.saturating_add(margin.saturating_mul(2)),
+    })
+}
+
+fn dirty_rect_contained(region: RectInt32, excluded: RectInt32) -> bool {
+    if region.Width <= 0 || region.Height <= 0 {
+        return true;
+    }
+    let region_right = region.X.saturating_add(region.Width);
+    let region_bottom = region.Y.saturating_add(region.Height);
+    let excluded_right = excluded.X.saturating_add(excluded.Width);
+    let excluded_bottom = excluded.Y.saturating_add(excluded.Height);
+    region.X >= excluded.X
+        && region.Y >= excluded.Y
+        && region_right <= excluded_right
+        && region_bottom <= excluded_bottom
+}
+
+fn all_dirty_regions_ignored(
+    dirty_regions: impl IntoIterator<Item = RectInt32>,
+    excluded: Option<RectInt32>,
+) -> bool {
+    for region in dirty_regions {
+        if region.Width <= 0 || region.Height <= 0 {
+            continue;
+        }
+        let Some(excluded_rect) = excluded else {
+            return false;
+        };
+        if !dirty_rect_contained(region, excluded_rect) {
+            return false;
+        }
+    }
+    true
+}
+
+fn capture_frame_is_unchanged(frame: &Direct3D11CaptureFrame, excluded: Option<RectInt32>) -> bool {
+    let Ok(regions) = frame.DirtyRegions() else {
+        return false;
+    };
+    let Ok(count) = regions.Size() else {
+        return false;
+    };
+    let mut index = 0_u32;
+    while index < count {
+        let Ok(region) = regions.GetAt(index) else {
+            return false;
+        };
+        if !all_dirty_regions_ignored([region], excluded) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn should_skip_unchanged_frame(
+    has_encoded_frame: bool,
+    pending_dirty_change: &mut bool,
+    dropped_prior: bool,
+    frame_unchanged: bool,
+) -> bool {
+    if !has_encoded_frame || dropped_prior || !frame_unchanged {
+        *pending_dirty_change = true;
+        return false;
+    }
+    !*pending_dirty_change
+}
+
 const MAX_WINDOW_POOL_REFRESH_FAILURES: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1216,6 +1306,8 @@ struct ReplayRuntime {
     capture_controls: Receiver<FrameMessage>,
     timeline: VideoTimeline,
     last_frame_source: i64,
+    has_encoded_frame: bool,
+    pending_dirty_change: bool,
     include_audio: bool,
     mic_enabled: bool,
     mic_device_id: Option<String>,
@@ -1350,6 +1442,8 @@ impl ReplayRuntime {
             capture_controls,
             timeline: VideoTimeline::new(frame_rate),
             last_frame_source: 0,
+            has_encoded_frame: false,
+            pending_dirty_change: false,
             include_audio: config.include_audio,
             mic_enabled: config.mic_enabled,
             mic_device_id: config.mic_device_id.clone(),
@@ -1457,6 +1551,8 @@ impl ReplayRuntime {
         self.frames = next_frames;
         self.capture_controls = next_controls;
         self.current_window_hwnd = Some(hwnd);
+        self.has_encoded_frame = false;
+        self.pending_dirty_change = false;
         self.pool_refresh_failures = 0;
         if let Some(encoder) = self.encoder.as_mut() {
             encoder.forget_source_views();
@@ -1533,6 +1629,8 @@ impl ReplayRuntime {
         if !refresh.recreated {
             return Ok(false);
         }
+        self.has_encoded_frame = false;
+        self.pending_dirty_change = false;
         if let Some(encoder) = self.encoder.as_mut() {
             if refresh.transfer_changed {
                 encoder.set_fit_transfer(refresh.transfer)?;
@@ -1545,6 +1643,7 @@ impl ReplayRuntime {
     fn write_frame(
         &mut self,
         frame: &Direct3D11CaptureFrame,
+        dropped_prior: bool,
         source_time: i64,
     ) -> Result<bool, RecorderError> {
         let content = frame.ContentSize().map_err(|error| {
@@ -1558,6 +1657,33 @@ impl ReplayRuntime {
             self.timeline.observe(source_time);
             return Ok(false);
         }
+        let frame_unchanged = self
+            .capture
+            .as_ref()
+            .is_some_and(WindowsCapture::dirty_regions_enabled)
+            && !dropped_prior
+            && !self.pending_dirty_change
+            && self.has_encoded_frame
+            && {
+                let excluded = if self.current_window_hwnd.is_none() {
+                    self.capture.as_ref().and_then(|capture| {
+                        replay_hud::indicator_bounds().and_then(|bounds| {
+                            hud_excluded_rect(capture.monitor_origin(), bounds, HUD_DIRTY_MARGIN_PX)
+                        })
+                    })
+                } else {
+                    None
+                };
+                capture_frame_is_unchanged(frame, excluded)
+            };
+        if should_skip_unchanged_frame(
+            self.has_encoded_frame,
+            &mut self.pending_dirty_change,
+            dropped_prior,
+            frame_unchanged,
+        ) {
+            return Ok(false);
+        }
         let Some(timestamp) = self.timeline.timestamp_for(source_time) else {
             return Ok(false);
         };
@@ -1568,6 +1694,8 @@ impl ReplayRuntime {
         encoder.write(frame, content, timestamp, self.timeline.frame_duration())?;
         self.timeline.commit(timestamp);
         self.last_frame_source = source_time;
+        self.has_encoded_frame = true;
+        self.pending_dirty_change = false;
         Ok(true)
     }
 
@@ -1909,6 +2037,7 @@ struct OpenedWriter {
     muxer: Option<HevcMuxer>,
     video_stream_index: u32,
     audio_stream_index: Option<u32>,
+    input_is_nv12: bool,
 }
 
 struct ReplayEncoder {
@@ -1967,6 +2096,7 @@ impl ReplayEncoder {
         let candidates =
             resolve_codec_candidates(&config.codec, &capabilities, (config.width, config.height));
         let manager = create_dxgi_device_manager(&device)?;
+        let prefer_nv12 = nv12_surface_supported(&device, config.width, config.height);
 
         let mut opened = None;
         let mut last_error = None;
@@ -1983,10 +2113,21 @@ impl ReplayEncoder {
                 config.quality_preset.as_deref(),
                 config.bitrate_kbps,
             );
+            let candidate_hardware = capabilities
+                .iter()
+                .any(|cap| cap.codec == candidate.as_str() && cap.hardware);
             let byte_stream: IMFByteStream = ReplayRingByteStream::new(ring.clone()).into();
-            match open_fmp4_sink_writer(&byte_stream, &manager, candidate, config, bitrate) {
+            match open_fmp4_sink_writer(
+                &byte_stream,
+                &manager,
+                candidate,
+                candidate_hardware,
+                prefer_nv12,
+                config,
+                bitrate,
+            ) {
                 Ok(writer) => {
-                    opened = Some((byte_stream, writer, candidate));
+                    opened = Some((byte_stream, writer, candidate, candidate_hardware));
                     break;
                 }
                 Err(error) => {
@@ -1994,25 +2135,35 @@ impl ReplayEncoder {
                 }
             }
         }
-        let (byte_stream, opened, active_codec) = opened.ok_or_else(|| {
+        let (byte_stream, opened, active_codec, hardware) = opened.ok_or_else(|| {
             last_error.unwrap_or_else(|| {
                 RecorderError::capture("No fMP4 video encoder could be initialized")
             })
         })?;
-        let hardware = capabilities
-            .iter()
-            .any(|cap| cap.codec == active_codec.as_str() && cap.hardware);
 
-        let surfaces = VideoFrameSurfacePool::new(
-            device,
-            context,
-            config.width,
-            config.height,
-            crop,
-            transfer,
-            follows_window,
-            scaled_crop,
-        )?;
+        let surfaces = if opened.input_is_nv12 {
+            VideoFrameSurfacePool::new_nv12(
+                device,
+                context,
+                config.width,
+                config.height,
+                crop,
+                transfer,
+                follows_window,
+                scaled_crop,
+            )?
+        } else {
+            VideoFrameSurfacePool::new(
+                device,
+                context,
+                config.width,
+                config.height,
+                crop,
+                transfer,
+                follows_window,
+                scaled_crop,
+            )?
+        };
 
         let codec_api = codec_api_for_stream(&opened.writer, opened.video_stream_index);
         Ok(Self {
@@ -2194,6 +2345,8 @@ fn open_fmp4_sink_writer(
     byte_stream: &IMFByteStream,
     manager: &IMFDXGIDeviceManager,
     codec: WindowsVideoCodec,
+    hardware: bool,
+    prefer_nv12: bool,
     config: &ReplayEncoderConfig,
     bitrate: u32,
 ) -> Result<OpenedWriter, RecorderError> {
@@ -2258,56 +2411,60 @@ fn open_fmp4_sink_writer(
             ))
         })?;
 
-    let video_input_type = create_video_type(
-        MFVideoFormat_ARGB32,
-        config.width,
-        config.height,
-        config.frame_rate,
-        1,
-        None,
-    )?;
-    unsafe {
-        video_input_type
-            .SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1)
-            .map_err(mf_attribute_error)?;
-        video_input_type
-            .SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)
-            .map_err(mf_attribute_error)?;
-        video_input_type
-            .SetUINT32(
-                &MF_MT_SAMPLE_SIZE,
-                config.width.saturating_mul(config.height).saturating_mul(4),
+    let tuned_params = hardware
+        .then(|| {
+            build_replay_encoding_parameters(
+                gop_frames,
+                config.bitrate_kbps,
+                config.quality_level,
+                true,
+                true,
             )
-            .map_err(mf_attribute_error)?;
-    }
-
+        })
+        .transpose()?;
     let full_params = build_replay_encoding_parameters(
         gop_frames,
         config.bitrate_kbps,
         config.quality_level,
         true,
+        false,
     )?;
-    let gop_params = build_replay_encoding_parameters(gop_frames, None, None, false)?;
-    let input_result = unsafe {
-        writer
-            .SetInputMediaType(video_stream_index, &video_input_type, Some(&full_params))
-            .or_else(|_| {
-                writer.SetInputMediaType(video_stream_index, &video_input_type, Some(&gop_params))
-            })
-            .or_else(|_| {
-                writer.SetInputMediaType(
-                    video_stream_index,
-                    &video_input_type,
-                    None::<&IMFAttributes>,
-                )
-            })
+    let gop_params = build_replay_encoding_parameters(gop_frames, None, None, false, false)?;
+    let input_is_nv12 = if prefer_nv12
+        && configure_replay_video_input(
+            &writer,
+            video_stream_index,
+            config,
+            true,
+            tuned_params.as_ref(),
+            &full_params,
+            &gop_params,
+        )
+        .is_ok()
+    {
+        true
+    } else {
+        configure_replay_video_input(
+            &writer,
+            video_stream_index,
+            config,
+            false,
+            tuned_params.as_ref(),
+            &full_params,
+            &gop_params,
+        )
+        .map_err(|error| {
+            RecorderError::capture(format!(
+                "Failed to configure {} replay video input: {error}",
+                codec.display_name()
+            ))
+        })?;
+        false
     };
-    input_result.map_err(|error| {
-        RecorderError::capture(format!(
-            "Failed to configure {} replay video input: {error}",
-            codec.display_name()
-        ))
-    })?;
+
+    if hardware {
+        apply_replay_low_load_codec_api(&writer, video_stream_index);
+    }
 
     if let Some(audio_index) = muxed_audio_index {
         set_pcm_input(&writer, audio_index)?;
@@ -2345,7 +2502,72 @@ fn open_fmp4_sink_writer(
         muxer,
         video_stream_index,
         audio_stream_index,
+        input_is_nv12,
     })
+}
+
+fn configure_replay_video_input(
+    writer: &IMFSinkWriter,
+    video_stream_index: u32,
+    config: &ReplayEncoderConfig,
+    use_nv12: bool,
+    tuned_params: Option<&IMFAttributes>,
+    full_params: &IMFAttributes,
+    gop_params: &IMFAttributes,
+) -> Result<(), windows::core::Error> {
+    let subtype = if use_nv12 {
+        MFVideoFormat_NV12
+    } else {
+        MFVideoFormat_ARGB32
+    };
+    let sample_size = if use_nv12 {
+        config.width.saturating_mul(config.height).saturating_mul(3) / 2
+    } else {
+        config.width.saturating_mul(config.height).saturating_mul(4)
+    };
+    let video_input_type = create_video_type(
+        subtype,
+        config.width,
+        config.height,
+        config.frame_rate,
+        1,
+        None,
+    )
+    .map_err(|_| windows::core::Error::from_hresult(E_FAIL))?;
+    unsafe {
+        video_input_type.SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1)?;
+        video_input_type.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+        video_input_type.SetUINT32(&MF_MT_SAMPLE_SIZE, sample_size)?;
+    }
+    if use_nv12 {
+        apply_bt709_nv12_colorimetry(&video_input_type);
+    }
+    unsafe {
+        match tuned_params {
+            Some(tuned) => writer
+                .SetInputMediaType(video_stream_index, &video_input_type, Some(tuned))
+                .or_else(|_| {
+                    writer.SetInputMediaType(
+                        video_stream_index,
+                        &video_input_type,
+                        Some(full_params),
+                    )
+                }),
+            None => {
+                writer.SetInputMediaType(video_stream_index, &video_input_type, Some(full_params))
+            }
+        }
+        .or_else(|_| {
+            writer.SetInputMediaType(video_stream_index, &video_input_type, Some(gop_params))
+        })
+        .or_else(|_| {
+            writer.SetInputMediaType(
+                video_stream_index,
+                &video_input_type,
+                None::<&IMFAttributes>,
+            )
+        })
+    }
 }
 
 pub(super) fn create_fmp4_sink(
@@ -2410,13 +2632,27 @@ fn resolve_sink_stream_indices(
     Ok((video_index, audio_index))
 }
 
+fn apply_replay_low_load_codec_api(writer: &IMFSinkWriter, video_stream_index: u32) {
+    let Some(codec_api) = codec_api_for_stream(writer, video_stream_index) else {
+        return;
+    };
+    unsafe {
+        let _ = codec_api.SetValue(
+            &CODECAPI_AVEncCommonQualityVsSpeed,
+            &VARIANT::from(REPLAY_HARDWARE_QUALITY_VS_SPEED),
+        );
+        let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(1_u32));
+    }
+}
+
 fn build_replay_encoding_parameters(
     gop_frames: u32,
     bitrate_kbps: Option<u32>,
     quality_level: Option<u32>,
     include_b_frames_and_quality: bool,
+    low_load_hardware: bool,
 ) -> Result<IMFAttributes, RecorderError> {
-    let attributes = create_attributes(4)?;
+    let attributes = create_attributes(6)?;
     unsafe {
         attributes
             .SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop_frames)
@@ -2446,6 +2682,17 @@ fn build_replay_encoding_parameters(
                     )
                     .map_err(mf_attribute_error)?;
             }
+        }
+        if low_load_hardware {
+            attributes
+                .SetUINT32(
+                    &CODECAPI_AVEncCommonQualityVsSpeed,
+                    REPLAY_HARDWARE_QUALITY_VS_SPEED,
+                )
+                .map_err(mf_attribute_error)?;
+            attributes
+                .SetUINT32(&CODECAPI_AVLowLatencyMode, 1)
+                .map_err(mf_attribute_error)?;
         }
     }
     Ok(attributes)
@@ -2552,6 +2799,102 @@ mod tests {
     use windows::Win32::Media::MediaFoundation::{IMFAsyncCallback_Impl, MFBYTESTREAM_IS_SEEKABLE};
 
     #[test]
+    fn dirty_region_filter_skips_empty_and_hud_only_updates() {
+        let excluded = hud_excluded_rect(
+            POINT { x: 100, y: 50 },
+            RECT {
+                left: 3500,
+                top: 64,
+                right: 3510,
+                bottom: 74,
+            },
+            HUD_DIRTY_MARGIN_PX,
+        )
+        .expect("hud rect");
+        assert_eq!(
+            excluded,
+            RectInt32 {
+                X: 3398,
+                Y: 12,
+                Width: 14,
+                Height: 14,
+            }
+        );
+        assert!(all_dirty_regions_ignored([], Some(excluded)));
+        assert!(all_dirty_regions_ignored([], None));
+        assert!(all_dirty_regions_ignored(
+            [RectInt32 {
+                X: 3400,
+                Y: 14,
+                Width: 10,
+                Height: 10,
+            }],
+            Some(excluded)
+        ));
+        assert!(!all_dirty_regions_ignored(
+            [RectInt32 {
+                X: 3400,
+                Y: 14,
+                Width: 10,
+                Height: 10,
+            }],
+            None
+        ));
+        assert!(!all_dirty_regions_ignored(
+            [
+                RectInt32 {
+                    X: 3400,
+                    Y: 14,
+                    Width: 10,
+                    Height: 10,
+                },
+                RectInt32 {
+                    X: 10,
+                    Y: 10,
+                    Width: 100,
+                    Height: 100,
+                },
+            ],
+            Some(excluded)
+        ));
+    }
+
+    #[test]
+    fn unchanged_skip_preserves_dropped_and_uncommitted_dirty_frames() {
+        let mut pending = false;
+        assert!(!should_skip_unchanged_frame(
+            false,
+            &mut pending,
+            false,
+            true
+        ));
+        assert!(pending);
+
+        pending = false;
+        assert!(should_skip_unchanged_frame(true, &mut pending, false, true));
+        assert!(!pending);
+
+        assert!(!should_skip_unchanged_frame(
+            true,
+            &mut pending,
+            false,
+            false
+        ));
+        assert!(pending);
+        assert!(!should_skip_unchanged_frame(
+            true,
+            &mut pending,
+            false,
+            true
+        ));
+        assert!(pending);
+
+        pending = false;
+        assert!(!should_skip_unchanged_frame(true, &mut pending, true, true));
+        assert!(pending);
+    }
+
+    #[test]
     fn idle_frames_repeat_behind_now_so_late_captures_still_land() {
         let last = 100 * HNS_PER_SECOND;
         let due = last + IDLE_FRAME_INTERVAL_HNS + LATE_FRAME_ALLOWANCE_HNS;
@@ -2567,7 +2910,7 @@ mod tests {
         retain_media_foundation().expect("Media Foundation");
         let rate_control = |bitrate_kbps, quality_level| {
             let parameters =
-                build_replay_encoding_parameters(240, bitrate_kbps, quality_level, true)
+                build_replay_encoding_parameters(240, bitrate_kbps, quality_level, true, false)
                     .expect("encoding parameters");
             unsafe { parameters.GetUINT32(&CODECAPI_AVEncCommonRateControlMode) }.ok()
         };
@@ -2580,6 +2923,32 @@ mod tests {
             Some(eAVEncCommonRateControlMode_Quality.0 as u32)
         );
         assert_eq!(rate_control(None, None), None);
+    }
+
+    #[test]
+    fn replay_hardware_encoding_sets_low_load_speed_and_latency_without_changing_rate_control() {
+        retain_media_foundation().expect("Media Foundation");
+        let hw = build_replay_encoding_parameters(120, Some(15_000), None, true, true)
+            .expect("hardware encoding parameters");
+        let sw = build_replay_encoding_parameters(120, Some(15_000), None, true, false)
+            .expect("software encoding parameters");
+        unsafe {
+            assert_eq!(
+                hw.GetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed).ok(),
+                Some(REPLAY_HARDWARE_QUALITY_VS_SPEED)
+            );
+            assert_eq!(hw.GetUINT32(&CODECAPI_AVLowLatencyMode).ok(), Some(1));
+            assert_eq!(
+                hw.GetUINT32(&CODECAPI_AVEncCommonRateControlMode).ok(),
+                Some(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32)
+            );
+            assert_eq!(
+                hw.GetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount).ok(),
+                Some(0)
+            );
+            assert_eq!(sw.GetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed).ok(), None);
+            assert_eq!(sw.GetUINT32(&CODECAPI_AVLowLatencyMode).ok(), None);
+        }
     }
 
     fn make_request(method: &str, params: Option<HashMap<String, serde_json::Value>>) -> Request {
