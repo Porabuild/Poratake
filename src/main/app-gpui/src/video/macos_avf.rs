@@ -204,6 +204,11 @@ unsafe extern "C" {
         context: *mut c_void,
         work: extern "C" fn(*mut c_void),
     );
+    fn dispatch_async_f(
+        queue: *mut AnyObject,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
     fn dispatch_release(object: *mut AnyObject);
 }
 
@@ -959,12 +964,124 @@ struct PumpShared {
     finishing: bool,
     done: bool,
     aborted: bool,
+    idle: bool,
+    finished_marked: bool,
     error: Option<String>,
 }
 
-struct InputPump {
-    shared: Arc<(Mutex<PumpShared>, Condvar)>,
+struct PumpContext {
+    shared: (Mutex<PumpShared>, Condvar),
     writer: SendRetained,
+    input: SendRetained,
+    adaptor: Option<SendRetained>,
+}
+
+impl PumpContext {
+    fn drain(&self) {
+        autoreleasepool(|_| unsafe {
+            let (lock, cvar) = &self.shared;
+            loop {
+                {
+                    let guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard.aborted {
+                        return;
+                    }
+                }
+                let ready: Bool = msg_send![&*self.input.0, isReadyForMoreMediaData];
+                if !ready.as_bool() {
+                    if let Some(message) = writer_failed(&self.writer.0) {
+                        let mut guard = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !guard.aborted {
+                            guard.error.get_or_insert(message);
+                            guard.done = true;
+                            guard.idle = false;
+                            cvar.notify_all();
+                        }
+                    }
+                    return;
+                }
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.aborted {
+                    return;
+                }
+                if guard.error.is_some() || guard.done {
+                    if !guard.finished_marked {
+                        guard.finished_marked = true;
+                        let _: () = msg_send![&*self.input.0, markAsFinished];
+                    }
+                    guard.done = true;
+                    guard.idle = false;
+                    cvar.notify_all();
+                    return;
+                }
+                let Some(item) = guard.queue.pop_front() else {
+                    if guard.finishing {
+                        if !guard.finished_marked {
+                            guard.finished_marked = true;
+                            let _: () = msg_send![&*self.input.0, markAsFinished];
+                        }
+                        guard.done = true;
+                        guard.idle = false;
+                        cvar.notify_all();
+                        return;
+                    }
+                    guard.idle = true;
+                    return;
+                };
+                cvar.notify_all();
+                drop(guard);
+
+                let appended: Bool = match (&item, &self.adaptor) {
+                    (PendingMedia::Video { buffer, pts }, Some(adaptor)) => {
+                        msg_send![
+                            &*adaptor.0,
+                            appendPixelBuffer: buffer.0.cast::<OpaqueCVBuffer>(),
+                            withPresentationTime: *pts
+                        ]
+                    }
+                    (PendingMedia::Audio { buffer }, None) => {
+                        msg_send![
+                            &*self.input.0,
+                            appendSampleBuffer: buffer.0.cast::<OpaqueCMSampleBuffer>()
+                        ]
+                    }
+                    _ => Bool::NO,
+                };
+                if !appended.as_bool() {
+                    let message = writer_error_message(&self.writer.0);
+                    let mut guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !guard.aborted {
+                        guard.error.get_or_insert(message);
+                        guard.done = true;
+                        guard.idle = false;
+                        if !guard.finished_marked {
+                            guard.finished_marked = true;
+                            let _: () = msg_send![&*self.input.0, markAsFinished];
+                        }
+                        cvar.notify_all();
+                    }
+                    return;
+                }
+            }
+        });
+    }
+}
+
+extern "C" fn drain_trampoline(raw: *mut c_void) {
+    let ctx = unsafe { Arc::from_raw(raw.cast::<PumpContext>()) };
+    ctx.drain();
+}
+
+struct InputPump {
+    ctx: Arc<PumpContext>,
     dispatch_queue: *mut AnyObject,
     drained: AtomicBool,
 }
@@ -980,107 +1097,29 @@ impl InputPump {
         if dispatch_queue.is_null() {
             return Err("could not create AVAssetWriter dispatch queue".to_string());
         }
-        let shared = Arc::new((
-            Mutex::new(PumpShared {
-                queue: VecDeque::with_capacity(4),
-                finishing: false,
-                done: false,
-                aborted: false,
-                error: None,
-            }),
-            Condvar::new(),
-        ));
-        let shared_cb = shared.clone();
-        let writer_cb = SendRetained(writer.clone());
-        let writer = SendRetained(writer);
-        let input = SendRetained(input);
-        let adaptor = adaptor.map(SendRetained);
-        let input_raw = Retained::as_ptr(&input.0).cast_mut();
+        let input_raw = Retained::as_ptr(&input).cast_mut();
+        let ctx = Arc::new(PumpContext {
+            shared: (
+                Mutex::new(PumpShared {
+                    queue: VecDeque::with_capacity(4),
+                    finishing: false,
+                    done: false,
+                    aborted: false,
+                    idle: false,
+                    finished_marked: false,
+                    error: None,
+                }),
+                Condvar::new(),
+            ),
+            writer: SendRetained(writer),
+            input: SendRetained(input),
+            adaptor: adaptor.map(SendRetained),
+        });
+        let ctx_cb = Arc::downgrade(&ctx);
         let block = RcBlock::new(move || {
-            autoreleasepool(|_| unsafe {
-                let (lock, cvar) = &*shared_cb;
-                loop {
-                    {
-                        let guard = lock
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if guard.aborted {
-                            return;
-                        }
-                    }
-                    let ready: Bool = msg_send![&*input.0, isReadyForMoreMediaData];
-                    if !ready.as_bool() {
-                        if let Some(message) = writer_failed(&writer_cb.0) {
-                            let mut guard = lock
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if !guard.aborted {
-                                guard.error.get_or_insert(message);
-                                guard.done = true;
-                                cvar.notify_all();
-                            }
-                        }
-                        return;
-                    }
-                    let mut guard = lock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if guard.aborted {
-                        return;
-                    }
-                    if guard.error.is_some() || guard.done {
-                        let _: () = msg_send![&*input.0, markAsFinished];
-                        guard.done = true;
-                        cvar.notify_all();
-                        return;
-                    }
-                    let Some(item) = guard.queue.pop_front() else {
-                        if guard.finishing {
-                            let _: () = msg_send![&*input.0, markAsFinished];
-                            guard.done = true;
-                            cvar.notify_all();
-                            return;
-                        }
-                        let next = cvar
-                            .wait(guard)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        drop(next);
-                        continue;
-                    };
-                    cvar.notify_all();
-                    drop(guard);
-
-                    let appended: Bool = match (&item, &adaptor) {
-                        (PendingMedia::Video { buffer, pts }, Some(adaptor)) => {
-                            msg_send![
-                                &*adaptor.0,
-                                appendPixelBuffer: buffer.0.cast::<OpaqueCVBuffer>(),
-                                withPresentationTime: *pts
-                            ]
-                        }
-                        (PendingMedia::Audio { buffer }, None) => {
-                            msg_send![
-                                &*input.0,
-                                appendSampleBuffer: buffer.0.cast::<OpaqueCMSampleBuffer>()
-                            ]
-                        }
-                        _ => Bool::NO,
-                    };
-                    if !appended.as_bool() {
-                        let message = writer_error_message(&writer_cb.0);
-                        let mut guard = lock
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if !guard.aborted {
-                            guard.error.get_or_insert(message);
-                            guard.done = true;
-                            let _: () = msg_send![&*input.0, markAsFinished];
-                            cvar.notify_all();
-                        }
-                        return;
-                    }
-                }
-            });
+            if let Some(ctx_cb) = ctx_cb.upgrade() {
+                ctx_cb.drain();
+            }
         });
         unsafe {
             let _: () = msg_send![
@@ -1090,11 +1129,20 @@ impl InputPump {
             ];
         }
         Ok(Self {
-            shared,
-            writer,
+            ctx,
             dispatch_queue,
             drained: AtomicBool::new(false),
         })
+    }
+
+    fn schedule_drain(&self) {
+        if self.dispatch_queue.is_null() {
+            return;
+        }
+        let raw = Arc::into_raw(self.ctx.clone()).cast_mut().cast::<c_void>();
+        unsafe {
+            dispatch_async_f(self.dispatch_queue, raw, drain_trampoline);
+        }
     }
 
     fn push(
@@ -1104,7 +1152,7 @@ impl InputPump {
         cancelled: &AtomicBool,
     ) -> Result<(), String> {
         let deadline = Instant::now() + WRITER_READY_TIMEOUT;
-        let (lock, cvar) = &*self.shared;
+        let (lock, cvar) = &self.ctx.shared;
         let mut guard = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1118,7 +1166,7 @@ impl InputPump {
             if guard.done {
                 return Err("AVAssetWriter input closed unexpectedly".to_string());
             }
-            if let Some(message) = unsafe { writer_failed(&self.writer.0) } {
+            if let Some(message) = unsafe { writer_failed(&self.ctx.writer.0) } {
                 guard.error.get_or_insert_with(|| message.clone());
                 guard.done = true;
                 cvar.notify_all();
@@ -1142,40 +1190,69 @@ impl InputPump {
         if guard.done {
             return Err("AVAssetWriter input closed unexpectedly".to_string());
         }
-        if let Some(message) = unsafe { writer_failed(&self.writer.0) } {
+        if let Some(message) = unsafe { writer_failed(&self.ctx.writer.0) } {
             guard.error.get_or_insert_with(|| message.clone());
             guard.done = true;
             cvar.notify_all();
             return Err(format!("AVAssetWriter failed: {message}"));
         }
         guard.queue.push_back(item);
+        let wake = guard.idle && !guard.done && !guard.aborted;
+        if wake {
+            guard.idle = false;
+        }
         cvar.notify_all();
+        drop(guard);
+        if wake {
+            self.schedule_drain();
+        }
         Ok(())
     }
 
     fn signal_finish(&self) {
-        let (lock, cvar) = &*self.shared;
-        if let Ok(mut guard) = lock.lock() {
+        let (lock, cvar) = &self.ctx.shared;
+        let wake = if let Ok(mut guard) = lock.lock() {
             guard.finishing = true;
+            let wake = guard.idle && !guard.done && !guard.aborted;
+            if wake {
+                guard.idle = false;
+            }
             cvar.notify_all();
+            wake
+        } else {
+            false
+        };
+        if wake {
+            self.schedule_drain();
         }
     }
 
     fn wait_finished(&self, cancelled: &AtomicBool) -> Result<(), String> {
         let deadline = Instant::now() + WRITER_FINISH_TIMEOUT;
-        let (lock, cvar) = &*self.shared;
+        let (lock, cvar) = &self.ctx.shared;
         let mut guard = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.finishing = true;
+        let wake = guard.idle && !guard.done && !guard.aborted;
+        if wake {
+            guard.idle = false;
+        }
         cvar.notify_all();
+        if wake {
+            drop(guard);
+            self.schedule_drain();
+            guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
         while !guard.done {
             if cancelled.load(Ordering::Acquire) {
                 guard.error = Some("the export was cancelled".to_string());
                 cvar.notify_all();
                 return Err("the export was cancelled".to_string());
             }
-            if let Some(message) = unsafe { writer_failed(&self.writer.0) } {
+            if let Some(message) = unsafe { writer_failed(&self.ctx.writer.0) } {
                 guard.error.get_or_insert_with(|| message.clone());
                 guard.done = true;
                 cvar.notify_all();
@@ -1199,11 +1276,12 @@ impl InputPump {
     }
 
     fn abort(&self) {
-        let (lock, cvar) = &*self.shared;
+        let (lock, cvar) = &self.ctx.shared;
         if let Ok(mut guard) = lock.lock() {
             guard.aborted = true;
             guard.finishing = true;
             guard.done = true;
+            guard.idle = false;
             guard.queue.clear();
             cvar.notify_all();
         }

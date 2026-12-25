@@ -307,7 +307,6 @@ mod backend {
         ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
     };
     use windows::Win32::Media::MediaFoundation::*;
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
     const EXPORT_D3D_TEXTURE_COUNT: usize = 4;
 
@@ -347,20 +346,13 @@ mod backend {
             })
         }
 
-        fn acquire_slot(&mut self) -> Result<usize, String> {
-            loop {
-                while let Ok(slot) = self.releases.try_recv() {
-                    self.slots.release(slot);
-                }
-                if let Some(slot) = self.slots.acquire() {
-                    return Ok(slot);
-                }
-                let slot = self
-                    .releases
-                    .recv_timeout(ENCODER_BACKPRESSURE_TIMEOUT)
-                    .map_err(|_| "timed out waiting for D3D11 export texture".to_string())?;
-                self.slots.release(slot);
-            }
+        fn acquire_slot(&mut self, cancelled: &AtomicBool) -> Result<usize, String> {
+            acquire_slot_with(
+                &mut self.slots,
+                &self.releases,
+                cancelled,
+                ENCODER_BACKPRESSURE_TIMEOUT,
+            )
         }
 
         unsafe fn make_sample(
@@ -368,8 +360,9 @@ mod backend {
             bgra: &[u8],
             time: i64,
             duration: i64,
+            cancelled: &AtomicBool,
         ) -> Result<IMFSample, String> {
-            let slot = self.acquire_slot()?;
+            let slot = self.acquire_slot(cancelled)?;
             let texture = &self.textures[slot];
             self.context.UpdateSubresource(
                 texture,
@@ -391,6 +384,39 @@ mod backend {
         }
     }
 
+    fn acquire_slot_with(
+        slots: &mut TextureSlotPool,
+        releases: &Receiver<usize>,
+        cancelled: &AtomicBool,
+        timeout: std::time::Duration,
+    ) -> Result<usize, String> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("the export was cancelled".to_string());
+            }
+            while let Ok(slot) = releases.try_recv() {
+                slots.release(slot);
+            }
+            if let Some(slot) = slots.acquire() {
+                return Ok(slot);
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err("timed out waiting for D3D11 export texture".to_string());
+            }
+            match releases.recv_timeout(remaining.min(std::time::Duration::from_millis(25))) {
+                Ok(slot) => {
+                    let _ = slots.release(slot);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("D3D11 export texture release channel closed".to_string());
+                }
+            }
+        }
+    }
+
     pub fn run(
         path: PathBuf,
         settings: Settings,
@@ -401,10 +427,9 @@ mod backend {
         _child: ChildSlot,
     ) {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _com = crate::video::ComGuard::init();
             if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
                 let _ = ready.send(Err("Media Foundation is unavailable".into()));
-                CoUninitialize();
                 return;
             }
 
@@ -427,7 +452,6 @@ mod backend {
             }
 
             let _ = MFShutdown();
-            CoUninitialize();
         }
     }
 
@@ -459,6 +483,7 @@ mod backend {
                             &bgra,
                             time,
                             duration,
+                            cancelled,
                         )
                         .err();
                     }
@@ -720,9 +745,10 @@ mod backend {
         bgra: &[u8],
         time: i64,
         duration: i64,
+        cancelled: &AtomicBool,
     ) -> Result<(), String> {
         let sample = match d3d_pool {
-            Some(pool) => pool.make_sample(bgra, time, duration)?,
+            Some(pool) => pool.make_sample(bgra, time, duration, cancelled)?,
             None => make_sample(bgra, time, duration)?,
         };
         writer.WriteSample(stream, &sample).map_err(mf_error)
@@ -776,6 +802,23 @@ mod backend {
                 );
                 assert_eq!(parameters.GetUINT32(&CODECAPI_AVEncMPVGOPSize).unwrap(), 60);
             }
+        }
+
+        #[test]
+        fn acquire_slot_aborts_immediately_when_cancelled() {
+            let mut slots = TextureSlotPool::new(1);
+            assert_eq!(slots.acquire(), Some(0));
+            let (_tx, rx) = mpsc::channel();
+            let cancelled = AtomicBool::new(true);
+            let started = std::time::Instant::now();
+            let result = acquire_slot_with(
+                &mut slots,
+                &rx,
+                &cancelled,
+                std::time::Duration::from_secs(5),
+            );
+            assert_eq!(result.unwrap_err(), "the export was cancelled");
+            assert!(started.elapsed() < std::time::Duration::from_millis(200));
         }
 
         #[test]

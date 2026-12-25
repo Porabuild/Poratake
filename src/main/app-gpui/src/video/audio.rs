@@ -781,7 +781,6 @@ mod backend {
 
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Media::MediaFoundation::*;
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
     use super::Pcm;
     use crate::video::encoder::{AUDIO_BITS_PER_SAMPLE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
@@ -810,14 +809,12 @@ mod backend {
         path: &Path,
         on_chunk: &mut dyn FnMut(&[i16]) -> bool,
     ) -> bool {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com = crate::video::ComGuard::init();
         if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
-            CoUninitialize();
             return false;
         }
         let ok = read_all_streaming(path, on_chunk);
         let _ = MFShutdown();
-        CoUninitialize();
         ok
     }
 
@@ -1015,10 +1012,10 @@ mod backend {
                 )
                 .is_err()
             {
-                return emitted;
+                return false;
             }
             if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
-                return emitted;
+                return false;
             }
             if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
                 if let Some(updated) = describe_audio_format(&reader) {
@@ -1033,12 +1030,12 @@ mod backend {
                 continue;
             };
             let Ok(buffer) = sample.ConvertToContiguousBuffer() else {
-                return emitted;
+                return false;
             };
             let mut data = std::ptr::null_mut();
             let mut length = 0u32;
             if buffer.Lock(&mut data, None, Some(&mut length)).is_err() {
-                return emitted;
+                return false;
             }
             let bytes = std::slice::from_raw_parts(data, length as usize);
 

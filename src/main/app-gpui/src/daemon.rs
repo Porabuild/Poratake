@@ -43,6 +43,7 @@ use serde_json::{json, Value};
 pub(crate) const REQUEST_TIMEOUT_MS: u64 = 30_000;
 const MAX_RESTART_ATTEMPTS: u32 = 5;
 const RESTART_BACKOFF_BASE_MS: u64 = 1_000;
+const STABLE_UPTIME_FOR_RESET: Duration = Duration::from_secs(10);
 const QUIT_GRACE_MS: u64 = 500;
 #[cfg(any(windows, test))]
 pub(crate) const DAEMON_SUBPROCESS_ARG: &str = "--daemon";
@@ -120,6 +121,7 @@ struct DaemonInner {
     shutting_down: AtomicBool,
     shutdown_signal: ExitSignal,
     restart_attempts: AtomicU32,
+    ready_since: Mutex<Option<std::time::Instant>>,
     event_handlers: Mutex<HashMap<u64, EventHandler>>,
     next_event_handler: AtomicU64,
     binary_path: PathBuf,
@@ -321,6 +323,7 @@ impl DaemonHandle {
                 shutting_down: AtomicBool::new(false),
                 shutdown_signal: ExitSignal::default(),
                 restart_attempts: AtomicU32::new(0),
+                ready_since: Mutex::new(None),
                 event_handlers: Mutex::new(HashMap::new()),
                 next_event_handler: AtomicU64::new(1),
                 binary_path,
@@ -424,6 +427,7 @@ impl DaemonHandle {
 
         *self.inner.child.lock() = Some(child);
         *self.inner.stdin.lock() = Some(stdin);
+        *self.inner.ready_since.lock() = None;
 
         let (startup_tx, startup_rx) = std::sync::mpsc::sync_channel(1);
         let cancelled = {
@@ -439,7 +443,7 @@ impl DaemonHandle {
         } else {
             let exit_signal = Arc::new(ExitSignal::default());
             *self.inner.exit_signal.lock() = Some(exit_signal.clone());
-            self.spawn_reader(stdout, startup_tx.clone())
+            self.spawn_reader(pid, stdout, startup_tx.clone())
                 .and_then(|()| self.watch_child(pid, watcher, startup_tx, exit_signal))
                 .and_then(|()| {
                     startup_rx
@@ -451,7 +455,6 @@ impl DaemonHandle {
 
         let failure = match outcome {
             Ok(DaemonStartup::Ready) if !self.inner.shutting_down.load(Ordering::SeqCst) => {
-                self.inner.restart_attempts.store(0, Ordering::SeqCst);
                 return Ok(());
             }
             Ok(DaemonStartup::Ready) | Ok(DaemonStartup::Cancelled) => {
@@ -459,11 +462,13 @@ impl DaemonHandle {
             }
             Ok(DaemonStartup::Exited) => {
                 *self.inner.exit_signal.lock() = None;
+                *self.inner.ready_since.lock() = None;
                 return Err(DaemonExitedBeforeReady.into());
             }
             Err(error) => error.to_string(),
         };
         *self.inner.exit_signal.lock() = None;
+        *self.inner.ready_since.lock() = None;
         let child = self.inner.child.lock().take();
         if let Some(mut child) = child {
             *self.inner.stdin.lock() = None;
@@ -478,6 +483,7 @@ impl DaemonHandle {
 
     fn spawn_reader(
         &self,
+        pid: u32,
         stdout: std::process::ChildStdout,
         startup: SyncSender<DaemonStartup>,
     ) -> Result<()> {
@@ -485,14 +491,18 @@ impl DaemonHandle {
         thread::Builder::new()
             .name("daemon-reader".into())
             .spawn(move || {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines() {
-                    match line {
-                        Ok(line) if !line.trim().is_empty() => {
-                            inner.handle_line(&line, Some(&startup));
+                let mut reader = BufReader::new(stdout);
+                let mut buffer = Vec::new();
+                loop {
+                    buffer.clear();
+                    match reader.read_until(b'\n', &mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let line = String::from_utf8_lossy(&buffer);
+                            if !line.trim().is_empty() {
+                                inner.handle_line(&line, Some(&startup), Some(pid));
+                            }
                         }
-                        Ok(_) => {}
-                        Err(_) => break,
                     }
                 }
             })
@@ -1644,7 +1654,12 @@ impl DaemonInner {
         }
     }
 
-    fn handle_line(self: &Arc<Self>, line: &str, startup: Option<&SyncSender<DaemonStartup>>) {
+    fn handle_line(
+        self: &Arc<Self>,
+        line: &str,
+        startup: Option<&SyncSender<DaemonStartup>>,
+        source_pid: Option<u32>,
+    ) {
         let message: Value = match serde_json::from_str(line) {
             Ok(value) => value,
             Err(_) => {
@@ -1656,6 +1671,17 @@ impl DaemonInner {
         if let Some(event) = message.get("event").and_then(Value::as_str) {
             if event == poratake_daemon_common::contract::SYSTEM_READY_EVENT {
                 if self.shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
+                let is_current = source_pid.is_none_or(|pid| {
+                    self.child
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|child| child.id() == pid)
+                });
+                if is_current {
+                    *self.ready_since.lock() = Some(std::time::Instant::now());
+                } else {
                     return;
                 }
                 if let Some(startup) = startup {
@@ -1721,6 +1747,10 @@ impl DaemonInner {
             self.reject_all_pending("Daemon exited");
             *child = None;
         }
+        let ready_since = self.ready_since.lock().take();
+        if should_reset_restart_attempts(ready_since, std::time::Instant::now()) {
+            self.restart_attempts.store(0, Ordering::SeqCst);
+        }
         exit_signal.signal();
         let _ = startup.try_send(DaemonStartup::Exited);
         self.dispatch_event(
@@ -1766,8 +1796,6 @@ impl DaemonInner {
             if !error.is::<DaemonExitedBeforeReady>() {
                 self.schedule_restart();
             }
-        } else {
-            self.restart_attempts.store(0, Ordering::SeqCst);
         }
     }
 
@@ -1780,6 +1808,13 @@ impl DaemonInner {
             }));
         }
     }
+}
+
+fn should_reset_restart_attempts(
+    ready_since: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    ready_since.is_some_and(|since| now.saturating_duration_since(since) >= STABLE_UPTIME_FOR_RESET)
 }
 
 #[cfg(test)]
@@ -1840,12 +1875,12 @@ mod tests {
 
         daemon
             .inner
-            .handle_line(r#"{"event":"timer-control:cancel"}"#, None);
+            .handle_line(r#"{"event":"timer-control:cancel"}"#, None, None);
         assert_eq!(events.load(Ordering::Relaxed), 1);
         drop(subscription);
         daemon
             .inner
-            .handle_line(r#"{"event":"timer-control:cancel"}"#, None);
+            .handle_line(r#"{"event":"timer-control:cancel"}"#, None, None);
         assert_eq!(events.load(Ordering::Relaxed), 1);
         assert!(daemon.inner.event_handlers.lock().is_empty());
     }
@@ -2303,6 +2338,7 @@ done
         daemon.inner.handle_line(
             r#"{"id":"retryable-finish","success":false,"error":{"code":"STITCH_RETRYABLE","message":"could not start worker"}}"#,
             None,
+            None,
         );
 
         let error = rx.recv().unwrap().unwrap_err();
@@ -2506,5 +2542,19 @@ done
         daemon.stop();
         assert!(started.elapsed() < Duration::from_millis(500));
         assert!(!daemon.is_running());
+    }
+
+    #[test]
+    fn restart_attempts_reset_only_after_stable_uptime() {
+        let now = std::time::Instant::now();
+        assert!(!should_reset_restart_attempts(None, now));
+        assert!(!should_reset_restart_attempts(
+            Some(now - (STABLE_UPTIME_FOR_RESET - Duration::from_millis(1))),
+            now
+        ));
+        assert!(should_reset_restart_attempts(
+            Some(now - STABLE_UPTIME_FOR_RESET),
+            now
+        ));
     }
 }

@@ -401,6 +401,7 @@ mod platform {
             )
         }) else {
             let _ = unsafe { UnregisterClassW(CLASS_NAME, Some(instance.into())) };
+            observer().lock().thread = None;
             return;
         };
 
@@ -416,6 +417,7 @@ mod platform {
             eprintln!("[raw-input] RegisterRawInputDevices failed: {error}");
             let _ = unsafe { DestroyWindow(hwnd) };
             let _ = unsafe { UnregisterClassW(CLASS_NAME, Some(instance.into())) };
+            observer().lock().thread = None;
             return;
         }
 
@@ -444,8 +446,10 @@ mod platform {
             }
         }
 
-        observer().lock().hwnd = 0;
         let _ = unsafe { UnregisterClassW(CLASS_NAME, Some(instance.into())) };
+        let mut state = observer().lock();
+        state.hwnd = 0;
+        state.thread = None;
     }
 
     fn handle_wm_input(lparam: LPARAM) {

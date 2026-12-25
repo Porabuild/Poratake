@@ -521,17 +521,18 @@ fn sample_aspect(video: &str) -> Option<(u32, u32)> {
 }
 
 fn square_pixel_size(width: u32, height: u32, (num, den): (u32, u32)) -> Option<(u32, u32)> {
-    if num == den {
-        return Some((width, height));
-    }
-    let expand = |size: u32, num: u32, den: u32| {
-        let rounded = (u64::from(size) * u64::from(num) + u64::from(den / 2)) / u64::from(den);
-        u32::try_from(rounded).ok()
-    };
-    let (width, height) = if num > den {
-        (expand(width, num, den)?, height)
+    let (width, height) = if num == den {
+        (width, height)
     } else {
-        (width, expand(height, den, num)?)
+        let expand = |size: u32, num: u32, den: u32| {
+            let rounded = (u64::from(size) * u64::from(num) + u64::from(den / 2)) / u64::from(den);
+            u32::try_from(rounded).ok()
+        };
+        if num > den {
+            (expand(width, num, den)?, height)
+        } else {
+            (width, expand(height, den, num)?)
+        }
     };
     let frame_bytes = u64::from(width)
         .checked_mul(u64::from(height))?
@@ -908,7 +909,10 @@ fn start_with_hwaccel(
         start_time,
         scaling,
     } = media;
-    let frame_size = info.width as usize * info.height as usize * 4;
+    let frame_size = usize::try_from(info.width)
+        .ok()?
+        .checked_mul(usize::try_from(info.height).ok()?)?
+        .checked_mul(4)?;
     let filter = match scaling {
         Scaling::Native => "showinfo=checksum=0".to_owned(),
         mode => {

@@ -19,6 +19,33 @@ pub mod recorder;
 pub mod sidecars;
 pub mod transcription;
 
+#[cfg(windows)]
+pub(crate) struct ComGuard(bool);
+
+#[cfg(windows)]
+impl ComGuard {
+    pub(crate) unsafe fn init() -> Self {
+        Self(
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            )
+            .is_ok(),
+        )
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn command_output(
     command: &mut std::process::Command,

@@ -93,6 +93,12 @@ impl FrameAccumulator {
         height: usize,
         expected_overlap: usize,
     ) -> CaptureOutcome {
+        if width == 0
+            || height == 0
+            || width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(pixels.len())
+        {
+            return CaptureOutcome::NoOverlap;
+        }
         let hash = frame_hash(&pixels, width, height);
         let identical = self.frames.last().is_some_and(|previous| {
             previous.width == width && previous.height == height && previous.pixels == pixels
@@ -606,6 +612,13 @@ pub fn frame_hash(pixels: &[u8], width: usize, height: usize) -> u64 {
     let sample_width = 100_usize.min(width);
     let sample_height = 50_usize.min(height);
     if sample_width == 0 || sample_height == 0 {
+        return 0;
+    }
+    if width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .is_none_or(|need| pixels.len() < need)
+    {
         return 0;
     }
     let sample_top = height.saturating_sub((height / 4).max(sample_height));
@@ -2980,5 +2993,29 @@ mod tests {
         assert_eq!(medium.wheel_detents, fast.wheel_detents);
         assert!(slow.interval_millis > medium.interval_millis);
         assert!(medium.interval_millis > fast.interval_millis);
+    }
+
+    #[test]
+    fn submit_and_hash_reject_invalid_or_overflowing_dimensions() {
+        let mut accumulator = FrameAccumulator::default();
+        assert_eq!(
+            accumulator.submit(vec![0; 16], 0, 4, 1),
+            CaptureOutcome::NoOverlap
+        );
+        assert_eq!(
+            accumulator.submit(vec![0; 16], 4, 0, 1),
+            CaptureOutcome::NoOverlap
+        );
+        assert_eq!(
+            accumulator.submit(vec![0; 8], 4, 4, 1),
+            CaptureOutcome::NoOverlap
+        );
+        assert_eq!(
+            accumulator.submit(vec![0; 16], usize::MAX, 2, 1),
+            CaptureOutcome::NoOverlap
+        );
+        assert!(accumulator.frames().is_empty());
+        assert_eq!(frame_hash(&[0; 8], 4, 4), 0);
+        assert_eq!(frame_hash(&[0; 16], usize::MAX, 2), 0);
     }
 }

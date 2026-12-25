@@ -85,28 +85,72 @@ fn register_shell_integration(exe: &Path, dir: &Path) {
     );
 }
 
+fn rewrite_autostart_command(existing: &str, exe: &Path) -> Option<String> {
+    let trimmed = existing.trim();
+    let (program, rest) = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let end = after_quote.find('"')?;
+        (&after_quote[..end], &after_quote[end + 1..])
+    } else {
+        match trimmed.find(char::is_whitespace) {
+            Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+            None => (trimmed, ""),
+        }
+    };
+    let file_name = Path::new(program).file_name()?.to_string_lossy();
+    if !file_name.eq_ignore_ascii_case("poratake.exe")
+        && !file_name.eq_ignore_ascii_case("poratake-gpui.exe")
+    {
+        return None;
+    }
+    let exe_str = exe.to_string_lossy();
+    let updated = format!("\"{exe_str}\"{rest}");
+    (updated != existing).then_some(updated)
+}
+
 fn migrate_autostart_entry(exe: &Path) {
     let Some(existing) = read_reg_sz(r"Software\Microsoft\Windows\CurrentVersion\Run", AUMID)
     else {
         return;
     };
-    let lower = existing.to_ascii_lowercase();
-    if !lower.contains("poratake.exe") && !lower.contains("poratake-gpui.exe") {
-        return;
-    }
-    let exe_str = exe.to_string_lossy();
-    let suffix = existing
-        .find(" --")
-        .map(|idx| &existing[idx..])
-        .unwrap_or("");
-    let updated = format!("\"{exe_str}\"{suffix}");
-    if updated != existing {
+    if let Some(updated) = rewrite_autostart_command(&existing, exe) {
         set_reg_sz(
             r"Software\Microsoft\Windows\CurrentVersion\Run",
             AUMID,
             &updated,
         );
     }
+}
+
+fn is_safe_legacy_install_dir(legacy_canon: &Path, current_canon: &Path) -> bool {
+    if legacy_canon == current_canon || current_canon.starts_with(legacy_canon) {
+        return false;
+    }
+    if legacy_canon.parent().is_none() {
+        return false;
+    }
+    let matches_name = legacy_canon
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("poratake"));
+    if !matches_name {
+        return false;
+    }
+    legacy_canon.join("Poratake.exe").exists() || legacy_canon.join("poratake-gpui.exe").exists()
+}
+
+fn normalize_win32_dir_prefix(target_dir: &Path) -> String {
+    let raw_prefix = target_dir.to_string_lossy().to_lowercase();
+    let trimmed = raw_prefix.strip_prefix(r"\\?\").unwrap_or(&raw_prefix);
+    if trimmed.ends_with('\\') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}\\")
+    }
+}
+
+fn image_is_within_dir(image_path: &str, target_prefix: &str) -> bool {
+    let lowered = image_path.to_lowercase();
+    let image = lowered.strip_prefix(r"\\?\").unwrap_or(&lowered);
+    image.starts_with(target_prefix)
 }
 
 fn cleanup_legacy_install(current_dir: &Path) {
@@ -120,27 +164,22 @@ fn cleanup_legacy_install(current_dir: &Path) {
     .flatten()
     .collect();
 
-    let current_canon = current_dir
-        .canonicalize()
-        .unwrap_or_else(|_| current_dir.to_path_buf());
+    let Ok(current_canon) = current_dir.canonicalize() else {
+        return;
+    };
 
     for legacy_dir in legacy_dirs {
         if !legacy_dir.exists() {
             continue;
         }
-        let legacy_canon = legacy_dir
-            .canonicalize()
-            .unwrap_or_else(|_| legacy_dir.clone());
-        if legacy_canon == current_canon || current_canon.starts_with(&legacy_canon) {
+        let Ok(legacy_canon) = legacy_dir.canonicalize() else {
             continue;
-        }
-        if !legacy_dir.join("Poratake.exe").exists()
-            && !legacy_dir.join("poratake-gpui.exe").exists()
-        {
+        };
+        if !is_safe_legacy_install_dir(&legacy_canon, &current_canon) {
             continue;
         }
         stop_processes_in_dir(&legacy_canon);
-        let _ = std::fs::remove_dir_all(&legacy_dir);
+        let _ = std::fs::remove_dir_all(&legacy_canon);
     }
 
     delete_reg_tree(LEGACY_NSIS_UNINST_KEY);
@@ -159,13 +198,7 @@ fn cleanup_legacy_install(current_dir: &Path) {
 
 fn stop_processes_in_dir(target_dir: &Path) {
     let self_pid = std::process::id();
-    let raw_prefix = target_dir.to_string_lossy().to_ascii_lowercase();
-    let trimmed = raw_prefix.strip_prefix(r"\\?\").unwrap_or(&raw_prefix);
-    let target_prefix = if trimmed.ends_with('\\') {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed}\\")
-    };
+    let target_prefix = normalize_win32_dir_prefix(target_dir);
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return;
@@ -191,10 +224,8 @@ fn stop_processes_in_dir(target_dir: &Path) {
                         )
                         .is_ok()
                         {
-                            let image =
-                                String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
-                            let image = image.strip_prefix(r"\\?\").unwrap_or(&image);
-                            if image.starts_with(&target_prefix) {
+                            let image = String::from_utf16_lossy(&buf[..len as usize]);
+                            if image_is_within_dir(&image, &target_prefix) {
                                 let _ = TerminateProcess(handle, 1);
                                 let _ = WaitForSingleObject(handle, 2_000);
                             }
@@ -326,5 +357,67 @@ fn delete_reg_tree(subkey: &str) {
     let subkey_w = to_wide(subkey);
     unsafe {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrite_autostart_command_handles_quoted_paths_and_ignores_other_apps() {
+        let target = Path::new(r"C:\Users\me\AppData\Local\Poratake\current\poratake-gpui.exe");
+        assert_eq!(
+            rewrite_autostart_command(
+                r#""C:\Program Files\Poratake\Poratake.exe" --hidden"#,
+                target
+            ),
+            Some(format!("\"{}\" --hidden", target.display()))
+        );
+        assert_eq!(
+            rewrite_autostart_command(r#""C:\Other\app.exe" --open="C:\Poratake.exe""#, target),
+            None
+        );
+        assert_eq!(
+            rewrite_autostart_command(
+                r#""C:\Users\me\AppData\Local\Poratake\current\poratake-gpui.exe""#,
+                target
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn legacy_install_dir_requires_poratake_folder_and_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("current");
+        let unsafe_dir = dir.path().join("Programs");
+        let safe_dir = dir.path().join("Poratake");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::create_dir_all(&unsafe_dir).unwrap();
+        std::fs::create_dir_all(&safe_dir).unwrap();
+        std::fs::write(unsafe_dir.join("Poratake.exe"), b"").unwrap();
+        assert!(!is_safe_legacy_install_dir(&unsafe_dir, &current));
+        assert!(!is_safe_legacy_install_dir(&safe_dir, &current));
+        std::fs::write(safe_dir.join("Poratake.exe"), b"").unwrap();
+        assert!(is_safe_legacy_install_dir(&safe_dir, &current));
+        assert!(!is_safe_legacy_install_dir(&safe_dir, &safe_dir));
+        assert!(!is_safe_legacy_install_dir(
+            &safe_dir,
+            &safe_dir.join("sub")
+        ));
+    }
+
+    #[test]
+    fn win32_dir_prefix_folds_unicode_and_strips_extended_prefix() {
+        let prefix = normalize_win32_dir_prefix(Path::new(r"\\?\C:\Users\JÖRG\Poratake"));
+        assert!(image_is_within_dir(
+            r"C:\Users\jörg\Poratake\poratake-gpui.exe",
+            &prefix
+        ));
+        assert!(!image_is_within_dir(
+            r"C:\Users\jörg\Poratake2\app.exe",
+            &prefix
+        ));
     }
 }

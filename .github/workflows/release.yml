@@ -254,10 +254,22 @@ jobs:
         run: |
           PREV_DIR="${{ runner.temp }}/velopack-prev"
           mkdir -p "$PREV_DIR"
-          gh release download --repo "${{ github.repository }}" \
-            --pattern "releases.win-${ARCH}.json" \
-            --pattern "Poratake-*-win-${ARCH}-full.nupkg" \
-            --dir "$PREV_DIR" || true
+          RELEASE_ASSETS_ERR=$(mktemp)
+          if RELEASE_ASSETS=$(gh release view --repo "${{ github.repository }}" --json assets --jq '.assets[].name' 2>"$RELEASE_ASSETS_ERR"); then
+            if grep -qx "releases.win-${ARCH}.json" <<<"$RELEASE_ASSETS"; then
+              gh release download --repo "${{ github.repository }}" \
+                --pattern "releases.win-${ARCH}.json" \
+                --pattern "Poratake-*-win-${ARCH}-full.nupkg" \
+                --dir "$PREV_DIR"
+            fi
+          elif grep -qi "release not found" "$RELEASE_ASSETS_ERR"; then
+            echo "No published release yet; skipping delta baseline download"
+          else
+            cat "$RELEASE_ASSETS_ERR" >&2
+            rm -f "$RELEASE_ASSETS_ERR"
+            exit 1
+          fi
+          rm -f "$RELEASE_ASSETS_ERR"
 
       - name: Stage Windows GPUI installer
         shell: bash
@@ -379,8 +391,19 @@ jobs:
           fi
           grep -qE '^-rwxr-xr-x .* \./opt/Poratake/binaries/tesseract/tesseract$' <<<"$DEB_CONTENTS"
           grep -qE '^-rw-r--r-- .* \./opt/Poratake/binaries/tesseract/tessdata/eng\.traineddata$' <<<"$DEB_CONTENTS"
-          grep -qE ' \./opt/Poratake/licenses/Tesseract-Apache-2\.0\.txt$' <<<"$DEB_CONTENTS"
-          grep -qE ' \./opt/Poratake/licenses/Leptonica-BSD-2-Clause\.txt$' <<<"$DEB_CONTENTS"
+          REQUIRED_LICENSES=(
+            Poratake-AGPL-3.0.txt
+            THIRD_PARTY_NOTICES.md
+            FFmpeg-LGPL-2.1.txt
+            HeroGPUI-Apache-2.0.txt
+            ZXing-LICENSE.txt
+            Geist-OFL-1.1.txt
+            Tesseract-Apache-2.0.txt
+            Leptonica-BSD-2-Clause.txt
+          )
+          for LICENSE_FILE in "${REQUIRED_LICENSES[@]}"; do
+            awk -v target="./opt/Poratake/licenses/${LICENSE_FILE}" '$NF == target { found=1 } END { exit !found }' <<<"$DEB_CONTENTS"
+          done
           ARCHIVE_CONTENTS="$(tar -tvzf "$ARCHIVE")"
           grep -qE '^-rwxr-xr-x .* \./binaries/whisper/whisper$' <<<"$ARCHIVE_CONTENTS"
           if [ "$HAS_VULKAN" = "1" ]; then
@@ -388,8 +411,9 @@ jobs:
           fi
           grep -qE '^-rwxr-xr-x .* \./binaries/tesseract/tesseract$' <<<"$ARCHIVE_CONTENTS"
           grep -qE '^-rw-r--r-- .* \./binaries/tesseract/tessdata/eng\.traineddata$' <<<"$ARCHIVE_CONTENTS"
-          grep -qE ' \./licenses/Tesseract-Apache-2\.0\.txt$' <<<"$ARCHIVE_CONTENTS"
-          grep -qE ' \./licenses/Leptonica-BSD-2-Clause\.txt$' <<<"$ARCHIVE_CONTENTS"
+          for LICENSE_FILE in "${REQUIRED_LICENSES[@]}"; do
+            awk -v target="./licenses/${LICENSE_FILE}" '$NF == target { found=1 } END { exit !found }' <<<"$ARCHIVE_CONTENTS"
+          done
           test "$ARCHIVE" = "$RELEASE_DIR/Poratake-$VERSION-linux-${{ matrix.arch }}.tar.gz"
 
       - name: Upload Linux release assets
@@ -515,33 +539,32 @@ jobs:
             if echo "$commit" | grep -qiE "^feat(\(.*\))?:"; then
               MSG=$(echo "$commit" | sed -E 's/^feat(\([^)]*\))?:[[:space:]]*//')
               MSG="$(echo "${MSG:0:1}" | tr '[:lower:]' '[:upper:]')${MSG:1}"
-              FEATURES="${FEATURES}- ${MSG}\n"
+              FEATURES+="- ${MSG}"$'\n'
             elif echo "$commit" | grep -qiE "^fix(\(.*\))?:"; then
               MSG=$(echo "$commit" | sed -E 's/^fix(\([^)]*\))?:[[:space:]]*//')
               MSG="$(echo "${MSG:0:1}" | tr '[:lower:]' '[:upper:]')${MSG:1}"
-              FIXES="${FIXES}- ${MSG}\n"
+              FIXES+="- ${MSG}"$'\n'
             fi
           done <<< "$COMMITS"
 
           RELEASE_NOTES=""
 
           if [ -n "$FEATURES" ]; then
-            RELEASE_NOTES="${RELEASE_NOTES}## Features\n${FEATURES}"
+            RELEASE_NOTES+="## Features"$'\n'"${FEATURES}"
           fi
 
           if [ -n "$FIXES" ]; then
             if [ -n "$RELEASE_NOTES" ]; then
-              RELEASE_NOTES="${RELEASE_NOTES}\n"
+              RELEASE_NOTES+=$'\n'
             fi
-            RELEASE_NOTES="${RELEASE_NOTES}## Bug Fixes\n${FIXES}"
+            RELEASE_NOTES+="## Bug Fixes"$'\n'"${FIXES}"
           fi
 
           if [ -z "$RELEASE_NOTES" ]; then
             RELEASE_NOTES="No changelog provided"
           fi
 
-          RELEASE_NOTES=$(echo -e "$RELEASE_NOTES" | sed 's/\\n$//')
-          echo -e "$RELEASE_NOTES" > release_notes.txt
+          printf '%s\n' "${RELEASE_NOTES%$'\n'}" > release_notes.txt
           cat release_notes.txt
 
       - name: Validate collected release assets
@@ -601,8 +624,7 @@ jobs:
             test -n "$REMOTE_SIZE"
             test "$REMOTE_SIZE" = "$ASSET_SIZE"
           done
-          RELEASE_ID=$(gh api "repos/${{ github.repository }}/releases?per_page=100" \
-            --jq ".[] | select(.tag_name == \"$DRAFT_TAG\") | .id")
+          RELEASE_ID=$(gh release view "$DRAFT_TAG" --json databaseId --jq '.databaseId')
           test -n "$RELEASE_ID"
           gh api --method PATCH "repos/${{ github.repository }}/releases/$RELEASE_ID" \
             -f tag_name="$TAG" \

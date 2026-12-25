@@ -99,11 +99,18 @@ impl FragmentSamples {
             self_contained: true,
         };
         let mut previous_end = 0_usize;
+        let mut remaining_implicit = MAX_TRUN_IMPLICIT_SAMPLES;
         let mut offset = 0_usize;
         while let Some((span, next_offset)) = next_child_box(payload, offset) {
             if span.box_type == *b"traf" {
                 let traf = &payload[offset + span.header_len..next_offset];
-                previous_end = parsed.parse_traf(traf, stream_offset, previous_end, defaults)?;
+                previous_end = parsed.parse_traf(
+                    traf,
+                    stream_offset,
+                    previous_end,
+                    defaults,
+                    &mut remaining_implicit,
+                )?;
             }
             offset = next_offset;
         }
@@ -124,6 +131,7 @@ impl FragmentSamples {
         stream_offset: u64,
         previous_end: usize,
         defaults: &HashMap<u32, SampleDefaults>,
+        remaining_implicit: &mut usize,
     ) -> Option<usize> {
         let mut header = None;
         let mut decode_time = None;
@@ -153,7 +161,14 @@ impl FragmentSamples {
         };
         let mut data_end = base;
         for run in runs {
-            data_end = parse_run(run, base, data_end, header.defaults, &mut track.samples)?;
+            data_end = parse_run(
+                run,
+                base,
+                data_end,
+                header.defaults,
+                remaining_implicit,
+                &mut track.samples,
+            )?;
         }
         self.tracks.push(track);
         Some(data_end)
@@ -285,11 +300,14 @@ impl TrackHeader {
     }
 }
 
+const MAX_TRUN_IMPLICIT_SAMPLES: usize = 1_000_000;
+
 fn parse_run(
     payload: &[u8],
     base: usize,
     previous_end: usize,
     defaults: SampleDefaults,
+    remaining_implicit: &mut usize,
     samples: &mut Vec<Sample>,
 ) -> Option<usize> {
     let flags = read_u24_be(payload, 1)?;
@@ -305,6 +323,24 @@ fn parse_run(
     if flags & TRUN_FIRST_SAMPLE_FLAGS != 0 {
         first_flags = Some(read_u32_be(payload, cursor)?);
         cursor += 4;
+    }
+    let count_usize = usize::try_from(count).ok()?;
+    let entry_size = [
+        TRUN_SAMPLE_DURATION,
+        TRUN_SAMPLE_SIZE,
+        TRUN_SAMPLE_FLAGS,
+        TRUN_SAMPLE_COMPOSITION,
+    ]
+    .into_iter()
+    .filter(|flag| flags & flag != 0)
+    .count()
+        * 4;
+    let remaining = payload.len().checked_sub(cursor)?;
+    if entry_size > 0 && count_usize > remaining / entry_size {
+        return None;
+    }
+    if entry_size == 0 {
+        *remaining_implicit = remaining_implicit.checked_sub(count_usize)?;
     }
     for index in 0..count {
         let mut sample = Sample {
@@ -545,5 +581,69 @@ mod tests {
         let source = sink_fragment(9_000);
         assert!(FragmentSamples::parse(&source, 0, &HashMap::new()).is_none());
         assert!(FragmentSamples::parse(&source, 90_000, &HashMap::new()).is_none());
+    }
+
+    #[test]
+    fn trun_rejects_oversized_sample_counts() {
+        let mut with_fields = vec![0, 0, 0x03, 0x00];
+        with_fields.extend_from_slice(&u32::MAX.to_be_bytes());
+        with_fields.extend_from_slice(&[0; 8]);
+        let mut samples = Vec::new();
+        let mut budget = MAX_TRUN_IMPLICIT_SAMPLES;
+        assert!(
+            parse_run(
+                &with_fields,
+                0,
+                0,
+                SampleDefaults::default(),
+                &mut budget,
+                &mut samples
+            )
+            .is_none()
+        );
+        assert!(samples.is_empty());
+
+        let mut implicit = vec![0, 0, 0x00, 0x00];
+        implicit.extend_from_slice(&((MAX_TRUN_IMPLICIT_SAMPLES as u32) + 1).to_be_bytes());
+        let mut budget = MAX_TRUN_IMPLICIT_SAMPLES;
+        assert!(
+            parse_run(
+                &implicit,
+                0,
+                0,
+                SampleDefaults::default(),
+                &mut budget,
+                &mut samples
+            )
+            .is_none()
+        );
+        assert!(samples.is_empty());
+
+        let mut half = vec![0, 0, 0x00, 0x00];
+        half.extend_from_slice(&((MAX_TRUN_IMPLICIT_SAMPLES as u32) / 2 + 1).to_be_bytes());
+        let mut budget = MAX_TRUN_IMPLICIT_SAMPLES;
+        let mut first = Vec::new();
+        assert!(
+            parse_run(
+                &half,
+                0,
+                0,
+                SampleDefaults::default(),
+                &mut budget,
+                &mut first
+            )
+            .is_some()
+        );
+        assert!(
+            parse_run(
+                &half,
+                0,
+                0,
+                SampleDefaults::default(),
+                &mut budget,
+                &mut samples
+            )
+            .is_none()
+        );
     }
 }

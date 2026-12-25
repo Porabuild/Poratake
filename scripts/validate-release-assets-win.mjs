@@ -92,7 +92,6 @@ if (archMatch) {
   const fullNupkgName = `Poratake-${version}-${channel}-full.nupkg`;
   const fullNupkgPath = path.join(stageDir, fullNupkgName);
   requireFile(feedPath);
-  const fullStats = requireFile(fullNupkgPath);
   const feed = JSON.parse(readFileSync(feedPath, 'utf8'));
   const assets = Array.isArray(feed.Assets) ? feed.Assets : [];
   const fullEntry = assets.find(
@@ -106,30 +105,35 @@ if (archMatch) {
       `Velopack feed ${path.basename(feedPath)} is missing full package ${fullNupkgName}`
     );
   }
-  if (Number(fullEntry.Size) !== fullStats.size) {
-    fail(`Velopack feed size mismatch for ${fullNupkgName}`);
+
+  async function verifyFeedAsset(entry, filePath, expectedName) {
+    const fileStats = requireFile(filePath);
+    if (Number(entry.Size) !== fileStats.size) {
+      fail(`Velopack feed size mismatch for ${expectedName}`);
+    }
+    const actualSha256 = (
+      await hashFile(filePath, 'sha256', 'hex')
+    ).toUpperCase();
+    if (
+      typeof entry.SHA256 !== 'string' ||
+      entry.SHA256.toUpperCase() !== actualSha256
+    ) {
+      fail(`Velopack feed SHA-256 mismatch for ${expectedName}`);
+    }
   }
-  const fullSha256 = (
-    await hashFile(fullNupkgPath, 'sha256', 'hex')
-  ).toUpperCase();
-  if (fullEntry.SHA256 && fullEntry.SHA256.toUpperCase() !== fullSha256) {
-    fail(`Velopack feed SHA-256 mismatch for ${fullNupkgName}`);
-  }
+
+  requireFile(fullNupkgPath);
+  await verifyFeedAsset(fullEntry, fullNupkgPath, fullNupkgName);
   const deltaEntry = assets.find(
     entry => entry.Version === version && entry.Type === 'Delta'
   );
   if (deltaEntry) {
-    const deltaPath = path.join(stageDir, deltaEntry.FileName);
-    const deltaStats = requireFile(deltaPath);
-    if (Number(deltaEntry.Size) !== deltaStats.size) {
-      fail(`Velopack feed size mismatch for ${deltaEntry.FileName}`);
+    const expectedDeltaName = `Poratake-${version}-${channel}-delta.nupkg`;
+    if (deltaEntry.FileName !== expectedDeltaName) {
+      fail(`Velopack feed has invalid delta file name: ${deltaEntry.FileName}`);
     }
-    const deltaSha256 = (
-      await hashFile(deltaPath, 'sha256', 'hex')
-    ).toUpperCase();
-    if (deltaEntry.SHA256 && deltaEntry.SHA256.toUpperCase() !== deltaSha256) {
-      fail(`Velopack feed SHA-256 mismatch for ${deltaEntry.FileName}`);
-    }
+    const deltaPath = path.join(stageDir, expectedDeltaName);
+    await verifyFeedAsset(deltaEntry, deltaPath, expectedDeltaName);
   }
 }
 
