@@ -199,10 +199,7 @@ impl VideoEditorWindow {
                 .await;
 
             let user_cancelled = was_cancelled.load(Ordering::Relaxed);
-            let result = if user_cancelled {
-                if let Ok(path) = result {
-                    let _ = std::fs::remove_file(path);
-                }
+            let result = if result.is_err() && user_cancelled {
                 Err("the export was cancelled".to_string())
             } else {
                 result

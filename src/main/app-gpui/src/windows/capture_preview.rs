@@ -1596,11 +1596,6 @@ fn run_quick_video_export(
         &|| cancel.load(Ordering::Relaxed),
     );
     let cancelled = cancel.load(Ordering::Relaxed);
-    if cancelled {
-        if let Ok(path) = &result {
-            let _ = std::fs::remove_file(path);
-        }
-    }
     (result, cancelled)
 }
 
