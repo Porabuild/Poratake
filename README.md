@@ -61,7 +61,7 @@ Poratake is a single Rust GPUI desktop app (`src/main/app-gpui/`) paired with na
 
 ### Low Memory Footprint & Active Idle Reclaim
 
-Release binaries compile with size optimization (`opt-level = "z"`), LTO, stripped symbols, and abort-on-panic in `src/main/Cargo.toml`. After 5 seconds of idle time, Poratake clears transient SVG, gradient, cursor-sprite, editor export background, and preview caches, discards idle preview windows, and returns freed heap pages to the OS with `malloc_zone_pressure_relief` on macOS, `malloc_trim` on glibc Linux, and `HeapCompact`, `_heapmin`, and working-set trimming on Windows. Vendored Metal and DirectX GPUI patches also release unused GPU path textures and pause hidden display links.
+Release binaries compile with size optimization (`opt-level = "s"` workspace default, with `opt-level = 3` for the app, daemons, and hot media crates), LTO, stripped symbols, and abort-on-panic in `src/main/Cargo.toml`. After 5 seconds of idle time, Poratake clears transient SVG, gradient, cursor-sprite, editor export background, and preview caches, discards idle preview windows, and returns freed heap pages to the OS with `malloc_zone_pressure_relief` on macOS, `malloc_trim` on glibc Linux, and `HeapCompact`, `_heapmin`, and working-set trimming on Windows. Vendored GPUI patches also reuse dedicated streaming atlas textures in place and pause hidden display links and redraws.
 
 ### Fast & Responsive Capture
 

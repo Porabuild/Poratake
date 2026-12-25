@@ -476,7 +476,7 @@ impl HistoryWindow {
         }
 
         let (cancel, canceled) = smol::channel::bounded(1);
-        let (batch_tx, batch_rx) = smol::channel::unbounded();
+        let (batch_tx, batch_rx) = smol::channel::bounded(4);
         self.media_cancel = Some(cancel);
         cx.background_executor()
             .spawn(async move {

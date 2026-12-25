@@ -4,7 +4,7 @@ use crate::overlay::{
 };
 use crate::ui::run_on_ui;
 use poratake_daemon_common::contract::{normalize_replay_hud_corner, normalize_replay_hud_mode};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -15,8 +15,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, HTTRANSPARENT, SetTimer, SetWindowDisplayAffinity, ULW_ALPHA,
-    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_NCHITTEST, WM_TIMER, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCHITTEST,
+    WM_SETTINGCHANGE, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT,
 };
 
 const HUD_CLASS_NAME: &str = "PoratakeInstantReplayHud";
@@ -60,12 +61,14 @@ struct Indicator {
     window: HWND,
     corner: HudCorner,
     monitor_point: POINT,
+    placement: Option<(RECT, u32)>,
     step: u32,
     bitmap: Option<(i32, DotBitmap)>,
 }
 
 thread_local! {
     static INDICATOR: RefCell<Option<Indicator>> = const { RefCell::new(None) };
+    static PLACEMENT_DIRTY: Cell<bool> = const { Cell::new(false) };
 }
 
 struct DotBitmap {
@@ -196,6 +199,10 @@ unsafe extern "system" fn hud_wndproc(
 ) -> LRESULT {
     match message {
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+            PLACEMENT_DIRTY.with(|dirty| dirty.set(true));
+            default_wndproc(window, message, wparam, lparam)
+        }
         WM_TIMER if wparam.0 == PULSE_TIMER_ID => {
             let _ = draw_next_step();
             LRESULT(0)
@@ -205,23 +212,39 @@ unsafe extern "system" fn hud_wndproc(
 }
 
 fn draw_next_step() -> Result<(), String> {
+    let dirty = PLACEMENT_DIRTY.with(|dirty| dirty.replace(false));
     let next = INDICATOR.with(|indicator| {
         let mut indicator = indicator.borrow_mut();
         let indicator = indicator.as_mut()?;
+        if dirty {
+            indicator.placement = None;
+        }
         let step = indicator.step;
         indicator.step = (step + 1) % PULSE_STEPS;
         Some((
             indicator.window,
             indicator.corner,
             indicator.monitor_point,
+            indicator.placement,
             step,
         ))
     });
-    let Some((window, corner, monitor_point, step)) = next else {
+    let Some((window, corner, monitor_point, cached_placement, step)) = next else {
         return Ok(());
     };
-    let (work_area, dpi) = work_area_and_dpi(monitor_point)
-        .ok_or_else(|| "Failed to locate the replay indicator display".to_string())?;
+    let (work_area, dpi) = match cached_placement {
+        Some(placement) => placement,
+        None => {
+            let placement = work_area_and_dpi(monitor_point)
+                .ok_or_else(|| "Failed to locate the replay indicator display".to_string())?;
+            INDICATOR.with(|indicator| {
+                if let Some(indicator) = indicator.borrow_mut().as_mut() {
+                    indicator.placement = Some(placement);
+                }
+            });
+            placement
+        }
+    };
     let size = scale_for_dpi(DOT_SIZE, dpi);
     let origin = dot_origin(work_area, corner, size, scale_for_dpi(DOT_MARGIN, dpi));
     let opacity = pulse_opacity(step);
@@ -298,6 +321,9 @@ fn apply_on_ui(update: HudUpdate) -> Result<bool, String> {
     let existing = INDICATOR.with(|indicator| {
         let mut indicator = indicator.borrow_mut();
         let indicator = indicator.as_mut()?;
+        if indicator.corner != update.corner || indicator.monitor_point != update.monitor_point {
+            indicator.placement = None;
+        }
         indicator.corner = update.corner;
         indicator.monitor_point = update.monitor_point;
         Some(indicator.window)
@@ -307,12 +333,14 @@ fn apply_on_ui(update: HudUpdate) -> Result<bool, String> {
         return Ok(true);
     }
 
+    PLACEMENT_DIRTY.with(|dirty| dirty.set(false));
     let window = create_indicator_window()?;
     INDICATOR.with(|indicator| {
         *indicator.borrow_mut() = Some(Indicator {
             window,
             corner: update.corner,
             monitor_point: update.monitor_point,
+            placement: None,
             step: 0,
             bitmap: None,
         });
@@ -386,6 +414,17 @@ mod tests {
                 .all(|pair| pair[0].abs_diff(pair[1]) <= 17)
         );
         assert!((2_000..=4_000).contains(&(PULSE_STEPS * PULSE_INTERVAL_MS)));
+    }
+
+    #[test]
+    fn display_change_marks_placement_dirty_without_borrowing_indicator() {
+        PLACEMENT_DIRTY.with(|dirty| dirty.set(false));
+        INDICATOR.with(|indicator| {
+            let _borrow = indicator.borrow_mut();
+            let _ = unsafe { hud_wndproc(HWND::default(), WM_DPICHANGED, WPARAM(0), LPARAM(0)) };
+        });
+        assert!(PLACEMENT_DIRTY.with(|dirty| dirty.get()));
+        PLACEMENT_DIRTY.with(|dirty| dirty.set(false));
     }
 
     #[test]

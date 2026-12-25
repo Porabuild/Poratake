@@ -124,17 +124,21 @@ impl CompositionScratch {
     }
 }
 
-thread_local! {
-    static PIXMAP_SCRATCH: std::cell::RefCell<CompositionScratch> =
-        std::cell::RefCell::new(CompositionScratch::default());
-}
+static PIXMAP_SCRATCH: parking_lot::Mutex<CompositionScratch> =
+    parking_lot::Mutex::new(CompositionScratch {
+        buffers: Vec::new(),
+    });
 
 pub fn take_scratch_pixmap(width: u32, height: u32) -> Option<Pixmap> {
-    PIXMAP_SCRATCH.with(|scratch| scratch.borrow_mut().take_pixmap(width, height))
+    PIXMAP_SCRATCH.lock().take_pixmap(width, height)
 }
 
 pub fn recycle_scratch_pixmap(pixmap: Pixmap) {
-    PIXMAP_SCRATCH.with(|scratch| scratch.borrow_mut().recycle_pixmap(pixmap));
+    PIXMAP_SCRATCH.lock().recycle_pixmap(pixmap);
+}
+
+pub fn reclaim_scratch() {
+    PIXMAP_SCRATCH.lock().buffers = Vec::new();
 }
 
 #[derive(Clone)]
@@ -1841,5 +1845,18 @@ mod tests {
         assert_eq!(engine.video_shadows.nine_slice_entries(), 1);
         recycle_scratch_pixmap(exported);
         recycle_scratch_pixmap(preview);
+    }
+
+    #[test]
+    fn reclaim_scratch_drops_worker_recycled_pixmaps() {
+        std::thread::spawn(|| {
+            let pixmap = take_scratch_pixmap(64, 64).expect("scratch pixmap");
+            recycle_scratch_pixmap(pixmap);
+        })
+        .join()
+        .unwrap();
+        assert!(!PIXMAP_SCRATCH.lock().buffers.is_empty());
+        reclaim_scratch();
+        assert!(PIXMAP_SCRATCH.lock().buffers.is_empty());
     }
 }
