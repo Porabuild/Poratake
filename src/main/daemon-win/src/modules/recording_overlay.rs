@@ -17,7 +17,7 @@ use std::ffi::c_void;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CombineRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
-    PAINTSTRUCT, RGN_DIFF, SetWindowRgn,
+    PAINTSTRUCT, RGN_DIFF,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -46,6 +46,7 @@ struct WindowHighlight {
     frame: HWND,
     hook: HWINEVENTHOOK,
     insert_after: HWND,
+    last_ring: Option<(i32, i32, i32, i32)>,
 }
 
 thread_local! {
@@ -111,7 +112,7 @@ fn highlight_metrics(window: HWND) -> HighlightMetrics {
     }
 }
 
-fn apply_ring(window: HWND, width: i32, height: i32, metrics: &HighlightMetrics) {
+fn apply_ring(window: HWND, width: i32, height: i32, metrics: &HighlightMetrics) -> bool {
     let diameter = metrics.radius * 2;
     let inner_diameter = ((metrics.radius - metrics.thickness).max(0)) * 2;
 
@@ -128,15 +129,16 @@ fn apply_ring(window: HWND, width: i32, height: i32, metrics: &HighlightMetrics)
         if outer.is_invalid() || inner.is_invalid() {
             let _ = DeleteObject(outer.into());
             let _ = DeleteObject(inner.into());
-            return;
+            return false;
         }
 
-        CombineRgn(Some(outer), Some(outer), Some(inner), RGN_DIFF);
+        let combined = CombineRgn(Some(outer), Some(outer), Some(inner), RGN_DIFF);
         let _ = DeleteObject(inner.into());
-        // SetWindowRgn takes ownership of the region on success.
-        if SetWindowRgn(window, Some(outer), true) == 0 {
+        if combined == windows::Win32::Graphics::Gdi::RGN_ERROR {
             let _ = DeleteObject(outer.into());
+            return false;
         }
+        crate::overlay::apply_window_region(window, outer)
     }
 }
 
@@ -148,7 +150,12 @@ fn is_trackable(window: HWND) -> bool {
     }
 }
 
-fn place_frame(target: HWND, frame: HWND, insert_after: HWND) {
+fn place_frame(
+    target: HWND,
+    frame: HWND,
+    insert_after: HWND,
+    last_ring: &mut Option<(i32, i32, i32, i32)>,
+) {
     let bounds = window_bounds(target).filter(|_| is_trackable(target));
     let Some(bounds) = bounds else {
         unsafe {
@@ -168,18 +175,27 @@ fn place_frame(target: HWND, frame: HWND, insert_after: HWND) {
             HWND_TOPMOST
         }
     };
+    let ring_key = (width, height, metrics.thickness, metrics.radius);
+    let size_changed = *last_ring != Some(ring_key);
 
     unsafe {
-        let _ = SetWindowPos(
+        let mut flags = SWP_NOACTIVATE;
+        if !size_changed {
+            flags |= windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE;
+        }
+        let positioned = SetWindowPos(
             frame,
             Some(insert_after),
             rect.left,
             rect.top,
             width,
             height,
-            SWP_NOACTIVATE,
-        );
-        apply_ring(frame, width, height, &metrics);
+            flags,
+        )
+        .is_ok();
+        if size_changed && apply_ring(frame, width, height, &metrics) && positioned {
+            *last_ring = Some(ring_key);
+        }
         let _ = ShowWindow(frame, SW_SHOWNOACTIVATE);
     }
 }
@@ -198,14 +214,19 @@ unsafe extern "system" fn highlight_event(
     }
 
     HIGHLIGHT.with(|state| {
-        let state = state.borrow();
-        let Some(highlight) = state.as_ref() else {
+        let mut state = state.borrow_mut();
+        let Some(highlight) = state.as_mut() else {
             return;
         };
         if highlight.target != window {
             return;
         }
-        place_frame(highlight.target, highlight.frame, highlight.insert_after);
+        place_frame(
+            highlight.target,
+            highlight.frame,
+            highlight.insert_after,
+            &mut highlight.last_ring,
+        );
     });
 }
 
@@ -258,13 +279,15 @@ fn show_window_highlight(
         )
     };
 
-    place_frame(target, frame, insert_after);
+    let mut last_ring = None;
+    place_frame(target, frame, insert_after, &mut last_ring);
     HIGHLIGHT.with(|state| {
         *state.borrow_mut() = Some(WindowHighlight {
             target,
             frame,
             hook,
             insert_after,
+            last_ring,
         });
     });
     Ok(true)

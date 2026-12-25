@@ -61,6 +61,7 @@ struct Indicator {
     corner: HudCorner,
     monitor_point: POINT,
     step: u32,
+    bitmap: Option<(i32, DotBitmap)>,
 }
 
 thread_local! {
@@ -215,11 +216,34 @@ fn draw_next_step() -> Result<(), String> {
         .ok_or_else(|| "Failed to locate the replay indicator display".to_string())?;
     let size = scale_for_dpi(DOT_SIZE, dpi);
     let origin = dot_origin(work_area, corner, size, scale_for_dpi(DOT_MARGIN, dpi));
-    draw(window, origin, size, pulse_opacity(step))
+    let opacity = pulse_opacity(step);
+    INDICATOR.with(|indicator| {
+        let mut indicator = indicator.borrow_mut();
+        let Some(indicator) = indicator.as_mut() else {
+            return Ok(());
+        };
+        if indicator
+            .bitmap
+            .as_ref()
+            .is_none_or(|(cached_size, _)| *cached_size != size)
+        {
+            let created = DotBitmap::new(size)?;
+            indicator.bitmap = Some((size, created));
+        }
+        let Some((_, dot)) = indicator.bitmap.as_ref() else {
+            return Ok(());
+        };
+        draw_with_bitmap(window, origin, size, opacity, dot)
+    })
 }
 
-fn draw(window: HWND, origin: POINT, size: i32, opacity: u8) -> Result<(), String> {
-    let dot = DotBitmap::new(size)?;
+fn draw_with_bitmap(
+    window: HWND,
+    origin: POINT,
+    size: i32,
+    opacity: u8,
+    dot: &DotBitmap,
+) -> Result<(), String> {
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
         BlendFlags: 0,
@@ -282,6 +306,7 @@ fn apply_on_ui(update: HudUpdate) -> Result<bool, String> {
             corner: update.corner,
             monitor_point: update.monitor_point,
             step: 0,
+            bitmap: None,
         });
     });
     if let Err(error) = draw_next_step() {
