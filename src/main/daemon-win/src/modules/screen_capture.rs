@@ -38,12 +38,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureDirtyRegionMode,
+    GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 #[cfg(test)]
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, ID3D11Texture2D,
@@ -866,6 +867,7 @@ pub(super) enum FrameMessage {
 
 struct LatestFrameState<T> {
     latest: Option<T>,
+    dropped_since_take: bool,
     sender_closed: bool,
     receiver_closed: bool,
 }
@@ -887,6 +889,7 @@ fn latest_frame_channel<T>() -> (LatestFrameSender<T>, LatestFrameReceiver<T>) {
     let slot = Arc::new(LatestFrameSlot {
         state: Mutex::new(LatestFrameState {
             latest: None,
+            dropped_since_take: false,
             sender_closed: false,
             receiver_closed: false,
         }),
@@ -909,6 +912,9 @@ impl<T> LatestFrameSender<T> {
                 (false, Some(value))
             } else {
                 let stale = state.latest.replace(value);
+                if stale.is_some() {
+                    state.dropped_since_take = true;
+                }
                 (true, stale)
             }
         };
@@ -935,6 +941,14 @@ impl<T> Drop for LatestFrameSender<T> {
 
 impl<T> LatestFrameReceiver<T> {
     pub(super) fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
+        self.recv_timeout_with_dropped(timeout)
+            .map(|(value, _)| value)
+    }
+
+    pub(super) fn recv_timeout_with_dropped(
+        &self,
+        timeout: Duration,
+    ) -> Result<(T, bool), RecvTimeoutError> {
         let mut state = self
             .slot
             .state
@@ -943,7 +957,8 @@ impl<T> LatestFrameReceiver<T> {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(value) = state.latest.take() {
-                return Ok(value);
+                let dropped = std::mem::replace(&mut state.dropped_since_take, false);
+                return Ok((value, dropped));
             }
             if state.sender_closed {
                 return Err(RecvTimeoutError::Disconnected);
@@ -961,7 +976,8 @@ impl<T> LatestFrameReceiver<T> {
                 .map_err(|_| RecvTimeoutError::Disconnected)?;
             state = next_state;
             if let Some(value) = state.latest.take() {
-                return Ok(value);
+                let dropped = std::mem::replace(&mut state.dropped_since_take, false);
+                return Ok((value, dropped));
             }
             if state.sender_closed {
                 return Err(RecvTimeoutError::Disconnected);
@@ -981,6 +997,7 @@ impl<T> Drop for LatestFrameReceiver<T> {
                 Err(poisoned) => poisoned.into_inner(),
             };
             state.receiver_closed = true;
+            state.dropped_since_take = false;
             state.latest.take()
         };
         drop(stale);
@@ -1831,7 +1848,9 @@ pub(super) struct WindowsCapture {
     pool_size: SizeInt32,
     target_window: Option<isize>,
     monitor_handle: isize,
+    monitor_origin: POINT,
     frame_rate: u32,
+    dirty_regions_enabled: bool,
     transfer: Option<Arc<DisplayTransfer>>,
     frame_token: i64,
     closed_token: i64,
@@ -1882,6 +1901,10 @@ impl WindowsCapture {
         let layout = target.layout(content_size, output_width, output_height)?;
         let target_window = target.window;
         let monitor_handle = target.monitor.handle;
+        let monitor_origin = POINT {
+            x: target.monitor.rect.left,
+            y: target.monitor.rect.top,
+        };
         let transfer = layout.transfer.clone();
         let format = capture_pixel_format(transfer.as_deref());
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, format, 4, content_size)
@@ -1938,6 +1961,9 @@ impl WindowsCapture {
             frame_rate,
             target.monitor.refresh_rate,
         ));
+        let dirty_regions_enabled = session
+            .SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly)
+            .is_ok();
 
         let (frame_sender, frame_receiver) = latest_frame_channel();
         let (control_sender, control_receiver) = std::sync::mpsc::channel();
@@ -1987,7 +2013,9 @@ impl WindowsCapture {
                 pool_size: content_size,
                 target_window,
                 monitor_handle,
+                monitor_origin,
                 frame_rate,
+                dirty_regions_enabled,
                 transfer,
                 frame_token,
                 closed_token,
@@ -1996,6 +2024,14 @@ impl WindowsCapture {
             control_receiver,
             layout,
         ))
+    }
+
+    pub(super) fn dirty_regions_enabled(&self) -> bool {
+        self.dirty_regions_enabled
+    }
+
+    pub(super) fn monitor_origin(&self) -> POINT {
+        self.monitor_origin
     }
 
     pub(super) fn start(&self) -> Result<(), RecorderError> {
@@ -2019,7 +2055,7 @@ impl WindowsCapture {
             unsafe { MonitorFromWindow(HWND(handle as *mut c_void), MONITOR_DEFAULTTONEAREST) };
         let next_monitor = monitor.0 as isize;
         let monitor_changed = next_monitor != self.monitor_handle;
-        let next_transfer = if monitor_changed {
+        let (next_transfer, next_origin) = if monitor_changed {
             let monitors = enumerate_monitors()?;
             let target = monitors
                 .iter()
@@ -2031,9 +2067,15 @@ impl WindowsCapture {
                 self.frame_rate,
                 target.refresh_rate,
             ));
-            transfer_for_blocking(&target.device)
+            (
+                transfer_for_blocking(&target.device),
+                POINT {
+                    x: target.rect.left,
+                    y: target.rect.top,
+                },
+            )
         } else {
-            self.transfer.clone()
+            (self.transfer.clone(), self.monitor_origin)
         };
         let next_format = capture_pixel_format(next_transfer.as_deref());
         if !pool_needs_recreation(
@@ -2054,6 +2096,7 @@ impl WindowsCapture {
             })?;
         let transfer_changed = next_transfer != self.transfer;
         self.monitor_handle = next_monitor;
+        self.monitor_origin = next_origin;
         self.format = next_format;
         self.pool_size = content;
         self.transfer = next_transfer.clone();
@@ -2657,7 +2700,10 @@ mod tests {
         assert!(sender.send(2));
         assert!(sender.send(3));
 
-        assert_eq!(receiver.recv_timeout(Duration::from_millis(10)), Ok(3));
+        assert_eq!(
+            receiver.recv_timeout_with_dropped(Duration::from_millis(10)),
+            Ok((3, true))
+        );
         assert_eq!(
             receiver.recv_timeout(Duration::from_millis(1)),
             Err(RecvTimeoutError::Timeout)
@@ -2665,7 +2711,10 @@ mod tests {
 
         assert!(sender.send(4));
         drop(sender);
-        assert_eq!(receiver.recv_timeout(Duration::from_millis(10)), Ok(4));
+        assert_eq!(
+            receiver.recv_timeout_with_dropped(Duration::from_millis(10)),
+            Ok((4, false))
+        );
         assert_eq!(
             receiver.recv_timeout(Duration::from_millis(10)),
             Err(RecvTimeoutError::Disconnected)
