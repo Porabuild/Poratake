@@ -2420,16 +2420,11 @@ fn video_preview_decodes_its_first_frame_before_the_playback_tick(cx: &mut gpui:
     let stack = stack_handle(cx)
         .and_then(|stack| stack.downcast::<CapturePreviewWindow>())
         .unwrap();
-    let redraw = |cx: &mut gpui::TestAppContext,
-                  current: &gpui::RenderImage,
-                  retired: Option<&gpui::RenderImage>| {
+    let redraw = |cx: &mut gpui::TestAppContext, current: &gpui::RenderImage| {
         cx.update(|cx| {
             cx.update_window(stack.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
                 assert!(window.has_image_atlas_entry(current));
-                if let Some(retired) = retired {
-                    assert!(!window.has_image_atlas_entry(retired));
-                }
             })
             .unwrap();
         });
@@ -2443,7 +2438,7 @@ fn video_preview_decodes_its_first_frame_before_the_playback_tick(cx: &mut gpui:
         })
         .unwrap()
         .expect("the video thumbnail should be ready");
-    redraw(cx, &first, None);
+    redraw(cx, &first);
 
     cx.simulate_window_visibility_change(stack.into(), gpui::WindowVisibility::Hidden);
     cx.run_until_parked();
@@ -2464,7 +2459,9 @@ fn video_preview_decodes_its_first_frame_before_the_playback_tick(cx: &mut gpui:
         })
         .unwrap();
     assert!(!Arc::ptr_eq(&resumed, &first));
-    redraw(cx, &resumed, Some(&first));
+    assert_eq!(resumed.id, first.id);
+    assert!(resumed.revision() > first.revision());
+    redraw(cx, &resumed);
 
     stack
         .update(cx, |view, _, _| view.previews[0].busy = true)
@@ -2481,7 +2478,9 @@ fn video_preview_decodes_its_first_frame_before_the_playback_tick(cx: &mut gpui:
             )
         })
         .unwrap();
-    redraw(cx, &blurred, Some(&resumed));
+    assert_ne!(blurred.id, resumed.id);
+    assert!(blurred.revision() > resumed.revision());
+    redraw(cx, &blurred);
 
     let decoder = stack
         .update(cx, |view, window, cx| {
@@ -2512,6 +2511,7 @@ fn video_preview_decodes_its_first_frame_before_the_playback_tick(cx: &mut gpui:
     cx.update(|cx| {
         cx.update_window(stack.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
+            assert!(!window.has_image_atlas_entry(&resumed));
             assert!(!window.has_image_atlas_entry(&blurred));
         })
         .unwrap();
