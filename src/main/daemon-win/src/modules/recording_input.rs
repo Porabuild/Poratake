@@ -1316,24 +1316,29 @@ fn write_json_atomically(path: &Path, value: &impl Serialize) -> Result<(), Reco
         .and_then(|name| name.to_str())
         .ok_or_else(|| RecorderError::capture("Invalid tracker asset path"))?;
     let temporary = path.with_file_name(format!(".{file_name}.tmp"));
-    let file = File::create(&temporary).map_err(|error| {
-        RecorderError::capture(format!("Failed to create tracker asset: {error}"))
-    })?;
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer_pretty(&mut writer, value).map_err(|error| {
-        RecorderError::capture(format!("Failed to encode tracker asset: {error}"))
-    })?;
-    writer.flush().map_err(|error| {
-        RecorderError::capture(format!("Failed to flush tracker asset: {error}"))
-    })?;
-    drop(writer);
-
-    if path.exists() {
-        std::fs::remove_file(path).map_err(|error| {
-            RecorderError::capture(format!("Failed to replace tracker asset: {error}"))
+    let write_result = (|| -> Result<(), RecorderError> {
+        let file = File::create(&temporary).map_err(|error| {
+            RecorderError::capture(format!("Failed to create tracker asset: {error}"))
         })?;
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, value).map_err(|error| {
+            RecorderError::capture(format!("Failed to encode tracker asset: {error}"))
+        })?;
+        writer.flush().map_err(|error| {
+            RecorderError::capture(format!("Failed to flush tracker asset: {error}"))
+        })?;
+        writer.get_ref().sync_all().map_err(|error| {
+            RecorderError::capture(format!("Failed to sync tracker asset: {error}"))
+        })?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
     }
+
     std::fs::rename(&temporary, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
         RecorderError::capture(format!("Failed to publish tracker asset: {error}"))
     })
 }
@@ -1544,5 +1549,20 @@ mod tests {
             movement_thresholds_for_area(TrackerSource::Window(1), rect(0, 0, 960, 540), frame),
             (1, 1)
         );
+    }
+
+    #[test]
+    fn write_json_atomically_replaces_existing_file_without_leaving_temp() {
+        let dir = std::env::temp_dir().join(format!("poratake-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("events.json");
+        let temp = dir.join(".events.json.tmp");
+        write_json_atomically(&target, &serde_json::json!({ "v": 1 })).unwrap();
+        write_json_atomically(&target, &serde_json::json!({ "v": 2 })).unwrap();
+        let contents = std::fs::read_to_string(&target).unwrap();
+        assert!(contents.contains("\"v\": 2"));
+        assert!(!temp.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

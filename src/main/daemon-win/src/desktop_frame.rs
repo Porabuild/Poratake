@@ -1192,9 +1192,31 @@ fn grab_frame(
         size,
     )
     .map_err(|error| format!("Failed to create the capture frame pool: {error}"))?;
+    struct GrabGuard<'a> {
+        pool: &'a Direct3D11CaptureFramePool,
+        session: Option<GraphicsCaptureSession>,
+        token: Option<i64>,
+    }
+    impl Drop for GrabGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(session) = self.session.take() {
+                let _ = session.Close();
+            }
+            if let Some(token) = self.token.take() {
+                let _ = self.pool.RemoveFrameArrived(token);
+            }
+            let _ = self.pool.Close();
+        }
+    }
+    let mut guard = GrabGuard {
+        pool: &pool,
+        session: None,
+        token: None,
+    };
     let session = pool
         .CreateCaptureSession(item)
         .map_err(|error| format!("Failed to create the capture session: {error}"))?;
+    guard.session = Some(session.clone());
     let _ = session.SetIsCursorCaptureEnabled(false);
     let _ = session.SetIsBorderRequired(false);
 
@@ -1212,6 +1234,7 @@ fn grab_frame(
     let token = pool
         .FrameArrived(&handler)
         .map_err(|error| format!("Failed to subscribe to captured frames: {error}"))?;
+    guard.token = Some(token);
 
     if capture_timing_enabled() {
         eprintln!("[capture-timing] setup={:?}", setup_start.elapsed());
@@ -1228,10 +1251,8 @@ fn grab_frame(
             })
         });
 
-    let _ = session.Close();
-    let _ = pool.RemoveFrameArrived(token);
     drop(receiver);
-    let _ = pool.Close();
+    drop(guard);
     captured
 }
 
@@ -1309,14 +1330,23 @@ fn read_linear_pixels(
     frame: &Direct3D11CaptureFrame,
 ) -> Result<LinearFrame, String> {
     map_frame(device, frame, |descriptor, mapped| {
+        if mapped.pData.is_null() {
+            return Err("Mapped capture buffer pointer is null".to_string());
+        }
         let width = descriptor.Width as usize;
         let height = descriptor.Height as usize;
         let pitch = mapped.RowPitch as usize;
-        let source =
-            unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, pitch * height) };
+        let source_len = pitch
+            .checked_mul(height)
+            .ok_or_else(|| "Captured frame size overflowed".to_string())?;
+        let source = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, source_len) };
+        let pixel_values = width
+            .checked_mul(height)
+            .and_then(|count| count.checked_mul(4))
+            .ok_or_else(|| "Captured frame size overflowed".to_string())?;
         let mut pixels = Vec::new();
         pixels
-            .try_reserve_exact(width * height * 4)
+            .try_reserve_exact(pixel_values)
             .map_err(|_| "Not enough memory to read the captured window".to_string())?;
 
         for row in 0..height {
@@ -1390,12 +1420,18 @@ fn convert_pixels_region(
     let height = bottom - top;
     let stride = width * BYTES_PER_PIXEL;
     let pitch = mapped.RowPitch as usize;
+    if mapped.pData.is_null() {
+        return Err("Mapped capture buffer pointer is null".to_string());
+    }
+    let source_len = pitch
+        .checked_mul(bottom)
+        .ok_or_else(|| "Captured frame size overflowed".to_string())?;
     let mut pixels = Vec::new();
     pixels
         .try_reserve_exact(stride * height)
         .map_err(|_| "Not enough memory to read the screen contents".to_string())?;
 
-    let source = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, pitch * bottom) };
+    let source = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, source_len) };
 
     let Some(transfer) = transfer else {
         let row_left = left * BYTES_PER_PIXEL;
@@ -1539,14 +1575,12 @@ fn capture_with_gdi(bounds: RECT) -> Option<DesktopFrame> {
         return None;
     }
 
-    let stride = width as usize * BYTES_PER_PIXEL;
-    let info = bitmap_info(
-        width,
-        height,
-        (width * height * BYTES_PER_PIXEL as i32) as u32,
-    );
+    let stride = (width as usize).checked_mul(BYTES_PER_PIXEL)?;
+    let byte_len = stride.checked_mul(height as usize)?;
+    let size_image = u32::try_from(byte_len).ok()?;
+    let info = bitmap_info(width, height, size_image);
     let mut pixels = Vec::new();
-    pixels.try_reserve_exact(stride * height as usize).ok()?;
+    pixels.try_reserve_exact(byte_len).ok()?;
 
     unsafe {
         let screen_dc = GetDC(None);
@@ -1555,6 +1589,10 @@ fn capture_with_gdi(bounds: RECT) -> Option<DesktopFrame> {
         }
 
         let memory_dc = CreateCompatibleDC(Some(screen_dc));
+        if memory_dc.is_invalid() {
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
         let mut bits: *mut c_void = null_mut();
         let bitmap =
             CreateDIBSection(Some(screen_dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok();
@@ -1577,10 +1615,8 @@ fn capture_with_gdi(bounds: RECT) -> Option<DesktopFrame> {
 
                 if copied {
                     let _ = GdiFlush();
-                    pixels.extend_from_slice(std::slice::from_raw_parts(
-                        bits as *const u8,
-                        stride * height as usize,
-                    ));
+                    pixels
+                        .extend_from_slice(std::slice::from_raw_parts(bits as *const u8, byte_len));
                 }
 
                 SelectObject(memory_dc, previous);

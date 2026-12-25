@@ -4,7 +4,7 @@ use super::recording_audio::{
     select_device,
 };
 use crate::com::MtaGuard;
-use crate::protocol::{Request, params, send_event};
+use crate::protocol::{Request, params, respond_error, respond_success, send_event};
 use crate::router::{Module, Reply, method_not_found};
 use poratake_daemon_common::contract::{
     MEDIA_DEVICES_MODULE, MediaDevice, MediaDeviceKind, MediaDeviceListRequest, MediaDevicesMethod,
@@ -119,8 +119,20 @@ fn allocated_string(value: PWSTR) -> Result<String> {
     Ok(result)
 }
 
+enum MicTestCommand {
+    Start {
+        request_id: String,
+        device_id: Option<String>,
+        device_name: Option<String>,
+    },
+    Stop {
+        request_id: String,
+    },
+}
+
 pub struct MediaDevicesModule {
-    mic_test: Option<MicTest>,
+    mic_commands: Option<Sender<MicTestCommand>>,
+    mic_worker: Option<JoinHandle<()>>,
 }
 
 struct MicTest {
@@ -128,46 +140,74 @@ struct MicTest {
     thread: JoinHandle<()>,
 }
 
+impl Drop for MediaDevicesModule {
+    fn drop(&mut self) {
+        self.mic_commands.take();
+        if let Some(worker) = self.mic_worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn stop_mic_test(slot: &mut Option<MicTest>) {
+    let Some(test) = slot.take() else {
+        return;
+    };
+    test.stop.store(true, Ordering::Release);
+    let _ = test.thread.join();
+}
+
+fn run_mic_command_worker(receiver: std::sync::mpsc::Receiver<MicTestCommand>) {
+    let mut active: Option<MicTest> = None;
+    while let Ok(command) = receiver.recv() {
+        match command {
+            MicTestCommand::Start {
+                request_id,
+                device_id,
+                device_name,
+            } => {
+                stop_mic_test(&mut active);
+                let stop = Arc::new(AtomicBool::new(false));
+                let worker_stop = stop.clone();
+                let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
+                let thread = std::thread::spawn(move || {
+                    run_mic_level_worker(device_id, device_name, worker_stop, ready_sender);
+                });
+                match ready_receiver.recv() {
+                    Ok(Ok(())) => {
+                        active = Some(MicTest { stop, thread });
+                        respond_success(&request_id, json!({ "running": true }));
+                    }
+                    Ok(Err(message)) => {
+                        let _ = thread.join();
+                        respond_error(&request_id, "MIC_TEST_ERROR", &message);
+                    }
+                    Err(_) => {
+                        let _ = thread.join();
+                        respond_error(
+                            &request_id,
+                            "MIC_TEST_ERROR",
+                            "Microphone level worker did not start",
+                        );
+                    }
+                }
+            }
+            MicTestCommand::Stop { request_id } => {
+                stop_mic_test(&mut active);
+                respond_success(&request_id, json!({ "running": false }));
+            }
+        }
+    }
+    stop_mic_test(&mut active);
+}
+
 impl MediaDevicesModule {
     pub fn new() -> Self {
-        Self { mic_test: None }
-    }
-
-    fn stop_mic_test(&mut self) {
-        let Some(test) = self.mic_test.take() else {
-            return;
-        };
-        test.stop.store(true, Ordering::Release);
-        let _ = test.thread.join();
-    }
-
-    fn start_mic_test(
-        &mut self,
-        device_id: Option<String>,
-        device_name: Option<String>,
-    ) -> std::result::Result<(), String> {
-        self.stop_mic_test();
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = stop.clone();
-        let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            run_mic_level_worker(device_id, device_name, worker_stop, ready_sender);
-        });
-
-        match ready_receiver.recv() {
-            Ok(Ok(())) => {
-                self.mic_test = Some(MicTest { stop, thread });
-                Ok(())
-            }
-            Ok(Err(message)) => {
-                let _ = thread.join();
-                Err(message)
-            }
-            Err(_) => {
-                let _ = thread.join();
-                Err("Microphone level worker did not start".to_string())
-            }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || run_mic_command_worker(receiver));
+        Self {
+            mic_commands: Some(sender),
+            mic_worker: Some(worker),
         }
     }
 }
@@ -180,45 +220,76 @@ impl Module for MediaDevicesModule {
     fn handle(&mut self, request: &Request) -> Reply {
         match MediaDevicesMethod::parse(&request.method) {
             Some(MediaDevicesMethod::List) => {
-                let request: MediaDeviceListRequest = match params(request) {
+                let request_params: MediaDeviceListRequest = match params(request) {
                     Ok(request) => request,
                     Err(error) => return Reply::Now(Err(error)),
                 };
-                let (wants_microphones, wants_cameras) = list_kinds(&request.kinds);
-                let mut result = serde_json::Map::new();
-                if wants_microphones {
-                    let microphones = enumerate_microphones().unwrap_or_default();
-                    result.insert("microphones".to_string(), json!(microphones));
-                    if let Some(default_microphone_id) = default_microphone_id() {
-                        result.insert(
-                            "defaultMicrophoneId".to_string(),
-                            json!(default_microphone_id),
-                        );
+                let request_id = request.id.clone();
+                std::thread::spawn(move || {
+                    let (wants_microphones, wants_cameras) = list_kinds(&request_params.kinds);
+                    let mut result = serde_json::Map::new();
+                    if wants_microphones {
+                        let microphones = enumerate_microphones().unwrap_or_default();
+                        result.insert("microphones".to_string(), json!(microphones));
+                        if let Some(default_microphone_id) = default_microphone_id() {
+                            result.insert(
+                                "defaultMicrophoneId".to_string(),
+                                json!(default_microphone_id),
+                            );
+                        }
                     }
-                }
-                if wants_cameras {
-                    let cameras = enumerate_cameras().unwrap_or_default();
-                    result.insert("cameras".to_string(), json!(cameras));
-                    if let Some(default_camera_id) = cameras.first().map(|device| device.id.clone())
-                    {
-                        result.insert("defaultCameraId".to_string(), json!(default_camera_id));
+                    if wants_cameras {
+                        let cameras = enumerate_cameras().unwrap_or_default();
+                        result.insert("cameras".to_string(), json!(cameras));
+                        if let Some(default_camera_id) =
+                            cameras.first().map(|device| device.id.clone())
+                        {
+                            result.insert("defaultCameraId".to_string(), json!(default_camera_id));
+                        }
                     }
-                }
-                Reply::Now(Ok(Some(Value::Object(result))))
+                    respond_success(&request_id, Value::Object(result));
+                });
+                Reply::Deferred
             }
             Some(MediaDevicesMethod::StartMicTest) => {
-                let request: MicrophoneTestRequest = match params(request) {
+                let request_params: MicrophoneTestRequest = match params(request) {
                     Ok(request) => request,
                     Err(error) => return Reply::Now(Err(error)),
                 };
-                match self.start_mic_test(request.device_id, request.device_name) {
-                    Ok(()) => Reply::Now(Ok(Some(json!({ "running": true })))),
-                    Err(message) => Reply::Now(Err(("MIC_TEST_ERROR".to_string(), message))),
+                let Some(sender) = self.mic_commands.as_ref() else {
+                    return Reply::Now(Err((
+                        "MIC_TEST_ERROR".to_string(),
+                        "Microphone test worker is unavailable".to_string(),
+                    )));
+                };
+                if sender
+                    .send(MicTestCommand::Start {
+                        request_id: request.id.clone(),
+                        device_id: request_params.device_id,
+                        device_name: request_params.device_name,
+                    })
+                    .is_err()
+                {
+                    return Reply::Now(Err((
+                        "MIC_TEST_ERROR".to_string(),
+                        "Microphone test worker is unavailable".to_string(),
+                    )));
                 }
+                Reply::Deferred
             }
             Some(MediaDevicesMethod::StopMicTest) => {
-                self.stop_mic_test();
-                Reply::Now(Ok(Some(json!({ "running": false }))))
+                let Some(sender) = self.mic_commands.as_ref() else {
+                    return Reply::Now(Ok(Some(json!({ "running": false }))));
+                };
+                if sender
+                    .send(MicTestCommand::Stop {
+                        request_id: request.id.clone(),
+                    })
+                    .is_err()
+                {
+                    return Reply::Now(Ok(Some(json!({ "running": false }))));
+                }
+                Reply::Deferred
             }
             None => method_not_found(&request.method),
         }
