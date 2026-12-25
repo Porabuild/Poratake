@@ -2597,7 +2597,7 @@ fn thumbnail_decode_gate_is_one_slot_per_app() {
 
     smol::block_on(async {
         let first = slots.acquire().await;
-        let mut second = Box::pin(slots.acquire());
+        let mut second = std::pin::pin!(slots.acquire());
         assert!(smol::future::poll_once(second.as_mut()).await.is_none());
         drop(first);
         assert!(smol::future::poll_once(second.as_mut()).await.is_some());
