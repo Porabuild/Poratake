@@ -1759,11 +1759,17 @@ fn file_open_dialog(
     let mut paths = Vec::with_capacity(file_count as usize);
     for i in 0..file_count {
         let item = unsafe { results.GetItemAt(i)? };
-        let path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)?.to_string()? };
-        paths.push(PathBuf::from(path));
+        paths.push(shell_item_path(&item)?);
     }
 
     Ok(Some(paths))
+}
+
+fn shell_item_path(item: &IShellItem) -> Result<PathBuf> {
+    let pwstr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)? };
+    let result = unsafe { pwstr.to_string() };
+    unsafe { CoTaskMemFree(Some(pwstr.0 as _)) };
+    Ok(PathBuf::from(result?))
 }
 
 fn file_save_dialog(
@@ -1812,13 +1818,7 @@ fn file_save_dialog(
         }
     }
     let shell_item = unsafe { dialog.GetResult()? };
-    let file_path_string = unsafe {
-        let pwstr = shell_item.GetDisplayName(SIGDN_FILESYSPATH)?;
-        let string = pwstr.to_string()?;
-        CoTaskMemFree(Some(pwstr.0 as _));
-        string
-    };
-    Ok(Some(PathBuf::from(file_path_string)))
+    Ok(Some(shell_item_path(&shell_item)?))
 }
 
 fn load_icon() -> Result<HICON> {

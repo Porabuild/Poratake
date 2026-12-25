@@ -369,8 +369,8 @@ fn read_image(format: u32) -> Option<ClipboardEntry> {
 }
 
 fn read_files() -> Option<ClipboardEntry> {
-    let locked = get_clipboard_data(CF_HDROP.0 as u32)?;
-    let hdrop = HDROP(locked.ptr as *mut _);
+    let handle = unsafe { GetClipboardData(CF_HDROP.0 as u32).ok() }?;
+    let hdrop = HDROP(handle.0);
     let mut filenames = Vec::new();
     with_file_names(hdrop, |name| filenames.push(std::path::PathBuf::from(name)));
     Some(ClipboardEntry::ExternalPaths(ExternalPaths(
@@ -645,6 +645,35 @@ mod tests {
                 assert_eq!(actual, expected);
             }
         }
+        let sample_path =
+            std::env::temp_dir().join(format!("poratake-clip-{}.txt", std::process::id()));
+        let mut hdrop_bytes = Vec::new();
+        hdrop_bytes.extend_from_slice(&20_u32.to_le_bytes());
+        hdrop_bytes.extend_from_slice(&0_i32.to_le_bytes());
+        hdrop_bytes.extend_from_slice(&0_i32.to_le_bytes());
+        hdrop_bytes.extend_from_slice(&0_u32.to_le_bytes());
+        hdrop_bytes.extend_from_slice(&1_u32.to_le_bytes());
+        for unit in sample_path.to_string_lossy().encode_utf16() {
+            hdrop_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        hdrop_bytes.extend_from_slice(&0_u16.to_le_bytes());
+        hdrop_bytes.extend_from_slice(&0_u16.to_le_bytes());
+        unsafe {
+            OpenClipboard(Some(owner)).expect("open clipboard for file list");
+            EmptyClipboard().expect("clear clipboard for file list");
+        }
+        set_clipboard_bytes(&hdrop_bytes, CF_HDROP.0 as u32).expect("write CF_HDROP");
+        unsafe { CloseClipboard().expect("close clipboard for file list") };
+        let read_paths = read_from_clipboard()
+            .expect("read CF_HDROP clipboard")
+            .into_entries()
+            .find_map(|entry| match entry {
+                ClipboardEntry::ExternalPaths(paths) => Some(paths.0.to_vec()),
+                _ => None,
+            })
+            .expect("clipboard contains external paths");
+        assert_eq!(read_paths, vec![sample_path]);
+
         unsafe { DestroyWindow(owner).expect("destroy clipboard owner") };
     }
 

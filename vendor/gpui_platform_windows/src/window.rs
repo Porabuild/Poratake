@@ -482,7 +482,6 @@ impl WindowsWindow {
             if parent_window.is_invalid() {
                 None
             } else {
-                // Disable the parent window to make this dialog modal
                 unsafe {
                     EnableWindow(parent_window, false).as_bool();
                 };
@@ -490,6 +489,35 @@ impl WindowsWindow {
             }
         } else {
             None
+        };
+        struct InitCleanup {
+            parent_hwnd: Option<HWND>,
+            hwnd: Option<HWND>,
+            drag_drop_registered: bool,
+        }
+        impl Drop for InitCleanup {
+            fn drop(&mut self) {
+                if let Some(hwnd) = self.hwnd.take() {
+                    unsafe {
+                        if self.drag_drop_registered {
+                            let _ = RevokeDragDrop(hwnd);
+                        }
+                        if IsWindow(Some(hwnd)).as_bool() {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                    }
+                }
+                if let Some(parent_hwnd) = self.parent_hwnd.take() {
+                    unsafe {
+                        let _ = EnableWindow(parent_hwnd, true);
+                    }
+                }
+            }
+        }
+        let mut init_cleanup = InitCleanup {
+            parent_hwnd,
+            hwnd: None,
+            drag_drop_registered: false,
         };
         let hide_title_bar = params
             .titlebar
@@ -587,11 +615,15 @@ impl WindowsWindow {
 
         // Failure to create a `WindowsWindowState` can cause window creation to fail,
         // so check the inner result first.
+        if let Ok(hwnd) = creation_result {
+            init_cleanup.hwnd = Some(hwnd);
+        }
         let this = context.inner.take().transpose()?;
         let hwnd = creation_result?;
         let this = this.unwrap();
 
         register_drag_drop(&this)?;
+        init_cleanup.drag_drop_registered = true;
         set_non_rude_hwnd(hwnd, true);
         configure_dwm_dark_mode(hwnd, appearance);
         if params.kind == WindowKind::PopUp {
@@ -625,6 +657,8 @@ impl WindowsWindow {
             }));
         }
 
+        init_cleanup.hwnd = None;
+        init_cleanup.parent_hwnd = None;
         Ok(Self { inner: this })
     }
 }
@@ -653,8 +687,18 @@ impl Drop for WindowsWindow {
         self.inner.unregister();
         // Hiding the HWND can report deactivation and visibility changes after
         // the GPUI window is gone.
+        self.inner.state.callbacks.request_frame.take();
+        self.inner.state.restore_from_minimized.take();
+        self.inner.state.callbacks.input.take();
         self.inner.state.callbacks.active_status_change.take();
         self.inner.state.callbacks.visibility_change.take();
+        self.inner.state.callbacks.hovered_status_change.take();
+        self.inner.state.callbacks.resize.take();
+        self.inner.state.callbacks.moved.take();
+        self.inner.state.callbacks.display_changed.take();
+        self.inner.state.callbacks.should_close.take();
+        self.inner.state.callbacks.hit_test_window_control.take();
+        self.inner.state.callbacks.appearance_changed.take();
         self.inner.dialog_owner.close();
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_HIDE).ok().log_err() };
         // clone this `Rc` to prevent early release of the pointer

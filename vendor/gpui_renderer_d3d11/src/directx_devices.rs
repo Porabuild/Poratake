@@ -95,7 +95,6 @@ impl DirectXDevices {
 
     pub(crate) fn trim(&self) {
         unsafe {
-            self.device_context.ClearState();
             self.device_context.Flush();
             if let Ok(dxgi_device) = self.device.cast::<IDXGIDevice3>() {
                 dxgi_device.Trim();

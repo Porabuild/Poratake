@@ -30,7 +30,7 @@ unsafe fn read_to_string(ptr: *const u16) -> String {
     }
 
     let slice = std::slice::from_raw_parts(ptr, cursor.offset_from(ptr) as usize);
-    String::from_utf16(slice).unwrap()
+    String::from_utf16_lossy(slice)
 }
 
 #[repr(C)]
@@ -100,9 +100,16 @@ impl IShellItem {
             ))?;
 
             let dname = dname.assume_init();
-            let fname = read_to_string(dname);
-            windows_sys::Win32::System::Com::CoTaskMemFree(dname.cast());
-            fname
+            struct CoTaskMemGuard(PWSTR);
+            impl Drop for CoTaskMemGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        windows_sys::Win32::System::Com::CoTaskMemFree(self.0.cast());
+                    }
+                }
+            }
+            let _guard = CoTaskMemGuard(dname);
+            read_to_string(dname)
         };
 
         Ok(filename.into())
