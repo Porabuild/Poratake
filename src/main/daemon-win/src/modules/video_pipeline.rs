@@ -554,15 +554,6 @@ pub fn create_tracked_texture_sample(
     let tracked = unsafe { MFCreateTrackedSample() }.map_err(|error| {
         RecorderError::capture(format!("Failed to create tracked video sample: {error}"))
     })?;
-    unsafe {
-        tracked
-            .SetAllocator(callback, None::<&IUnknown>)
-            .map_err(|error| {
-                RecorderError::capture(format!(
-                    "Failed to track encoder texture ownership: {error}"
-                ))
-            })?;
-    }
     let sample: IMFSample = tracked.cast().map_err(|error| {
         RecorderError::capture(format!("Failed to access tracked video sample: {error}"))
     })?;
@@ -576,6 +567,13 @@ pub fn create_tracked_texture_sample(
         sample.SetSampleDuration(duration).map_err(|error| {
             RecorderError::capture(format!("Failed to set frame duration: {error}"))
         })?;
+        tracked
+            .SetAllocator(callback, None::<&IUnknown>)
+            .map_err(|error| {
+                RecorderError::capture(format!(
+                    "Failed to track encoder texture ownership: {error}"
+                ))
+            })?;
     }
     Ok(sample)
 }
@@ -837,48 +835,51 @@ impl VideoFrameSurfacePool {
             return Err(RecorderError::capture(resized_error));
         }
         let slot = self.acquire_texture()?;
-        let surface = frame.Surface().map_err(|error| {
-            RecorderError::capture(format!("Failed to access captured surface: {error}"))
-        })?;
-        let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|error| {
-            RecorderError::capture(format!("Failed to access captured DXGI surface: {error}"))
-        })?;
-        let source: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(|error| {
-            RecorderError::capture(format!("Failed to access captured D3D11 texture: {error}"))
-        })?;
-        match (
-            self.follows_target,
-            self.scaled_crop,
-            self.tone_map.is_some(),
-        ) {
-            (true, _, _) => self.fit_frame(&source, content, slot)?,
-            (false, true, _) => self.fit_crop_frame(&source, slot)?,
-            (false, false, true) => self.tone_map_frame(&source, slot)?,
-            (false, false, false) => {
-                let source_resource = texture_resource(&source)?;
-                let target_resource = texture_resource(&self.textures[slot])?;
-                unsafe {
-                    self.context.CopySubresourceRegion(
-                        &target_resource,
-                        0,
-                        0,
-                        0,
-                        0,
-                        &source_resource,
-                        0,
-                        Some(&self.crop),
-                    );
+        let result = (|| -> Result<IMFSample, RecorderError> {
+            let surface = frame.Surface().map_err(|error| {
+                RecorderError::capture(format!("Failed to access captured surface: {error}"))
+            })?;
+            let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|error| {
+                RecorderError::capture(format!("Failed to access captured DXGI surface: {error}"))
+            })?;
+            let source: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(|error| {
+                RecorderError::capture(format!("Failed to access captured D3D11 texture: {error}"))
+            })?;
+            match (
+                self.follows_target,
+                self.scaled_crop,
+                self.tone_map.is_some(),
+            ) {
+                (true, _, _) => self.fit_frame(&source, content, slot)?,
+                (false, true, _) => self.fit_crop_frame(&source, slot)?,
+                (false, false, true) => self.tone_map_frame(&source, slot)?,
+                (false, false, false) => {
+                    let source_resource = texture_resource(&source)?;
+                    let target_resource = texture_resource(&self.textures[slot])?;
+                    unsafe {
+                        self.context.CopySubresourceRegion(
+                            &target_resource,
+                            0,
+                            0,
+                            0,
+                            0,
+                            &source_resource,
+                            0,
+                            Some(&self.crop),
+                        );
+                    }
                 }
             }
-        }
-        let sample = create_tracked_texture_sample(
-            &self.textures[slot],
-            &self.release_callbacks[slot],
-            &mut self.texture_lengths,
-            slot,
-            timestamp,
-            duration,
-        )?;
+            create_tracked_texture_sample(
+                &self.textures[slot],
+                &self.release_callbacks[slot],
+                &mut self.texture_lengths,
+                slot,
+                timestamp,
+                duration,
+            )
+        })();
+        let sample = release_slot_on_err(&mut self.texture_slots, slot, result)?;
         Ok((slot, sample))
     }
 
@@ -889,17 +890,20 @@ impl VideoFrameSurfacePool {
         duration: i64,
     ) -> Result<(usize, IMFSample), RecorderError> {
         let slot = self.acquire_texture()?;
-        let source = texture_resource(&self.textures[last_slot])?;
-        let target = texture_resource(&self.textures[slot])?;
-        unsafe { self.context.CopyResource(&target, &source) };
-        let sample = create_tracked_texture_sample(
-            &self.textures[slot],
-            &self.release_callbacks[slot],
-            &mut self.texture_lengths,
-            slot,
-            timestamp,
-            duration,
-        )?;
+        let result = (|| -> Result<IMFSample, RecorderError> {
+            let source = texture_resource(&self.textures[last_slot])?;
+            let target = texture_resource(&self.textures[slot])?;
+            unsafe { self.context.CopyResource(&target, &source) };
+            create_tracked_texture_sample(
+                &self.textures[slot],
+                &self.release_callbacks[slot],
+                &mut self.texture_lengths,
+                slot,
+                timestamp,
+                duration,
+            )
+        })();
+        let sample = release_slot_on_err(&mut self.texture_slots, slot, result)?;
         Ok((slot, sample))
     }
 
@@ -1081,4 +1085,34 @@ pub fn h264_level_override(
     Err(RecorderError::configuration(format!(
         "{width}x{height} at {frame_rate} FPS exceeds H.264 encoding limits; record a smaller area or lower the frame rate in recording settings"
     )))
+}
+
+fn release_slot_on_err<T>(
+    slots: &mut TextureSlotPool,
+    slot: usize,
+    result: Result<T, RecorderError>,
+) -> Result<T, RecorderError> {
+    if result.is_err() {
+        let _ = slots.release(slot);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_slot_on_err_returns_slot_only_when_operation_fails() {
+        let mut slots = TextureSlotPool::new(1);
+        let slot = slots.acquire().expect("slot");
+        let ok: Result<u32, RecorderError> = release_slot_on_err(&mut slots, slot, Ok(42));
+        assert_eq!(ok.unwrap(), 42);
+        assert_eq!(slots.acquire(), None);
+
+        let err: Result<u32, RecorderError> =
+            release_slot_on_err(&mut slots, slot, Err(RecorderError::capture("boom")));
+        assert!(err.is_err());
+        assert_eq!(slots.acquire(), Some(slot));
+    }
 }

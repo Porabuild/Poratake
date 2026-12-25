@@ -14,6 +14,32 @@ use super::{
     HeadlessAppContext, Modifiers, MouseButton, MouseDownEvent, Path, PlatformInput,
 };
 
+pub(super) fn assert_layers_match(
+    actual: &[crate::editor::layers::ImageLayer],
+    expected: &[crate::editor::layers::ImageLayer],
+) {
+    assert_eq!(actual.len(), expected.len());
+    let decode = |url: &str| {
+        if let Some(encoded) = url.strip_prefix("data:image/png;base64,") {
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap()
+        } else {
+            std::fs::read(url).unwrap()
+        }
+    };
+    for (reopened_layer, original_layer) in actual.iter().zip(expected.iter()) {
+        assert_eq!(reopened_layer.id, original_layer.id);
+        assert_eq!(reopened_layer.natural_width, original_layer.natural_width);
+        assert_eq!(reopened_layer.natural_height, original_layer.natural_height);
+        assert_eq!(reopened_layer.edge, original_layer.edge);
+        assert_eq!(
+            decode(&reopened_layer.image_url),
+            decode(&original_layer.image_url)
+        );
+    }
+}
+
 pub(super) fn check_edge_overlay(
     cx: &mut HeadlessAppContext,
     editor: gpui::WindowHandle<EditorWindow>,
@@ -380,7 +406,7 @@ pub(super) fn run(cx: &mut HeadlessAppContext, output: &Path, scratch: &Path) {
             .unwrap();
         cx.update(|cx| {
             let editor = reopened.read(cx).unwrap();
-            assert_eq!(editor.snapshot.borrow().layers, layers);
+            assert_layers_match(&editor.snapshot.borrow().layers, &layers);
             assert_eq!(editor.export_png().unwrap(), png);
         });
         reopened

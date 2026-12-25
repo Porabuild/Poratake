@@ -2436,7 +2436,10 @@ pub(in crate::ui::parity) fn scaled_wallpaper_preview(cx: &mut HeadlessAppContex
     settle(cx, reopened.into());
     cx.update(|cx| {
         let reopened = reopened.read(cx).unwrap();
-        assert_eq!(reopened.snapshot.borrow().layers, layers);
+        super::super::attachment_workflows::assert_layers_match(
+            &reopened.snapshot.borrow().layers,
+            &layers,
+        );
         assert_eq!(reopened.history.current(), annotations);
         assert_eq!(reopened.export_png().unwrap(), png);
     });
