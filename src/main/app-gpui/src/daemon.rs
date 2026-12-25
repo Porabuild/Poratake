@@ -332,10 +332,6 @@ impl DaemonHandle {
         }
     }
 
-    pub fn on_event(&self, handler: EventHandler) {
-        self.insert_event_handler(handler);
-    }
-
     pub fn subscribe(&self, handler: EventHandler) -> EventSubscription {
         EventSubscription {
             inner: Arc::downgrade(&self.inner),
