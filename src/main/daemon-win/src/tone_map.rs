@@ -8,13 +8,16 @@ use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
     D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-    D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_SAMPLER_DESC, D3D11_SUBRESOURCE_DATA,
-    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
-    D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
-    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11VertexShader,
+    D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_RENDER_TARGET_VIEW_DESC,
+    D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SAMPLER_DESC,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_RTV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device,
+    ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_SAMPLE_DESC,
+};
 use windows::core::PCSTR;
 
 const TRANSFER_TEXTURE_WIDTH: u32 = TRANSFER_LEVELS as u32;
@@ -38,6 +41,8 @@ cbuffer FitParams : register(b1)
     float2 TextureExtent;
     float FitInverseWhiteScale;
     float FitPadding;
+    float2 DestOrigin;
+    float2 DestExtent;
 };
 
 struct FitVertex
@@ -47,6 +52,11 @@ struct FitVertex
 };
 
 static const float3 Luma = float3(0.2126, 0.7152, 0.0722);
+static const float3 YWeight = float3(0.18258588, 0.61423059, 0.06200706);
+static const float3 CbWeight = float3(-0.10064373, -0.33857195, 0.43921569);
+static const float3 CrWeight = float3(0.43921569, -0.39894216, -0.04027352);
+static const float YOffset = 16.0 / 255.0;
+static const float UvOffset = 128.0 / 255.0;
 
 float LookupTransfer(float value)
 {
@@ -70,6 +80,26 @@ float3 ToneMap(float3 color, float inverseWhiteScale)
         LookupTransfer(linearColor.b));
 }
 
+float3 EncodeRgb(float3 color, float inverseWhiteScale)
+{
+    if (inverseWhiteScale <= 0.0)
+    {
+        return color;
+    }
+
+    return ToneMap(color, inverseWhiteScale);
+}
+
+float RgbToY(float3 rgb)
+{
+    return saturate(dot(rgb, YWeight) + YOffset);
+}
+
+float2 RgbToUv(float3 rgb)
+{
+    return saturate(float2(dot(rgb, CbWeight), dot(rgb, CrWeight)) + UvOffset);
+}
+
 float2 TriangleCorner(uint id)
 {
     return float2((id << 1) & 2, id & 2);
@@ -84,7 +114,23 @@ float4 VertexMain(uint id : SV_VertexID) : SV_POSITION
 float4 PixelMain(float4 position : SV_POSITION) : SV_TARGET
 {
     int3 coordinate = int3(int2(position.xy) + Offset, 0);
-    return float4(ToneMap(Source.Load(coordinate).rgb, InverseWhiteScale), 1.0);
+    return float4(EncodeRgb(Source.Load(coordinate).rgb, InverseWhiteScale), 1.0);
+}
+
+float PixelYMain(float4 position : SV_POSITION) : SV_TARGET
+{
+    int3 coordinate = int3(int2(position.xy) + Offset, 0);
+    return RgbToY(EncodeRgb(Source.Load(coordinate).rgb, InverseWhiteScale));
+}
+
+float2 PixelUvMain(float4 position : SV_POSITION) : SV_TARGET
+{
+    uint texWidth;
+    uint texHeight;
+    Source.GetDimensions(texWidth, texHeight);
+    float2 uv = (float2(int2(position.xy) * 2 + Offset) + 1.0) / float2(texWidth, texHeight);
+    float3 sampled = Source.SampleLevel(Bilinear, uv, 0).rgb;
+    return RgbToUv(EncodeRgb(sampled, InverseWhiteScale));
 }
 
 FitVertex FitVertexMain(uint id : SV_VertexID)
@@ -100,17 +146,39 @@ float4 FitPixelMain(FitVertex input) : SV_TARGET
 {
     float2 texel = SourceOrigin + input.unit * SourceExtent;
     float3 sampled = Source.SampleLevel(Bilinear, texel / TextureExtent, 0).rgb;
+    return float4(EncodeRgb(sampled, FitInverseWhiteScale), 1.0);
+}
 
-    if (FitInverseWhiteScale <= 0.0)
+float FitPixelYMain(FitVertex input) : SV_TARGET
+{
+    float2 texel = SourceOrigin + input.unit * SourceExtent;
+    float3 sampled = Source.SampleLevel(Bilinear, texel / TextureExtent, 0).rgb;
+    return RgbToY(EncodeRgb(sampled, FitInverseWhiteScale));
+}
+
+float2 FitPixelUvMain(float4 position : SV_POSITION) : SV_TARGET
+{
+    float2 blockMin = floor(position.xy) * 2.0;
+    float2 blockMax = blockMin + 2.0;
+    float2 destMax = DestOrigin + DestExtent;
+    if (blockMax.x <= DestOrigin.x || blockMax.y <= DestOrigin.y ||
+        blockMin.x >= destMax.x || blockMin.y >= destMax.y)
     {
-        return float4(sampled, 1.0);
+        return float2(UvOffset, UvOffset);
     }
 
-    return float4(ToneMap(sampled, FitInverseWhiteScale), 1.0);
+    float2 overlapMin = max(blockMin, DestOrigin);
+    float2 overlapMax = min(blockMax, destMax);
+    float2 sampleDest = 0.5 * (overlapMin + overlapMax);
+    float2 unit = (sampleDest - DestOrigin) / DestExtent;
+    float2 texel = SourceOrigin + unit * SourceExtent;
+    float3 sampled = Source.SampleLevel(Bilinear, texel / TextureExtent, 0).rgb;
+    return RgbToUv(EncodeRgb(sampled, FitInverseWhiteScale));
 }
 "#;
 
 const LETTERBOX_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+const NV12_LETTERBOX_Y: [f32; 4] = [16.0 / 255.0, 0.0, 0.0, 1.0];
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
@@ -129,6 +197,8 @@ struct FitParams {
     texture_extent: [f32; 2],
     inverse_white_scale: f32,
     padding: f32,
+    dest_origin: [f32; 2],
+    dest_extent: [f32; 2],
 }
 
 fn compile(entry: &CStr, target: &CStr) -> Result<ID3DBlob, String> {
@@ -198,6 +268,44 @@ pub fn target_view(
     view.ok_or_else(|| "Encoder texture view was not created".to_string())
 }
 
+#[derive(Clone)]
+pub struct Nv12TargetViews {
+    pub y: ID3D11RenderTargetView,
+    pub uv: ID3D11RenderTargetView,
+}
+
+fn typed_target_view(
+    device: &ID3D11Device,
+    target: &ID3D11Texture2D,
+    format: DXGI_FORMAT,
+    plane: &str,
+) -> Result<ID3D11RenderTargetView, String> {
+    let descriptor = D3D11_RENDER_TARGET_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 },
+        },
+    };
+    let mut view = None;
+    unsafe {
+        device
+            .CreateRenderTargetView(target, Some(&descriptor), Some(&mut view))
+            .map_err(|error| format!("Failed to view the NV12 {plane} plane: {error}"))?;
+    }
+    view.ok_or_else(|| format!("NV12 {plane} plane view was not created"))
+}
+
+pub fn nv12_target_views(
+    device: &ID3D11Device,
+    target: &ID3D11Texture2D,
+) -> Result<Nv12TargetViews, String> {
+    Ok(Nv12TargetViews {
+        y: typed_target_view(device, target, DXGI_FORMAT_R8_UNORM, "luma")?,
+        uv: typed_target_view(device, target, DXGI_FORMAT_R8G8_UNORM, "chroma")?,
+    })
+}
+
 fn transfer_view(
     device: &ID3D11Device,
     transfer: &DisplayTransfer,
@@ -244,8 +352,12 @@ fn transfer_view(
 struct CachedBytecode {
     tone_vs: Result<Vec<u8>, String>,
     tone_ps: Result<Vec<u8>, String>,
+    tone_nv12_y_ps: Result<Vec<u8>, String>,
+    tone_nv12_uv_ps: Result<Vec<u8>, String>,
     fit_vs: Result<Vec<u8>, String>,
     fit_ps: Result<Vec<u8>, String>,
+    fit_nv12_y_ps: Result<Vec<u8>, String>,
+    fit_nv12_uv_ps: Result<Vec<u8>, String>,
 }
 
 fn compile_bytes(entry: &CStr, target: &CStr) -> Result<Vec<u8>, String> {
@@ -256,46 +368,42 @@ fn compile_bytes(entry: &CStr, target: &CStr) -> Result<Vec<u8>, String> {
 static SHADER_CACHE: LazyLock<CachedBytecode> = LazyLock::new(|| CachedBytecode {
     tone_vs: compile_bytes(c"VertexMain", c"vs_5_0"),
     tone_ps: compile_bytes(c"PixelMain", c"ps_5_0"),
+    tone_nv12_y_ps: compile_bytes(c"PixelYMain", c"ps_5_0"),
+    tone_nv12_uv_ps: compile_bytes(c"PixelUvMain", c"ps_5_0"),
     fit_vs: compile_bytes(c"FitVertexMain", c"vs_5_0"),
     fit_ps: compile_bytes(c"FitPixelMain", c"ps_5_0"),
+    fit_nv12_y_ps: compile_bytes(c"FitPixelYMain", c"ps_5_0"),
+    fit_nv12_uv_ps: compile_bytes(c"FitPixelUvMain", c"ps_5_0"),
 });
 
-fn create_shaders(
+fn create_vertex_shader(
     device: &ID3D11Device,
-    is_fit: bool,
+    bytecode: Result<&[u8], &String>,
     label: &str,
-) -> Result<(ID3D11VertexShader, ID3D11PixelShader), String> {
-    let (vertex_code, pixel_code) = if is_fit {
-        (
-            SHADER_CACHE.fit_vs.as_deref(),
-            SHADER_CACHE.fit_ps.as_deref(),
-        )
-    } else {
-        (
-            SHADER_CACHE.tone_vs.as_deref(),
-            SHADER_CACHE.tone_ps.as_deref(),
-        )
-    };
-    let vertex_code = vertex_code.map_err(Clone::clone)?;
-    let pixel_code = pixel_code.map_err(Clone::clone)?;
-
+) -> Result<ID3D11VertexShader, String> {
+    let vertex_code = bytecode.map_err(Clone::clone)?;
     let mut vertex = None;
     unsafe {
         device
             .CreateVertexShader(vertex_code, None, Some(&mut vertex))
             .map_err(|error| format!("Failed to create {label} vertex shader: {error}"))?;
     }
+    vertex.ok_or_else(|| format!("The {label} vertex shader was not created"))
+}
+
+fn create_pixel_shader(
+    device: &ID3D11Device,
+    bytecode: Result<&[u8], &String>,
+    label: &str,
+) -> Result<ID3D11PixelShader, String> {
+    let pixel_code = bytecode.map_err(Clone::clone)?;
     let mut pixel = None;
     unsafe {
         device
             .CreatePixelShader(pixel_code, None, Some(&mut pixel))
             .map_err(|error| format!("Failed to create {label} pixel shader: {error}"))?;
     }
-
-    Ok((
-        vertex.ok_or_else(|| format!("The {label} vertex shader was not created"))?,
-        pixel.ok_or_else(|| format!("The {label} pixel shader was not created"))?,
-    ))
+    pixel.ok_or_else(|| format!("The {label} pixel shader was not created"))
 }
 
 fn create_constants(
@@ -337,109 +445,63 @@ unsafe fn upload_constants<T>(
     Ok(())
 }
 
+fn create_bilinear_sampler(
+    device: &ID3D11Device,
+    label: &str,
+) -> Result<ID3D11SamplerState, String> {
+    let descriptor = D3D11_SAMPLER_DESC {
+        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D11_COMPARISON_NEVER,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    };
+    let mut sampler = None;
+    unsafe {
+        device
+            .CreateSamplerState(&descriptor, Some(&mut sampler))
+            .map_err(|error| format!("Failed to create the {label} sampler: {error}"))?;
+    }
+    sampler.ok_or_else(|| format!("The {label} sampler was not created"))
+}
+
 pub struct ToneMapStage {
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
+    pixel_nv12_y: ID3D11PixelShader,
+    pixel_nv12_uv: ID3D11PixelShader,
     params: ID3D11Buffer,
     last_params: Cell<Option<Params>>,
-    transfer: ID3D11ShaderResourceView,
-    inverse_white_scale: f32,
-}
-
-impl ToneMapStage {
-    pub fn new(device: &ID3D11Device, transfer: &DisplayTransfer) -> Result<Self, String> {
-        let (vertex, pixel) = create_shaders(device, false, "tone map")?;
-
-        Ok(Self {
-            vertex,
-            pixel,
-            params: create_constants(device, std::mem::size_of::<Params>(), "tone map")?,
-            last_params: Cell::new(None),
-            transfer: transfer_view(device, transfer)?,
-            inverse_white_scale: 1.0 / transfer.white(),
-        })
-    }
-
-    pub fn run(
-        &self,
-        context: &ID3D11DeviceContext,
-        source: &ID3D11ShaderResourceView,
-        target: &ID3D11RenderTargetView,
-        offset: (u32, u32),
-        size: (u32, u32),
-    ) -> Result<(), String> {
-        let params = Params {
-            offset_x: offset.0 as i32,
-            offset_y: offset.1 as i32,
-            inverse_white_scale: self.inverse_white_scale,
-            padding: 0.0,
-        };
-
-        unsafe {
-            if self.last_params.get() != Some(params) {
-                upload_constants(context, &self.params, &params, "tone map")?;
-                self.last_params.set(Some(params));
-            }
-
-            context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
-            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: size.0 as f32,
-                Height: size.1 as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            }]));
-            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            context.IASetInputLayout(None);
-            context.VSSetShader(&self.vertex, None);
-            context.PSSetShader(&self.pixel, None);
-            context.PSSetShaderResources(0, Some(&[Some(source.clone())]));
-            context.PSSetShaderResources(1, Some(&[Some(self.transfer.clone())]));
-            context.PSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
-            context.Draw(3, 0);
-            context.PSSetShaderResources(0, Some(&[None]));
-            context.PSSetShaderResources(1, Some(&[None]));
-            context.OMSetRenderTargets(None, None);
-        }
-
-        Ok(())
-    }
-}
-
-/// Scales a captured region into a fixed-size encoder texture, letterboxing
-/// whatever does not fill it. A recorded window changes size while the video
-/// dimensions cannot, so every window frame goes through this pass.
-pub struct FitStage {
-    vertex: ID3D11VertexShader,
-    pixel: ID3D11PixelShader,
-    params: ID3D11Buffer,
-    last_params: Cell<Option<FitParams>>,
     sampler: ID3D11SamplerState,
     transfer: Option<ID3D11ShaderResourceView>,
     inverse_white_scale: f32,
 }
 
-impl FitStage {
-    pub fn new(device: &ID3D11Device, transfer: Option<&DisplayTransfer>) -> Result<Self, String> {
-        let (vertex, pixel) = create_shaders(device, true, "fit")?;
-        let descriptor = D3D11_SAMPLER_DESC {
-            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-            MaxAnisotropy: 1,
-            ComparisonFunc: D3D11_COMPARISON_NEVER,
-            MaxLOD: f32::MAX,
-            ..Default::default()
-        };
-        let mut sampler = None;
-        unsafe {
-            device
-                .CreateSamplerState(&descriptor, Some(&mut sampler))
-                .map_err(|error| format!("Failed to create the fit sampler: {error}"))?;
-        }
+impl ToneMapStage {
+    pub fn new(device: &ID3D11Device, transfer: &DisplayTransfer) -> Result<Self, String> {
+        Self::new_optional(device, Some(transfer))
+    }
 
+    pub fn new_optional(
+        device: &ID3D11Device,
+        transfer: Option<&DisplayTransfer>,
+    ) -> Result<Self, String> {
+        let vertex = create_vertex_shader(device, SHADER_CACHE.tone_vs.as_deref(), "tone map")?;
+        let pixel = create_pixel_shader(device, SHADER_CACHE.tone_ps.as_deref(), "tone map")?;
+        let pixel_nv12_y = create_pixel_shader(
+            device,
+            SHADER_CACHE.tone_nv12_y_ps.as_deref(),
+            "tone map NV12 luma",
+        )?;
+        let pixel_nv12_uv = create_pixel_shader(
+            device,
+            SHADER_CACHE.tone_nv12_uv_ps.as_deref(),
+            "tone map NV12 chroma",
+        )?;
+        let sampler = create_bilinear_sampler(device, "tone map")?;
         let (transfer, inverse_white_scale) = match transfer {
             Some(transfer) => (
                 Some(transfer_view(device, transfer)?),
@@ -451,9 +513,172 @@ impl FitStage {
         Ok(Self {
             vertex,
             pixel,
+            pixel_nv12_y,
+            pixel_nv12_uv,
+            params: create_constants(device, std::mem::size_of::<Params>(), "tone map")?,
+            last_params: Cell::new(None),
+            sampler,
+            transfer,
+            inverse_white_scale,
+        })
+    }
+
+    fn bind_common(
+        &self,
+        context: &ID3D11DeviceContext,
+        source: &ID3D11ShaderResourceView,
+        offset: (u32, u32),
+    ) -> Result<(), String> {
+        let params = Params {
+            offset_x: offset.0 as i32,
+            offset_y: offset.1 as i32,
+            inverse_white_scale: self.inverse_white_scale,
+            padding: 0.0,
+        };
+        unsafe {
+            if self.last_params.get() != Some(params) {
+                upload_constants(context, &self.params, &params, "tone map")?;
+                self.last_params.set(Some(params));
+            }
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.IASetInputLayout(None);
+            context.VSSetShader(&self.vertex, None);
+            context.PSSetShaderResources(0, Some(&[Some(source.clone())]));
+            if let Some(transfer) = &self.transfer {
+                context.PSSetShaderResources(1, Some(&[Some(transfer.clone())]));
+            }
+            context.PSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
+        }
+        Ok(())
+    }
+
+    fn unbind_common(&self, context: &ID3D11DeviceContext) {
+        unsafe {
+            context.PSSetShaderResources(0, Some(&[None]));
+            if self.transfer.is_some() {
+                context.PSSetShaderResources(1, Some(&[None]));
+            }
+            context.OMSetRenderTargets(None, None);
+        }
+    }
+
+    pub fn run(
+        &self,
+        context: &ID3D11DeviceContext,
+        source: &ID3D11ShaderResourceView,
+        target: &ID3D11RenderTargetView,
+        offset: (u32, u32),
+        size: (u32, u32),
+    ) -> Result<(), String> {
+        self.bind_common(context, source, offset)?;
+        unsafe {
+            context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: size.0 as f32,
+                Height: size.1 as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            context.PSSetShader(&self.pixel, None);
+            context.Draw(3, 0);
+        }
+        self.unbind_common(context);
+        Ok(())
+    }
+
+    pub fn run_nv12(
+        &self,
+        context: &ID3D11DeviceContext,
+        source: &ID3D11ShaderResourceView,
+        target: &Nv12TargetViews,
+        offset: (u32, u32),
+        size: (u32, u32),
+    ) -> Result<(), String> {
+        self.bind_common(context, source, offset)?;
+        unsafe {
+            context.OMSetRenderTargets(Some(&[Some(target.y.clone())]), None);
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: size.0 as f32,
+                Height: size.1 as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            context.PSSetShader(&self.pixel_nv12_y, None);
+            context.Draw(3, 0);
+
+            context.OMSetRenderTargets(Some(&[Some(target.uv.clone())]), None);
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: (size.0 / 2) as f32,
+                Height: (size.1 / 2) as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            context.PSSetShader(&self.pixel_nv12_uv, None);
+            context.Draw(3, 0);
+        }
+        self.unbind_common(context);
+        Ok(())
+    }
+}
+
+/// Scales a captured region into a fixed-size encoder texture, letterboxing
+/// whatever does not fill it. A recorded window changes size while the video
+/// dimensions cannot, so every window frame goes through this pass.
+pub struct FitStage {
+    vertex: ID3D11VertexShader,
+    fullscreen_vertex: ID3D11VertexShader,
+    pixel: ID3D11PixelShader,
+    pixel_nv12_y: ID3D11PixelShader,
+    pixel_nv12_uv: ID3D11PixelShader,
+    params: ID3D11Buffer,
+    last_params: Cell<Option<FitParams>>,
+    sampler: ID3D11SamplerState,
+    transfer: Option<ID3D11ShaderResourceView>,
+    inverse_white_scale: f32,
+}
+
+impl FitStage {
+    pub fn new(device: &ID3D11Device, transfer: Option<&DisplayTransfer>) -> Result<Self, String> {
+        let vertex = create_vertex_shader(device, SHADER_CACHE.fit_vs.as_deref(), "fit")?;
+        let fullscreen_vertex =
+            create_vertex_shader(device, SHADER_CACHE.tone_vs.as_deref(), "fit NV12 chroma")?;
+        let pixel = create_pixel_shader(device, SHADER_CACHE.fit_ps.as_deref(), "fit")?;
+        let pixel_nv12_y = create_pixel_shader(
+            device,
+            SHADER_CACHE.fit_nv12_y_ps.as_deref(),
+            "fit NV12 luma",
+        )?;
+        let pixel_nv12_uv = create_pixel_shader(
+            device,
+            SHADER_CACHE.fit_nv12_uv_ps.as_deref(),
+            "fit NV12 chroma",
+        )?;
+        let sampler = create_bilinear_sampler(device, "fit")?;
+
+        let (transfer, inverse_white_scale) = match transfer {
+            Some(transfer) => (
+                Some(transfer_view(device, transfer)?),
+                1.0 / transfer.white(),
+            ),
+            None => (None, 0.0),
+        };
+
+        Ok(Self {
+            vertex,
+            fullscreen_vertex,
+            pixel,
+            pixel_nv12_y,
+            pixel_nv12_uv,
             params: create_constants(device, std::mem::size_of::<FitParams>(), "fit")?,
             last_params: Cell::new(None),
-            sampler: sampler.ok_or("The fit sampler was not created")?,
+            sampler,
             transfer,
             inverse_white_scale,
         })
@@ -489,6 +714,51 @@ impl FitStage {
         self.run_region(context, source, target, (0, 0), content, texture, frame)
     }
 
+    pub fn run_nv12(
+        &self,
+        context: &ID3D11DeviceContext,
+        source: &ID3D11ShaderResourceView,
+        target: &Nv12TargetViews,
+        content: (u32, u32),
+        texture: (u32, u32),
+        frame: (u32, u32),
+    ) -> Result<(), String> {
+        self.run_region_nv12(context, source, target, (0, 0), content, texture, frame)
+    }
+
+    fn bind_fit_common(
+        &self,
+        context: &ID3D11DeviceContext,
+        source: &ID3D11ShaderResourceView,
+        params: FitParams,
+    ) -> Result<(), String> {
+        unsafe {
+            if self.last_params.get() != Some(params) {
+                upload_constants(context, &self.params, &params, "fit")?;
+                self.last_params.set(Some(params));
+            }
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.IASetInputLayout(None);
+            context.PSSetShaderResources(0, Some(&[Some(source.clone())]));
+            if let Some(transfer) = &self.transfer {
+                context.PSSetShaderResources(1, Some(&[Some(transfer.clone())]));
+            }
+            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            context.PSSetConstantBuffers(1, Some(&[Some(self.params.clone())]));
+        }
+        Ok(())
+    }
+
+    fn unbind_fit_common(&self, context: &ID3D11DeviceContext) {
+        unsafe {
+            context.PSSetShaderResources(0, Some(&[None]));
+            if self.transfer.is_some() {
+                context.PSSetShaderResources(1, Some(&[None]));
+            }
+            context.OMSetRenderTargets(None, None);
+        }
+    }
+
     pub fn run_region(
         &self,
         context: &ID3D11DeviceContext,
@@ -510,18 +780,16 @@ impl FitStage {
             texture_extent: [texture.0 as f32, texture.1 as f32],
             inverse_white_scale: self.inverse_white_scale,
             padding: 0.0,
+            dest_origin: [fit.x as f32, fit.y as f32],
+            dest_extent: [fit.width as f32, fit.height as f32],
         };
 
         let covers_full = fit.x <= 0.5
             && fit.y <= 0.5
             && fit.width >= frame.0 as f64 - 0.5
             && fit.height >= frame.1 as f64 - 0.5;
+        self.bind_fit_common(context, source, params)?;
         unsafe {
-            if self.last_params.get() != Some(params) {
-                upload_constants(context, &self.params, &params, "fit")?;
-                self.last_params.set(Some(params));
-            }
-
             context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
             if !covers_full {
                 context.ClearRenderTargetView(target, &LETTERBOX_COLOR);
@@ -534,23 +802,76 @@ impl FitStage {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             }]));
-            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            context.IASetInputLayout(None);
             context.VSSetShader(&self.vertex, None);
             context.PSSetShader(&self.pixel, None);
-            context.PSSetShaderResources(0, Some(&[Some(source.clone())]));
-            if let Some(transfer) = &self.transfer {
-                context.PSSetShaderResources(1, Some(&[Some(transfer.clone())]));
-            }
-            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            context.PSSetConstantBuffers(1, Some(&[Some(self.params.clone())]));
             context.Draw(3, 0);
-            context.PSSetShaderResources(0, Some(&[None]));
-            if self.transfer.is_some() {
-                context.PSSetShaderResources(1, Some(&[None]));
-            }
-            context.OMSetRenderTargets(None, None);
         }
+        self.unbind_fit_common(context);
+
+        Ok(())
+    }
+
+    pub fn run_region_nv12(
+        &self,
+        context: &ID3D11DeviceContext,
+        source: &ID3D11ShaderResourceView,
+        target: &Nv12TargetViews,
+        origin: (u32, u32),
+        content: (u32, u32),
+        texture: (u32, u32),
+        frame: (u32, u32),
+    ) -> Result<(), String> {
+        let fit = fit_rect(content, frame);
+        if fit.width <= 0.0 || fit.height <= 0.0 {
+            return Err("The captured window has no visible area".to_string());
+        }
+
+        let params = FitParams {
+            source_origin: [origin.0 as f32, origin.1 as f32],
+            source_extent: [content.0 as f32, content.1 as f32],
+            texture_extent: [texture.0 as f32, texture.1 as f32],
+            inverse_white_scale: self.inverse_white_scale,
+            padding: 0.0,
+            dest_origin: [fit.x as f32, fit.y as f32],
+            dest_extent: [fit.width as f32, fit.height as f32],
+        };
+
+        let covers_full = fit.x <= 0.5
+            && fit.y <= 0.5
+            && fit.width >= frame.0 as f64 - 0.5
+            && fit.height >= frame.1 as f64 - 0.5;
+        self.bind_fit_common(context, source, params)?;
+        unsafe {
+            context.OMSetRenderTargets(Some(&[Some(target.y.clone())]), None);
+            if !covers_full {
+                context.ClearRenderTargetView(&target.y, &NV12_LETTERBOX_Y);
+            }
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: fit.x as f32,
+                TopLeftY: fit.y as f32,
+                Width: fit.width as f32,
+                Height: fit.height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            context.VSSetShader(&self.vertex, None);
+            context.PSSetShader(&self.pixel_nv12_y, None);
+            context.Draw(3, 0);
+
+            context.OMSetRenderTargets(Some(&[Some(target.uv.clone())]), None);
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: (frame.0 / 2) as f32,
+                Height: (frame.1 / 2) as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            context.VSSetShader(&self.fullscreen_vertex, None);
+            context.PSSetShader(&self.pixel_nv12_uv, None);
+            context.Draw(3, 0);
+        }
+        self.unbind_fit_common(context);
 
         Ok(())
     }
@@ -570,7 +891,8 @@ mod gpu_tests {
         ID3D11Texture2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_SAMPLE_DESC,
     };
 
     const SOURCE_WIDTH: u32 = 4;
@@ -1023,5 +1345,272 @@ mod gpu_tests {
         }
 
         assert!(mismatches.is_empty(), "{}", mismatches.join("; "));
+    }
+
+    fn nv12_render_target(device: &ID3D11Device, width: u32, height: u32) -> ID3D11Texture2D {
+        let descriptor = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        unsafe {
+            device
+                .CreateTexture2D(&descriptor, None, Some(&mut texture))
+                .expect("nv12 target texture");
+        }
+        texture.expect("nv12 target texture")
+    }
+
+    fn read_back_nv12(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        texture: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+    ) -> (Vec<u8>, Vec<[u8; 2]>) {
+        let mut descriptor = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut descriptor) };
+        let staging_descriptor = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..descriptor
+        };
+        let mut staging = None;
+        unsafe {
+            device
+                .CreateTexture2D(&staging_descriptor, None, Some(&mut staging))
+                .expect("nv12 staging texture");
+        }
+        let staging: ID3D11Texture2D = staging.expect("nv12 staging texture");
+        let staging_resource: ID3D11Resource = staging.clone().into();
+        let source_resource: ID3D11Resource = texture.clone().into();
+        unsafe {
+            context.CopyResource(&staging_resource, &source_resource);
+            context.Flush();
+        }
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            context
+                .Map(&staging_resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("map nv12 staging");
+        }
+        let total_rows = height + height / 2;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                mapped.pData as *const u8,
+                (mapped.RowPitch * total_rows) as usize,
+            )
+        };
+        let mut y_plane = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            let row = (y * mapped.RowPitch) as usize;
+            y_plane.extend_from_slice(&bytes[row..row + width as usize]);
+        }
+        let mut uv_plane = Vec::with_capacity(((width / 2) * (height / 2)) as usize);
+        for y in 0..height / 2 {
+            let row = ((height + y) * mapped.RowPitch) as usize;
+            for x in 0..width / 2 {
+                let offset = row + (x * 2) as usize;
+                uv_plane.push([bytes[offset], bytes[offset + 1]]);
+            }
+        }
+        unsafe {
+            context.Unmap(&staging_resource, 0);
+        }
+        (y_plane, uv_plane)
+    }
+
+    fn expected_bt709_y(rgb: [u8; 3]) -> u8 {
+        let r = rgb[0] as f64 / 255.0;
+        let g = rgb[1] as f64 / 255.0;
+        let b = rgb[2] as f64 / 255.0;
+        (16.0 + 219.0 * (0.2126 * r + 0.7152 * g + 0.0722 * b))
+            .clamp(0.0, 255.0)
+            .round() as u8
+    }
+
+    fn expected_bt709_uv(rgb: [f64; 3]) -> [u8; 2] {
+        let y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        let cb = (128.0 + 224.0 * ((rgb[2] - y) / 1.8556))
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        let cr = (128.0 + 224.0 * ((rgb[0] - y) / 1.5748))
+            .clamp(0.0, 255.0)
+            .round() as u8;
+        [cb, cr]
+    }
+
+    #[test]
+    fn nv12_tone_map_matches_bt709_studio_reference() {
+        let Some((device, context)) = create_device() else {
+            eprintln!("skipping: no D3D11 WARP device available");
+            return;
+        };
+        let transfer = DisplayTransfer::from_reported_white(WHITE_SCALE);
+        let stage = ToneMapStage::new(&device, &transfer).expect("tone map stage");
+        let pixels = source_pixels();
+        let halves: Vec<u16> = pixels
+            .iter()
+            .flat_map(|pixel| pixel.iter().map(|channel| f32_to_half(*channel)))
+            .collect();
+        let source_descriptor = D3D11_TEXTURE2D_DESC {
+            Width: SOURCE_WIDTH,
+            Height: SOURCE_HEIGHT,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let initial = D3D11_SUBRESOURCE_DATA {
+            pSysMem: halves.as_ptr() as *const _,
+            SysMemPitch: SOURCE_WIDTH * 8,
+            SysMemSlicePitch: 0,
+        };
+        let mut source = None;
+        unsafe {
+            device
+                .CreateTexture2D(&source_descriptor, Some(&initial), Some(&mut source))
+                .expect("source texture");
+        }
+        let source: ID3D11Texture2D = source.expect("source texture");
+        let target = nv12_render_target(&device, CROP_WIDTH, CROP_HEIGHT);
+        let views = super::nv12_target_views(&device, &target).expect("nv12 views");
+
+        stage
+            .run_nv12(
+                &context,
+                &super::source_view(&device, &source).expect("source view"),
+                &views,
+                (CROP_X, CROP_Y),
+                (CROP_WIDTH, CROP_HEIGHT),
+            )
+            .expect("nv12 tone map");
+
+        let (y_plane, uv_plane) =
+            read_back_nv12(&device, &context, &target, CROP_WIDTH, CROP_HEIGHT);
+        let mut linear_avg = [0.0_f32; 3];
+        for y in 0..CROP_HEIGHT {
+            for x in 0..CROP_WIDTH {
+                let source_index = ((y + CROP_Y) * SOURCE_WIDTH + (x + CROP_X)) as usize;
+                let pixel = pixels[source_index];
+                let encoded = transfer.encode(pixel[0], pixel[1], pixel[2]);
+                let expected_y = expected_bt709_y(encoded);
+                let actual_y = y_plane[(y * CROP_WIDTH + x) as usize];
+                assert!(
+                    actual_y.abs_diff(expected_y) <= 1,
+                    "({x},{y}) expected Y={expected_y} got {actual_y}"
+                );
+                for channel in 0..3 {
+                    linear_avg[channel] += pixel[channel] / 4.0;
+                }
+            }
+        }
+        let encoded_avg = transfer.encode(linear_avg[0], linear_avg[1], linear_avg[2]);
+        let expected_uv = expected_bt709_uv([
+            encoded_avg[0] as f64 / 255.0,
+            encoded_avg[1] as f64 / 255.0,
+            encoded_avg[2] as f64 / 255.0,
+        ]);
+        assert!(uv_plane[0][0].abs_diff(expected_uv[0]) <= 1);
+        assert!(uv_plane[0][1].abs_diff(expected_uv[1]) <= 1);
+    }
+
+    #[test]
+    fn nv12_sdr_passthrough_matches_bt709_studio_reference() {
+        let Some((device, context)) = create_device() else {
+            eprintln!("skipping: no D3D11 WARP device available");
+            return;
+        };
+        let pixels: Vec<u8> = vec![
+            0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255,
+        ];
+        let source = bgra_texture(&device, 2, 2, &pixels);
+        let target = nv12_render_target(&device, 2, 2);
+        let stage = ToneMapStage::new_optional(&device, None).expect("sdr nv12 stage");
+        let views = super::nv12_target_views(&device, &target).expect("nv12 views");
+
+        stage
+            .run_nv12(
+                &context,
+                &super::source_view(&device, &source).expect("source view"),
+                &views,
+                (0, 0),
+                (2, 2),
+            )
+            .expect("sdr nv12 pass");
+
+        let (y_plane, uv_plane) = read_back_nv12(&device, &context, &target, 2, 2);
+        let rgbs = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
+        let mut avg = [0.0_f64; 3];
+        for (index, rgb) in rgbs.iter().enumerate() {
+            assert!(y_plane[index].abs_diff(expected_bt709_y(*rgb)) <= 1);
+            for channel in 0..3 {
+                avg[channel] += rgb[channel] as f64 / (255.0 * 4.0);
+            }
+        }
+        let expected_uv = expected_bt709_uv(avg);
+        assert!(uv_plane[0][0].abs_diff(expected_uv[0]) <= 1);
+        assert!(uv_plane[0][1].abs_diff(expected_uv[1]) <= 1);
+    }
+
+    #[test]
+    fn nv12_fit_shader_letterboxes_with_studio_black_and_exact_chroma() {
+        let Some((device, context)) = create_device() else {
+            eprintln!("skipping: no D3D11 WARP device available");
+            return;
+        };
+        let pixels: Vec<u8> = vec![
+            0, 0, 255, 255, 255, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0, 255,
+        ];
+        let source = bgra_texture(&device, 2, 2, &pixels);
+        let target = nv12_render_target(&device, 4, 2);
+        let stage = FitStage::new(&device, None).expect("fit stage");
+        let views = super::nv12_target_views(&device, &target).expect("nv12 views");
+
+        stage
+            .run_nv12(
+                &context,
+                &super::source_view(&device, &source).expect("source view"),
+                &views,
+                (2, 2),
+                (2, 2),
+                (4, 2),
+            )
+            .expect("fit nv12");
+
+        let (y_plane, uv_plane) = read_back_nv12(&device, &context, &target, 4, 2);
+        assert_eq!(y_plane[0], 16);
+        assert_eq!(y_plane[3], 16);
+        assert_eq!(y_plane[4], 16);
+        assert_eq!(y_plane[7], 16);
+        assert!(y_plane[1].abs_diff(expected_bt709_y([255, 0, 0])) <= 1);
+        assert!(y_plane[2].abs_diff(expected_bt709_y([0, 0, 255])) <= 1);
+
+        let red_uv = expected_bt709_uv([1.0, 0.0, 0.0]);
+        let blue_uv = expected_bt709_uv([0.0, 0.0, 1.0]);
+        assert!(uv_plane[0][0].abs_diff(red_uv[0]) <= 1);
+        assert!(uv_plane[0][1].abs_diff(red_uv[1]) <= 1);
+        assert!(uv_plane[1][0].abs_diff(blue_uv[0]) <= 1);
+        assert!(uv_plane[1][1].abs_diff(blue_uv[1]) <= 1);
     }
 }

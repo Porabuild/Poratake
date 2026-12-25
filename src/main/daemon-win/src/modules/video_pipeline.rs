@@ -1,8 +1,12 @@
 use super::recorder_types::{CaptureRect, RecorderError};
 use crate::display_color::DisplayTransfer;
 use crate::mf::attribute_error;
-use crate::tone_map::{FitStage, ToneMapStage, source_view, target_view};
+use crate::tone_map::{
+    FitStage, Nv12TargetViews, ToneMapStage, nv12_target_views, source_view, target_view,
+};
+use poratake_daemon_common::geometry::fit_rect;
 use std::collections::VecDeque;
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
@@ -18,12 +22,26 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Multithread, ID3D11RenderTargetView, ID3D11Resource,
-    ID3D11ShaderResourceView, ID3D11Texture2D,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_FORMAT_SUPPORT_RENDER_TARGET, D3D11_FORMAT_SUPPORT_TEXTURE2D, D3D11_SDK_VERSION,
+    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_YCbCrA,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT,
+    D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    ID3D11Multithread, ID3D11RenderTargetView, ID3D11Resource, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1,
 };
@@ -33,9 +51,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Media::MediaFoundation::{
     ICodecAPI, IMF2DBuffer, IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult,
     IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
-    MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_PRIMARIES,
-    MF_MT_YUV_MATRIX, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateTrackedSample,
-    MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+    MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
+    MFCreateTrackedSample, MFNominalRange_16_235, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+    MFVideoTransferMatrix_BT709,
 };
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -475,18 +494,19 @@ pub fn texture_resource(texture: &ID3D11Texture2D) -> Result<ID3D11Resource, Rec
     })
 }
 
-pub fn create_bgra_textures(
+fn create_encoder_textures(
     device: &ID3D11Device,
     width: u32,
     height: u32,
     count: usize,
+    format: DXGI_FORMAT,
 ) -> Result<Vec<ID3D11Texture2D>, RecorderError> {
     let descriptor = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -511,6 +531,40 @@ pub fn create_bgra_textures(
         );
     }
     Ok(textures)
+}
+
+pub fn create_bgra_textures(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    count: usize,
+) -> Result<Vec<ID3D11Texture2D>, RecorderError> {
+    create_encoder_textures(device, width, height, count, DXGI_FORMAT_B8G8R8A8_UNORM)
+}
+
+pub fn nv12_surface_supported(device: &ID3D11Device, width: u32, height: u32) -> bool {
+    if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return false;
+    }
+    let Ok(support) = (unsafe { device.CheckFormatSupport(DXGI_FORMAT_NV12) }) else {
+        return false;
+    };
+    let required = (D3D11_FORMAT_SUPPORT_TEXTURE2D.0 | D3D11_FORMAT_SUPPORT_RENDER_TARGET.0) as u32;
+    (support & required) == required
+}
+
+pub fn create_nv12_textures(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    count: usize,
+) -> Result<Vec<ID3D11Texture2D>, RecorderError> {
+    if !nv12_surface_supported(device, width, height) {
+        return Err(RecorderError::capture(
+            "Direct3D11 device does not support NV12 render target textures",
+        ));
+    }
+    create_encoder_textures(device, width, height, count, DXGI_FORMAT_NV12)
 }
 
 pub fn cached_texture_length(
@@ -593,6 +647,244 @@ pub fn create_release_callbacks(count: usize) -> (Vec<IMFAsyncCallback>, Receive
     (callbacks, receiver)
 }
 
+struct SdrVideoProcessor {
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    output_views: Vec<ID3D11VideoProcessorOutputView>,
+    input_views: BoundedViewCache<ID3D11Texture2D, ID3D11VideoProcessorInputView>,
+    output_size: (u32, u32),
+    max_input_size: (u32, u32),
+}
+
+impl SdrVideoProcessor {
+    fn new(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        targets: &[ID3D11Texture2D],
+        output_size: (u32, u32),
+        input_size: (u32, u32),
+    ) -> Option<Self> {
+        let video_device: ID3D11VideoDevice = device.cast().ok()?;
+        let video_context: ID3D11VideoContext = context.cast().ok()?;
+        let (enumerator, processor) =
+            Self::create_processor(&video_device, &video_context, output_size, input_size)?;
+        let output_views = Self::create_output_views(&video_device, &enumerator, targets)?;
+        Some(Self {
+            video_device,
+            video_context,
+            enumerator,
+            processor,
+            output_views,
+            input_views: BoundedViewCache::new(MAX_SOURCE_VIEWS),
+            output_size,
+            max_input_size: input_size,
+        })
+    }
+
+    fn create_processor(
+        video_device: &ID3D11VideoDevice,
+        video_context: &ID3D11VideoContext,
+        output_size: (u32, u32),
+        input_size: (u32, u32),
+    ) -> Option<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)> {
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputWidth: input_size.0.max(2),
+            InputHeight: input_size.1.max(2),
+            OutputWidth: output_size.0.max(2),
+            OutputHeight: output_size.1.max(2),
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+            ..Default::default()
+        };
+        let enumerator =
+            unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc) }.ok()?;
+        let input_support =
+            unsafe { enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM) }.ok()?;
+        let output_support =
+            unsafe { enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_NV12) }.ok()?;
+        if (input_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32) == 0
+            || (output_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32) == 0
+        {
+            return None;
+        }
+        let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }.ok()?;
+        unsafe {
+            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            if let Ok(context1) = video_context.cast::<ID3D11VideoContext1>() {
+                context1.VideoProcessorSetStreamColorSpace1(
+                    &processor,
+                    0,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+                context1.VideoProcessorSetOutputColorSpace1(
+                    &processor,
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                );
+            } else {
+                let input_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
+                let output_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: (1 << 2) | (1 << 4),
+                };
+                video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &input_cs);
+                video_context.VideoProcessorSetOutputColorSpace(&processor, &output_cs);
+            }
+            let black = D3D11_VIDEO_COLOR {
+                Anonymous: D3D11_VIDEO_COLOR_0 {
+                    YCbCr: D3D11_VIDEO_COLOR_YCbCrA {
+                        Y: 16.0 / 255.0,
+                        Cb: 128.0 / 255.0,
+                        Cr: 128.0 / 255.0,
+                        A: 1.0,
+                    },
+                },
+            };
+            video_context.VideoProcessorSetOutputBackgroundColor(&processor, true, &black);
+        }
+        Some((enumerator, processor))
+    }
+
+    fn create_output_views(
+        video_device: &ID3D11VideoDevice,
+        enumerator: &ID3D11VideoProcessorEnumerator,
+        targets: &[ID3D11Texture2D],
+    ) -> Option<Vec<ID3D11VideoProcessorOutputView>> {
+        let view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut views = Vec::with_capacity(targets.len());
+        for texture in targets {
+            let mut view = None;
+            unsafe {
+                video_device
+                    .CreateVideoProcessorOutputView(
+                        texture,
+                        enumerator,
+                        &view_desc,
+                        Some(&mut view),
+                    )
+                    .ok()?;
+            }
+            views.push(view?);
+        }
+        Some(views)
+    }
+
+    fn clear_input_views(&mut self) {
+        self.input_views.clear();
+    }
+
+    fn blit(
+        &mut self,
+        source: &ID3D11Texture2D,
+        source_size: (u32, u32),
+        targets: &[ID3D11Texture2D],
+        slot: usize,
+        source_rect: RECT,
+        dest_rect: RECT,
+    ) -> Result<(), String> {
+        if source_size.0 > self.max_input_size.0 || source_size.1 > self.max_input_size.1 {
+            let next_input = (
+                source_size.0.max(self.max_input_size.0),
+                source_size.1.max(self.max_input_size.1),
+            );
+            let Some((enumerator, processor)) = Self::create_processor(
+                &self.video_device,
+                &self.video_context,
+                self.output_size,
+                next_input,
+            ) else {
+                return Err("recreate video processor failed".to_string());
+            };
+            let Some(output_views) =
+                Self::create_output_views(&self.video_device, &enumerator, targets)
+            else {
+                return Err("recreate video processor output views failed".to_string());
+            };
+            self.enumerator = enumerator;
+            self.processor = processor;
+            self.output_views = output_views;
+            self.input_views.clear();
+            self.max_input_size = next_input;
+        }
+
+        let output_view = self
+            .output_views
+            .get(slot)
+            .ok_or_else(|| "missing output view".to_string())?;
+        let video_device = &self.video_device;
+        let enumerator = &self.enumerator;
+        let input_view = self.input_views.get_or_insert_with(source, || {
+            let view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
+            };
+            let mut view = None;
+            unsafe {
+                video_device
+                    .CreateVideoProcessorInputView(source, enumerator, &view_desc, Some(&mut view))
+                    .map_err(|error| format!("CreateVideoProcessorInputView failed: {error}"))?;
+            }
+            view.ok_or_else(|| "CreateVideoProcessorInputView returned null".to_string())
+        })?;
+
+        let target_rect = RECT {
+            left: 0,
+            top: 0,
+            right: self.output_size.0 as i32,
+            bottom: self.output_size.1 as i32,
+        };
+        let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: ManuallyDrop::new(Some(input_view)),
+            ..Default::default()
+        }];
+        let blit_result = unsafe {
+            self.video_context.VideoProcessorSetStreamSourceRect(
+                &self.processor,
+                0,
+                true,
+                Some(&source_rect),
+            );
+            self.video_context.VideoProcessorSetStreamDestRect(
+                &self.processor,
+                0,
+                true,
+                Some(&dest_rect),
+            );
+            self.video_context.VideoProcessorSetOutputTargetRect(
+                &self.processor,
+                true,
+                Some(&target_rect),
+            );
+            self.video_context
+                .VideoProcessorBlt(&self.processor, output_view, 0, &streams)
+        };
+        unsafe {
+            ManuallyDrop::drop(&mut streams[0].pInputSurface);
+        }
+        blit_result.map_err(|error| format!("VideoProcessorBlt failed: {error}"))
+    }
+}
+
+enum SurfaceTargets {
+    Bgra(Vec<ID3D11RenderTargetView>),
+    Nv12 {
+        views: Vec<Nv12TargetViews>,
+        video_processor: Option<SdrVideoProcessor>,
+    },
+}
+
 pub struct VideoFrameSurfacePool {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -600,8 +892,9 @@ pub struct VideoFrameSurfacePool {
     fit: Option<FitStage>,
     follows_target: bool,
     scaled_crop: bool,
+    has_transfer: bool,
     frame_size: (u32, u32),
-    target_views: Vec<ID3D11RenderTargetView>,
+    targets: SurfaceTargets,
     source_views: BoundedViewCache<ID3D11Texture2D, ID3D11ShaderResourceView>,
     textures: Vec<ID3D11Texture2D>,
     texture_lengths: Vec<Option<u32>>,
@@ -625,6 +918,7 @@ impl VideoFrameSurfacePool {
         let textures = create_bgra_textures(&device, width, height, ENCODER_TEXTURE_COUNT)?;
         let (release_callbacks, texture_releases) = create_release_callbacks(ENCODER_TEXTURE_COUNT);
         let uses_fit = follows_target || scaled_crop;
+        let has_transfer = transfer.is_some();
         let fit = match uses_fit {
             true => {
                 Some(FitStage::new(&device, transfer.as_deref()).map_err(RecorderError::capture)?)
@@ -650,8 +944,69 @@ impl VideoFrameSurfacePool {
             fit,
             follows_target,
             scaled_crop,
+            has_transfer,
             frame_size: (width, height),
-            target_views,
+            targets: SurfaceTargets::Bgra(target_views),
+            source_views: BoundedViewCache::new(MAX_SOURCE_VIEWS),
+            texture_lengths: vec![None; textures.len()],
+            textures,
+            texture_slots: TextureSlotPool::new(ENCODER_TEXTURE_COUNT),
+            texture_releases,
+            release_callbacks,
+            crop,
+        })
+    }
+
+    pub fn new_nv12(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+        crop: D3D11_BOX,
+        transfer: Option<Arc<DisplayTransfer>>,
+        follows_target: bool,
+        scaled_crop: bool,
+    ) -> Result<Self, RecorderError> {
+        let textures = create_nv12_textures(&device, width, height, ENCODER_TEXTURE_COUNT)?;
+        let (release_callbacks, texture_releases) = create_release_callbacks(ENCODER_TEXTURE_COUNT);
+        let uses_fit = follows_target || scaled_crop;
+        let has_transfer = transfer.is_some();
+        let fit = match uses_fit {
+            true => {
+                Some(FitStage::new(&device, transfer.as_deref()).map_err(RecorderError::capture)?)
+            }
+            false => None,
+        };
+        let tone_map = match uses_fit {
+            true => None,
+            false => Some(
+                ToneMapStage::new_optional(&device, transfer.as_deref())
+                    .map_err(RecorderError::capture)?,
+            ),
+        };
+        let mut views = Vec::with_capacity(textures.len());
+        for texture in &textures {
+            views.push(nv12_target_views(&device, texture).map_err(RecorderError::capture)?);
+        }
+        let input_hint = (crop.right.max(width).max(2), crop.bottom.max(height).max(2));
+        let video_processor = if !has_transfer || follows_target {
+            SdrVideoProcessor::new(&device, &context, &textures, (width, height), input_hint)
+        } else {
+            None
+        };
+        Ok(Self {
+            device,
+            context,
+            tone_map,
+            fit,
+            follows_target,
+            scaled_crop,
+            has_transfer,
+            frame_size: (width, height),
+            targets: SurfaceTargets::Nv12 {
+                views,
+                video_processor,
+            },
             source_views: BoundedViewCache::new(MAX_SOURCE_VIEWS),
             texture_lengths: vec![None; textures.len()],
             textures,
@@ -664,12 +1019,20 @@ impl VideoFrameSurfacePool {
 
     pub fn forget_source_views(&mut self) {
         self.source_views.clear();
+        if let SurfaceTargets::Nv12 {
+            video_processor: Some(processor),
+            ..
+        } = &mut self.targets
+        {
+            processor.clear_input_views();
+        }
     }
 
     pub fn set_fit_transfer(
         &mut self,
         transfer: Option<Arc<DisplayTransfer>>,
     ) -> Result<(), RecorderError> {
+        self.has_transfer = transfer.is_some();
         let Some(stage) = self.fit.as_mut() else {
             return Ok(());
         };
@@ -687,14 +1050,17 @@ impl VideoFrameSurfacePool {
             self.follows_target = false;
             return Ok(());
         }
+        self.has_transfer = transfer.is_some();
         let next_fit =
             FitStage::new(&self.device, transfer.as_deref()).map_err(RecorderError::capture)?;
-        if self.target_views.is_empty() {
+        if let SurfaceTargets::Bgra(target_views) = &mut self.targets
+            && target_views.is_empty()
+        {
             let mut views = Vec::with_capacity(self.textures.len());
             for texture in &self.textures {
                 views.push(target_view(&self.device, texture).map_err(RecorderError::capture)?);
             }
-            self.target_views = views;
+            *target_views = views;
         }
         self.fit = Some(next_fit);
         self.follows_target = true;
@@ -711,10 +1077,59 @@ impl VideoFrameSurfacePool {
     }
 
     fn shaded_target_view(&self, slot: usize) -> Result<ID3D11RenderTargetView, RecorderError> {
-        self.target_views
-            .get(slot)
-            .cloned()
-            .ok_or_else(|| RecorderError::capture("Encoder texture view is missing"))
+        match &self.targets {
+            SurfaceTargets::Bgra(views) => views
+                .get(slot)
+                .cloned()
+                .ok_or_else(|| RecorderError::capture("Encoder texture view is missing")),
+            SurfaceTargets::Nv12 { .. } => Err(RecorderError::capture(
+                "BGRA render target view requested for NV12 pool",
+            )),
+        }
+    }
+
+    fn nv12_target_view(&self, slot: usize) -> Result<Nv12TargetViews, RecorderError> {
+        match &self.targets {
+            SurfaceTargets::Nv12 { views, .. } => views
+                .get(slot)
+                .cloned()
+                .ok_or_else(|| RecorderError::capture("NV12 encoder texture view is missing")),
+            SurfaceTargets::Bgra(_) => Err(RecorderError::capture(
+                "NV12 render target view requested for BGRA pool",
+            )),
+        }
+    }
+
+    fn try_sdr_nv12_blit(
+        &mut self,
+        source: &ID3D11Texture2D,
+        source_size: (u32, u32),
+        slot: usize,
+        source_rect: RECT,
+        dest_rect: RECT,
+    ) -> bool {
+        if self.has_transfer {
+            return false;
+        }
+        let SurfaceTargets::Nv12 {
+            video_processor, ..
+        } = &mut self.targets
+        else {
+            return false;
+        };
+        let Some(processor) = video_processor.as_mut() else {
+            return false;
+        };
+        processor
+            .blit(
+                source,
+                source_size,
+                &self.textures,
+                slot,
+                source_rect,
+                dest_rect,
+            )
+            .is_ok()
     }
 
     fn tone_map_frame(
@@ -742,6 +1157,54 @@ impl VideoFrameSurfacePool {
             .map_err(RecorderError::capture)
     }
 
+    fn convert_crop_nv12(
+        &mut self,
+        source: &ID3D11Texture2D,
+        slot: usize,
+    ) -> Result<(), RecorderError> {
+        let mut descriptor = D3D11_TEXTURE2D_DESC::default();
+        unsafe { source.GetDesc(&mut descriptor) };
+        let source_rect = RECT {
+            left: self.crop.left as i32,
+            top: self.crop.top as i32,
+            right: self.crop.right as i32,
+            bottom: self.crop.bottom as i32,
+        };
+        let dest_rect = RECT {
+            left: 0,
+            top: 0,
+            right: self.frame_size.0 as i32,
+            bottom: self.frame_size.1 as i32,
+        };
+        if self.try_sdr_nv12_blit(
+            source,
+            (descriptor.Width, descriptor.Height),
+            slot,
+            source_rect,
+            dest_rect,
+        ) {
+            return Ok(());
+        }
+        let view = self.cached_source_view(source)?;
+        let target = self.nv12_target_view(slot)?;
+        let stage = self
+            .tone_map
+            .as_ref()
+            .ok_or_else(|| RecorderError::capture("NV12 conversion stage is not enabled"))?;
+        stage
+            .run_nv12(
+                &self.context,
+                &view,
+                &target,
+                (self.crop.left, self.crop.top),
+                (
+                    self.crop.right - self.crop.left,
+                    self.crop.bottom - self.crop.top,
+                ),
+            )
+            .map_err(RecorderError::capture)
+    }
+
     fn fit_frame(
         &mut self,
         source: &ID3D11Texture2D,
@@ -754,6 +1217,48 @@ impl VideoFrameSurfacePool {
             (content.Width.max(0) as u32).min(descriptor.Width),
             (content.Height.max(0) as u32).min(descriptor.Height),
         );
+        if matches!(self.targets, SurfaceTargets::Nv12 { .. }) {
+            let fit = fit_rect(visible, self.frame_size);
+            if fit.width > 0.0 && fit.height > 0.0 {
+                let source_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: visible.0 as i32,
+                    bottom: visible.1 as i32,
+                };
+                let dest_rect = RECT {
+                    left: fit.x.round() as i32,
+                    top: fit.y.round() as i32,
+                    right: (fit.x + fit.width).round() as i32,
+                    bottom: (fit.y + fit.height).round() as i32,
+                };
+                if self.try_sdr_nv12_blit(
+                    source,
+                    (descriptor.Width, descriptor.Height),
+                    slot,
+                    source_rect,
+                    dest_rect,
+                ) {
+                    return Ok(());
+                }
+            }
+            let view = self.cached_source_view(source)?;
+            let target = self.nv12_target_view(slot)?;
+            let stage = self
+                .fit
+                .as_ref()
+                .ok_or_else(|| RecorderError::capture("Window scaling is not enabled"))?;
+            return stage
+                .run_nv12(
+                    &self.context,
+                    &view,
+                    &target,
+                    visible,
+                    (descriptor.Width, descriptor.Height),
+                    self.frame_size,
+                )
+                .map_err(RecorderError::capture);
+        }
         let view = self.cached_source_view(source)?;
         let target = self.shaded_target_view(slot)?;
         let stage = self
@@ -779,6 +1284,53 @@ impl VideoFrameSurfacePool {
     ) -> Result<(), RecorderError> {
         let mut descriptor = D3D11_TEXTURE2D_DESC::default();
         unsafe { source.GetDesc(&mut descriptor) };
+        let content = (
+            self.crop.right - self.crop.left,
+            self.crop.bottom - self.crop.top,
+        );
+        if matches!(self.targets, SurfaceTargets::Nv12 { .. }) {
+            let fit = fit_rect(content, self.frame_size);
+            if fit.width > 0.0 && fit.height > 0.0 {
+                let source_rect = RECT {
+                    left: self.crop.left as i32,
+                    top: self.crop.top as i32,
+                    right: self.crop.right as i32,
+                    bottom: self.crop.bottom as i32,
+                };
+                let dest_rect = RECT {
+                    left: fit.x.round() as i32,
+                    top: fit.y.round() as i32,
+                    right: (fit.x + fit.width).round() as i32,
+                    bottom: (fit.y + fit.height).round() as i32,
+                };
+                if self.try_sdr_nv12_blit(
+                    source,
+                    (descriptor.Width, descriptor.Height),
+                    slot,
+                    source_rect,
+                    dest_rect,
+                ) {
+                    return Ok(());
+                }
+            }
+            let view = self.cached_source_view(source)?;
+            let target = self.nv12_target_view(slot)?;
+            let stage = self
+                .fit
+                .as_ref()
+                .ok_or_else(|| RecorderError::capture("Output scaling is not enabled"))?;
+            return stage
+                .run_region_nv12(
+                    &self.context,
+                    &view,
+                    &target,
+                    (self.crop.left, self.crop.top),
+                    content,
+                    (descriptor.Width, descriptor.Height),
+                    self.frame_size,
+                )
+                .map_err(RecorderError::capture);
+        }
         let view = self.cached_source_view(source)?;
         let target = self.shaded_target_view(slot)?;
         let stage = self
@@ -791,10 +1343,7 @@ impl VideoFrameSurfacePool {
                 &view,
                 &target,
                 (self.crop.left, self.crop.top),
-                (
-                    self.crop.right - self.crop.left,
-                    self.crop.bottom - self.crop.top,
-                ),
+                content,
                 (descriptor.Width, descriptor.Height),
                 self.frame_size,
             )
@@ -845,15 +1394,18 @@ impl VideoFrameSurfacePool {
             let source: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(|error| {
                 RecorderError::capture(format!("Failed to access captured D3D11 texture: {error}"))
             })?;
+            let is_nv12 = matches!(self.targets, SurfaceTargets::Nv12 { .. });
             match (
                 self.follows_target,
                 self.scaled_crop,
+                is_nv12,
                 self.tone_map.is_some(),
             ) {
-                (true, _, _) => self.fit_frame(&source, content, slot)?,
-                (false, true, _) => self.fit_crop_frame(&source, slot)?,
-                (false, false, true) => self.tone_map_frame(&source, slot)?,
-                (false, false, false) => {
+                (true, _, _, _) => self.fit_frame(&source, content, slot)?,
+                (false, true, _, _) => self.fit_crop_frame(&source, slot)?,
+                (false, false, true, _) => self.convert_crop_nv12(&source, slot)?,
+                (false, false, false, true) => self.tone_map_frame(&source, slot)?,
+                (false, false, false, false) => {
                     let source_resource = texture_resource(&source)?;
                     let target_resource = texture_resource(&self.textures[slot])?;
                     unsafe {
@@ -910,7 +1462,16 @@ impl VideoFrameSurfacePool {
     pub fn release_media_resources(&mut self) {
         self.release_callbacks.clear();
         self.source_views.clear();
-        self.target_views.clear();
+        match &mut self.targets {
+            SurfaceTargets::Bgra(views) => views.clear(),
+            SurfaceTargets::Nv12 {
+                views,
+                video_processor,
+            } => {
+                video_processor.take();
+                views.clear();
+            }
+        }
         self.textures.clear();
         self.fit.take();
         self.tone_map.take();
@@ -957,6 +1518,13 @@ pub fn apply_bt709_colorimetry(media_type: &IMFMediaType) {
         let _ = media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
         let _ = media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
         let _ = media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+    }
+}
+
+pub fn apply_bt709_nv12_colorimetry(media_type: &IMFMediaType) {
+    apply_bt709_colorimetry(media_type);
+    unsafe {
+        let _ = media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
     }
 }
 
@@ -1101,6 +1669,10 @@ fn release_slot_on_err<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SUBRESOURCE_DATA,
+        D3D11_USAGE_STAGING,
+    };
 
     #[test]
     fn release_slot_on_err_returns_slot_only_when_operation_fails() {
@@ -1114,5 +1686,136 @@ mod tests {
             release_slot_on_err(&mut slots, slot, Err(RecorderError::capture("boom")));
         assert!(err.is_err());
         assert_eq!(slots.acquire(), Some(slot));
+    }
+
+    #[test]
+    fn sdr_video_processor_converts_bgra_to_bt709_studio_nv12_and_letterboxes() {
+        let Ok((device, context)) = create_d3d_device_with_fallback(None) else {
+            eprintln!("skipping: no D3D11 device available");
+            return;
+        };
+        if !nv12_surface_supported(&device, 128, 64) {
+            eprintln!("skipping: NV12 render target not supported");
+            return;
+        }
+        let targets = create_nv12_textures(&device, 128, 64, 1).expect("nv12 target");
+        let Some(mut processor) =
+            SdrVideoProcessor::new(&device, &context, &targets, (128, 64), (64, 64))
+        else {
+            eprintln!("skipping: D3D11 video processor unavailable");
+            return;
+        };
+
+        let mut pixels = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64 {
+            for x in 0..64 {
+                let bgra = match (x < 32, y < 32) {
+                    (true, true) => [0_u8, 0, 255, 255],
+                    (false, true) => [0, 255, 0, 255],
+                    (true, false) => [255, 0, 0, 255],
+                    (false, false) => [255, 255, 255, 255],
+                };
+                pixels.extend_from_slice(&bgra);
+            }
+        }
+        let src_desc = D3D11_TEXTURE2D_DESC {
+            Width: 64,
+            Height: 64,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let initial = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(),
+            SysMemPitch: 64 * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut source = None;
+        unsafe {
+            device
+                .CreateTexture2D(&src_desc, Some(&initial), Some(&mut source))
+                .expect("bgra source");
+        }
+        let source = source.expect("bgra source");
+
+        processor
+            .blit(
+                &source,
+                (64, 64),
+                &targets,
+                0,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 64,
+                    bottom: 64,
+                },
+                RECT {
+                    left: 32,
+                    top: 0,
+                    right: 96,
+                    bottom: 64,
+                },
+            )
+            .expect("video processor blit");
+
+        let mut target_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { targets[0].GetDesc(&mut target_desc) };
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..target_desc
+        };
+        let mut staging = None;
+        unsafe {
+            device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .expect("staging");
+        }
+        let staging = staging.expect("staging");
+        let staging_res: ID3D11Resource = staging.clone().into();
+        let target_res: ID3D11Resource = targets[0].clone().into();
+        unsafe {
+            context.CopyResource(&staging_res, &target_res);
+            context.Flush();
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            context
+                .Map(&staging_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("map");
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(mapped.pData as *const u8, (mapped.RowPitch * 96) as usize)
+        };
+        let y_at = |x: u32, y: u32| bytes[(y * mapped.RowPitch + x) as usize];
+        let uv_at = |ux: u32, uy: u32| {
+            let off = ((64 + uy) * mapped.RowPitch + ux * 2) as usize;
+            [bytes[off], bytes[off + 1]]
+        };
+
+        assert_eq!(y_at(8, 8), 16);
+        assert_eq!(y_at(120, 56), 16);
+        assert_eq!(uv_at(4, 4), [128, 128]);
+        assert_eq!(uv_at(60, 28), [128, 128]);
+        assert!(y_at(48, 16).abs_diff(63) <= 2, "red Y={}", y_at(48, 16));
+        assert!(y_at(80, 16).abs_diff(173) <= 2, "green Y={}", y_at(80, 16));
+        assert!(y_at(48, 48).abs_diff(32) <= 2, "blue Y={}", y_at(48, 48));
+        assert!(y_at(80, 48).abs_diff(235) <= 2, "white Y={}", y_at(80, 48));
+        let white_uv = uv_at(40, 24);
+        assert!(white_uv[0].abs_diff(128) <= 2 && white_uv[1].abs_diff(128) <= 2);
+
+        unsafe {
+            context.Unmap(&staging_res, 0);
+        }
     }
 }

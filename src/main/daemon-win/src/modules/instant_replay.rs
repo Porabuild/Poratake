@@ -11,9 +11,10 @@ use super::screen_capture::{
     MonitorTarget, WindowsCapture, effective_frame_rate, enumerate_monitors, frame_time,
 };
 use super::video_pipeline::{
-    VideoFrameSurfacePool, VideoTimeline, apply_bt709_colorimetry, apply_h264_profile_and_level,
-    codec_api_for_stream, create_d3d_device, create_dxgi_device_manager,
-    effective_video_bitrate_for_codec, mf_attribute_error,
+    VideoFrameSurfacePool, VideoTimeline, apply_bt709_colorimetry, apply_bt709_nv12_colorimetry,
+    apply_h264_profile_and_level, codec_api_for_stream, create_d3d_device,
+    create_dxgi_device_manager, effective_video_bitrate_for_codec, mf_attribute_error,
+    nv12_surface_supported,
 };
 use crate::display_color::DisplayTransfer;
 use crate::encoder_writer::EncoderWriter;
@@ -58,8 +59,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFAudioFormat_PCM, MFBYTESTREAM_IS_WRITABLE, MFBYTESTREAM_SEEK_ORIGIN, MFCreateAsyncResult,
     MFCreateFMPEG4MediaSink, MFCreateMediaType, MFCreateSinkWriterFromMediaSink, MFGetSystemTime,
     MFInvokeCallback, MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_ARGB32,
-    eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR, msoBegin,
-    msoCurrent,
+    MFVideoFormat_NV12, eAVEncCommonRateControlMode_Quality,
+    eAVEncCommonRateControlMode_UnconstrainedVBR, msoBegin, msoCurrent,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
@@ -2036,6 +2037,7 @@ struct OpenedWriter {
     muxer: Option<HevcMuxer>,
     video_stream_index: u32,
     audio_stream_index: Option<u32>,
+    input_is_nv12: bool,
 }
 
 struct ReplayEncoder {
@@ -2094,6 +2096,7 @@ impl ReplayEncoder {
         let candidates =
             resolve_codec_candidates(&config.codec, &capabilities, (config.width, config.height));
         let manager = create_dxgi_device_manager(&device)?;
+        let prefer_nv12 = nv12_surface_supported(&device, config.width, config.height);
 
         let mut opened = None;
         let mut last_error = None;
@@ -2119,6 +2122,7 @@ impl ReplayEncoder {
                 &manager,
                 candidate,
                 candidate_hardware,
+                prefer_nv12,
                 config,
                 bitrate,
             ) {
@@ -2137,16 +2141,29 @@ impl ReplayEncoder {
             })
         })?;
 
-        let surfaces = VideoFrameSurfacePool::new(
-            device,
-            context,
-            config.width,
-            config.height,
-            crop,
-            transfer,
-            follows_window,
-            scaled_crop,
-        )?;
+        let surfaces = if opened.input_is_nv12 {
+            VideoFrameSurfacePool::new_nv12(
+                device,
+                context,
+                config.width,
+                config.height,
+                crop,
+                transfer,
+                follows_window,
+                scaled_crop,
+            )?
+        } else {
+            VideoFrameSurfacePool::new(
+                device,
+                context,
+                config.width,
+                config.height,
+                crop,
+                transfer,
+                follows_window,
+                scaled_crop,
+            )?
+        };
 
         let codec_api = codec_api_for_stream(&opened.writer, opened.video_stream_index);
         Ok(Self {
@@ -2329,6 +2346,7 @@ fn open_fmp4_sink_writer(
     manager: &IMFDXGIDeviceManager,
     codec: WindowsVideoCodec,
     hardware: bool,
+    prefer_nv12: bool,
     config: &ReplayEncoderConfig,
     bitrate: u32,
 ) -> Result<OpenedWriter, RecorderError> {
@@ -2393,29 +2411,6 @@ fn open_fmp4_sink_writer(
             ))
         })?;
 
-    let video_input_type = create_video_type(
-        MFVideoFormat_ARGB32,
-        config.width,
-        config.height,
-        config.frame_rate,
-        1,
-        None,
-    )?;
-    unsafe {
-        video_input_type
-            .SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1)
-            .map_err(mf_attribute_error)?;
-        video_input_type
-            .SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)
-            .map_err(mf_attribute_error)?;
-        video_input_type
-            .SetUINT32(
-                &MF_MT_SAMPLE_SIZE,
-                config.width.saturating_mul(config.height).saturating_mul(4),
-            )
-            .map_err(mf_attribute_error)?;
-    }
-
     let tuned_params = hardware
         .then(|| {
             build_replay_encoding_parameters(
@@ -2435,38 +2430,37 @@ fn open_fmp4_sink_writer(
         false,
     )?;
     let gop_params = build_replay_encoding_parameters(gop_frames, None, None, false, false)?;
-    let input_result = unsafe {
-        match tuned_params.as_ref() {
-            Some(tuned) => writer
-                .SetInputMediaType(video_stream_index, &video_input_type, Some(tuned))
-                .or_else(|_| {
-                    writer.SetInputMediaType(
-                        video_stream_index,
-                        &video_input_type,
-                        Some(&full_params),
-                    )
-                }),
-            None => {
-                writer.SetInputMediaType(video_stream_index, &video_input_type, Some(&full_params))
-            }
-        }
-        .or_else(|_| {
-            writer.SetInputMediaType(video_stream_index, &video_input_type, Some(&gop_params))
-        })
-        .or_else(|_| {
-            writer.SetInputMediaType(
-                video_stream_index,
-                &video_input_type,
-                None::<&IMFAttributes>,
-            )
-        })
+    let input_is_nv12 = if prefer_nv12
+        && configure_replay_video_input(
+            &writer,
+            video_stream_index,
+            config,
+            true,
+            tuned_params.as_ref(),
+            &full_params,
+            &gop_params,
+        )
+        .is_ok()
+    {
+        true
+    } else {
+        configure_replay_video_input(
+            &writer,
+            video_stream_index,
+            config,
+            false,
+            tuned_params.as_ref(),
+            &full_params,
+            &gop_params,
+        )
+        .map_err(|error| {
+            RecorderError::capture(format!(
+                "Failed to configure {} replay video input: {error}",
+                codec.display_name()
+            ))
+        })?;
+        false
     };
-    input_result.map_err(|error| {
-        RecorderError::capture(format!(
-            "Failed to configure {} replay video input: {error}",
-            codec.display_name()
-        ))
-    })?;
 
     if hardware {
         apply_replay_low_load_codec_api(&writer, video_stream_index);
@@ -2508,7 +2502,72 @@ fn open_fmp4_sink_writer(
         muxer,
         video_stream_index,
         audio_stream_index,
+        input_is_nv12,
     })
+}
+
+fn configure_replay_video_input(
+    writer: &IMFSinkWriter,
+    video_stream_index: u32,
+    config: &ReplayEncoderConfig,
+    use_nv12: bool,
+    tuned_params: Option<&IMFAttributes>,
+    full_params: &IMFAttributes,
+    gop_params: &IMFAttributes,
+) -> Result<(), windows::core::Error> {
+    let subtype = if use_nv12 {
+        MFVideoFormat_NV12
+    } else {
+        MFVideoFormat_ARGB32
+    };
+    let sample_size = if use_nv12 {
+        config.width.saturating_mul(config.height).saturating_mul(3) / 2
+    } else {
+        config.width.saturating_mul(config.height).saturating_mul(4)
+    };
+    let video_input_type = create_video_type(
+        subtype,
+        config.width,
+        config.height,
+        config.frame_rate,
+        1,
+        None,
+    )
+    .map_err(|_| windows::core::Error::from_hresult(E_FAIL))?;
+    unsafe {
+        video_input_type.SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1)?;
+        video_input_type.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+        video_input_type.SetUINT32(&MF_MT_SAMPLE_SIZE, sample_size)?;
+    }
+    if use_nv12 {
+        apply_bt709_nv12_colorimetry(&video_input_type);
+    }
+    unsafe {
+        match tuned_params {
+            Some(tuned) => writer
+                .SetInputMediaType(video_stream_index, &video_input_type, Some(tuned))
+                .or_else(|_| {
+                    writer.SetInputMediaType(
+                        video_stream_index,
+                        &video_input_type,
+                        Some(full_params),
+                    )
+                }),
+            None => {
+                writer.SetInputMediaType(video_stream_index, &video_input_type, Some(full_params))
+            }
+        }
+        .or_else(|_| {
+            writer.SetInputMediaType(video_stream_index, &video_input_type, Some(gop_params))
+        })
+        .or_else(|_| {
+            writer.SetInputMediaType(
+                video_stream_index,
+                &video_input_type,
+                None::<&IMFAttributes>,
+            )
+        })
+    }
 }
 
 pub(super) fn create_fmp4_sink(
