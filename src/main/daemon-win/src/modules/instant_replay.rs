@@ -44,11 +44,12 @@ use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, E_POINTER, HWND, POINT};
 use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Device, ID3D11DeviceContext};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMFAsyncCallback, IMFAsyncResult, IMFAttributes,
-    IMFByteStream, IMFByteStream_Impl, IMFDXGIDeviceManager, IMFMediaSink, IMFMediaType, IMFSample,
-    IMFSinkWriter, MF_MPEG4SINK_MIN_FRAGMENT_DURATION, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
+    CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonQualityVsSpeed,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+    ICodecAPI, IMFAsyncCallback, IMFAsyncResult, IMFAttributes, IMFByteStream, IMFByteStream_Impl,
+    IMFDXGIDeviceManager, IMFMediaSink, IMFMediaType, IMFSample, IMFSinkWriter,
+    MF_MPEG4SINK_MIN_FRAGMENT_DURATION, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
     MF_MT_AAC_PAYLOAD_TYPE, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
     MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_FIXED_SIZE_SAMPLES, MF_MT_MAJOR_TYPE,
@@ -72,6 +73,7 @@ const AAC_BIT_RATE: u32 = 192_000;
 const AAC_BITS_PER_SAMPLE: u32 = 16;
 const AAC_BLOCK_ALIGN: u32 = AAC_CHANNELS * AAC_BITS_PER_SAMPLE / 8;
 const REPLAY_GOP_SECONDS: u32 = 2;
+const REPLAY_HARDWARE_QUALITY_VS_SPEED: u32 = 0;
 use super::video_pipeline::HNS_PER_SECOND_I64 as HNS_PER_SECOND;
 const KEYFRAME_INTERVAL_HNS: i64 = REPLAY_GOP_SECONDS as i64 * HNS_PER_SECOND;
 const IDLE_FRAME_INTERVAL_HNS: i64 = HNS_PER_SECOND / 2;
@@ -1983,10 +1985,20 @@ impl ReplayEncoder {
                 config.quality_preset.as_deref(),
                 config.bitrate_kbps,
             );
+            let candidate_hardware = capabilities
+                .iter()
+                .any(|cap| cap.codec == candidate.as_str() && cap.hardware);
             let byte_stream: IMFByteStream = ReplayRingByteStream::new(ring.clone()).into();
-            match open_fmp4_sink_writer(&byte_stream, &manager, candidate, config, bitrate) {
+            match open_fmp4_sink_writer(
+                &byte_stream,
+                &manager,
+                candidate,
+                candidate_hardware,
+                config,
+                bitrate,
+            ) {
                 Ok(writer) => {
-                    opened = Some((byte_stream, writer, candidate));
+                    opened = Some((byte_stream, writer, candidate, candidate_hardware));
                     break;
                 }
                 Err(error) => {
@@ -1994,14 +2006,11 @@ impl ReplayEncoder {
                 }
             }
         }
-        let (byte_stream, opened, active_codec) = opened.ok_or_else(|| {
+        let (byte_stream, opened, active_codec, hardware) = opened.ok_or_else(|| {
             last_error.unwrap_or_else(|| {
                 RecorderError::capture("No fMP4 video encoder could be initialized")
             })
         })?;
-        let hardware = capabilities
-            .iter()
-            .any(|cap| cap.codec == active_codec.as_str() && cap.hardware);
 
         let surfaces = VideoFrameSurfacePool::new(
             device,
@@ -2194,6 +2203,7 @@ fn open_fmp4_sink_writer(
     byte_stream: &IMFByteStream,
     manager: &IMFDXGIDeviceManager,
     codec: WindowsVideoCodec,
+    hardware: bool,
     config: &ReplayEncoderConfig,
     bitrate: u32,
 ) -> Result<OpenedWriter, RecorderError> {
@@ -2281,26 +2291,50 @@ fn open_fmp4_sink_writer(
             .map_err(mf_attribute_error)?;
     }
 
+    let tuned_params = hardware
+        .then(|| {
+            build_replay_encoding_parameters(
+                gop_frames,
+                config.bitrate_kbps,
+                config.quality_level,
+                true,
+                true,
+            )
+        })
+        .transpose()?;
     let full_params = build_replay_encoding_parameters(
         gop_frames,
         config.bitrate_kbps,
         config.quality_level,
         true,
+        false,
     )?;
-    let gop_params = build_replay_encoding_parameters(gop_frames, None, None, false)?;
+    let gop_params = build_replay_encoding_parameters(gop_frames, None, None, false, false)?;
     let input_result = unsafe {
-        writer
-            .SetInputMediaType(video_stream_index, &video_input_type, Some(&full_params))
-            .or_else(|_| {
-                writer.SetInputMediaType(video_stream_index, &video_input_type, Some(&gop_params))
-            })
-            .or_else(|_| {
-                writer.SetInputMediaType(
-                    video_stream_index,
-                    &video_input_type,
-                    None::<&IMFAttributes>,
-                )
-            })
+        match tuned_params.as_ref() {
+            Some(tuned) => writer
+                .SetInputMediaType(video_stream_index, &video_input_type, Some(tuned))
+                .or_else(|_| {
+                    writer.SetInputMediaType(
+                        video_stream_index,
+                        &video_input_type,
+                        Some(&full_params),
+                    )
+                }),
+            None => {
+                writer.SetInputMediaType(video_stream_index, &video_input_type, Some(&full_params))
+            }
+        }
+        .or_else(|_| {
+            writer.SetInputMediaType(video_stream_index, &video_input_type, Some(&gop_params))
+        })
+        .or_else(|_| {
+            writer.SetInputMediaType(
+                video_stream_index,
+                &video_input_type,
+                None::<&IMFAttributes>,
+            )
+        })
     };
     input_result.map_err(|error| {
         RecorderError::capture(format!(
@@ -2308,6 +2342,10 @@ fn open_fmp4_sink_writer(
             codec.display_name()
         ))
     })?;
+
+    if hardware {
+        apply_replay_low_load_codec_api(&writer, video_stream_index);
+    }
 
     if let Some(audio_index) = muxed_audio_index {
         set_pcm_input(&writer, audio_index)?;
@@ -2410,13 +2448,27 @@ fn resolve_sink_stream_indices(
     Ok((video_index, audio_index))
 }
 
+fn apply_replay_low_load_codec_api(writer: &IMFSinkWriter, video_stream_index: u32) {
+    let Some(codec_api) = codec_api_for_stream(writer, video_stream_index) else {
+        return;
+    };
+    unsafe {
+        let _ = codec_api.SetValue(
+            &CODECAPI_AVEncCommonQualityVsSpeed,
+            &VARIANT::from(REPLAY_HARDWARE_QUALITY_VS_SPEED),
+        );
+        let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(1_u32));
+    }
+}
+
 fn build_replay_encoding_parameters(
     gop_frames: u32,
     bitrate_kbps: Option<u32>,
     quality_level: Option<u32>,
     include_b_frames_and_quality: bool,
+    low_load_hardware: bool,
 ) -> Result<IMFAttributes, RecorderError> {
-    let attributes = create_attributes(4)?;
+    let attributes = create_attributes(6)?;
     unsafe {
         attributes
             .SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop_frames)
@@ -2446,6 +2498,17 @@ fn build_replay_encoding_parameters(
                     )
                     .map_err(mf_attribute_error)?;
             }
+        }
+        if low_load_hardware {
+            attributes
+                .SetUINT32(
+                    &CODECAPI_AVEncCommonQualityVsSpeed,
+                    REPLAY_HARDWARE_QUALITY_VS_SPEED,
+                )
+                .map_err(mf_attribute_error)?;
+            attributes
+                .SetUINT32(&CODECAPI_AVLowLatencyMode, 1)
+                .map_err(mf_attribute_error)?;
         }
     }
     Ok(attributes)
@@ -2567,7 +2630,7 @@ mod tests {
         retain_media_foundation().expect("Media Foundation");
         let rate_control = |bitrate_kbps, quality_level| {
             let parameters =
-                build_replay_encoding_parameters(240, bitrate_kbps, quality_level, true)
+                build_replay_encoding_parameters(240, bitrate_kbps, quality_level, true, false)
                     .expect("encoding parameters");
             unsafe { parameters.GetUINT32(&CODECAPI_AVEncCommonRateControlMode) }.ok()
         };
@@ -2580,6 +2643,32 @@ mod tests {
             Some(eAVEncCommonRateControlMode_Quality.0 as u32)
         );
         assert_eq!(rate_control(None, None), None);
+    }
+
+    #[test]
+    fn replay_hardware_encoding_sets_low_load_speed_and_latency_without_changing_rate_control() {
+        retain_media_foundation().expect("Media Foundation");
+        let hw = build_replay_encoding_parameters(120, Some(15_000), None, true, true)
+            .expect("hardware encoding parameters");
+        let sw = build_replay_encoding_parameters(120, Some(15_000), None, true, false)
+            .expect("software encoding parameters");
+        unsafe {
+            assert_eq!(
+                hw.GetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed).ok(),
+                Some(REPLAY_HARDWARE_QUALITY_VS_SPEED)
+            );
+            assert_eq!(hw.GetUINT32(&CODECAPI_AVLowLatencyMode).ok(), Some(1));
+            assert_eq!(
+                hw.GetUINT32(&CODECAPI_AVEncCommonRateControlMode).ok(),
+                Some(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32)
+            );
+            assert_eq!(
+                hw.GetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount).ok(),
+                Some(0)
+            );
+            assert_eq!(sw.GetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed).ok(), None);
+            assert_eq!(sw.GetUINT32(&CODECAPI_AVLowLatencyMode).ok(), None);
+        }
     }
 
     fn make_request(method: &str, params: Option<HashMap<String, serde_json::Value>>) -> Request {
