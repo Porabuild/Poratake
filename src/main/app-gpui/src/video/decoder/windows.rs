@@ -11,6 +11,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+#[cfg(test)]
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::VT_I8;
 
@@ -62,10 +63,9 @@ pub fn run(
     info_tx: smol::channel::Sender<Option<VideoInfo>>,
 ) {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com = crate::video::ComGuard::init();
         if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
             let _ = info_tx.try_send(None);
-            CoUninitialize();
             return;
         }
 
@@ -75,7 +75,6 @@ pub fn run(
         else {
             let _ = info_tx.try_send(None);
             let _ = MFShutdown();
-            CoUninitialize();
             return;
         };
 
@@ -83,11 +82,11 @@ pub fn run(
         if !info.is_valid() {
             drop(reader);
             let _ = MFShutdown();
-            CoUninitialize();
             return;
         }
 
         let mut cursor = DecodeCursor {
+            stream_start: None,
             current: initial_frame,
             next: None,
             lookahead: std::collections::VecDeque::new(),
@@ -193,7 +192,6 @@ pub fn run(
 
         drop(reader);
         let _ = MFShutdown();
-        CoUninitialize();
     }
 }
 
@@ -561,16 +559,23 @@ struct TimedFrame {
 
 #[derive(Default)]
 struct DecodeCursor {
+    stream_start: Option<i64>,
     current: Option<TimedFrame>,
     next: Option<TimedFrame>,
     lookahead: std::collections::VecDeque<TimedFrame>,
 }
 
 impl DecodeCursor {
+    fn effective_position(&self, position: i64) -> i64 {
+        self.stream_start
+            .map_or(position, |floor| position.max(floor))
+    }
+
     fn needs_seek(&self, position: i64) -> bool {
+        let target = self.effective_position(position);
         self.current.as_ref().is_none_or(|current| {
-            position < current.timestamp
-                || position.saturating_sub(current.timestamp) > FORWARD_SEEK_THRESHOLD_HNS
+            target < current.timestamp
+                || target.saturating_sub(current.timestamp) > FORWARD_SEEK_THRESHOLD_HNS
         })
     }
 
@@ -639,19 +644,28 @@ unsafe fn read_frame(
 ) -> Option<DecodedFrame> {
     const TIMESTAMP_TOLERANCE: i64 = 100;
     let position = (bounded_time(time, info) * UNITS_PER_SECOND).round() as i64;
+    let mut effective = cursor.effective_position(position);
+    let mut seeked_to_start = false;
     if cursor.needs_seek(position) {
-        set_reader_position(reader, position)?;
+        let seek_target = if cursor.stream_start.is_some_and(|floor| position <= floor) {
+            seeked_to_start = true;
+            0
+        } else {
+            seeked_to_start = position == 0;
+            effective
+        };
+        set_reader_position(reader, seek_target)?;
         cursor.clear();
     }
 
-    cursor.drain_lookahead(position, TIMESTAMP_TOLERANCE);
+    cursor.drain_lookahead(effective, TIMESTAMP_TOLERANCE);
     if cursor
         .next
         .as_ref()
-        .is_some_and(|next| next.timestamp > position.saturating_add(TIMESTAMP_TOLERANCE))
+        .is_some_and(|next| next.timestamp > effective.saturating_add(TIMESTAMP_TOLERANCE))
         || cursor.current.as_ref().is_some_and(|current| {
-            current.timestamp >= position.saturating_sub(TIMESTAMP_TOLERANCE)
-                && current.timestamp <= position.saturating_add(TIMESTAMP_TOLERANCE)
+            current.timestamp >= effective.saturating_sub(TIMESTAMP_TOLERANCE)
+                && current.timestamp <= effective.saturating_add(TIMESTAMP_TOLERANCE)
         })
     {
         return cursor.frame();
@@ -693,6 +707,7 @@ unsafe fn read_frame(
                 cursor.replace_next(None);
             } else if !retried_tail && cursor.frame().is_none() && info.duration > 0.0 {
                 retried_tail = true;
+                seeked_to_start = false;
                 let tail = ((info.duration - 1.0 / info.frame_rate()).max(0.0) * UNITS_PER_SECOND)
                     .round() as i64;
                 set_reader_position(reader, tail)?;
@@ -704,7 +719,14 @@ unsafe fn read_frame(
         let Some(sample) = sample else {
             continue;
         };
-        if timestamp > position.saturating_add(TIMESTAMP_TOLERANCE) {
+        if seeked_to_start && candidate.is_none() && cursor.current.is_none() {
+            seeked_to_start = false;
+            if timestamp > 0 {
+                cursor.stream_start = Some(timestamp);
+                effective = cursor.effective_position(position);
+            }
+        }
+        if timestamp > effective.saturating_add(TIMESTAMP_TOLERANCE) {
             if let Some((timestamp, sample)) = candidate {
                 let frame = copy_sample(&sample, *frame_info, pool)?;
                 cursor.replace_current(Some(TimedFrame { timestamp, frame }));
@@ -713,7 +735,7 @@ unsafe fn read_frame(
             cursor.replace_next(Some(TimedFrame { timestamp, frame }));
             return cursor.frame();
         }
-        if timestamp >= position.saturating_sub(TIMESTAMP_TOLERANCE) {
+        if timestamp >= effective.saturating_sub(TIMESTAMP_TOLERANCE) {
             let frame = copy_sample(&sample, *frame_info, pool)?;
             cursor.replace_current(Some(TimedFrame { timestamp, frame }));
             cursor.replace_next(None);
@@ -767,7 +789,7 @@ unsafe fn copy_sample(
         let mut pitch = 0i32;
         let mut start = std::ptr::null_mut();
         let mut length = 0u32;
-        two_d
+        if two_d
             .Lock2DSize(
                 MF2DBuffer_LockFlags_Read,
                 &mut scanline,
@@ -775,10 +797,12 @@ unsafe fn copy_sample(
                 &mut start,
                 &mut length,
             )
-            .ok()?;
-        let frame = copy_rows(start, length as usize, scanline, pitch, info, pool);
-        let _ = two_d.Unlock2D();
-        return frame;
+            .is_ok()
+        {
+            let frame = copy_rows(start, length as usize, scanline, pitch, info, pool);
+            let _ = two_d.Unlock2D();
+            return frame;
+        }
     }
 
     let mut data = std::ptr::null_mut();
@@ -888,6 +912,7 @@ mod tests {
     #[test]
     fn forward_playback_keeps_the_frame_before_the_next_timestamp() {
         let cursor = DecodeCursor {
+            stream_start: None,
             current: Some(timed_frame(28_000_000, 1)),
             next: Some(timed_frame(30_000_000, 2)),
             lookahead: std::collections::VecDeque::new(),
@@ -899,12 +924,30 @@ mod tests {
     #[test]
     fn backward_and_large_forward_jumps_seek() {
         let cursor = DecodeCursor {
+            stream_start: None,
             current: Some(timed_frame(10_000_000, 1)),
             next: None,
             lookahead: std::collections::VecDeque::new(),
         };
         assert!(cursor.needs_seek(9_000_000));
         assert!(cursor.needs_seek(51_000_000));
+    }
+
+    #[test]
+    fn nonzero_stream_start_avoids_seeking_for_earlier_positions() {
+        let mut cursor = DecodeCursor {
+            stream_start: Some(500_000),
+            current: Some(timed_frame(500_000, 7)),
+            next: None,
+            lookahead: std::collections::VecDeque::new(),
+        };
+        assert!(!cursor.needs_seek(0));
+        assert!(!cursor.needs_seek(250_000));
+        assert!(!cursor.needs_seek(500_000));
+        assert_eq!(cursor.effective_position(0), 500_000);
+        assert_eq!(cursor.frame().expect("frame").bgra[0], 7);
+        cursor.clear();
+        assert_eq!(cursor.stream_start, Some(500_000));
     }
 
     #[test]
@@ -964,6 +1007,7 @@ mod tests {
                 hardware: true,
             };
             let mut cursor = DecodeCursor {
+                stream_start: None,
                 current: None,
                 next: None,
                 lookahead: std::collections::VecDeque::new(),

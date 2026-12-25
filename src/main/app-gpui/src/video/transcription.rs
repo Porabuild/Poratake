@@ -334,6 +334,9 @@ pub fn parse_timestamp(value: &str) -> Option<f64> {
     let trimmed = value.trim();
     let (clock, millis) = match trimmed.split_once(['.', ',']) {
         Some((clock, fraction)) => {
+            if !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
             let mut padded = fraction.to_string();
             while padded.len() < 3 {
                 padded.push('0');
@@ -606,8 +609,13 @@ pub fn parse_srt_timestamp(value: &str) -> Option<f64> {
 
 /// `parseSrtToSubtitleData`.
 pub fn parse_srt(content: &str) -> SubtitleData {
+    let normalized = content
+        .strip_prefix('\u{feff}')
+        .unwrap_or(content)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let mut segments = Vec::new();
-    for block in content.trim().split("\n\n") {
+    for block in normalized.trim().split("\n\n") {
         let lines: Vec<&str> = block.lines().map(str::trim_end).collect();
         if lines.len() < 3 {
             continue;
@@ -1285,6 +1293,7 @@ mod tests {
         assert_eq!(parse_timestamp("00:00:01.500"), Some(1.5));
         assert_eq!(parse_timestamp("01:02:03"), Some(3723.0));
         assert_eq!(parse_timestamp("00:00:01,25"), Some(1.25));
+        assert_eq!(parse_timestamp("00:00:01.é"), None);
         assert_eq!(parse_timestamp("nope"), None);
     }
 
@@ -1419,6 +1428,15 @@ mod tests {
         let data = parse_srt("1\nnot a timestamp\ntext\n\n2\n00:00:01,000 --> 00:00:02,000\nok");
         assert_eq!(data.segments.len(), 1);
         assert_eq!(data.segments[0].text, "ok");
+    }
+
+    #[test]
+    fn srt_with_bom_and_crlf_parses_all_segments() {
+        let content = "\u{feff}1\r\n00:00:00,000 --> 00:00:01,500\r\nHello\r\n\r\n2\r\n00:00:02,000 --> 00:00:03,000\r\nWorld";
+        let data = parse_srt(content);
+        assert_eq!(data.segments.len(), 2);
+        assert_eq!(data.segments[0].text, "Hello");
+        assert_eq!(data.segments[1].text, "World");
     }
 
     #[test]

@@ -546,7 +546,8 @@ pub fn check(current: &str) -> Status {
     if let Some(status) = check_velopack() {
         return status;
     }
-    let response = ureq::get(&latest_release_url())
+    let response = api_agent()
+        .get(&latest_release_url())
         .header("User-Agent", "Poratake")
         .header("Accept", "application/vnd.github+json")
         .call();
@@ -836,8 +837,23 @@ pub fn find_manifest(assets: &serde_json::Value, name: &str) -> Option<String> {
     })
 }
 
+fn api_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .build()
+        .new_agent()
+}
+
+fn download_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(15 * 60)))
+        .build()
+        .new_agent()
+}
+
 fn fetch_text(url: &str) -> Result<String, String> {
-    ureq::get(url)
+    api_agent()
+        .get(url)
         .header("User-Agent", "Poratake")
         .call()
         .map_err(|error| error.to_string())?
@@ -1255,7 +1271,8 @@ pub fn download(
     use base64::Engine;
     use sha2::Digest;
 
-    let mut response = ureq::get(&artifact.url)
+    let mut response = download_agent()
+        .get(&artifact.url)
         .header("User-Agent", "Poratake")
         .call()
         .map_err(|error| error.to_string())?;
@@ -1474,7 +1491,7 @@ fn apply_velopack_update() -> Result<(), String> {
 
 #[cfg(any(target_os = "windows", test))]
 fn windows_installer_args() -> &'static [&'static str] {
-    &["/S"]
+    &["--silent"]
 }
 
 #[cfg(target_os = "macos")]
@@ -1761,7 +1778,7 @@ mod artifact_tests {
         assert!(installer_path("Poratake-0.9.6-linux-x64.tar.gz").is_ok());
         assert!(installer_path("../Poratake.exe").is_err());
         assert!(installer_path("C:\\Poratake.exe").is_err());
-        assert_eq!(windows_installer_args(), &["/S"]);
+        assert_eq!(windows_installer_args(), &["--silent"]);
     }
 
     #[test]

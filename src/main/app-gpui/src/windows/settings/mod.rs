@@ -684,12 +684,6 @@ impl Render for SettingsWindow {
         let query = self.search_query(cx);
         let searching = !query.is_empty();
 
-        if crate::system::device_test::mic_active()
-            && (self.active == Category::Devices || searching)
-        {
-            crate::ui::primitives::request_animation_frame(window);
-        }
-
         let content: AnyElement = if searching {
             search_results(&query, self, &theme, cx)
         } else if self.active == Category::About {

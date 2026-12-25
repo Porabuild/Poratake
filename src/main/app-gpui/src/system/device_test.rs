@@ -1,20 +1,48 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use poratake_daemon_common::contract::{CameraPreviewRequest, MicrophoneTestRequest};
 
-use crate::daemon::DaemonHandle;
+use crate::daemon::{DaemonHandle, EventSubscription};
 
-/// The most recent level, as `f32` bits. An atomic rather than a lock because it
-/// is written from the daemon's reader thread and read once per frame.
-static LEVEL: AtomicU32 = AtomicU32::new(0);
+#[derive(Default)]
+struct MicLevelState {
+    generation: u64,
+    level: f32,
+    segments: usize,
+}
+
+impl MicLevelState {
+    fn reset(&mut self, generation: u64) {
+        self.generation = generation;
+        self.level = 0.0;
+        self.segments = 0;
+    }
+
+    fn update(&mut self, generation: u64, next_level: f32) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.level = next_level;
+        let next_bucket = crate::windows::settings::item_row::filled_segments(next_level, true);
+        let changed = self.segments != next_bucket;
+        self.segments = next_bucket;
+        changed
+    }
+}
+
+static MIC_LEVEL: Mutex<MicLevelState> = Mutex::new(MicLevelState {
+    generation: 0,
+    level: 0.0,
+    segments: 0,
+});
 static MIC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CAMERA_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MIC_GENERATION: AtomicU64 = AtomicU64::new(0);
 static CAMERA_GENERATION: AtomicU64 = AtomicU64::new(0);
 static MIC_LOCK: Mutex<()> = Mutex::new(());
 static CAMERA_LOCK: Mutex<()> = Mutex::new(());
-static SUBSCRIBED: OnceLock<()> = OnceLock::new();
+static MIC_WATCHER: Mutex<Option<EventSubscription>> = Mutex::new(None);
 
 /// `(data as { level?: number })?.level ?? 0`, clamped -- the meter multiplies
 /// this by its segment count, so a stray value out of range would overflow it.
@@ -26,7 +54,7 @@ pub fn decode_level(data: &serde_json::Value) -> f32 {
 }
 
 pub fn level() -> f32 {
-    f32::from_bits(LEVEL.load(Ordering::Relaxed))
+    MIC_LEVEL.lock().unwrap_or_else(|e| e.into_inner()).level
 }
 
 pub fn mic_active() -> bool {
@@ -43,22 +71,37 @@ pub(crate) fn set_active_for_test(mic: bool, camera: bool) {
     CAMERA_ACTIVE.store(camera, Ordering::Relaxed);
 }
 
-/// `forwardMicLevel` drops levels once the session is over, so the meter reads
-/// zero rather than freezing on its last value.
-fn subscribe(daemon: &DaemonHandle) {
-    if SUBSCRIBED.get().is_some() {
-        return;
+fn clear_mic_watcher(generation: u64) {
+    if let Ok(mut watcher) = MIC_WATCHER.lock() {
+        watcher.take();
     }
-    let _ = SUBSCRIBED.set(());
-    daemon.on_event(std::sync::Arc::new(|event, data| {
+    MIC_LEVEL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset(generation);
+}
+
+fn install_mic_watcher(daemon: &DaemonHandle, generation: u64) -> smol::channel::Receiver<()> {
+    let (wake_tx, wake_rx) = smol::channel::bounded(1);
+    let subscription = daemon.subscribe(std::sync::Arc::new(move |event, data| {
         if event != "media-devices:mic-level" {
             return;
         }
         if !MIC_ACTIVE.load(Ordering::Relaxed) {
             return;
         }
-        LEVEL.store(decode_level(data).to_bits(), Ordering::Relaxed);
+        let changed = MIC_LEVEL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update(generation, decode_level(data));
+        if changed {
+            let _ = wake_tx.try_send(());
+        }
     }));
+    if let Ok(mut watcher) = MIC_WATCHER.lock() {
+        *watcher = Some(subscription);
+    }
+    wake_rx
 }
 
 fn notify_settings_window(cx: &mut gpui::App) {
@@ -81,12 +124,26 @@ pub fn start_mic_test(
     ) {
         return;
     }
-    subscribe(daemon);
     let generation = MIC_GENERATION
         .fetch_add(1, Ordering::AcqRel)
         .wrapping_add(1);
+    MIC_LEVEL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset(generation);
     MIC_ACTIVE.store(true, Ordering::Relaxed);
-    LEVEL.store(0f32.to_bits(), Ordering::Relaxed);
+    let wake_rx = install_mic_watcher(daemon, generation);
+    cx.spawn(async move |cx| {
+        while wake_rx.recv().await.is_ok() {
+            if MIC_GENERATION.load(Ordering::Acquire) != generation
+                || !MIC_ACTIVE.load(Ordering::Relaxed)
+            {
+                break;
+            }
+            cx.update(notify_settings_window);
+        }
+    })
+    .detach();
     let request = MicrophoneTestRequest {
         device_id: device_id.map(str::to_owned),
         device_name: device_name.map(str::to_owned),
@@ -109,6 +166,7 @@ pub fn start_mic_test(
             .await;
         if failed && MIC_GENERATION.load(Ordering::Acquire) == generation {
             MIC_ACTIVE.store(false, Ordering::Relaxed);
+            clear_mic_watcher(generation);
             cx.update(notify_settings_window);
         }
     })
@@ -119,10 +177,11 @@ pub fn stop_mic_test(daemon: &DaemonHandle) {
     let generation = MIC_GENERATION
         .fetch_add(1, Ordering::AcqRel)
         .wrapping_add(1);
-    if !MIC_ACTIVE.swap(false, Ordering::Relaxed) {
+    let was_active = MIC_ACTIVE.swap(false, Ordering::Relaxed);
+    clear_mic_watcher(generation);
+    if !was_active {
         return;
     }
-    LEVEL.store(0f32.to_bits(), Ordering::Relaxed);
     let daemon = daemon.clone();
     std::thread::Builder::new()
         .name("poratake-stop-mic-test".into())
@@ -226,15 +285,25 @@ mod tests {
         assert_eq!(decode_level(&json!({ "level": "loud" })), 0.0);
     }
 
-    /// `LEVEL` round-trips through its bit pattern, which is the only reason the
-    /// meter can read it without a lock.
     #[test]
     fn the_level_survives_the_atomic() {
+        let mut state = MicLevelState::default();
         for value in [0.0f32, 0.125, 0.5, 1.0] {
-            LEVEL.store(value.to_bits(), Ordering::Relaxed);
-            assert_eq!(level(), value);
+            state.update(0, value);
+            assert_eq!(state.level, value);
         }
-        LEVEL.store(0f32.to_bits(), Ordering::Relaxed);
+    }
+
+    #[test]
+    fn mic_level_notifies_only_when_quantized_segment_changes_for_current_generation() {
+        let mut state = MicLevelState::default();
+        state.reset(2);
+        assert!(!state.update(1, 0.9));
+        assert_eq!(state.level, 0.0);
+        assert!(!state.update(2, 0.0));
+        assert!(state.update(2, 0.5));
+        assert!(!state.update(2, 0.51));
+        assert!(state.update(2, 0.52));
     }
 
     #[test]

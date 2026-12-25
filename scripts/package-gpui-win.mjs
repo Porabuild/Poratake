@@ -125,7 +125,6 @@ cpSync(iconPath, path.join(stageDir, 'poratake.ico'));
 const vpkBin = process.env.VPK_PATH || 'vpk';
 const vpkProbe = spawnSync(vpkBin, ['--help'], {
   stdio: 'ignore',
-  shell: process.platform === 'win32',
 });
 if (vpkProbe.status !== 0) {
   process.stderr.write(
@@ -185,9 +184,13 @@ if (releaseNotesPath && existsSync(releaseNotesPath)) {
 
 const vpkResult = spawnSync(vpkBin, vpkArgs, {
   stdio: 'inherit',
-  shell: process.platform === 'win32',
 });
 if (vpkResult.status !== 0) {
+  if (vpkResult.error) {
+    process.stderr.write(
+      `Failed to run ${vpkBin}: ${vpkResult.error.message}\n`
+    );
+  }
   process.exit(vpkResult.status ?? 1);
 }
 

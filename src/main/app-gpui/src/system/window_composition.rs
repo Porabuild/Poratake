@@ -45,7 +45,7 @@ static ANIMATION_FRAME_SENDER: LazyLock<SyncSender<usize>> = LazyLock::new(|| {
                         clippy::disallowed_methods,
                         reason = "paces frames when DwmFlush returns without waiting for vblank"
                     )]
-                    std::thread::sleep(Duration::from_millis(8));
+                    std::thread::sleep(Duration::from_millis(16));
                 }
                 drain_animation_windows(&receiver, &mut windows);
                 for window in windows {
@@ -55,8 +55,7 @@ static ANIMATION_FRAME_SENDER: LazyLock<SyncSender<usize>> = LazyLock::new(|| {
                             Some(window),
                             None,
                             None,
-                            windows::Win32::Graphics::Gdi::RDW_INVALIDATE
-                                | windows::Win32::Graphics::Gdi::RDW_UPDATENOW,
+                            windows::Win32::Graphics::Gdi::RDW_INVALIDATE,
                         );
                     }
                 }

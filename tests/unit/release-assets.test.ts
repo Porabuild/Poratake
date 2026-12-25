@@ -218,4 +218,135 @@ describe('release asset validation', () => {
     expect(whisperBuild).toContain('has_spirv_headers');
     expect(whisperBuild).toContain('SPIRV-Headers');
   });
+
+  it('validates Windows Velopack SHA256 digests and delta filenames', () => {
+    const createWinFixture = (options: {
+      fullSha?: string | null;
+      deltaFileName?: string;
+      deltaSha?: string | null;
+      includeDelta?: boolean;
+    }) => {
+      const version = '1.2.3';
+      const channel = 'win-x64';
+      const root = mkdtempSync(path.join(tmpdir(), 'poratake-win-release-'));
+      roots.push(root);
+      const setupBytes = Buffer.from('setup-bytes');
+      const fullBytes = Buffer.from('full-bytes');
+      const deltaBytes = Buffer.from('delta-bytes');
+      const setupName = `Poratake-${version}-${channel}.exe`;
+      const fullName = `Poratake-${version}-${channel}-full.nupkg`;
+      const deltaName = `Poratake-${version}-${channel}-delta.nupkg`;
+      const setupPath = path.join(root, setupName);
+      const metadataPath = path.join(root, 'latest.yml');
+      const setupHash = createHash('sha512')
+        .update(setupBytes)
+        .digest('base64');
+      const fullSha = createHash('sha256')
+        .update(fullBytes)
+        .digest('hex')
+        .toUpperCase();
+      const deltaSha = createHash('sha256')
+        .update(deltaBytes)
+        .digest('hex')
+        .toUpperCase();
+      writeFileSync(setupPath, setupBytes);
+      writeFileSync(path.join(root, fullName), fullBytes);
+      writeFileSync(path.join(root, deltaName), deltaBytes);
+      writeFileSync(
+        metadataPath,
+        [
+          `version: ${version}`,
+          'files:',
+          `  - url: ${setupName}`,
+          `    sha512: ${setupHash}`,
+          `    size: ${setupBytes.length}`,
+          `path: ${setupName}`,
+          `sha512: ${setupHash}`,
+        ].join('\n')
+      );
+      const fullEntry: Record<string, unknown> = {
+        FileName: fullName,
+        Version: version,
+        Type: 'Full',
+        Size: fullBytes.length,
+      };
+      if (options.fullSha !== null) {
+        fullEntry.SHA256 = options.fullSha ?? fullSha;
+      }
+      const assets: Array<Record<string, unknown>> = [fullEntry];
+      if (
+        options.includeDelta ||
+        options.deltaFileName !== undefined ||
+        options.deltaSha !== undefined
+      ) {
+        const deltaEntry: Record<string, unknown> = {
+          FileName: options.deltaFileName ?? deltaName,
+          Version: version,
+          Type: 'Delta',
+          Size: deltaBytes.length,
+        };
+        if (options.deltaSha !== null) {
+          deltaEntry.SHA256 = options.deltaSha ?? deltaSha;
+        }
+        assets.push(deltaEntry);
+      }
+      writeFileSync(
+        path.join(root, `releases.${channel}.json`),
+        JSON.stringify({ Assets: assets })
+      );
+      return { version, setupPath, metadataPath, fullName };
+    };
+
+    const run = (fixture: ReturnType<typeof createWinFixture>) =>
+      spawnSync(
+        process.execPath,
+        [
+          path.join(
+            process.cwd(),
+            'scripts',
+            'validate-release-assets-win.mjs'
+          ),
+          fixture.version,
+          fixture.setupPath,
+          fixture.metadataPath,
+        ],
+        { encoding: 'utf8' }
+      );
+
+    expect(run(createWinFixture({})).status).toBe(0);
+    expect(run(createWinFixture({ includeDelta: true })).status).toBe(0);
+    expect(run(createWinFixture({ fullSha: null })).status).toBe(1);
+    expect(run(createWinFixture({ fullSha: '' })).status).toBe(1);
+    expect(run(createWinFixture({ fullSha: 'DEAD' })).status).toBe(1);
+    expect(run(createWinFixture({ deltaSha: null })).status).toBe(1);
+    expect(run(createWinFixture({ deltaSha: '' })).status).toBe(1);
+    expect(run(createWinFixture({ deltaSha: 'DEAD' })).status).toBe(1);
+    expect(
+      run(createWinFixture({ deltaFileName: '../escape.nupkg' })).status
+    ).toBe(1);
+    expect(
+      run(createWinFixture({ deltaFileName: '..\\escape.nupkg' })).status
+    ).toBe(1);
+    const fullSpoof = createWinFixture({ includeDelta: true });
+    expect(
+      run(createWinFixture({ deltaFileName: fullSpoof.fullName })).status
+    ).toBe(1);
+  });
+
+  it('uses exact license checks and single release lookup in release workflow', () => {
+    const workflow = readFileSync(
+      path.join(process.cwd(), '.github', 'workflows', 'release.yml'),
+      'utf8'
+    );
+    expect(workflow).toContain('REQUIRED_LICENSES=(');
+    expect(workflow).toContain(
+      `awk -v target="./opt/Poratake/licenses/\${LICENSE_FILE}"`
+    );
+    expect(workflow).toContain(`awk -v target="./licenses/\${LICENSE_FILE}"`);
+    expect(workflow).not.toContain('${LICENSE_FILE//./\\\\.}');
+    expect(workflow).toContain('elif grep -qi "release not found"');
+    expect(workflow).toContain(
+      `RELEASE_ID=$(gh release view "$DRAFT_TAG" --json databaseId --jq '.databaseId')`
+    );
+  });
 });
