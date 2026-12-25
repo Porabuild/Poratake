@@ -345,6 +345,85 @@ impl WindowPoolRefresh {
     }
 }
 
+pub struct WindowPoolState {
+    pub monitor_handle: isize,
+    pub display_generation: u64,
+    pub format: DirectXPixelFormat,
+    pub pool_size: SizeInt32,
+    pub transfer: Option<Arc<DisplayTransfer>>,
+}
+
+impl WindowPoolState {
+    pub fn refresh<Resolve, Recreate>(
+        &mut self,
+        next_monitor: isize,
+        current_display_generation: u64,
+        content: SizeInt32,
+        resolve_transfer: Resolve,
+        recreate_pool: Recreate,
+    ) -> Result<WindowPoolRefresh, RecorderError>
+    where
+        Resolve: FnOnce() -> Result<Option<Arc<DisplayTransfer>>, RecorderError>,
+        Recreate: FnOnce(DirectXPixelFormat, SizeInt32) -> Result<(), RecorderError>,
+    {
+        let monitor_changed = next_monitor != self.monitor_handle;
+        let display_changed = current_display_generation != self.display_generation;
+        let next_transfer = if monitor_changed || display_changed {
+            resolve_transfer()?
+        } else {
+            self.transfer.clone()
+        };
+        let next_format = crate::display_color::capture_pixel_format(next_transfer.as_deref());
+        let transfer_changed = next_transfer != self.transfer;
+        if !pool_needs_recreation(
+            self.monitor_handle,
+            self.pool_size,
+            self.format,
+            next_monitor,
+            content,
+            next_format,
+        ) {
+            self.display_generation = current_display_generation;
+            if transfer_changed {
+                self.transfer = next_transfer.clone();
+                return Ok(WindowPoolRefresh {
+                    recreated: false,
+                    transfer: next_transfer,
+                    transfer_changed: true,
+                });
+            }
+            return Ok(WindowPoolRefresh::unchanged(self.transfer.clone()));
+        }
+
+        recreate_pool(next_format, content)?;
+        self.monitor_handle = next_monitor;
+        self.display_generation = current_display_generation;
+        self.format = next_format;
+        self.pool_size = content;
+        self.transfer = next_transfer.clone();
+        Ok(WindowPoolRefresh {
+            recreated: true,
+            transfer: next_transfer,
+            transfer_changed,
+        })
+    }
+}
+
+pub fn apply_window_pool_refresh<T>(
+    target: &mut T,
+    refresh: WindowPoolRefresh,
+    set_transfer: impl FnOnce(&mut T, Option<Arc<DisplayTransfer>>) -> Result<(), RecorderError>,
+    forget_views: impl FnOnce(&mut T),
+) -> Result<bool, RecorderError> {
+    if refresh.transfer_changed {
+        set_transfer(target, refresh.transfer)?;
+    }
+    if refresh.recreated {
+        forget_views(target);
+    }
+    Ok(refresh.recreated)
+}
+
 pub fn pool_needs_recreation(
     current_monitor: isize,
     current_size: SizeInt32,
@@ -1817,5 +1896,134 @@ mod tests {
         unsafe {
             context.Unmap(&staging_res, 0);
         }
+    }
+
+    #[test]
+    fn window_pool_refresh_keeps_display_generation_when_recreate_fails() {
+        let size = SizeInt32 {
+            Width: 1280,
+            Height: 720,
+        };
+        let hdr = Arc::new(DisplayTransfer::from_reported_white(3.0));
+        let mut state = WindowPoolState {
+            monitor_handle: 10,
+            display_generation: 1,
+            format: DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            pool_size: size,
+            transfer: None,
+        };
+
+        let failed = state.refresh(
+            10,
+            2,
+            size,
+            || Ok(Some(hdr.clone())),
+            |_, _| Err(RecorderError::capture("transient mode switch")),
+        );
+        assert!(failed.is_err());
+        assert_eq!(state.display_generation, 1);
+        assert_eq!(state.format, DirectXPixelFormat::B8G8R8A8UIntNormalized);
+        assert!(state.transfer.is_none());
+
+        let mut recreated_format = None;
+        let retried = state
+            .refresh(
+                10,
+                2,
+                size,
+                || Ok(Some(hdr.clone())),
+                |format, _| {
+                    recreated_format = Some(format);
+                    Ok(())
+                },
+            )
+            .expect("retry succeeds");
+        assert!(retried.recreated);
+        assert!(retried.transfer_changed);
+        assert_eq!(
+            recreated_format,
+            Some(DirectXPixelFormat::R16G16B16A16Float)
+        );
+        assert_eq!(state.display_generation, 2);
+        assert_eq!(state.format, DirectXPixelFormat::R16G16B16A16Float);
+        assert!(state.transfer == Some(hdr));
+    }
+
+    #[test]
+    fn window_pool_refresh_updates_same_monitor_transfer_without_recreating_pool() {
+        let size = SizeInt32 {
+            Width: 1280,
+            Height: 720,
+        };
+        let hdr_low = Arc::new(DisplayTransfer::from_reported_white(2.5));
+        let hdr_high = Arc::new(DisplayTransfer::from_reported_white(4.0));
+        let mut state = WindowPoolState {
+            monitor_handle: 10,
+            display_generation: 1,
+            format: DirectXPixelFormat::R16G16B16A16Float,
+            pool_size: size,
+            transfer: Some(hdr_low),
+        };
+        let mut recreated = false;
+        let refresh = state
+            .refresh(
+                10,
+                2,
+                size,
+                || Ok(Some(hdr_high.clone())),
+                |_, _| {
+                    recreated = true;
+                    Ok(())
+                },
+            )
+            .expect("transfer refresh");
+        assert!(!recreated);
+        assert!(!refresh.recreated);
+        assert!(refresh.transfer_changed);
+        assert_eq!(state.display_generation, 2);
+        assert!(state.transfer == Some(hdr_high.clone()));
+
+        struct FakeEncoder {
+            updated_transfer: Option<Option<Arc<DisplayTransfer>>>,
+            forgot_views: bool,
+        }
+        let mut encoder = FakeEncoder {
+            updated_transfer: None,
+            forgot_views: false,
+        };
+        let should_drop = apply_window_pool_refresh(
+            &mut encoder,
+            refresh,
+            |target, transfer| {
+                target.updated_transfer = Some(transfer);
+                Ok(())
+            },
+            |target| {
+                target.forgot_views = true;
+            },
+        )
+        .expect("apply transfer-only refresh");
+        assert!(!should_drop);
+        assert!(!encoder.forgot_views);
+        assert!(encoder.updated_transfer == Some(Some(hdr_high)));
+
+        let should_drop_recreated = apply_window_pool_refresh(
+            &mut encoder,
+            WindowPoolRefresh {
+                recreated: true,
+                transfer: None,
+                transfer_changed: true,
+            },
+            |target, transfer| {
+                target.updated_transfer = Some(transfer);
+                Ok(())
+            },
+            |target| {
+                target.forgot_views = true;
+            },
+        )
+        .expect("apply recreated refresh");
+        assert!(should_drop_recreated);
+        assert!(encoder.forgot_views);
     }
 }

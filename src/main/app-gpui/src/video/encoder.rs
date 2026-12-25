@@ -298,15 +298,16 @@ mod backend {
 
     use poratake_daemon::encoder_writer::{vendor_encoder_refused, EncoderWriter};
     use poratake_daemon::video_pipeline::{
-        create_bgra_textures, create_d3d_device_with_fallback, create_dxgi_device_manager,
-        create_release_callbacks, create_tracked_texture_sample, enable_multithread_protection,
-        TextureSlotPool, ENCODER_BACKPRESSURE_TIMEOUT,
+        codec_api_for_stream, create_bgra_textures, create_d3d_device_with_fallback,
+        create_dxgi_device_manager, create_release_callbacks, create_tracked_texture_sample,
+        enable_multithread_protection, TextureSlotPool, ENCODER_BACKPRESSURE_TIMEOUT,
     };
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Graphics::Direct3D11::{
         ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
     };
     use windows::Win32::Media::MediaFoundation::*;
+    use windows::Win32::System::Variant::VARIANT;
 
     const EXPORT_D3D_TEXTURE_COUNT: usize = 4;
 
@@ -651,12 +652,31 @@ mod backend {
         set_ratio(&input, &MF_MT_FRAME_RATE, settings.frame_rate.max(1), 1)?;
         set_ratio(&input, &MF_MT_PIXEL_ASPECT_RATIO, 1, 1)?;
         let parameters = encoding_parameters(settings.frame_rate)?;
-        writer
+        if writer
             .SetInputMediaType(stream, &input, &parameters)
-            .or_else(|_| writer.SetInputMediaType(stream, &input, None))
-            .map_err(mf_error)?;
+            .is_err()
+        {
+            writer
+                .SetInputMediaType(stream, &input, None)
+                .map_err(mf_error)?;
+            apply_codec_api_fallback(writer, stream, settings.frame_rate);
+        }
 
         Ok(stream)
+    }
+
+    unsafe fn apply_codec_api_fallback(writer: &IMFSinkWriter, stream: u32, frame_rate: u32) {
+        let Some(codec_api) = codec_api_for_stream(writer, stream) else {
+            eprintln!("[encoder] fallback SetInputMediaType has no ICodecAPI to disable B-frames");
+            return;
+        };
+        let gop = VARIANT::from(frame_rate.max(1) * 2);
+        let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop);
+        let no_b_frames = VARIANT::from(0u32);
+        if let Err(error) = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &no_b_frames)
+        {
+            eprintln!("[encoder] fallback ICodecAPI rejected B-frame disable: {error}");
+        }
     }
 
     unsafe fn encoding_parameters(frame_rate: u32) -> Result<IMFAttributes, String> {

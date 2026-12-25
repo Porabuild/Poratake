@@ -1626,18 +1626,21 @@ impl ReplayRuntime {
                 }
             }
         };
-        if !refresh.recreated {
-            return Ok(false);
+        if refresh.recreated {
+            self.has_encoded_frame = false;
+            self.pending_dirty_change = false;
+        } else if refresh.transfer_changed {
+            self.pending_dirty_change = true;
         }
-        self.has_encoded_frame = false;
-        self.pending_dirty_change = false;
         if let Some(encoder) = self.encoder.as_mut() {
-            if refresh.transfer_changed {
-                encoder.set_fit_transfer(refresh.transfer)?;
-            }
-            encoder.forget_source_views();
+            return super::video_pipeline::apply_window_pool_refresh(
+                encoder,
+                refresh,
+                |target, transfer| target.set_fit_transfer(transfer),
+                |target| target.forget_source_views(),
+            );
         }
-        Ok(true)
+        Ok(refresh.recreated)
     }
 
     fn write_frame(
