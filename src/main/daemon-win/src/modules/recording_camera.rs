@@ -644,6 +644,10 @@ struct CameraRuntime {
     preview: Option<RecordingPreview>,
 }
 
+fn resolve_pause_source_time(capture: CameraCapturePoint, floor: i64, now: Instant) -> i64 {
+    bridge_source_time(capture, now).max(floor)
+}
+
 impl CameraRuntime {
     fn prepare(
         config: CameraRecordingConfig,
@@ -921,10 +925,11 @@ impl CameraRuntime {
         }
         self.paused = true;
         if self.pause_started.is_none() {
+            let now = Instant::now();
             self.pause_started = self
                 .last_capture
                 .zip(self.source_origin)
-                .map(|(capture, origin)| capture.source_time.max(origin));
+                .map(|(capture, origin)| resolve_pause_source_time(capture, origin, now));
         }
         Ok(())
     }
@@ -934,9 +939,10 @@ impl CameraRuntime {
             return Err(RecorderError::invalid_state("Camera is not paused"));
         }
         if let Some(pause_started) = self.pause_started.take() {
-            let pause_ended = self
-                .last_capture
-                .map_or(pause_started, |capture| capture.source_time);
+            let now = Instant::now();
+            let pause_ended = self.last_capture.map_or(pause_started, |capture| {
+                resolve_pause_source_time(capture, pause_started, now)
+            });
             self.total_pause = add_pause_duration(self.total_pause, pause_started, pause_ended);
         }
         self.paused = false;
@@ -1455,6 +1461,48 @@ mod tests {
         assert_eq!(
             adjusted_camera_timestamp(enabled_capture, 10_000_000, pause),
             110_000_000
+        );
+    }
+
+    #[test]
+    fn camera_pause_gap_bridges_wall_time_when_no_frames_arrive_during_pause() {
+        let base = Instant::now();
+        let last_capture = CameraCapturePoint {
+            source_time: 20_000_000,
+            arrived_at: base,
+        };
+        let pause_started =
+            resolve_pause_source_time(last_capture, 10_000_000, base + Duration::from_millis(500));
+        let pause_ended = resolve_pause_source_time(
+            last_capture,
+            pause_started,
+            base + Duration::from_millis(2_500),
+        );
+        let pause = add_pause_duration(0, pause_started, pause_ended);
+
+        assert_eq!(pause_started, 25_000_000);
+        assert_eq!(pause_ended, 45_000_000);
+        assert_eq!(pause, 20_000_000);
+        assert_eq!(
+            adjusted_camera_timestamp(50_000_000, 10_000_000, pause),
+            20_000_000
+        );
+
+        let advanced_capture = CameraCapturePoint {
+            source_time: 60_000_000,
+            arrived_at: base + Duration::from_millis(2_500),
+        };
+        assert_eq!(
+            resolve_pause_source_time(
+                advanced_capture,
+                pause_started,
+                base + Duration::from_millis(2_500),
+            ),
+            60_000_000
+        );
+        assert_eq!(
+            resolve_pause_source_time(last_capture, 90_000_000, base + Duration::from_millis(500),),
+            90_000_000
         );
     }
 

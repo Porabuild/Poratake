@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use windows::Graphics::Capture::Direct3D11CaptureFrame;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, E_POINTER, POINT};
+use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, E_POINTER, HWND, POINT};
 use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Device, ID3D11DeviceContext};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Media::MediaFoundation::{
@@ -61,6 +61,7 @@ use windows::Win32::Media::MediaFoundation::{
     msoCurrent,
 };
 use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use windows::core::{BOOL, IUnknown, Interface, Ref, implement};
 
 const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1181,6 +1182,32 @@ fn idle_frame_source(last_source: i64, now: i64) -> Option<i64> {
     (now >= next.saturating_add(LATE_FRAME_ALLOWANCE_HNS)).then_some(next)
 }
 
+const MAX_WINDOW_POOL_REFRESH_FAILURES: u32 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoolRefreshFailureAction {
+    SwitchClosedWindow,
+    DropFrame,
+    FailSession,
+}
+
+fn classify_pool_refresh_failure(
+    active_window_mode: bool,
+    window_alive: bool,
+    consecutive_failures: u32,
+) -> PoolRefreshFailureAction {
+    if !active_window_mode {
+        return PoolRefreshFailureAction::FailSession;
+    }
+    if !window_alive {
+        return PoolRefreshFailureAction::SwitchClosedWindow;
+    }
+    if consecutive_failures >= MAX_WINDOW_POOL_REFRESH_FAILURES {
+        return PoolRefreshFailureAction::FailSession;
+    }
+    PoolRefreshFailureAction::DropFrame
+}
+
 struct ReplayRuntime {
     capture: Option<WindowsCapture>,
     encoder: Option<ReplayEncoder>,
@@ -1207,6 +1234,7 @@ struct ReplayRuntime {
     canvas_height: u32,
     capture_cursor: bool,
     frame_rate: u32,
+    pool_refresh_failures: u32,
 }
 
 #[cfg(test)]
@@ -1340,6 +1368,7 @@ impl ReplayRuntime {
             canvas_height,
             capture_cursor: config.capture_cursor,
             frame_rate,
+            pool_refresh_failures: 0,
         })
     }
 
@@ -1428,6 +1457,7 @@ impl ReplayRuntime {
         self.frames = next_frames;
         self.capture_controls = next_controls;
         self.current_window_hwnd = Some(hwnd);
+        self.pool_refresh_failures = 0;
         if let Some(encoder) = self.encoder.as_mut() {
             encoder.forget_source_views();
         }
@@ -1439,6 +1469,7 @@ impl ReplayRuntime {
             return false;
         }
         self.current_window_hwnd = None;
+        self.pool_refresh_failures = 0;
         if let Some(previous) = self.capture.take() {
             previous.close();
         }
@@ -1475,10 +1506,28 @@ impl ReplayRuntime {
             return Ok(false);
         };
         let refresh = match capture.refresh_window_pool(content) {
-            Ok(refresh) => refresh,
+            Ok(refresh) => {
+                self.pool_refresh_failures = 0;
+                refresh
+            }
             Err(error) => {
+                self.pool_refresh_failures = self.pool_refresh_failures.saturating_add(1);
+                let window_alive = self.current_window_hwnd.is_some_and(|raw| {
+                    unsafe { IsWindow(Some(HWND(raw as *mut c_void))) }.as_bool()
+                });
                 eprintln!("[instant-replay] failed to refresh window capture pool: {error:?}");
-                return Ok(true);
+                match classify_pool_refresh_failure(
+                    self.active_window_mode,
+                    window_alive,
+                    self.pool_refresh_failures,
+                ) {
+                    PoolRefreshFailureAction::SwitchClosedWindow => {
+                        self.handle_capture_closed();
+                        return Ok(true);
+                    }
+                    PoolRefreshFailureAction::DropFrame => return Ok(true),
+                    PoolRefreshFailureAction::FailSession => return Err(error),
+                }
             }
         };
         if !refresh.recreated {
@@ -2862,5 +2911,25 @@ mod tests {
         );
         assert_eq!(result, Some(7));
         assert_eq!(events.into_inner(), vec!["start", "transfer"]);
+    }
+
+    #[test]
+    fn pool_refresh_failure_policy_distinguishes_closed_transient_and_persistent_errors() {
+        assert_eq!(
+            classify_pool_refresh_failure(false, true, 1),
+            PoolRefreshFailureAction::FailSession
+        );
+        assert_eq!(
+            classify_pool_refresh_failure(true, false, 1),
+            PoolRefreshFailureAction::SwitchClosedWindow
+        );
+        assert_eq!(
+            classify_pool_refresh_failure(true, true, MAX_WINDOW_POOL_REFRESH_FAILURES - 1),
+            PoolRefreshFailureAction::DropFrame
+        );
+        assert_eq!(
+            classify_pool_refresh_failure(true, true, MAX_WINDOW_POOL_REFRESH_FAILURES),
+            PoolRefreshFailureAction::FailSession
+        );
     }
 }

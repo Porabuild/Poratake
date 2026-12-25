@@ -9,8 +9,8 @@ use std::ffi::c_void;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, GetMonitorInfoW, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, SelectObject,
+    DeleteDC, DeleteObject, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, SelectObject,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -71,6 +71,7 @@ thread_local! {
 struct DotBitmap {
     context: HDC,
     bitmap: HBITMAP,
+    previous_bitmap: HGDIOBJ,
 }
 
 impl DotBitmap {
@@ -86,11 +87,15 @@ impl DotBitmap {
             unsafe { CreateDIBSection(Some(context), &info, DIB_RGB_COLORS, &mut bits, None, 0) };
         match bitmap {
             Ok(bitmap) if !bits.is_null() => {
-                unsafe {
+                let previous_bitmap = unsafe {
                     std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast(), pixels.len());
-                    SelectObject(context, bitmap.into());
-                }
-                Ok(Self { context, bitmap })
+                    SelectObject(context, bitmap.into())
+                };
+                Ok(Self {
+                    context,
+                    bitmap,
+                    previous_bitmap,
+                })
             }
             _ => {
                 unsafe {
@@ -105,8 +110,11 @@ impl DotBitmap {
 impl Drop for DotBitmap {
     fn drop(&mut self) {
         unsafe {
-            let _ = DeleteDC(self.context);
+            if !self.previous_bitmap.is_invalid() {
+                let _ = SelectObject(self.context, self.previous_bitmap);
+            }
             let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.context);
         }
     }
 }
