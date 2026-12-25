@@ -1356,7 +1356,6 @@ pub struct RebuildInputs {
     keyboard: Option<KeyboardRequest>,
     cache: HashMap<PathBuf, AudioBuffer>,
     signature: StemSignature,
-    open_device: bool,
 }
 
 struct KeyboardRequest {
@@ -1394,13 +1393,7 @@ impl RebuildInputs {
             keyboard,
             cache: cache.clone(),
             signature: StemSignature::capture(state),
-            open_device: false,
         }
-    }
-
-    pub fn with_open_device(mut self, open_device: bool) -> Self {
-        self.open_device = open_device;
-        self
     }
 }
 
@@ -1421,8 +1414,6 @@ pub struct BuiltStems {
     pub stems: Vec<BuiltStem>,
     pub cache: HashMap<PathBuf, AudioBuffer>,
     pub signature: StemSignature,
-    device: Option<MixerDeviceSink>,
-    device_failed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1558,27 +1549,10 @@ pub fn build_stems(inputs: RebuildInputs) -> BuiltStems {
         }
     }
 
-    let (device, device_failed) = if inputs.open_device && !stems.is_empty() {
-        match rodio::DeviceSinkBuilder::open_default_sink() {
-            Ok(mut device) => {
-                device.log_on_drop(false);
-                (Some(device), false)
-            }
-            Err(error) => {
-                eprintln!("[preview-audio] no audio device: {error}");
-                (None, true)
-            }
-        }
-    } else {
-        (None, false)
-    };
-
     BuiltStems {
         stems,
         cache,
         signature,
-        device,
-        device_failed,
     }
 }
 
@@ -1737,13 +1711,6 @@ impl PreviewAudio {
         let transport = Arc::new(AudioTransport::new(live_stems));
         transport.seek_to(offset);
         transport.set_mode(false, false);
-        if built.device_failed {
-            self.last_device_error = Some(std::time::Instant::now());
-            if !self.device_error_logged {
-                self.device_error_logged = true;
-            }
-        }
-        drop(built.device);
 
         self.cache = built.cache;
         self.signature = built.signature;
@@ -1880,8 +1847,6 @@ mod tests {
             }],
             cache: HashMap::new(),
             signature: StemSignature::capture(&state),
-            device: None,
-            device_failed: false,
         };
         let initial = live_stem(
             VolumeSource::SystemAudio,
@@ -2663,7 +2628,7 @@ mod tests {
     }
 
     #[test]
-    fn install_stays_lazy_and_persists_signature_when_device_fails() {
+    fn install_stays_lazy_and_persists_signature() {
         let state = VideoEditorState::default();
         let mut preview = PreviewAudio::new();
         assert!(preview.needs_rebuild(&state));
@@ -2675,12 +2640,9 @@ mod tests {
             }],
             cache: HashMap::new(),
             signature: StemSignature::capture(&state),
-            device: None,
-            device_failed: true,
         };
         preview.install(built, &state, 0.0);
         assert!(!preview.needs_rebuild(&state));
-        assert!(preview.device_error_logged);
         assert!(!preview.has_device());
         preview.pause_all();
         assert!(!preview.has_device());

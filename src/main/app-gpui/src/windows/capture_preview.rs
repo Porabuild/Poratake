@@ -1597,8 +1597,7 @@ fn video_thumbnails_streaming(
     );
     let crop_x = inter_w.saturating_sub(target_w) / 2;
     let crop_y = inter_h.saturating_sub(target_h) / 2;
-    let mut buffer =
-        image::imageops::crop_imm(&resized, crop_x, crop_y, target_w, target_h).to_image();
+    let buffer = image::imageops::crop_imm(&resized, crop_x, crop_y, target_w, target_h).to_image();
     let rev = revision.fetch_add(1, Ordering::Relaxed) + 1;
     if !blur {
         return Some((
@@ -1606,10 +1605,11 @@ fn video_thumbnails_streaming(
             None,
         ));
     }
-    for pixel in buffer.as_mut().as_chunks_mut::<4>().0 {
+    let mut rgba = buffer.clone();
+    for pixel in rgba.as_mut().as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
-    let blurred = crate::editor::export::from_rgba(&buffer).map(|mut pixmap| {
+    let blurred = crate::editor::export::from_rgba(&rgba).map(|mut pixmap| {
         crate::render::blur::blur(&mut pixmap, BLUR_SIGMA);
         let mut bgra = crate::editor::export::to_rgba(&pixmap);
         for pixel in bgra.as_mut().as_chunks_mut::<4>().0 {
@@ -1623,12 +1623,8 @@ fn video_thumbnails_streaming(
             bgra.into_raw(),
         )
     });
-    let mut sharp_bgra = buffer.into_raw();
-    for pixel in sharp_bgra.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
     Some((
-        streaming_bgra_thumbnail(surface_id, rev, target_w, target_h, sharp_bgra),
+        streaming_bgra_thumbnail(surface_id, rev, target_w, target_h, buffer.into_raw()),
         blurred,
     ))
 }

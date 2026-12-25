@@ -160,7 +160,11 @@ pub fn run(
                 FramePosition::Time(time, size) => (time, size),
             };
             let target_size = match explicit_size {
-                Some((width, height)) if width > 0 && height > 0 => Some((width, height)),
+                Some((width, height))
+                    if width > 0 && height > 0 && (width, height) != (info.width, info.height) =>
+                {
+                    Some((width, height))
+                }
                 Some(_) => None,
                 None => preview_decode_size(info.width, info.height, max_decode_size),
             };
