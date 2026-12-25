@@ -1288,38 +1288,42 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                 tymed: TYMED_HGLOBAL.0 as _,
             };
             let cursor_position = POINT { x: pt.x, y: pt.y };
+            *pdweffect = DROPEFFECT_NONE;
             if idata_obj.QueryGetData(&config as _) == S_OK {
-                *pdweffect = DROPEFFECT_COPY;
-                let Some(mut idata) = idata_obj.GetData(&config as _).log_err() else {
-                    return Ok(());
-                };
-                if idata.u.hGlobal.is_invalid() {
-                    return Ok(());
-                }
-                let hdrop = HDROP(idata.u.hGlobal.0);
-                let mut paths = SmallVec::<[PathBuf; 2]>::new();
-                with_file_names(hdrop, |file_name| {
-                    if let Some(path) = PathBuf::from_str(&file_name).log_err() {
-                        paths.push(path);
+                struct StgMediumGuard(STGMEDIUM);
+                impl Drop for StgMediumGuard {
+                    fn drop(&mut self) {
+                        unsafe { ReleaseStgMedium(&mut self.0) };
                     }
-                });
-                ReleaseStgMedium(&mut idata);
-                let mut cursor_position = cursor_position;
-                ScreenToClient(window.hwnd, &mut cursor_position)
-                    .ok()
-                    .log_err();
-                let scale_factor = window.state.scale_factor.get();
-                let input = PlatformInput::FileDrop(FileDropEvent::Entered {
-                    position: logical_point(
-                        cursor_position.x as f32,
-                        cursor_position.y as f32,
-                        scale_factor,
-                    ),
-                    paths: ExternalPaths(paths),
-                });
-                WindowsDragDropHandler::handle_drag_drop(&window, input);
-            } else {
-                *pdweffect = DROPEFFECT_NONE;
+                }
+                if let Some(idata) = idata_obj.GetData(&config as _).log_err() {
+                    let guard = StgMediumGuard(idata);
+                    if guard.0.tymed == TYMED_HGLOBAL.0 as u32 && !guard.0.u.hGlobal.is_invalid() {
+                        *pdweffect = DROPEFFECT_COPY;
+                        let hdrop = HDROP(guard.0.u.hGlobal.0);
+                        let mut paths = SmallVec::<[PathBuf; 2]>::new();
+                        with_file_names(hdrop, |file_name| {
+                            if let Some(path) = PathBuf::from_str(&file_name).log_err() {
+                                paths.push(path);
+                            }
+                        });
+                        drop(guard);
+                        let mut cursor_position = cursor_position;
+                        ScreenToClient(window.hwnd, &mut cursor_position)
+                            .ok()
+                            .log_err();
+                        let scale_factor = window.state.scale_factor.get();
+                        let input = PlatformInput::FileDrop(FileDropEvent::Entered {
+                            position: logical_point(
+                                cursor_position.x as f32,
+                                cursor_position.y as f32,
+                                scale_factor,
+                            ),
+                            paths: ExternalPaths(paths),
+                        });
+                        WindowsDragDropHandler::handle_drag_drop(&window, input);
+                    }
+                }
             }
             window
                 .drop_target_helper

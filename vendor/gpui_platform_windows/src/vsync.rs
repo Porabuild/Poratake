@@ -59,23 +59,36 @@ impl VSyncProvider {
     }
 }
 
+fn resolve_dwm_interval(
+    qpc_period: u64,
+    qpc_freq: u64,
+    refresh_den: u64,
+    refresh_num: u64,
+) -> Duration {
+    let interval = retrieve_duration(qpc_period, qpc_freq);
+    if interval >= VSYNC_INTERVAL_THRESHOLD {
+        return interval;
+    }
+    let fallback = retrieve_duration(refresh_den, refresh_num);
+    if fallback < VSYNC_INTERVAL_THRESHOLD {
+        DEFAULT_VSYNC_INTERVAL
+    } else {
+        fallback
+    }
+}
+
 fn get_dwm_interval() -> Result<Duration> {
     let mut timing_info = DWM_TIMING_INFO {
         cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
         ..Default::default()
     };
     unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut timing_info) }?;
-    let interval = retrieve_duration(timing_info.qpcRefreshPeriod, *QPC_TICKS_PER_SECOND);
-    // Check for interval values that are impossibly low. A 29 microsecond
-    // interval was seen (from a qpcRefreshPeriod of 60).
-    if interval < VSYNC_INTERVAL_THRESHOLD {
-        Ok(retrieve_duration(
-            timing_info.rateRefresh.uiDenominator as u64,
-            timing_info.rateRefresh.uiNumerator as u64,
-        ))
-    } else {
-        Ok(interval)
-    }
+    Ok(resolve_dwm_interval(
+        timing_info.qpcRefreshPeriod,
+        *QPC_TICKS_PER_SECOND,
+        timing_info.rateRefresh.uiDenominator as u64,
+        timing_info.rateRefresh.uiNumerator as u64,
+    ))
 }
 
 #[inline]
@@ -90,6 +103,26 @@ fn retrieve_duration(counts: u64, ticks_per_second: u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_dwm_interval_clamps_degenerate_refresh_rates() {
+        assert_eq!(
+            resolve_dwm_interval(60, 10_000_000, 0, 60),
+            DEFAULT_VSYNC_INTERVAL
+        );
+        assert_eq!(
+            resolve_dwm_interval(60, 10_000_000, 1, 5_000),
+            DEFAULT_VSYNC_INTERVAL
+        );
+        assert_eq!(
+            resolve_dwm_interval(60, 10_000_000, 1, 60),
+            Duration::from_micros(16_666)
+        );
+        assert_eq!(
+            resolve_dwm_interval(166_667, 10_000_000, 1, 144),
+            Duration::from_micros(16_666)
+        );
+    }
 
     #[test]
     fn retrieve_duration_handles_refresh_rates_and_zero() {

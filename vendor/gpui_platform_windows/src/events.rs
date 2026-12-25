@@ -820,12 +820,9 @@ impl WindowsWindowInner {
                 let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
                 let caret_pos =
                     (!comp_string.is_empty() && lparam & GCS_CURSORPOS.0 > 0).then(|| {
-                        let cursor_pos = retrieve_composition_cursor_position(ctx);
-                        let pos = if should_use_ime_cursor_position(ctx, cursor_pos) {
-                            cursor_pos
-                        } else {
-                            comp_string.len()
-                        };
+                        let pos = retrieve_composition_cursor_position(ctx)
+                            .filter(|&cursor_pos| should_use_ime_cursor_position(ctx, cursor_pos))
+                            .unwrap_or(comp_string.len());
                         pos..pos
                     });
                 self.with_input_handler(|input_handler| {
@@ -1854,40 +1851,64 @@ fn process_key(vkey: VIRTUAL_KEY, scan_code: u16) -> (Option<String>, bool) {
     )
 }
 
+fn ime_composition_u16_len(byte_len: i32) -> Option<usize> {
+    (byte_len >= 0).then_some(byte_len as usize / 2)
+}
+
+fn ime_cursor_position(raw: i32) -> Option<usize> {
+    (raw >= 0).then_some(raw as usize)
+}
+
+fn ime_cursor_adjacent_to_input(attrs: &[u8], written: i32, cursor_pos: usize) -> bool {
+    if written <= 0 {
+        return false;
+    }
+    let valid = &attrs[..(written as usize).min(attrs.len())];
+    let at_cursor = valid
+        .get(cursor_pos)
+        .is_some_and(|&attr| attr == ATTR_INPUT as u8);
+    let before_cursor = cursor_pos
+        .checked_sub(1)
+        .and_then(|idx| valid.get(idx))
+        .is_some_and(|&attr| attr == ATTR_INPUT as u8);
+    at_cursor || before_cursor
+}
+
 fn parse_ime_composition_string(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) -> Option<Vec<u16>> {
     unsafe {
         let string_len = ImmGetCompositionStringW(ctx, comp_type, None, 0);
-        if string_len >= 0 {
-            let mut buffer = vec![0u8; string_len as usize + 2];
-            ImmGetCompositionStringW(
-                ctx,
-                comp_type,
-                Some(buffer.as_mut_ptr() as _),
-                string_len as _,
-            );
-            let wstring = std::slice::from_raw_parts::<u16>(
-                buffer.as_mut_ptr().cast::<u16>(),
-                string_len as usize / 2,
-            );
-            Some(wstring.to_vec())
-        } else {
-            None
+        if string_len < 0 {
+            return None;
         }
+        if string_len == 0 {
+            return Some(Vec::new());
+        }
+        let unit_cap = (string_len as usize).div_ceil(2);
+        let mut buffer = vec![0u16; unit_cap];
+        let written = ImmGetCompositionStringW(
+            ctx,
+            comp_type,
+            Some(buffer.as_mut_ptr().cast()),
+            (buffer.len() * std::mem::size_of::<u16>()) as u32,
+        );
+        let units = ime_composition_u16_len(written)?;
+        buffer.truncate(units.min(buffer.len()));
+        Some(buffer)
     }
 }
 
 #[inline]
-fn retrieve_composition_cursor_position(ctx: HIMC) -> usize {
-    unsafe { ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0) as usize }
+fn retrieve_composition_cursor_position(ctx: HIMC) -> Option<usize> {
+    ime_cursor_position(unsafe { ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0) })
 }
 
 fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
-    let attrs_size = unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) } as usize;
-    if attrs_size == 0 {
+    let attrs_size = unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) };
+    if attrs_size <= 0 {
         return false;
     }
 
-    let mut attrs = vec![0u8; attrs_size];
+    let mut attrs = vec![0u8; attrs_size as usize];
     let result = unsafe {
         ImmGetCompositionStringW(
             ctx,
@@ -1896,18 +1917,33 @@ fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
             attrs_size as u32,
         )
     };
-    if result <= 0 {
-        return false;
+    ime_cursor_adjacent_to_input(&attrs, result, cursor_pos)
+}
+
+#[cfg(test)]
+mod ime_tests {
+    use super::{
+        ATTR_INPUT, ime_composition_u16_len, ime_cursor_adjacent_to_input, ime_cursor_position,
+    };
+
+    #[test]
+    fn ime_helpers_reject_negative_lengths_and_clamp_written_bytes() {
+        assert_eq!(ime_composition_u16_len(-1), None);
+        assert_eq!(ime_composition_u16_len(-2), None);
+        assert_eq!(ime_composition_u16_len(0), Some(0));
+        assert_eq!(ime_composition_u16_len(5), Some(2));
+        assert_eq!(ime_cursor_position(-1), None);
+        assert_eq!(ime_cursor_position(0), Some(0));
+        assert_eq!(ime_cursor_position(3), Some(3));
+
+        let attrs = [ATTR_INPUT as u8, 2, 2];
+        assert!(!ime_cursor_adjacent_to_input(&attrs, -1, 0));
+        assert!(!ime_cursor_adjacent_to_input(&attrs, 0, 0));
+        assert!(ime_cursor_adjacent_to_input(&attrs, 1, 0));
+        assert!(ime_cursor_adjacent_to_input(&attrs, 1, 1));
+        assert!(!ime_cursor_adjacent_to_input(&attrs, 1, 2));
+        assert!(!ime_cursor_adjacent_to_input(&attrs, 99, 3));
     }
-
-    // Keep the cursor adjacent to the inserted text by only using the suggested position
-    // if it's adjacent to unconverted text.
-    let at_cursor_is_input = cursor_pos < attrs.len() && attrs[cursor_pos] == (ATTR_INPUT as u8);
-    let before_cursor_is_input = cursor_pos > 0
-        && (cursor_pos - 1) < attrs.len()
-        && attrs[cursor_pos - 1] == (ATTR_INPUT as u8);
-
-    at_cursor_is_input || before_cursor_is_input
 }
 
 #[inline]

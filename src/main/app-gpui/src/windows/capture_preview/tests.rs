@@ -90,7 +90,6 @@ fn failed_preview_deletion_reports_error_and_keeps_the_preview(cx: &mut gpui::Te
             display_menu: crate::ui::menu::MenuHandle::new(),
             tooltip_presenter: crate::ui::tooltip::NativeTooltipPresenter::new("capture-preview"),
             _display_observer: None,
-            #[cfg(target_os = "macos")]
             _visibility_observer: None,
         })
     });
@@ -1940,7 +1939,6 @@ fn newer_layout_invalidates_an_older_region_completion() {
         display_menu: crate::ui::menu::MenuHandle::new(),
         tooltip_presenter: crate::ui::tooltip::NativeTooltipPresenter::new("capture-preview"),
         _display_observer: None,
-        #[cfg(target_os = "macos")]
         _visibility_observer: None,
     };
     let first = start_layout_transition(&mut view, true, Instant::now());
@@ -2243,6 +2241,39 @@ fn video_hover_blur_matches_the_screenshot_thumbnail() {
 }
 
 #[test]
+fn video_thumbnails_streaming_reuses_surface_ids_with_monotonic_revisions() {
+    let source = crate::video::decoder::DecodedFrame {
+        width: 320,
+        height: 180,
+        bgra: vec![100u8; 320 * 180 * 4].into(),
+    };
+    let surface_id = gpui::RenderImage::allocate_id();
+    let blurred_surface_id = gpui::RenderImage::allocate_id();
+    let revision = AtomicU64::new(0);
+
+    let (first, first_blur) = super::video_thumbnails_streaming(
+        &source,
+        false,
+        surface_id,
+        blurred_surface_id,
+        &revision,
+    )
+    .unwrap();
+    assert_eq!(first.id, surface_id);
+    assert_eq!(first.revision(), 1);
+    assert!(first_blur.is_none());
+
+    let (second, second_blur) =
+        super::video_thumbnails_streaming(&source, true, surface_id, blurred_surface_id, &revision)
+            .unwrap();
+    assert_eq!(second.id, surface_id);
+    assert_eq!(second.revision(), 2);
+    let second_blur = second_blur.unwrap();
+    assert_eq!(second_blur.id, blurred_surface_id);
+    assert_eq!(second_blur.revision(), 2);
+}
+
+#[test]
 fn single_decode_thumbnails_match_the_previous_two_decode_output() {
     let directory = tempfile::tempdir().unwrap();
     for (index, (width, height, translucent)) in
@@ -2389,16 +2420,11 @@ fn video_preview_decodes_its_first_frame_before_the_playback_tick(cx: &mut gpui:
     let stack = stack_handle(cx)
         .and_then(|stack| stack.downcast::<CapturePreviewWindow>())
         .unwrap();
-    let redraw = |cx: &mut gpui::TestAppContext,
-                  current: &gpui::RenderImage,
-                  retired: Option<&gpui::RenderImage>| {
+    let redraw = |cx: &mut gpui::TestAppContext, current: &gpui::RenderImage| {
         cx.update(|cx| {
             cx.update_window(stack.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
                 assert!(window.has_image_atlas_entry(current));
-                if let Some(retired) = retired {
-                    assert!(!window.has_image_atlas_entry(retired));
-                }
             })
             .unwrap();
         });
@@ -2412,7 +2438,7 @@ fn video_preview_decodes_its_first_frame_before_the_playback_tick(cx: &mut gpui:
         })
         .unwrap()
         .expect("the video thumbnail should be ready");
-    redraw(cx, &first, None);
+    redraw(cx, &first);
 
     cx.simulate_window_visibility_change(stack.into(), gpui::WindowVisibility::Hidden);
     cx.run_until_parked();
@@ -2433,7 +2459,9 @@ fn video_preview_decodes_its_first_frame_before_the_playback_tick(cx: &mut gpui:
         })
         .unwrap();
     assert!(!Arc::ptr_eq(&resumed, &first));
-    redraw(cx, &resumed, Some(&first));
+    assert_eq!(resumed.id, first.id);
+    assert!(resumed.revision() > first.revision());
+    redraw(cx, &resumed);
 
     stack
         .update(cx, |view, _, _| view.previews[0].busy = true)
@@ -2450,7 +2478,9 @@ fn video_preview_decodes_its_first_frame_before_the_playback_tick(cx: &mut gpui:
             )
         })
         .unwrap();
-    redraw(cx, &blurred, Some(&resumed));
+    assert_ne!(blurred.id, resumed.id);
+    assert!(blurred.revision() > resumed.revision());
+    redraw(cx, &blurred);
 
     let decoder = stack
         .update(cx, |view, window, cx| {
@@ -2481,6 +2511,7 @@ fn video_preview_decodes_its_first_frame_before_the_playback_tick(cx: &mut gpui:
     cx.update(|cx| {
         cx.update_window(stack.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
+            assert!(!window.has_image_atlas_entry(&resumed));
             assert!(!window.has_image_atlas_entry(&blurred));
         })
         .unwrap();
@@ -3361,7 +3392,6 @@ fn direct_video_preview_renders_cloud_upload_and_avoids_export_pills_during_uplo
             display_menu: crate::ui::menu::MenuHandle::new(),
             tooltip_presenter: crate::ui::tooltip::NativeTooltipPresenter::new("capture-preview"),
             _display_observer: None,
-            #[cfg(target_os = "macos")]
             _visibility_observer: None,
         })
     });

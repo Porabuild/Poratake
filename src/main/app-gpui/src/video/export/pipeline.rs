@@ -24,6 +24,59 @@ use super::spec::{
 use super::webm::run_webm;
 use super::webp::run_webp;
 
+struct StagedOutput {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl StagedOutput {
+    fn new(destination: &Path) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let ext = destination
+            .extension()
+            .map(|e| e.to_string_lossy())
+            .filter(|e| !e.is_empty())
+            .unwrap_or(std::borrow::Cow::Borrowed("tmp"));
+        let pid = std::process::id();
+        let path = loop {
+            let seq = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".poratake-export-{pid}-{seq}.{ext}"));
+            if !candidate.exists() {
+                break candidate;
+            }
+        };
+        Self {
+            path,
+            committed: false,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn commit(mut self, destination: &Path) -> Result<PathBuf, String> {
+        crate::util::atomic_file::replace(&self.path, destination)
+            .map_err(|error| format!("could not save the file: {error}"))?;
+        self.committed = true;
+        Ok(destination.to_path_buf())
+    }
+}
+
+impl Drop for StagedOutput {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 pub fn run(
     request: Request,
     progress: &mut dyn FnMut(f32),
@@ -106,34 +159,39 @@ pub fn run_with_camera_segments_presence(
         last_camera_time: None,
     };
 
+    let destination = request.output.clone();
+    let staged = StagedOutput::new(&destination);
+    request.output = staged.path().to_path_buf();
+
     let result = match request.state.export_settings.format.as_str() {
         "gif" => run_gif(&request, &mut session, progress, should_cancel),
         "webp" => run_webp(&request, &mut session, progress, should_cancel),
         "webm" => run_webm(&request, &mut session, progress, should_cancel),
-        _ => {
-            let result = encode(
-                &request,
-                &request.output,
-                &mut session,
-                EncodeOptions {
-                    include_audio: true,
-                },
-                progress,
-                should_cancel,
-            );
-            if result.is_err() {
-                let _ = std::fs::remove_file(&request.output);
-            }
-            result.map(|()| request.output.clone())
-        }
+        _ => encode(
+            &request,
+            &request.output,
+            &mut session,
+            EncodeOptions {
+                include_audio: true,
+            },
+            progress,
+            should_cancel,
+        )
+        .map(|()| request.output.clone()),
     };
-    if result.is_ok() && should_cancel() {
-        let _ = std::fs::remove_file(&request.output);
+    if let Err(error) = result {
+        drop(staged);
+        crate::system::memory::reclaim_idle_memory();
+        return Err(error);
+    }
+    if should_cancel() {
+        drop(staged);
         crate::system::memory::reclaim_idle_memory();
         return Err("the export was cancelled".to_string());
     }
+    let committed = staged.commit(&destination);
     crate::system::memory::reclaim_idle_memory();
-    result
+    committed
 }
 
 pub(super) struct Session<'a> {

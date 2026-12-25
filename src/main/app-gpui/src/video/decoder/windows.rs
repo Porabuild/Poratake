@@ -133,16 +133,7 @@ pub fn run(
                     continue;
                 }
                 Command::SetMaxDecodeSize(next) => {
-                    if max_decode_size != next {
-                        max_decode_size = next;
-                        preview_pool.clear();
-                        if reader.output_size != next
-                            && reader.try_reconfigure_output_size(&path, info, next)
-                        {
-                            cursor.clear();
-                            prefetch_eof = false;
-                        }
-                    }
+                    max_decode_size = next;
                     continue;
                 }
                 Command::SetPlaybackActive(active) => {
@@ -177,6 +168,7 @@ pub fn run(
                 && reader.try_reconfigure_output_size(&path, info, target_size)
             {
                 cursor.clear();
+                preview_pool.clear();
             }
             let frame = reader
                 .read_frame(&path, time, info, &mut cursor, &pool, &is_interrupted)
@@ -197,7 +189,7 @@ pub fn run(
 
 struct ActiveReader {
     source: IMFSourceReader,
-    _dxva: Option<DxvaContext>,
+    dxva: Option<DxvaContext>,
     output_size: Option<(u32, u32)>,
     failed_output_size: Option<(u32, u32)>,
     frame_info: VideoInfo,
@@ -220,11 +212,15 @@ impl ActiveReader {
         if requested.is_some() && self.failed_output_size == requested {
             return false;
         }
-        if let Some((source, dxva, frame_info)) =
-            open_reader_with_mode(path, self.hardware, requested)
+        let dxva = if self.hardware {
+            self.dxva.as_ref()
+        } else {
+            None
+        };
+        if let Some((source, frame_info)) =
+            open_reader_with_mode(path, self.hardware, dxva, requested)
         {
             self.source = source;
-            self._dxva = dxva;
             self.output_size = requested;
             self.failed_output_size = None;
             self.frame_info = frame_info;
@@ -309,12 +305,12 @@ impl ActiveReader {
         if frame.is_some() || is_interrupted() || !self.hardware {
             return frame;
         }
-        let (source, dxva, mut sw_info, cleared_output_size) =
-            match open_reader_with_mode(path, false, self.output_size) {
-                Some((source, dxva, sw_info)) => (source, dxva, sw_info, None),
+        let (source, mut sw_info, cleared_output_size) =
+            match open_reader_with_mode(path, false, None, self.output_size) {
+                Some((source, sw_info)) => (source, sw_info, None),
                 None if self.output_size.is_some() => {
-                    let (source, dxva, sw_info) = open_reader_with_mode(path, false, None)?;
-                    (source, dxva, sw_info, self.output_size)
+                    let (source, sw_info) = open_reader_with_mode(path, false, None, None)?;
+                    (source, sw_info, self.output_size)
                 }
                 None => return None,
             };
@@ -323,7 +319,7 @@ impl ActiveReader {
             self.failed_output_size = Some(failed);
         }
         self.source = source;
-        self._dxva = dxva;
+        self.dxva = None;
         self.frame_info = sw_info;
         self.hardware = false;
         cursor.clear();
@@ -346,19 +342,18 @@ unsafe fn open_reader_with_fallback(
     pool: &crate::video::frame_pool::FramePool,
     initial_max_size: Option<(u32, u32)>,
 ) -> Option<(ActiveReader, VideoInfo, Option<TimedFrame>)> {
-    if let Some((source, dxva, mut info)) = open_reader_with_mode(path, true, None) {
+    let dxva = create_dxva_context();
+    if let Some((source, mut info)) = open_reader_with_mode(path, true, dxva.as_ref(), None) {
         let desired = initial_max_size.and_then(|limit| {
             let resolved = resolve_decode_dimensions(info.width, info.height, Some(limit));
             (resolved != (info.width, info.height)).then_some(resolved)
         });
-        let (source, dxva, output_size, frame_info) = match desired {
-            Some(size) => match open_reader_with_mode(path, true, Some(size)) {
-                Some((scaled_source, scaled_dxva, scaled_info)) => {
-                    (scaled_source, scaled_dxva, Some(size), scaled_info)
-                }
-                None => (source, dxva, None, info),
+        let (source, output_size, frame_info) = match desired {
+            Some(size) => match open_reader_with_mode(path, true, dxva.as_ref(), Some(size)) {
+                Some((scaled_source, scaled_info)) => (scaled_source, Some(size), scaled_info),
+                None => (source, None, info),
             },
-            None => (source, dxva, None, info),
+            None => (source, None, info),
         };
         let mut probe_info = frame_info;
         let initial = info
@@ -371,7 +366,7 @@ unsafe fn open_reader_with_fallback(
             }
             let reader = ActiveReader {
                 source,
-                _dxva: dxva,
+                dxva,
                 output_size,
                 failed_output_size: (output_size.is_none() && desired.is_some())
                     .then_some(desired)
@@ -382,7 +377,7 @@ unsafe fn open_reader_with_fallback(
             return Some((reader, info, Some(initial)));
         }
     }
-    let (source, dxva, mut info) = open_reader_with_mode(path, false, None)?;
+    let (source, mut info) = open_reader_with_mode(path, false, None, None)?;
     let mut probe_info = info;
     let initial = info
         .is_valid()
@@ -393,7 +388,7 @@ unsafe fn open_reader_with_fallback(
     }
     let reader = ActiveReader {
         source,
-        _dxva: dxva,
+        dxva: None,
         output_size: None,
         failed_output_size: None,
         frame_info: probe_info,
@@ -405,13 +400,9 @@ unsafe fn open_reader_with_fallback(
 unsafe fn open_reader_with_mode(
     path: &Path,
     hardware: bool,
+    dxva: Option<&DxvaContext>,
     scaled_size: Option<(u32, u32)>,
-) -> Option<(IMFSourceReader, Option<DxvaContext>, VideoInfo)> {
-    let dxva = if hardware {
-        create_dxva_context()
-    } else {
-        None
-    };
+) -> Option<(IMFSourceReader, VideoInfo)> {
     let attributes = {
         let mut attributes: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attributes, 4).ok()?;
@@ -426,7 +417,7 @@ unsafe fn open_reader_with_mode(
             attributes
                 .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
                 .ok()?;
-            if let Some(ctx) = dxva.as_ref() {
+            if let Some(ctx) = dxva {
                 let _ = attributes.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &ctx.manager);
             }
         } else {
@@ -464,7 +455,7 @@ unsafe fn open_reader_with_mode(
         .ok()?;
 
     let info = describe(&reader);
-    Some((reader, dxva, info))
+    Some((reader, info))
 }
 
 unsafe fn visible_frame_size(media_type: &IMFMediaType) -> Option<u64> {
@@ -997,10 +988,10 @@ mod tests {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
-            let (source, dxva, info) = open_reader_with_mode(&path, false, None).unwrap();
+            let (source, info) = open_reader_with_mode(&path, false, None, None).unwrap();
             let mut reader = ActiveReader {
                 source,
-                _dxva: dxva,
+                dxva: None,
                 output_size: None,
                 failed_output_size: None,
                 frame_info: info,
@@ -1072,5 +1063,37 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(bounded_time(2.9, info), 2.9);
+    }
+
+    #[test]
+    fn set_preview_max_size_updates_lazily_without_recreating_reader() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resize.mp4");
+        let settings = crate::video::encoder::Settings {
+            width: 320,
+            height: 180,
+            frame_rate: 15,
+            bitrate: 1_000_000,
+            has_audio: false,
+        };
+        let mut encoder = crate::video::encoder::Encoder::create(&path, settings).unwrap();
+        for _ in 0..8 {
+            encoder.write_frame(vec![96; 320 * 180 * 4]).unwrap();
+        }
+        encoder.finish_cancellable(&|| false).unwrap();
+
+        let decoder = VideoDecoder::open_with_max_size(&path, Some((320, 180))).unwrap();
+        for max_size in [
+            Some((300, 170)),
+            Some((280, 160)),
+            Some((240, 136)),
+            Some((320, 180)),
+        ] {
+            decoder.set_preview_max_size(max_size);
+        }
+        let frame = decoder.frame_at_size(0.1, Some((160, 90)), None).unwrap();
+        assert_eq!((frame.width, frame.height), (160, 90));
+        let full = decoder.frame_at_size(0.1, None, None).unwrap();
+        assert_eq!((full.width, full.height), (320, 180));
     }
 }

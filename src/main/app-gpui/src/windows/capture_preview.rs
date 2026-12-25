@@ -134,11 +134,9 @@ struct VideoPlayback {
     duration: f64,
     started: Instant,
     in_flight: bool,
-    #[cfg(target_os = "macos")]
     frames_released: bool,
     #[cfg(target_os = "macos")]
     viewport_clipped: Cell<bool>,
-    #[cfg(target_os = "macos")]
     visibility_changed: smol::channel::Sender<()>,
 }
 
@@ -310,7 +308,6 @@ pub struct CapturePreviewWindow {
     display_menu: crate::ui::menu::MenuHandle,
     tooltip_presenter: Arc<crate::ui::tooltip::NativeTooltipPresenter>,
     _display_observer: Option<gpui::Subscription>,
-    #[cfg(target_os = "macos")]
     _visibility_observer: Option<gpui::Subscription>,
 }
 
@@ -900,10 +897,8 @@ impl CapturePreviewWindow {
                     "capture-preview",
                 ),
                 _display_observer: Some(display_observer),
-                #[cfg(target_os = "macos")]
                 _visibility_observer: None,
             });
-            #[cfg(target_os = "macos")]
             view.update(cx, |view, cx| {
                 view._visibility_observer = Some(cx.observe_window_visibility(
                     window,
@@ -913,10 +908,12 @@ impl CapturePreviewWindow {
                             if let Some(video) = &preview.video {
                                 let _ = video.visibility_changed.try_send(());
                             }
+                            #[cfg(target_os = "macos")]
                             if !visible {
                                 preview.dismiss_token.fetch_add(1, Ordering::Relaxed);
                             }
                         }
+                        #[cfg(target_os = "macos")]
                         if visible {
                             let handle = window.window_handle();
                             cx.defer(move |cx| {
@@ -929,6 +926,10 @@ impl CapturePreviewWindow {
                             view.pointer_inside = false;
                             view.clear_native_tooltip(window);
                             cx.notify();
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = (visible, window, cx);
                         }
                     },
                 ));
@@ -1077,6 +1078,11 @@ fn reveal_preview_stack_view(
             return None;
         }
         view.revealed = true;
+        for preview in &view.previews {
+            if let Some(video) = &preview.video {
+                let _ = video.visibility_changed.try_send(());
+            }
+        }
         Some(
             view.previews
                 .iter()
@@ -1314,8 +1320,10 @@ fn pump_video_preview(cx: &mut App, id: u64) {
                 };
                 let duration = decoder.info().duration;
                 let decoder = Arc::new(decoder);
-                #[cfg(target_os = "macos")]
                 let (visibility_changed, visibility_changes) = smol::channel::bounded(1);
+                let surface_id = gpui::RenderImage::allocate_id();
+                let blurred_surface_id = gpui::RenderImage::allocate_id();
+                let surface_revision = Arc::new(AtomicU64::new(0));
                 let attached = cx.update(|cx| {
                     entity
                         .update(cx, |view, cx| {
@@ -1329,11 +1337,9 @@ fn pump_video_preview(cx: &mut App, id: u64) {
                                 duration,
                                 started: cx.background_executor().now(),
                                 in_flight: false,
-                                #[cfg(target_os = "macos")]
                                 frames_released: false,
                                 #[cfg(target_os = "macos")]
                                 viewport_clipped: Cell::new(false),
-                                #[cfg(target_os = "macos")]
                                 visibility_changed,
                             });
                             cx.notify();
@@ -1346,31 +1352,25 @@ fn pump_video_preview(cx: &mut App, id: u64) {
                     return;
                 };
                 let mut first_frame = true;
-                #[cfg(target_os = "macos")]
                 let mut wait_for_visibility = false;
                 loop {
                     if !first_frame {
-                        #[cfg(not(target_os = "macos"))]
-                        cx.background_executor().timer(VIDEO_PLAYBACK_TICK).await;
-                        #[cfg(target_os = "macos")]
-                        {
-                            let awake = if wait_for_visibility {
-                                visibility_changes.recv().await.is_ok()
-                            } else {
-                                smol::future::or(
-                                    async { visibility_changes.recv().await.is_ok() },
-                                    async {
-                                        cx.background_executor().timer(VIDEO_PLAYBACK_TICK).await;
-                                        true
-                                    },
-                                )
-                                .await
-                            };
-                            if !awake {
-                                return;
-                            }
-                            wait_for_visibility = false;
+                        let awake = if wait_for_visibility {
+                            visibility_changes.recv().await.is_ok()
+                        } else {
+                            smol::future::or(
+                                async { visibility_changes.recv().await.is_ok() },
+                                async {
+                                    cx.background_executor().timer(VIDEO_PLAYBACK_TICK).await;
+                                    true
+                                },
+                            )
+                            .await
+                        };
+                        if !awake {
+                            return;
                         }
+                        wait_for_visibility = false;
                     }
                     first_frame = false;
                     let job = cx.update(|cx| {
@@ -1381,6 +1381,8 @@ fn pump_video_preview(cx: &mut App, id: u64) {
                                 #[cfg(target_os = "macos")]
                                 let clipped =
                                     view.preview_is_clipped(&view.previews[index], _window);
+                                #[cfg(not(target_os = "macos"))]
+                                let clipped = false;
                                 let now = cx.background_executor().now();
                                 let menu_open = view
                                     .display_menu
@@ -1397,20 +1399,17 @@ fn pump_video_preview(cx: &mut App, id: u64) {
                                     return None;
                                 }
                                 #[cfg(target_os = "macos")]
+                                playback.viewport_clipped.set(clipped);
+                                if clipped || (!_window.is_visible() && !preview.thumbnail_loading)
                                 {
-                                    playback.viewport_clipped.set(clipped);
-                                    if clipped
-                                        || (!_window.is_visible() && !preview.thumbnail_loading)
-                                    {
-                                        wait_for_visibility = true;
-                                        if !playback.frames_released {
-                                            playback.decoder.release_frames();
-                                            playback.frames_released = true;
-                                        }
-                                        return None;
+                                    wait_for_visibility = true;
+                                    if !playback.frames_released {
+                                        playback.decoder.release_frames();
+                                        playback.frames_released = true;
                                     }
-                                    playback.frames_released = false;
+                                    return None;
                                 }
+                                playback.frames_released = false;
                                 playback.in_flight = true;
                                 let time = (!preview.thumbnail_loading).then(|| {
                                     looped_playhead(
@@ -1437,6 +1436,7 @@ fn pump_video_preview(cx: &mut App, id: u64) {
                         }
                         continue;
                     };
+                    let revision = surface_revision.clone();
                     let frame = cx
                         .background_executor()
                         .spawn({
@@ -1449,7 +1449,15 @@ fn pump_video_preview(cx: &mut App, id: u64) {
                                     ),
                                     None => decoder.first_frame(),
                                 };
-                                frame.and_then(|frame| video_thumbnails(&frame, blur))
+                                frame.and_then(|frame| {
+                                    video_thumbnails_streaming(
+                                        &frame,
+                                        blur,
+                                        surface_id,
+                                        blurred_surface_id,
+                                        &revision,
+                                    )
+                                })
                             }
                         })
                         .await;
@@ -1509,9 +1517,18 @@ fn apply_video_preview_frame(
                 playback.in_flight = false;
             }
             if let Some((image, blurred)) = frame {
-                release_preview_images(preview, cx, None);
-                preview.image = Some(image);
-                preview.blurred = blurred;
+                let next_id = image.id;
+                let next_blurred_id = blurred.as_ref().map(|blurred| blurred.id);
+                if let Some(previous) = preview.image.replace(image) {
+                    if previous.id != next_id {
+                        cx.drop_image(previous, None);
+                    }
+                }
+                if let Some(previous) = std::mem::replace(&mut preview.blurred, blurred) {
+                    if Some(previous.id) != next_blurred_id {
+                        cx.drop_image(previous, None);
+                    }
+                }
             }
             let finished_loading = std::mem::take(&mut preview.thumbnail_loading);
             cx.notify();
@@ -1532,10 +1549,30 @@ fn looped_playhead(elapsed: f64, duration: f64) -> f64 {
     }
 }
 
-/// A decoded BGRA frame as a cover-fit thumbnail, following `load_thumbnail`.
-fn video_thumbnails(
+fn streaming_bgra_thumbnail(
+    id: gpui::ImageId,
+    revision: u64,
+    width: u32,
+    height: u32,
+    bytes: Vec<u8>,
+) -> Arc<gpui::RenderImage> {
+    Arc::new(gpui::RenderImage::new_streaming(
+        id,
+        revision,
+        gpui::size(
+            gpui::DevicePixels(width as i32),
+            gpui::DevicePixels(height as i32),
+        ),
+        Arc::new(bytes),
+    ))
+}
+
+fn video_thumbnails_streaming(
     frame: &crate::video::decoder::DecodedFrame,
     blur: bool,
+    surface_id: gpui::ImageId,
+    blurred_surface_id: gpui::ImageId,
+    revision: &AtomicU64,
 ) -> Option<VideoThumbnails> {
     if frame.width == 0 || frame.height == 0 {
         return None;
@@ -1562,14 +1599,53 @@ fn video_thumbnails(
     let crop_y = inter_h.saturating_sub(target_h) / 2;
     let mut buffer =
         image::imageops::crop_imm(&resized, crop_x, crop_y, target_w, target_h).to_image();
+    let rev = revision.fetch_add(1, Ordering::Relaxed) + 1;
     if !blur {
-        return Some((render_bgra_thumbnail(buffer), None));
+        return Some((
+            streaming_bgra_thumbnail(surface_id, rev, target_w, target_h, buffer.into_raw()),
+            None,
+        ));
     }
     for pixel in buffer.as_mut().as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
-    let blurred = blur_thumbnail(&buffer);
-    Some((render_thumbnail(buffer), blurred))
+    let blurred = crate::editor::export::from_rgba(&buffer).map(|mut pixmap| {
+        crate::render::blur::blur(&mut pixmap, BLUR_SIGMA);
+        let mut bgra = crate::editor::export::to_rgba(&pixmap);
+        for pixel in bgra.as_mut().as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        streaming_bgra_thumbnail(
+            blurred_surface_id,
+            rev,
+            pixmap.width(),
+            pixmap.height(),
+            bgra.into_raw(),
+        )
+    });
+    let mut sharp_bgra = buffer.into_raw();
+    for pixel in sharp_bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some((
+        streaming_bgra_thumbnail(surface_id, rev, target_w, target_h, sharp_bgra),
+        blurred,
+    ))
+}
+
+#[cfg(test)]
+fn video_thumbnails(
+    frame: &crate::video::decoder::DecodedFrame,
+    blur: bool,
+) -> Option<VideoThumbnails> {
+    let revision = AtomicU64::new(0);
+    video_thumbnails_streaming(
+        frame,
+        blur,
+        gpui::RenderImage::allocate_id(),
+        gpui::RenderImage::allocate_id(),
+        &revision,
+    )
 }
 
 fn run_quick_video_export(
@@ -1596,11 +1672,6 @@ fn run_quick_video_export(
         &|| cancel.load(Ordering::Relaxed),
     );
     let cancelled = cancel.load(Ordering::Relaxed);
-    if cancelled {
-        if let Ok(path) = &result {
-            let _ = std::fs::remove_file(path);
-        }
-    }
     (result, cancelled)
 }
 

@@ -1143,3 +1143,86 @@ fn webp_and_webm_missing_recording_fail_before_writing() {
         assert!(!output.exists());
     }
 }
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn cancelled_and_failed_exports_preserve_existing_destination_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let project = dir.path().join("source.poratake");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let recording = project::recording_video_path(&project);
+    let mut encoder = Encoder::create(
+        &recording,
+        Settings {
+            width: 160,
+            height: 120,
+            frame_rate: 15,
+            bitrate: 500_000,
+            has_audio: false,
+        },
+    )
+    .expect("create recording");
+    let frame = vec![42u8; 160 * 120 * 4];
+    for _ in 0..6 {
+        encoder.write_frame(frame.clone()).expect("write frame");
+    }
+    encoder.finish().expect("finish recording");
+
+    let sentinel = b"keep-existing-file";
+    for (format, extension) in [
+        ("mp4", "mp4"),
+        ("gif", "gif"),
+        ("webm", "webm"),
+        ("webp", "webp"),
+    ] {
+        let output = dir.path().join(format!("existing.{extension}"));
+        std::fs::write(&output, sentinel).expect("seed destination");
+        let mut state = VideoEditorState::default();
+        state.export_settings.format = format.into();
+        state.export_settings.frame_rate = "15".into();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let result = run(
+            Request {
+                project: project.clone(),
+                output: output.clone(),
+                state,
+            },
+            &mut |fraction| {
+                if fraction > 0.0 {
+                    cancelled.store(true, std::sync::atomic::Ordering::Release);
+                }
+            },
+            &|| cancelled.load(std::sync::atomic::Ordering::Acquire),
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("cancelled"), "{format}: {error}");
+        assert_eq!(std::fs::read(&output).expect("read destination"), sentinel);
+        let mut failed_state = VideoEditorState::default();
+        failed_state.export_settings.format = format.into();
+        let failed = run(
+            Request {
+                project: dir.path().join("missing.poratake"),
+                output: output.clone(),
+                state: failed_state,
+            },
+            &mut |_| {},
+            &|| false,
+        );
+        assert!(failed.is_err(), "{format} should have failed");
+        assert_eq!(std::fs::read(&output).expect("read destination"), sentinel);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".poratake-export-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "{format} left staging files: {leftovers:?}"
+        );
+    }
+}

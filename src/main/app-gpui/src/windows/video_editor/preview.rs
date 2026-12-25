@@ -78,6 +78,7 @@ pub struct Source {
     has_decoded_camera: bool,
     preview_max_size: Option<(u32, u32)>,
     applied_max_decode_size: Option<(u32, u32)>,
+    applied_decoder_limit: Option<(u32, u32)>,
     output_pool: crate::video::frame_pool::FramePool,
     last_playback_active: bool,
 }
@@ -143,8 +144,20 @@ impl Source {
             .and_then(crate::render::gradient::load_image);
 
         let video_segments = segments::to_video_segments(&config.state.segments);
+        let engine = Engine::new(config);
+        let applied_decoder_limit = screen_decode_size(
+            &engine.config().state,
+            (info.width, info.height),
+            engine.dimensions(),
+            preview_max_size,
+        );
+        if applied_decoder_limit != effective_max {
+            if let Some(decoder) = video.as_ref() {
+                decoder.set_preview_max_size(applied_decoder_limit);
+            }
+        }
         Some(Self {
-            engine: Engine::new(config),
+            engine,
             video,
             camera: None,
             camera_opening,
@@ -156,6 +169,7 @@ impl Source {
             has_decoded_camera: false,
             preview_max_size,
             applied_max_decode_size: effective_max,
+            applied_decoder_limit,
             output_pool: crate::video::frame_pool::FramePool::new(2),
             last_playback_active: false,
         })
@@ -173,14 +187,27 @@ impl Source {
             self.preview_max_size
                 .map(|size| zoomed_decode_ceiling(&self.engine.config().state, size))
         };
-        if self.applied_max_decode_size == effective {
+        let max_changed = self.applied_max_decode_size != effective;
+        self.applied_max_decode_size = effective;
+        let Some(video) = &self.video else {
+            if max_changed {
+                self.video_frame = None;
+            }
+            return;
+        };
+        let info = video.info();
+        let next_limit = screen_decode_size(
+            &self.engine.config().state,
+            (info.width, info.height),
+            self.engine.dimensions(),
+            self.preview_max_size,
+        );
+        if self.applied_decoder_limit == next_limit {
             return;
         }
-        self.applied_max_decode_size = effective;
+        self.applied_decoder_limit = next_limit;
         self.video_frame = None;
-        if let Some(video) = &self.video {
-            video.set_preview_max_size(effective);
-        }
+        video.set_preview_max_size(next_limit);
     }
 
     pub(super) fn set_playback_active(&mut self, active: bool) {
@@ -459,7 +486,7 @@ impl Source {
                 crate::video::decoder::resolve_decode_dimensions(
                     width,
                     height,
-                    self.applied_max_decode_size,
+                    self.applied_decoder_limit,
                 )
             })
         });
@@ -888,6 +915,7 @@ mod tests {
             has_decoded_camera: false,
             preview_max_size: None,
             applied_max_decode_size: None,
+            applied_decoder_limit: None,
             output_pool: crate::video::frame_pool::FramePool::new(2),
             last_playback_active: false,
         };
@@ -980,6 +1008,7 @@ mod tests {
             has_decoded_camera: false,
             preview_max_size: None,
             applied_max_decode_size: None,
+            applied_decoder_limit: None,
             output_pool: crate::video::frame_pool::FramePool::new(2),
             last_playback_active: false,
         };
@@ -1063,6 +1092,7 @@ mod tests {
             has_decoded_camera: false,
             preview_max_size: None,
             applied_max_decode_size: None,
+            applied_decoder_limit: None,
             output_pool: crate::video::frame_pool::FramePool::new(2),
             last_playback_active: false,
         };
