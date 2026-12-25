@@ -181,11 +181,20 @@ impl HevcMuxer {
     }
 
     fn write_frame(&self, frame: &EncodedFrame) -> windows::core::Result<()> {
+        if frame.data.is_empty() {
+            return Ok(());
+        }
         let length = frame.data.len() as u32;
         unsafe {
             let buffer = MFCreateMemoryBuffer(length)?;
             let mut target = std::ptr::null_mut();
             buffer.Lock(&mut target, None, None)?;
+            if target.is_null() {
+                let _ = buffer.Unlock();
+                return Err(windows::core::Error::from(
+                    windows::Win32::Foundation::E_POINTER,
+                ));
+            }
             std::ptr::copy_nonoverlapping(frame.data.as_ptr(), target, frame.data.len());
             buffer.Unlock()?;
             buffer.SetCurrentLength(length)?;

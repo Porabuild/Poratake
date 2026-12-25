@@ -11,16 +11,50 @@ use poratake_daemon_common::contract::{
     ScreenRecorderMicrophoneRequest, ScreenRecorderToggleRequest,
 };
 use serde_json::json;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
+
+struct PendingDeviceReply {
+    request_id: String,
+    receiver: Receiver<Result<(), RecorderError>>,
+    operation: &'static str,
+    enabled: bool,
+}
 
 pub struct ScreenRecorderModule {
     recorder: CaptureController,
+    device_replies: Sender<PendingDeviceReply>,
 }
 
 impl ScreenRecorderModule {
     pub fn new() -> Self {
+        let (device_replies, receiver) = std::sync::mpsc::channel::<PendingDeviceReply>();
+        std::thread::spawn(move || {
+            while let Ok(pending) = receiver.recv() {
+                let result = pending
+                    .receiver
+                    .recv_timeout(super::screen_capture::DEVICE_COMMAND_TIMEOUT)
+                    .map_err(|_| {
+                        RecorderError::capture(format!(
+                            "Recorder did not {} in time",
+                            pending.operation
+                        ))
+                    })
+                    .and_then(|inner| inner);
+                match result {
+                    Ok(()) => respond_success(
+                        &pending.request_id,
+                        json!({
+                            "success": true,
+                            "enabled": pending.enabled,
+                        }),
+                    ),
+                    Err(error) => respond_error(&pending.request_id, error.code, &error.message),
+                }
+            }
+        });
         Self {
             recorder: CaptureController::new(),
+            device_replies,
         }
     }
 
@@ -124,7 +158,16 @@ impl ScreenRecorderModule {
             id: params.device_id,
             name: params.device_name,
         });
-        device_reply(self.recorder.set_microphone(device), params.enabled)
+        let receiver = match self.recorder.start_microphone(device) {
+            Ok(receiver) => receiver,
+            Err(error) => return Reply::Now(Err((error.code.to_string(), error.message))),
+        };
+        self.enqueue_device_command(
+            request.id.clone(),
+            receiver,
+            "change the microphone",
+            params.enabled,
+        )
     }
 
     fn set_system_audio(&self, request: &Request) -> Reply {
@@ -132,8 +175,14 @@ impl ScreenRecorderModule {
             Ok(params) => params,
             Err(error) => return Reply::Now(Err(error)),
         };
-        device_reply(
-            self.recorder.set_system_audio(params.enabled),
+        let receiver = match self.recorder.start_system_audio(params.enabled) {
+            Ok(receiver) => receiver,
+            Err(error) => return Reply::Now(Err((error.code.to_string(), error.message))),
+        };
+        self.enqueue_device_command(
+            request.id.clone(),
+            receiver,
+            "change system audio",
             params.enabled,
         )
     }
@@ -143,7 +192,16 @@ impl ScreenRecorderModule {
             Ok(params) => params,
             Err(error) => return Reply::Now(Err(error)),
         };
-        device_reply(self.recorder.set_camera(params.enabled), params.enabled)
+        let receiver = match self.recorder.start_camera(params.enabled) {
+            Ok(receiver) => receiver,
+            Err(error) => return Reply::Now(Err((error.code.to_string(), error.message))),
+        };
+        self.enqueue_device_command(
+            request.id.clone(),
+            receiver,
+            "change the camera",
+            params.enabled,
+        )
     }
 
     fn stop(&self, request: &Request) -> Reply {
@@ -153,6 +211,31 @@ impl ScreenRecorderModule {
         };
         let request_id = request.id.clone();
         std::thread::spawn(move || finish_stop(&request_id, receiver));
+        Reply::Deferred
+    }
+
+    fn enqueue_device_command(
+        &self,
+        request_id: String,
+        receiver: Receiver<Result<(), RecorderError>>,
+        operation: &'static str,
+        enabled: bool,
+    ) -> Reply {
+        if self
+            .device_replies
+            .send(PendingDeviceReply {
+                request_id,
+                receiver,
+                operation,
+                enabled,
+            })
+            .is_err()
+        {
+            return Reply::Now(Err((
+                "CAPTURE_ERROR".to_string(),
+                format!("Recorder could not {operation}"),
+            )));
+        }
         Reply::Deferred
     }
 }
@@ -183,16 +266,6 @@ impl Module for ScreenRecorderModule {
             Some(ScreenRecorderMethod::SetCamera) => self.set_camera(request),
             None => method_not_found(&request.method),
         }
-    }
-}
-
-fn device_reply(result: Result<(), RecorderError>, enabled: bool) -> Reply {
-    match result {
-        Ok(()) => Reply::Now(Ok(Some(json!({
-            "success": true,
-            "enabled": enabled,
-        })))),
-        Err(error) => Reply::Now(Err((error.code.to_string(), error.message))),
     }
 }
 

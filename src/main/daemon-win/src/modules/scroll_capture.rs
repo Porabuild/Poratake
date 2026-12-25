@@ -32,7 +32,7 @@ use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CombineRgn, CreateRectRgn, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
-    FrameRect, HFONT, InvalidateRect, PAINTSTRUCT, RGN_DIFF, SetWindowRgn,
+    FrameRect, HFONT, InvalidateRect, PAINTSTRUCT, RGN_DIFF,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, TME_LEAVE,
@@ -592,15 +592,26 @@ fn apply_ring_region(window: HWND, thickness: i32) {
 
     unsafe {
         let ring = CreateRectRgn(0, 0, client.right, client.bottom);
+        if ring.is_invalid() {
+            return;
+        }
         let hole = CreateRectRgn(
             thickness,
             thickness,
             client.right - thickness,
             client.bottom - thickness,
         );
-        CombineRgn(Some(ring), Some(ring), Some(hole), RGN_DIFF);
+        if hole.is_invalid() {
+            let _ = DeleteObject(ring.into());
+            return;
+        }
+        let combined = CombineRgn(Some(ring), Some(ring), Some(hole), RGN_DIFF);
         let _ = DeleteObject(hole.into());
-        let _ = SetWindowRgn(window, Some(ring), true);
+        if combined == windows::Win32::Graphics::Gdi::RGN_ERROR {
+            let _ = DeleteObject(ring.into());
+            return;
+        }
+        let _ = crate::overlay::apply_window_region(window, ring);
     }
 }
 

@@ -399,10 +399,10 @@ impl ReplayController {
         Ok(result_receiver)
     }
 
-    fn configure(
+    fn begin_configure(
         &self,
         request: InstantReplayConfigureRequest,
-    ) -> Result<InstantReplayStatus, RecorderError> {
+    ) -> Result<Receiver<Result<InstantReplayStatus, RecorderError>>, RecorderError> {
         let sender = {
             let state = self
                 .state
@@ -420,9 +420,7 @@ impl ReplayController {
         sender
             .send(ReplayWorkerCommand::Configure(request, result_sender))
             .map_err(|_| RecorderError::capture("Instant replay worker is unavailable"))?;
-        result_receiver
-            .recv_timeout(CONFIGURE_TIMEOUT)
-            .map_err(|_| RecorderError::capture("Instant replay did not reconfigure in time"))?
+        Ok(result_receiver)
     }
 
     fn begin_save(&self) -> Result<SaveContext, RecorderError> {
@@ -639,13 +637,22 @@ impl InstantReplayModule {
         if let Err(message) = wire.validate() {
             return Reply::Now(Err(("INVALID_PARAMS".to_string(), message.to_string())));
         }
-        match self.controller.configure(wire) {
-            Ok(status) => {
-                send_event(INSTANT_REPLAY_STATE_EVENT, Some(json!(&status)));
-                Reply::Now(Ok(Some(json!(status))))
+        let receiver = match self.controller.begin_configure(wire) {
+            Ok(receiver) => receiver,
+            Err(error) => return Reply::Now(Err((error.code.to_string(), error.message))),
+        };
+        let request_id = request.id.clone();
+        std::thread::spawn(move || {
+            let result = receiver
+                .recv_timeout(CONFIGURE_TIMEOUT)
+                .map_err(|_| RecorderError::capture("Instant replay did not reconfigure in time"))
+                .and_then(|inner| inner);
+            match result {
+                Ok(status) => respond_success(&request_id, json!(status)),
+                Err(error) => respond_error(&request_id, error.code, &error.message),
             }
-            Err(error) => Reply::Now(Err((error.code.to_string(), error.message))),
-        }
+        });
+        Reply::Deferred
     }
 
     fn set_hud(&self, request: &Request) -> Reply {
@@ -899,7 +906,9 @@ fn run_replay_worker(
             Ok(ReplayWorkerCommand::Configure(request, response)) => {
                 let result = runtime.configure(&request, &ring).map(|()| {
                     update_configured_state(&shared, generation, runtime.hud.clone());
-                    snapshot_status(&shared)
+                    let status = snapshot_status(&shared);
+                    send_event(INSTANT_REPLAY_STATE_EVENT, Some(json!(&status)));
+                    status
                 });
                 let _ = response.send(result);
                 continue;
@@ -1387,6 +1396,12 @@ impl ReplayRuntime {
         ) else {
             return false;
         };
+        if let Some(encoder) = self.encoder.as_mut()
+            && let Err(error) = encoder.set_fit_transfer(layout.transfer)
+        {
+            eprintln!("[instant-replay] failed to update transfer on window switch: {error:?}");
+            return false;
+        }
         if next_capture.start().is_err() {
             next_capture.close();
             return false;
@@ -1399,7 +1414,6 @@ impl ReplayRuntime {
         self.current_window_hwnd = Some(hwnd);
         if let Some(encoder) = self.encoder.as_mut() {
             encoder.forget_source_views();
-            let _ = encoder.set_fit_transfer(layout.transfer);
         }
         true
     }
@@ -1445,6 +1459,10 @@ impl ReplayRuntime {
         let content = frame.ContentSize().map_err(|error| {
             RecorderError::capture(format!("Failed to read captured frame size: {error}"))
         })?;
+        if self.current_window_hwnd.is_some() && (content.Width < 1 || content.Height < 1) {
+            self.timeline.observe(source_time);
+            return Ok(false);
+        }
         let Some(timestamp) = self.timeline.timestamp_for(source_time) else {
             return Ok(false);
         };
@@ -1457,7 +1475,7 @@ impl ReplayRuntime {
                 encoder.forget_source_views();
             }
             if refresh.transfer_changed {
-                let _ = encoder.set_fit_transfer(refresh.transfer);
+                encoder.set_fit_transfer(refresh.transfer)?;
             }
         }
         let encoder = self

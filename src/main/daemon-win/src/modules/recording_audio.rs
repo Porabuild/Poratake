@@ -31,7 +31,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFAudioFormat_PCM, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFCreateSinkWriterFromURL, MFMediaType_Audio, MFSTARTUP_FULL, MFShutdown, MFStartup,
 };
-use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::PCWSTR;
@@ -1187,10 +1187,13 @@ fn device_friendly_name(device: &IMMDevice) -> Result<Option<String>, RecorderEr
     let store = unsafe { device.OpenPropertyStore(STGM_READ) }.map_err(|error| {
         RecorderError::configuration(format!("Failed to open microphone properties: {error}"))
     })?;
-    let value = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.map_err(|error| {
+    let mut value = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.map_err(|error| {
         RecorderError::configuration(format!("Failed to read microphone name: {error}"))
     })?;
     let text = unsafe { PropVariantToStringAlloc(&value) };
+    unsafe {
+        let _ = PropVariantClear(&mut value);
+    }
     let text = match text {
         Ok(text) => text,
         Err(_) => return Ok(None),

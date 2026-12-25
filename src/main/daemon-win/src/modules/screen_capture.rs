@@ -72,7 +72,7 @@ use windows::core::{BOOL, IInspectable, PCWSTR, factory};
 
 pub(super) const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-const DEVICE_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const DEVICE_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const FRAME_WAIT: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -101,6 +101,34 @@ enum WorkerCommand {
 
 pub struct CaptureController {
     state: Arc<Mutex<ControllerState>>,
+}
+
+impl Drop for CaptureController {
+    fn drop(&mut self) {
+        let sender = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            match state.phase {
+                ControllerPhase::Idle => {
+                    state.command_sender = None;
+                    return;
+                }
+                ControllerPhase::Stopping => return,
+                ControllerPhase::Starting | ControllerPhase::Running => {
+                    state.phase = ControllerPhase::Stopping;
+                    state.status.state = RecorderState::Idle;
+                    state.command_sender.take()
+                }
+            }
+        };
+        if let Some(sender) = sender {
+            let (result_sender, result_receiver) = std::sync::mpsc::channel();
+            if sender.send(WorkerCommand::Stop(result_sender)).is_ok() {
+                let _ = result_receiver.recv_timeout(COMMAND_TIMEOUT);
+            }
+        }
+    }
 }
 
 pub struct CaptureStart {
@@ -261,25 +289,38 @@ impl CaptureController {
             .unwrap_or_else(|_| RecorderStatus::idle())
     }
 
-    pub fn set_microphone(&self, device: Option<AudioDevice>) -> Result<(), RecorderError> {
-        self.run_device_command("change the microphone", |response| {
+    pub fn start_microphone(
+        &self,
+        device: Option<AudioDevice>,
+    ) -> Result<Receiver<Result<(), RecorderError>>, RecorderError> {
+        self.start_device_command("change the microphone", |response| {
             WorkerCommand::SetMicrophone(device, response)
         })
     }
 
-    pub fn set_system_audio(&self, enabled: bool) -> Result<(), RecorderError> {
-        self.run_device_command("change system audio", |response| {
+    pub fn start_system_audio(
+        &self,
+        enabled: bool,
+    ) -> Result<Receiver<Result<(), RecorderError>>, RecorderError> {
+        self.start_device_command("change system audio", |response| {
             WorkerCommand::SetSystemAudio(enabled, response)
         })
     }
 
-    pub fn set_camera(&self, enabled: bool) -> Result<(), RecorderError> {
-        self.run_device_command("change the camera", |response| {
+    pub fn start_camera(
+        &self,
+        enabled: bool,
+    ) -> Result<Receiver<Result<(), RecorderError>>, RecorderError> {
+        self.start_device_command("change the camera", |response| {
             WorkerCommand::SetCamera(enabled, response)
         })
     }
 
-    fn run_device_command<F>(&self, operation: &str, build: F) -> Result<(), RecorderError>
+    fn start_device_command<F>(
+        &self,
+        operation: &str,
+        build: F,
+    ) -> Result<Receiver<Result<(), RecorderError>>, RecorderError>
     where
         F: FnOnce(Sender<Result<(), RecorderError>>) -> WorkerCommand,
     {
@@ -288,9 +329,7 @@ impl CaptureController {
         sender
             .send(build(result_sender))
             .map_err(|_| RecorderError::capture("Recorder worker is unavailable"))?;
-        result_receiver
-            .recv_timeout(DEVICE_COMMAND_TIMEOUT)
-            .map_err(|_| RecorderError::capture(format!("Recorder did not {operation} in time")))?
+        Ok(result_receiver)
     }
 
     fn active_command_sender(
@@ -1092,6 +1131,10 @@ impl RecordingRuntime {
         let content = frame.ContentSize().map_err(|error| {
             RecorderError::capture(format!("Failed to read captured frame size: {error}"))
         })?;
+        if self.follows_target && (content.Width < 1 || content.Height < 1) {
+            self.timeline.observe(source_time);
+            return Ok(None);
+        }
         if self.refresh_window_capture(content)? {
             self.timeline.observe(source_time);
             return Ok(None);
@@ -1845,9 +1888,43 @@ impl WindowsCapture {
             .map_err(|error| {
                 RecorderError::capture(format!("Failed to create capture frame pool: {error}"))
             })?;
+        struct SetupGuard<'a> {
+            pool: &'a Direct3D11CaptureFramePool,
+            item: &'a GraphicsCaptureItem,
+            session: Option<GraphicsCaptureSession>,
+            frame_token: Option<i64>,
+            closed_token: Option<i64>,
+            armed: bool,
+        }
+        impl Drop for SetupGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Some(token) = self.frame_token.take() {
+                    let _ = self.pool.RemoveFrameArrived(token);
+                }
+                if let Some(token) = self.closed_token.take() {
+                    let _ = self.item.RemoveClosed(token);
+                }
+                if let Some(session) = self.session.take() {
+                    let _ = session.Close();
+                }
+                let _ = self.pool.Close();
+            }
+        }
+        let mut setup_guard = SetupGuard {
+            pool: &pool,
+            item: &item,
+            session: None,
+            frame_token: None,
+            closed_token: None,
+            armed: true,
+        };
         let session = pool.CreateCaptureSession(&item).map_err(|error| {
             RecorderError::capture(format!("Failed to create capture session: {error}"))
         })?;
+        setup_guard.session = Some(session.clone());
         session
             .SetIsCursorCaptureEnabled(capture_cursor)
             .map_err(|error| {
@@ -1885,6 +1962,7 @@ impl WindowsCapture {
         let frame_token = pool.FrameArrived(&frame_handler).map_err(|error| {
             RecorderError::capture(format!("Failed to subscribe to frames: {error}"))
         })?;
+        setup_guard.frame_token = Some(frame_token);
 
         let records_window = target.window.is_some();
         let closed_handler =
@@ -1895,6 +1973,9 @@ impl WindowsCapture {
         let closed_token = item.Closed(&closed_handler).map_err(|error| {
             RecorderError::capture(format!("Failed to monitor the capture target: {error}"))
         })?;
+        setup_guard.closed_token = Some(closed_token);
+        setup_guard.armed = false;
+        drop(setup_guard);
 
         Ok((
             Self {

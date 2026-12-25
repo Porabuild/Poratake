@@ -4,9 +4,9 @@ use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateFontW, CreateRoundRectRgn, EnumDisplayMonitors,
-    FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, GetMonitorInfoW, HDC,
-    HFONT, HMONITOR, MONITORINFO, MONITORINFOEXW, SetWindowRgn,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateFontW, CreateRoundRectRgn, DeleteObject,
+    EnumDisplayMonitors, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
+    GetMonitorInfoW, HDC, HFONT, HMONITOR, HRGN, MONITORINFO, MONITORINFOEXW, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -114,6 +114,19 @@ pub fn create_ui_font(dpi: u32, point_size: i32, weight: i32) -> HFONT {
     }
 }
 
+pub fn apply_window_region(window: HWND, region: HRGN) -> bool {
+    if region.is_invalid() {
+        return false;
+    }
+    unsafe {
+        if SetWindowRgn(window, Some(region), true) == 0 {
+            let _ = DeleteObject(region.into());
+            return false;
+        }
+    }
+    true
+}
+
 pub fn apply_round_region(window: HWND, radius: i32) {
     let mut client = RECT::default();
 
@@ -127,7 +140,7 @@ pub fn apply_round_region(window: HWND, radius: i32) {
             radius * 2,
             radius * 2,
         );
-        let _ = SetWindowRgn(window, Some(region), true);
+        let _ = apply_window_region(window, region);
     }
 }
 

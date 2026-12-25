@@ -17,15 +17,15 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DT_CENTER, DT_SINGLELINE,
     DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FONT_CHARSET, FONT_CLIP_PRECISION,
     FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_SEMIBOLD, FillRect, HFONT, InvalidateRect, PAINTSTRUCT,
-    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, HWND_TOPMOST, KillTimer, LWA_ALPHA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOSIZE, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
-    SetWindowTextW, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDOWN, WM_PAINT, WM_TIMER,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos, SetWindowTextW,
+    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDOWN, WM_PAINT, WM_TIMER, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{PCWSTR, w};
 
@@ -149,6 +149,58 @@ fn cancel() {
     send_event(TIMER_CONTROL_CANCEL_EVENT, None);
 }
 
+fn apply_timer_dpi_layout(window: HWND, x: i32, y: i32) {
+    unsafe {
+        let _ = SetWindowPos(
+            window,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
+        );
+        let dpi = GetDpiForWindow(window).max(96);
+        let width = scale_for_dpi(TIMER_CONTROL_WIDTH, dpi);
+        let height = scale_for_dpi(TIMER_CONTROL_HEIGHT, dpi);
+        let radius = scale_for_dpi(CORNER_RADIUS, dpi) * 2;
+        let _ = SetWindowPos(
+            window,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE,
+        );
+        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
+        let _ = crate::overlay::apply_window_region(window, region);
+        let font_name = to_wide("Segoe UI");
+        let font = CreateFontW(
+            -scale_for_dpi(22, dpi),
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as i32,
+            0,
+            0,
+            0,
+            FONT_CHARSET(0),
+            FONT_OUTPUT_PRECISION(0),
+            FONT_CLIP_PRECISION(0),
+            FONT_QUALITY(0),
+            0,
+            PCWSTR(font_name.as_ptr()),
+        );
+        if !font.is_invalid() {
+            let previous = STATE.with(|state| state.borrow_mut().font.replace(font));
+            if let Some(previous) = previous {
+                let _ = DeleteObject(previous.into());
+            }
+        }
+    }
+}
+
 fn show_panel(
     x: i32,
     y: i32,
@@ -166,15 +218,7 @@ fn show_panel(
     let existing = STATE.with(|state| state.borrow().window);
     if let Some(window) = existing {
         unsafe {
-            let _ = SetWindowPos(
-                window,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOSIZE,
-            );
+            apply_timer_dpi_layout(window, x, y);
             if SetTimer(Some(window), COUNTDOWN_TIMER_ID, 1000, None) == 0 {
                 teardown();
                 return Err("Failed to start the countdown timer".to_string());
@@ -199,53 +243,14 @@ fn show_panel(
         return Err("Failed to create the timer control window".to_string());
     };
 
-    let dpi = unsafe { GetDpiForWindow(window) }.max(96);
-    let width = scale_for_dpi(TIMER_CONTROL_WIDTH, dpi);
-    let height = scale_for_dpi(TIMER_CONTROL_HEIGHT, dpi);
-    let radius = scale_for_dpi(CORNER_RADIUS, dpi) * 2;
-
     unsafe {
         let _ = SetWindowTextW(window, w!("Poratake timer capture"));
-        let _ = SetWindowPos(
-            window,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            width,
-            height,
-            SWP_NOACTIVATE,
-        );
-
         let _ = SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
-
-        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
-        let _ = SetWindowRgn(window, Some(region), true);
-
         let _ = SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA);
-
-        let font_name = to_wide("Segoe UI");
-        let font = CreateFontW(
-            -scale_for_dpi(22, dpi),
-            0,
-            0,
-            0,
-            FW_SEMIBOLD.0 as i32,
-            0,
-            0,
-            0,
-            FONT_CHARSET(0),
-            FONT_OUTPUT_PRECISION(0),
-            FONT_CLIP_PRECISION(0),
-            FONT_QUALITY(0),
-            0,
-            PCWSTR(font_name.as_ptr()),
-        );
-
         STATE.with(|state| {
-            let mut state = state.borrow_mut();
-            state.window = Some(window);
-            state.font = Some(font);
+            state.borrow_mut().window = Some(window);
         });
+        apply_timer_dpi_layout(window, x, y);
 
         if SetTimer(Some(window), COUNTDOWN_TIMER_ID, 1000, None) == 0 {
             teardown();

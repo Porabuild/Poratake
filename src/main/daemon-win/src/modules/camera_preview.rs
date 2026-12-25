@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateRoundRectRgn, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, EndPaint, FillRect, HALFTONE, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject,
-    SetStretchBltMode, SetWindowRgn, StretchDIBits,
+    SetStretchBltMode, StretchDIBits,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaSource, IMFSample, IMFSourceReader, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
@@ -662,7 +662,9 @@ fn paint(window: HWND) {
         FillRect(buffer_dc, &bounds, black);
         let _ = DeleteObject(black.into());
 
-        if let Some(frame) = frame {
+        if let Some(frame) = frame
+            && has_valid_rgb_frame(&frame)
+        {
             let dpi = GetDpiForWindow(window).max(96);
             let padding = scale_for_dpi(SHADOW_PADDING, dpi);
             let preview = scale_for_dpi(PREVIEW_SIZE, dpi);
@@ -736,7 +738,7 @@ fn update_region(window: HWND) {
             radius,
             radius,
         );
-        let _ = SetWindowRgn(window, Some(region), true);
+        crate::overlay::apply_window_region(window, region);
     }
 }
 
@@ -978,25 +980,47 @@ fn requested_size(resolution: &str) -> (u32, u32) {
     }
 }
 
+fn rgb_frame_byte_len(width: i32, height: i32) -> Option<usize> {
+    let width = usize::try_from(width).ok().filter(|&w| w > 0)?;
+    let height = usize::try_from(height).ok().filter(|&h| h > 0)?;
+    width.checked_mul(height)?.checked_mul(4)
+}
+
+fn has_valid_rgb_frame(frame: &CameraFrame) -> bool {
+    rgb_frame_byte_len(frame.width, frame.height)
+        .is_some_and(|expected| frame.pixels.len() >= expected)
+}
+
 fn sample_frame(sample: IMFSample, width: i32, height: i32) -> Result<CameraFrame, String> {
+    let expected = rgb_frame_byte_len(width, height)
+        .ok_or_else(|| "Camera returned invalid frame dimensions".to_string())?;
     let buffer =
         unsafe { sample.ConvertToContiguousBuffer() }.map_err(|error| error.to_string())?;
     let mut pointer = std::ptr::null_mut();
     let mut length = 0;
     unsafe { buffer.Lock(&mut pointer, None, Some(&mut length)) }
         .map_err(|error| error.to_string())?;
-    if pointer.is_null() || length == 0 {
+    if pointer.is_null() || (length as usize) < expected {
         let _ = unsafe { buffer.Unlock() };
-        return Err("Camera returned an empty frame".to_string());
+        return Err("Camera returned an incomplete frame".to_string());
     }
-    let pixels: Arc<[u8]> =
-        Arc::from(unsafe { std::slice::from_raw_parts(pointer, length as usize) });
+    let pixels: Arc<[u8]> = Arc::from(unsafe { std::slice::from_raw_parts(pointer, expected) });
     let _ = unsafe { buffer.Unlock() };
     Ok(CameraFrame {
         pixels,
         width,
         height,
     })
+}
+
+struct MfGuard;
+
+impl Drop for MfGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+        }
+    }
 }
 
 fn capture_loop(
@@ -1012,11 +1036,11 @@ fn capture_loop(
         return;
     }
     let _mta = MtaGuard::try_enter();
-    let started = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) };
-    if let Err(error) = started {
+    if let Err(error) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) } {
         ready(Err(error.to_string()));
         return;
     }
+    let _mf = MfGuard;
 
     let result = (|| -> Result<(IMFMediaSource, IMFSourceReader, i32, i32), String> {
         let selected = select_camera(
@@ -1066,7 +1090,6 @@ fn capture_loop(
         Ok(value) => value,
         Err(error) => {
             ready(Err(error));
-            let _ = unsafe { MFShutdown() };
             return;
         }
     };
@@ -1074,9 +1097,6 @@ fn capture_loop(
     let Ok(mut active) = interrupt.lock() else {
         ready(Err("Camera interrupt state unavailable".to_string()));
         let _ = unsafe { source.Shutdown() };
-        drop(reader);
-        drop(source);
-        let _ = unsafe { MFShutdown() };
         return;
     };
     *active = Some(CaptureInterrupt {
@@ -1090,9 +1110,6 @@ fn capture_loop(
             active.take();
         }
         let _ = unsafe { source.Shutdown() };
-        drop(reader);
-        drop(source);
-        let _ = unsafe { MFShutdown() };
         return;
     }
 
@@ -1132,9 +1149,6 @@ fn capture_loop(
         active.take();
     }
     let _ = unsafe { source.Shutdown() };
-    drop(reader);
-    drop(source);
-    let _ = unsafe { MFShutdown() };
 }
 
 fn take_capture(runtime: &CameraRuntime) -> Option<CaptureSession> {
@@ -1276,15 +1290,50 @@ fn start_capture(
     generation: u64,
     request_id: Option<String>,
 ) {
-    let Ok(_transition) = runtime.transition.lock() else {
-        if let Some(request_id) = request_id {
-            respond_error(
-                &request_id,
-                "CAMERA_ERROR",
-                "Camera transition state unavailable",
-            );
+    let _transition = match runtime.transition.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            if !runtime.is_generation(generation) {
+                respond_camera_cancelled(request_id.as_deref());
+                return;
+            }
+            let window_value = window.0 as isize;
+            let wait_runtime = runtime.clone();
+            let resume_runtime = runtime.clone();
+            std::thread::spawn(move || {
+                let _guard = wait_runtime.transition.lock();
+                if !wait_runtime.is_generation(generation) {
+                    respond_camera_cancelled(request_id.as_deref());
+                    return;
+                }
+                drop(_guard);
+                run_on_ui(move || {
+                    if !resume_runtime.is_generation(generation) {
+                        respond_camera_cancelled(request_id.as_deref());
+                        return;
+                    }
+                    let window = HWND(window_value as *mut core::ffi::c_void);
+                    if !unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(window)).as_bool()
+                    } {
+                        respond_camera_cancelled(request_id.as_deref());
+                        return;
+                    }
+                    start_capture(config, resume_runtime, window, generation, request_id);
+                });
+            });
+            return;
         }
-        return;
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            if let Some(request_id) = request_id {
+                respond_error(
+                    &request_id,
+                    "CAMERA_ERROR",
+                    "Camera transition state unavailable",
+                );
+            }
+            return;
+        }
     };
     if runtime.recording_owned() {
         if runtime.request_recording_preview(generation) {
@@ -1956,5 +2005,34 @@ mod handoff_tests {
         preview.mark_started();
         drop(preview);
         assert!(!runtime.recording_owned());
+    }
+
+    #[test]
+    fn rgb_frame_validation_rejects_short_or_invalid_dimensions() {
+        assert!(has_valid_rgb_frame(&CameraFrame {
+            pixels: Arc::from(vec![0u8; 4 * 2 * 4]),
+            width: 4,
+            height: 2,
+        }));
+        assert!(!has_valid_rgb_frame(&CameraFrame {
+            pixels: Arc::from(vec![0u8; 4 * 2 * 4 - 1]),
+            width: 4,
+            height: 2,
+        }));
+        assert!(!has_valid_rgb_frame(&CameraFrame {
+            pixels: Arc::from(vec![0u8; 16]),
+            width: 0,
+            height: 2,
+        }));
+        assert!(!has_valid_rgb_frame(&CameraFrame {
+            pixels: Arc::from(vec![0u8; 16]),
+            width: -4,
+            height: 2,
+        }));
+        assert!(!has_valid_rgb_frame(&CameraFrame {
+            pixels: Arc::from(vec![0u8; 16]),
+            width: i32::MAX,
+            height: i32::MAX,
+        }));
     }
 }
