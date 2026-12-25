@@ -162,15 +162,16 @@ impl AtlasBackend for MetalAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> Result<AtlasTile> {
-        let upload = AtlasUpload::new(kind, size, bytes)?;
-        let tile = self.allocate(size, kind, is_image)?;
-        let upcoming_frame_id = self.next_frame_id.saturating_add(1);
-        let texture = self
-            .texture_mut(tile.texture_id)
-            .context("looking up allocated atlas texture")?;
-        texture.upload(tile.bounds.origin, &upload)?;
-        texture.last_frame_id = upcoming_frame_id;
-        Ok(tile)
+        self.insert_with_policy(kind, is_image, false, size, bytes)
+    }
+
+    fn insert_streaming(
+        &mut self,
+        kind: AtlasTextureKind,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+    ) -> Result<AtlasTile> {
+        self.insert_with_policy(kind, true, true, size, bytes)
     }
 
     fn update_in_place(
@@ -341,11 +342,31 @@ impl MetalAtlasTextures {
         }
     }
 
+    fn insert_with_policy(
+        &mut self,
+        kind: AtlasTextureKind,
+        is_image: bool,
+        force_dedicated: bool,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+    ) -> Result<AtlasTile> {
+        let upload = AtlasUpload::new(kind, size, bytes)?;
+        let tile = self.allocate(size, kind, is_image, force_dedicated)?;
+        let upcoming_frame_id = self.next_frame_id.saturating_add(1);
+        let texture = self
+            .texture_mut(tile.texture_id)
+            .context("looking up allocated atlas texture")?;
+        texture.upload(tile.bounds.origin, &upload)?;
+        texture.last_frame_id = upcoming_frame_id;
+        Ok(tile)
+    }
+
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
         texture_kind: AtlasTextureKind,
         is_image: bool,
+        force_dedicated: bool,
     ) -> Result<AtlasTile> {
         ensure!(
             size.width.0 > 0
@@ -354,7 +375,7 @@ impl MetalAtlasTextures {
                 && size.height <= MAX_ATLAS_SIZE.height,
             "atlas tile dimensions {size:?} exceed maximum texture size {MAX_ATLAS_SIZE:?}"
         );
-        let dedicated = is_dedicated_size(size);
+        let dedicated = force_dedicated || is_dedicated_size(size);
         if !dedicated {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -1202,5 +1223,42 @@ mod tests {
             .map(|t| Retained::as_ptr(&t));
         assert_ne!(updated_ptr, bound_ptr);
         drop(guard_b);
+    }
+
+    #[test]
+    fn test_update_or_insert_allocates_dedicated_textures_below_threshold() {
+        let Some(atlas) = create_atlas().map(Arc::new) else {
+            return;
+        };
+        let frame_size = size(DevicePixels(200), DevicePixels(140));
+        let byte_len = 200 * 140 * 4;
+        let key_a = make_image_key(1101, 0);
+        let key_b = make_image_key(1102, 0);
+        let frame_a = vec![10u8; byte_len];
+        let frame_b = vec![20u8; byte_len];
+
+        let first_a = atlas
+            .update_or_insert(key_a.clone(), frame_size, &frame_a)
+            .unwrap();
+        let first_b = atlas
+            .update_or_insert(key_b.clone(), frame_size, &frame_a)
+            .unwrap();
+        assert_ne!(first_a.texture_id, first_b.texture_id);
+        assert!(atlas.texture_bytes(first_a.texture_id) >= byte_len);
+        assert!(atlas.texture_bytes(first_b.texture_id) >= byte_len);
+        assert!(atlas.texture_bytes(first_a.texture_id) < 512 * 512 * 4);
+        assert!(atlas.texture_bytes(first_b.texture_id) < 512 * 512 * 4);
+
+        let ptr_a = atlas
+            .metal_texture(first_a.texture_id)
+            .map(|t| Retained::as_ptr(&t));
+        let second_a = atlas.update_or_insert(key_a, frame_size, &frame_b).unwrap();
+        assert_eq!(second_a.texture_id, first_a.texture_id);
+        assert_eq!(
+            atlas
+                .metal_texture(second_a.texture_id)
+                .map(|t| Retained::as_ptr(&t)),
+            ptr_a
+        );
     }
 }

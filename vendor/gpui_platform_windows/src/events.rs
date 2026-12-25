@@ -248,18 +248,15 @@ impl WindowsWindowInner {
         let new_size = size(DevicePixels(width), DevicePixels(height));
 
         let scale_factor = self.state.scale_factor.get();
-        let mut should_resize_renderer = false;
         if let Some(restore_from_minimized) = self.state.restore_from_minimized.take() {
             self.state
                 .callbacks
                 .request_frame
                 .set(Some(restore_from_minimized));
             self.vsync_wake.notify();
-        } else {
-            should_resize_renderer = true;
         }
 
-        self.handle_size_change(new_size, scale_factor, should_resize_renderer);
+        self.handle_size_change(new_size, scale_factor, true);
         Some(0)
     }
 
@@ -822,7 +819,8 @@ impl WindowsWindowInner {
                     (!comp_string.is_empty() && lparam & GCS_CURSORPOS.0 > 0).then(|| {
                         let pos = retrieve_composition_cursor_position(ctx)
                             .filter(|&cursor_pos| should_use_ime_cursor_position(ctx, cursor_pos))
-                            .unwrap_or(comp_string.len());
+                            .unwrap_or(comp_string.len())
+                            .min(comp_string.len());
                         pos..pos
                     });
                 self.with_input_handler(|input_handler| {
@@ -1440,7 +1438,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_gpui_events(
-        &self,
+        self: &Rc<Self>,
         handle: HWND,
         message: u32,
         wparam: WPARAM,
@@ -1453,27 +1451,60 @@ impl WindowsWindowInner {
             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
             #[cfg(feature = "d3d11")]
-            WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
+            WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(handle, lparam),
             _ => unreachable!(),
         }
     }
 
     #[cfg(feature = "d3d11")]
-    fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
+    fn apply_pending_device_recovery(&self) -> bool {
+        let Ok(mut renderer) = self.state.renderer.try_borrow_mut() else {
+            return false;
+        };
+        let Some(recovered) = self.state.pending_device_recovery.borrow_mut().take() else {
+            return true;
+        };
+        if !self.is_active_graphics_session(&recovered) {
+            return true;
+        }
+        if let Err(err) = recovered.recover_renderer(&mut renderer) {
+            panic!("Device lost: {err}");
+        }
+        self.state.force_render_pending.set(true);
+        true
+    }
+
+    #[cfg(feature = "d3d11")]
+    fn handle_device_lost(self: &Rc<Self>, handle: HWND, lparam: LPARAM) -> Option<isize> {
         if lparam.0 == 0 {
             return None;
         }
         let graphics = lparam.0 as *const GraphicsSession;
         // The sender keeps the graphics handle alive for the synchronous message.
         let graphics = unsafe { &*graphics };
-        if let Err(err) = graphics.recover_renderer(&mut self.state.renderer.borrow_mut()) {
-            panic!("Device lost: {err}");
-        }
-        // Make sure the first `draw_window` after recovery (whether it comes
-        // from the forced WM_GPUI_FORCE_UPDATE_WINDOW or a stray WM_PAINT in
-        // between) is treated as a forced render so it both clears
-        // `skip_draws` and bypasses the view cache.
         self.state.force_render_pending.set(true);
+        if let Ok(mut renderer) = self.state.renderer.try_borrow_mut() {
+            *self.state.pending_device_recovery.borrow_mut() = None;
+            if let Err(err) = graphics.recover_renderer(&mut renderer) {
+                panic!("Device lost: {err}");
+            }
+            return Some(0);
+        }
+        *self.state.pending_device_recovery.borrow_mut() = Some(graphics.clone());
+        let weak = Rc::downgrade(self);
+        self.executor
+            .spawn(async move {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                if this.destroyed.get() {
+                    return;
+                }
+                if this.apply_pending_device_recovery() {
+                    this.draw_window(handle, true);
+                }
+            })
+            .detach();
         Some(0)
     }
 
@@ -1498,6 +1529,14 @@ impl WindowsWindowInner {
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
             return Some(0);
         };
+        #[cfg(feature = "d3d11")]
+        if !self.apply_pending_device_recovery() {
+            if force_render {
+                self.state.force_render_pending.set(true);
+            }
+            unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+            return Some(0);
+        }
         let mut request_frame = self.state.callbacks.request_frame.take()?;
 
         self.state.direct_manipulation.update();

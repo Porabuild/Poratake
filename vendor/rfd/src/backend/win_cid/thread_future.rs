@@ -5,26 +5,52 @@ use std::task::{Context, Poll, Waker};
 struct FutureState<R> {
     waker: Option<Waker>,
     data: Option<R>,
+    panicked: bool,
+}
+
+struct PanicGuard<'a, R> {
+    state: &'a Mutex<FutureState<R>>,
+    armed: bool,
+}
+
+impl<R> Drop for PanicGuard<'_, R> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let waker = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.panicked = true;
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
 }
 
 pub struct ThreadFuture<R> {
     state: Arc<Mutex<FutureState<R>>>,
 }
 
-unsafe impl<R> Send for ThreadFuture<R> {}
-
 impl<R: Send + 'static> ThreadFuture<R> {
     pub fn new<F: FnOnce(&mut Option<R>) + Send + 'static>(f: F) -> Self {
         let state = Arc::new(Mutex::new(FutureState {
             waker: None,
             data: None,
+            panicked: false,
         }));
 
         {
             let state = state.clone();
             std::thread::spawn(move || {
+                let mut guard = PanicGuard {
+                    state: &state,
+                    armed: true,
+                };
                 let mut result = None;
                 f(&mut result);
+                guard.armed = false;
 
                 let waker = {
                     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -46,6 +72,9 @@ impl<R> std::future::Future for ThreadFuture<R> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.panicked {
+            panic!("ThreadFuture worker panicked");
+        }
         if let Some(data) = state.data.take() {
             return Poll::Ready(data);
         }
@@ -107,5 +136,24 @@ mod tests {
             Pin::new(&mut future).poll(&mut cx),
             Poll::Ready(42)
         ));
+    }
+
+    #[test]
+    fn thread_future_wakes_and_propagates_worker_panic() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel(1);
+        let mut future = ThreadFuture::<u32>::new(move |_out| {
+            let _ = rx.recv();
+            panic!("boom");
+        });
+        let waker = channel_waker(wake_tx);
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(Pin::new(&mut future).poll(&mut cx), Poll::Pending));
+        tx.send(()).unwrap();
+        wake_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = Pin::new(&mut future).poll(&mut cx);
+        }));
+        assert!(result.is_err());
     }
 }

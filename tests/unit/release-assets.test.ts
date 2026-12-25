@@ -225,6 +225,8 @@ describe('release asset validation', () => {
       deltaFileName?: string;
       deltaSha?: string | null;
       includeDelta?: boolean;
+      includeAppStage?: boolean;
+      missingAppFile?: string;
     }) => {
       const version = '1.2.3';
       const channel = 'win-x64';
@@ -294,6 +296,25 @@ describe('release asset validation', () => {
         path.join(root, `releases.${channel}.json`),
         JSON.stringify({ Assets: assets })
       );
+      if (options.includeAppStage) {
+        const appFiles = [
+          'poratake-gpui.exe',
+          path.join('binaries', 'whisper', 'whisper.exe'),
+          path.join('sounds', 'capture.wav'),
+          path.join('licenses', 'Poratake-AGPL-3.0.txt'),
+          path.join('licenses', 'THIRD_PARTY_NOTICES.md'),
+          path.join('licenses', 'FFmpeg-LGPL-2.1.txt'),
+          path.join('licenses', 'HeroGPUI-Apache-2.0.txt'),
+          path.join('licenses', 'ZXing-LICENSE.txt'),
+          path.join('licenses', 'Geist-OFL-1.1.txt'),
+        ];
+        for (const relPath of appFiles) {
+          if (relPath === options.missingAppFile) continue;
+          const filePath = path.join(root, 'app', relPath);
+          mkdirSync(path.dirname(filePath), { recursive: true });
+          writeFileSync(filePath, 'staged-bytes');
+        }
+      }
       return { version, setupPath, metadataPath, fullName };
     };
 
@@ -331,6 +352,23 @@ describe('release asset validation', () => {
     expect(
       run(createWinFixture({ deltaFileName: fullSpoof.fullName })).status
     ).toBe(1);
+    expect(run(createWinFixture({ includeAppStage: true })).status).toBe(0);
+    const missingLicense = run(
+      createWinFixture({
+        includeAppStage: true,
+        missingAppFile: path.join('licenses', 'Poratake-AGPL-3.0.txt'),
+      })
+    );
+    expect(missingLicense.status).toBe(1);
+    expect(missingLicense.stderr).toContain('Poratake-AGPL-3.0.txt');
+    const missingWhisper = run(
+      createWinFixture({
+        includeAppStage: true,
+        missingAppFile: path.join('binaries', 'whisper', 'whisper.exe'),
+      })
+    );
+    expect(missingWhisper.status).toBe(1);
+    expect(missingWhisper.stderr).toContain('whisper.exe');
   });
 
   it('uses exact license checks and single release lookup in release workflow', () => {

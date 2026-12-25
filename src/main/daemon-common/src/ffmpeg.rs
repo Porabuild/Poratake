@@ -12,7 +12,7 @@
 //! logging settings shared by the daemon's recorder, its side tracks, and the
 //! editor's export encoder.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command};
 use std::sync::{Arc, Mutex};
@@ -77,6 +77,8 @@ fn h264_encode_args_with_movflags(rate: VideoRate, movflags: &str) -> Vec<String
         value,
         "-pix_fmt".into(),
         "yuv420p".into(),
+        "-bf".into(),
+        "0".into(),
         "-movflags".into(),
         movflags.into(),
     ]
@@ -731,6 +733,7 @@ fn append_linux_video_encode_args(
             ]);
         }
     }
+    args.extend(["-bf".into(), "0".into()]);
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -850,8 +853,6 @@ pub fn build_fmp4_replay_args(spec: &ReplayEncoderArgs) -> Vec<String> {
         gop_frames.to_string(),
         "-keyint_min".into(),
         gop_frames.to_string(),
-        "-bf".into(),
-        "0".into(),
         "-force_key_frames".into(),
         format!("expr:gte(t,n_forced*{gop_seconds})"),
     ]);
@@ -1188,6 +1189,21 @@ pub fn supports_h264(binary: &Path) -> bool {
 /// preferred but never disqualifies the distribution binary: a stale
 /// `PORATAKE_FFMPEG_PATH` pointing at a build without libx264 must not
 /// disable recording when the distro ships a working encoder.
+fn resolve_h264_candidates(
+    override_path: Option<&OsStr>,
+    path_var: Option<&OsStr>,
+    check: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = override_path {
+        candidates.push(PathBuf::from(path));
+    }
+    if let Some(pv) = path_var {
+        candidates.extend(std::env::split_paths(pv).map(|directory| directory.join(BINARY_NAME)));
+    }
+    candidates.into_iter().find(|candidate| check(candidate))
+}
+
 pub fn resolve_h264() -> Option<PathBuf> {
     type CacheKey = (Option<OsString>, Option<OsString>);
     static CACHE: std::sync::LazyLock<Mutex<Option<(CacheKey, Option<PathBuf>)>>> =
@@ -1202,16 +1218,10 @@ pub fn resolve_h264() -> Option<PathBuf> {
         return cached_value.clone();
     }
 
-    let mut candidates = Vec::new();
-    if let Some(path) = override_path {
-        candidates.push(PathBuf::from(path));
-    }
-    let resolved = path_var.and_then(|pv| {
-        candidates.extend(std::env::split_paths(&pv).map(|directory| directory.join(BINARY_NAME)));
-        candidates
-            .into_iter()
-            .find(|candidate| candidate.is_file() && supports_h264(candidate))
-    });
+    let resolved =
+        resolve_h264_candidates(override_path.as_deref(), path_var.as_deref(), |candidate| {
+            candidate.is_file() && supports_h264(candidate)
+        });
     *CACHE.lock().unwrap() = Some((key, resolved.clone()));
     resolved
 }
@@ -2124,5 +2134,60 @@ Decoders:
             "mp4".to_string(),
             "pipe:1".to_string(),
         ]));
+    }
+
+    #[test]
+    fn encode_args_disable_b_frames_once() {
+        let count_bf = |args: &[String]| args.windows(2).filter(|p| *p == ["-bf", "0"]).count();
+        assert_eq!(count_bf(&h264_encode_args(VideoRate::Crf(23))), 1);
+        for backend in [
+            LinuxVideoBackend::Nvenc,
+            LinuxVideoBackend::Vaapi {
+                device: PathBuf::from("/dev/dri/renderD128"),
+            },
+            LinuxVideoBackend::Vulkan,
+            LinuxVideoBackend::Qsv,
+            LinuxVideoBackend::X264,
+        ] {
+            let encoder = LinuxVideoEncoder {
+                codec: LinuxVideoCodec::H264,
+                backend,
+            };
+            let recording = linux_recording_video_args(
+                &encoder,
+                "rgba",
+                1280,
+                720,
+                1280,
+                720,
+                30,
+                VideoRate::Crf(23),
+                "mp4",
+                true,
+            );
+            assert_eq!(count_bf(&recording), 1, "{encoder:?}");
+            let replay = build_fmp4_replay_args(&ReplayEncoderArgs {
+                encoder,
+                pixel_format: "rgba".into(),
+                src_width: 1280,
+                src_height: 720,
+                out_width: 1280,
+                out_height: 720,
+                fps: 30,
+                rate: VideoRate::Crf(23),
+                gop_seconds: DEFAULT_REPLAY_GOP_SECONDS,
+                audio_pipe: None,
+            });
+            assert_eq!(count_bf(&replay), 1);
+        }
+    }
+
+    #[test]
+    fn resolve_h264_candidates_checks_override_without_path() {
+        let expected = Path::new("/custom/ffmpeg");
+        let resolved = resolve_h264_candidates(Some(expected.as_os_str()), None, |candidate| {
+            candidate == expected
+        });
+        assert_eq!(resolved.as_deref(), Some(expected));
     }
 }

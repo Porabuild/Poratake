@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { createReadStream, readFileSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 const [version, nsisPath, metadataPath] = process.argv.slice(2);
@@ -134,6 +134,23 @@ if (archMatch) {
     }
     const deltaPath = path.join(stageDir, expectedDeltaName);
     await verifyFeedAsset(deltaEntry, deltaPath, expectedDeltaName);
+  }
+  const appStageDir = path.join(stageDir, 'app');
+  if (existsSync(appStageDir)) {
+    const requiredAppFiles = [
+      path.join('poratake-gpui.exe'),
+      path.join('binaries', 'whisper', 'whisper.exe'),
+      path.join('sounds', 'capture.wav'),
+      path.join('licenses', 'Poratake-AGPL-3.0.txt'),
+      path.join('licenses', 'THIRD_PARTY_NOTICES.md'),
+      path.join('licenses', 'FFmpeg-LGPL-2.1.txt'),
+      path.join('licenses', 'HeroGPUI-Apache-2.0.txt'),
+      path.join('licenses', 'ZXing-LICENSE.txt'),
+      path.join('licenses', 'Geist-OFL-1.1.txt'),
+    ];
+    for (const relPath of requiredAppFiles) {
+      requireFile(path.join(appStageDir, relPath));
+    }
   }
 }
 

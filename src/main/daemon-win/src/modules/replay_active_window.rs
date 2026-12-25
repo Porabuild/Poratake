@@ -14,7 +14,22 @@ struct HookState {
 }
 
 thread_local! {
-    static HOOK_STATE: std::cell::RefCell<Option<HookState>> = const { std::cell::RefCell::new(None) };
+    static HOOK_STATE: std::cell::RefCell<Vec<HookState>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn register_hook_state(slots: &mut Vec<HookState>, state: HookState) {
+    slots.retain(|existing| existing.hook != state.hook);
+    slots.push(state);
+}
+
+fn remove_hook_state(slots: &mut Vec<HookState>, hook: isize) {
+    slots.retain(|existing| existing.hook != hook);
+}
+
+fn matching_hook_states(slots: &[HookState], hook: isize) -> impl Iterator<Item = &HookState> {
+    slots
+        .iter()
+        .filter(move |state| hook == 0 || state.hook == hook)
 }
 
 pub(super) fn normalize_root_window(hwnd: HWND) -> Option<HWND> {
@@ -66,7 +81,7 @@ pub(super) fn resolve_initial_active_window(excluded_pids: &[u32]) -> Option<HWN
 }
 
 unsafe extern "system" fn foreground_event_proc(
-    _hook: HWINEVENTHOOK,
+    hook: HWINEVENTHOOK,
     event: u32,
     hwnd: HWND,
     id_object: i32,
@@ -80,14 +95,13 @@ unsafe extern "system" fn foreground_event_proc(
     let Some(root) = normalize_root_window(hwnd) else {
         return;
     };
-    HOOK_STATE.with_borrow(|slot| {
-        let Some(state) = slot.as_ref() else {
-            return;
-        };
-        if !is_eligible_replay_window(root, &state.excluded_pids) {
-            return;
+    let hook_raw = hook.0 as isize;
+    HOOK_STATE.with_borrow(|slots| {
+        for state in matching_hook_states(slots, hook_raw) {
+            if is_eligible_replay_window(root, &state.excluded_pids) {
+                let _ = state.sender.send(root.0 as isize);
+            }
         }
-        let _ = state.sender.send(root.0 as isize);
     });
 }
 
@@ -113,12 +127,15 @@ impl ForegroundWatcher {
             };
             let hook_raw = hook.0 as isize;
             if hook_raw != 0 {
-                HOOK_STATE.with_borrow_mut(|slot| {
-                    *slot = Some(HookState {
-                        hook: hook_raw,
-                        excluded_pids,
-                        sender,
-                    });
+                HOOK_STATE.with_borrow_mut(|slots| {
+                    register_hook_state(
+                        slots,
+                        HookState {
+                            hook: hook_raw,
+                            excluded_pids,
+                            sender,
+                        },
+                    );
                 });
             }
             let _ = ready_tx.send(hook_raw);
@@ -142,10 +159,8 @@ impl Drop for ForegroundWatcher {
                     let _ = UnhookWinEvent(HWINEVENTHOOK(hook as *mut _));
                 }
             }
-            HOOK_STATE.with_borrow_mut(|slot| {
-                if slot.as_ref().is_some_and(|state| state.hook == hook) {
-                    *slot = None;
-                }
+            HOOK_STATE.with_borrow_mut(|slots| {
+                remove_hook_state(slots, hook);
             });
         });
     }
@@ -163,5 +178,35 @@ mod tests {
     #[test]
     fn is_eligible_replay_window_rejects_null() {
         assert!(!is_eligible_replay_window(HWND::default(), &[]));
+    }
+
+    #[test]
+    fn hook_state_tracks_multiple_watchers_independently() {
+        let (tx1, _rx1) = mpsc::channel();
+        let (tx2, _rx2) = mpsc::channel();
+        let mut slots = Vec::new();
+        register_hook_state(
+            &mut slots,
+            HookState {
+                hook: 1,
+                excluded_pids: vec![10],
+                sender: tx1,
+            },
+        );
+        register_hook_state(
+            &mut slots,
+            HookState {
+                hook: 2,
+                excluded_pids: vec![20],
+                sender: tx2,
+            },
+        );
+        assert_eq!(matching_hook_states(&slots, 1).count(), 1);
+        assert_eq!(matching_hook_states(&slots, 2).count(), 1);
+        assert_eq!(matching_hook_states(&slots, 0).count(), 2);
+
+        remove_hook_state(&mut slots, 1);
+        assert_eq!(matching_hook_states(&slots, 1).count(), 0);
+        assert_eq!(matching_hook_states(&slots, 2).count(), 1);
     }
 }

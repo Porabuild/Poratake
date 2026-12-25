@@ -1395,6 +1395,15 @@ impl WindowsPlatformInner {
         }
     }
 
+    #[cfg(feature = "d3d11")]
+    pub(crate) fn is_active_graphics_session(&self, graphics: &GraphicsSession) -> bool {
+        self.state
+            .graphics
+            .borrow()
+            .as_ref()
+            .is_some_and(|active| active.same_session(graphics))
+    }
+
     #[inline]
     fn run_foreground_task(&self) -> Option<isize> {
         const MAIN_TASK_TIMEOUT: u128 = 10;
@@ -1594,6 +1603,8 @@ impl Drop for WindowsPlatform {
             DestroyWindow(self.handle)
                 .context("Destroying platform window")
                 .log_err();
+            drop(self.drop_target_helper.take());
+            drop(self.inner.state.graphics.borrow_mut().take());
             OleUninitialize();
         }
     }

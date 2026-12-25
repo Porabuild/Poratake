@@ -405,12 +405,16 @@ impl AtlasBackend for WgpuAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> Result<AtlasTile> {
-        validate_upload_bytes(kind, size, bytes)?;
-        let tile = self
-            .allocate(size, kind, is_image)
-            .context("failed to allocate")?;
-        self.upload_texture(tile.texture_id, tile.tile_id, tile.bounds, bytes);
-        Ok(tile)
+        self.insert_with_policy(kind, is_image, false, size, bytes)
+    }
+
+    fn insert_streaming(
+        &mut self,
+        kind: AtlasTextureKind,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+    ) -> Result<AtlasTile> {
+        self.insert_with_policy(kind, true, true, size, bytes)
     }
 
     fn update_in_place(
@@ -469,11 +473,28 @@ impl AtlasBackend for WgpuAtlasTextures {
 }
 
 impl WgpuAtlasTextures {
+    fn insert_with_policy(
+        &mut self,
+        kind: AtlasTextureKind,
+        is_image: bool,
+        force_dedicated: bool,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+    ) -> Result<AtlasTile> {
+        validate_upload_bytes(kind, size, bytes)?;
+        let tile = self
+            .allocate(size, kind, is_image, force_dedicated)
+            .context("failed to allocate")?;
+        self.upload_texture(tile.texture_id, tile.tile_id, tile.bounds, bytes);
+        Ok(tile)
+    }
+
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
         texture_kind: AtlasTextureKind,
         is_image: bool,
+        force_dedicated: bool,
     ) -> Option<AtlasTile> {
         let max_texture_size = self.max_texture_size as i32;
         if size.width.0 <= 0
@@ -483,7 +504,7 @@ impl WgpuAtlasTextures {
         {
             return None;
         }
-        let dedicated = is_dedicated_size(size);
+        let dedicated = force_dedicated || is_dedicated_size(size);
         if !dedicated {
             let textures = &mut self.storage[texture_kind];
 
@@ -1254,6 +1275,48 @@ mod tests {
         }
         atlas.clear();
         assert_eq!(atlas.state.lock().backend.swizzle_scratch.capacity(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn update_or_insert_allocates_dedicated_textures_below_threshold() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+
+        let size = Size {
+            width: DevicePixels(200),
+            height: DevicePixels(140),
+        };
+        let byte_len = 200 * 140 * 4;
+        let key_a = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1101),
+            frame_index: 0,
+        });
+        let key_b = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1102),
+            frame_index: 0,
+        });
+        let frame_a = vec![1u8; byte_len];
+        let frame_b = vec![2u8; byte_len];
+
+        let first_a = atlas.update_or_insert(key_a.clone(), size, &frame_a)?;
+        let first_b = atlas.update_or_insert(key_b.clone(), size, &frame_a)?;
+        assert_ne!(first_a.texture_id, first_b.texture_id);
+        assert_eq!(atlas.texture_bytes(first_a.texture_id), byte_len);
+        assert_eq!(atlas.texture_bytes(first_b.texture_id), byte_len);
+
+        let first_a_gen = atlas
+            .get_texture_info(first_a.texture_id)
+            .context("first_a texture should exist")?
+            .generation;
+        let second_a = atlas.update_or_insert(key_a, size, &frame_b)?;
+        let second_a_gen = atlas
+            .get_texture_info(second_a.texture_id)
+            .context("second_a texture should exist")?
+            .generation;
+        assert_eq!(second_a.texture_id, first_a.texture_id);
+        assert_eq!(second_a_gen, first_a_gen);
+        assert!(!atlas.take_dropped_textures());
         Ok(())
     }
 }

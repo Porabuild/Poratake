@@ -1960,6 +1960,15 @@ pub trait AtlasBackend {
         bytes: &[u8],
     ) -> Result<AtlasTile>;
 
+    fn insert_streaming(
+        &mut self,
+        kind: AtlasTextureKind,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+    ) -> Result<AtlasTile> {
+        self.insert(kind, true, size, bytes)
+    }
+
     fn update_in_place(
         &mut self,
         _tile: AtlasTile,
@@ -2063,8 +2072,13 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         if let Some(previous) = self.tiles_by_key.remove(&key) {
             self.backend.remove(previous);
         }
-        let is_image = matches!(key, AtlasKey::Image(_));
-        let tile = self.backend.insert(key.texture_kind(), is_image, size, bytes)?;
+        let tile = if matches!(key, AtlasKey::Image(_)) {
+            self.backend
+                .insert_streaming(key.texture_kind(), size, bytes)?
+        } else {
+            self.backend
+                .insert(key.texture_kind(), false, size, bytes)?
+        };
         self.tiles_by_key.insert(key, tile);
         Ok(tile)
     }

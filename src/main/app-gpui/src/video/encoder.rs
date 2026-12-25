@@ -1138,6 +1138,8 @@ mod backend {
             &settings.bitrate.to_string(),
             "-pix_fmt",
             "yuv420p",
+            "-bf",
+            "0",
             "-force_key_frames",
             "expr:eq(t,0)",
         ]);

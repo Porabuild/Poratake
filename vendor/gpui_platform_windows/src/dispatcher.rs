@@ -120,13 +120,15 @@ impl PlatformDispatcher for WindowsDispatcher {
             Ok(_) => {
                 if !self.wake_posted.swap(true, Ordering::AcqRel) {
                     unsafe {
-                        PostMessageW(
+                        if let Err(error) = PostMessageW(
                             Some(self.platform_window_handle.as_raw()),
                             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
                             WPARAM(self.validation_number),
                             LPARAM(0),
-                        )
-                        .log_err();
+                        ) {
+                            self.wake_posted.store(false, Ordering::Release);
+                            log::error!("failed to post main-thread task wake message: {error}");
+                        }
                     }
                 }
             }

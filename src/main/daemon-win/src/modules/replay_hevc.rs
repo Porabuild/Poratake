@@ -2,7 +2,7 @@ use super::instant_replay::{MediaSinkGuard, create_fmp4_sink, set_pcm_input};
 use super::recorder_types::RecorderError;
 use crate::mf::{attribute_error, create_attributes, create_video_type};
 use std::borrow::Cow;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use windows::Win32::Media::MediaFoundation::{
     IMFByteStream, IMFClockStateSink_Impl, IMFMediaSink, IMFMediaType, IMFPresentationClock,
     IMFSampleGrabberSinkCallback, IMFSampleGrabberSinkCallback_Impl, IMFSinkWriter,
@@ -30,9 +30,23 @@ struct EncodedFrame {
     data: Vec<u8>,
 }
 
+const MAX_BUFFERED_HEVC_FRAMES: usize = 256;
+
 #[implement(IMFSampleGrabberSinkCallback)]
 struct FrameCollector {
-    frames: Sender<EncodedFrame>,
+    frames: SyncSender<EncodedFrame>,
+}
+
+fn enqueue_encoded_frame(
+    sender: &SyncSender<EncodedFrame>,
+    frame: EncodedFrame,
+) -> windows::core::Result<()> {
+    match sender.try_send(frame) {
+        Ok(()) | Err(TrySendError::Disconnected(_)) => Ok(()),
+        Err(TrySendError::Full(_)) => Err(windows::core::Error::from(
+            windows::Win32::Foundation::E_OUTOFMEMORY,
+        )),
+    }
 }
 
 impl IMFClockStateSink_Impl for FrameCollector_Impl {
@@ -79,13 +93,15 @@ impl IMFSampleGrabberSinkCallback_Impl for FrameCollector_Impl {
         }
         let stream = unsafe { std::slice::from_raw_parts(buffer, size as usize) };
         let (data, keyframe) = length_prefixed_frame(stream);
-        let _ = self.frames.send(EncodedFrame {
-            timestamp,
-            duration,
-            keyframe,
-            data,
-        });
-        Ok(())
+        enqueue_encoded_frame(
+            &self.frames,
+            EncodedFrame {
+                timestamp,
+                duration,
+                keyframe,
+                data,
+            },
+        )
     }
 
     fn OnShutdown(&self) -> windows::core::Result<()> {
@@ -98,7 +114,7 @@ pub(super) struct HevcFrames(Receiver<EncodedFrame>);
 pub(super) fn create_frame_sink(
     output_type: &IMFMediaType,
 ) -> Result<(MediaSinkGuard, HevcFrames), RecorderError> {
-    let (sender, receiver) = std::sync::mpsc::channel();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(MAX_BUFFERED_HEVC_FRAMES);
     let callback: IMFSampleGrabberSinkCallback = FrameCollector { frames: sender }.into();
     let sink: IMFMediaSink = unsafe {
         MFCreateSampleGrabberSinkActivate(output_type, &callback).and_then(|activate| {
@@ -420,5 +436,19 @@ mod tests {
         assert_eq!(&description[20..24], b"hvc1");
         assert_eq!(description[48..52], [0x0d, 0x70, 0x05, 0xa0]);
         assert_eq!(&description[106..110], b"hvcC");
+    }
+
+    #[test]
+    fn frame_queue_returns_out_of_memory_when_full() {
+        let (sender, _receiver) = std::sync::mpsc::sync_channel(1);
+        let frame = || EncodedFrame {
+            timestamp: 0,
+            duration: 1,
+            keyframe: true,
+            data: vec![1, 2, 3],
+        };
+        assert!(enqueue_encoded_frame(&sender, frame()).is_ok());
+        let error = enqueue_encoded_frame(&sender, frame()).unwrap_err();
+        assert_eq!(error.code(), windows::Win32::Foundation::E_OUTOFMEMORY);
     }
 }

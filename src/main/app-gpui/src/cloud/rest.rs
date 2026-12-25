@@ -143,6 +143,28 @@ impl<R: Read> Read for ExactLength<R> {
     }
 }
 
+fn strip_header_crlf(value: &str) -> String {
+    value
+        .chars()
+        .filter(|&ch| ch != '\r' && ch != '\n')
+        .collect()
+}
+
+fn escape_quoted_header_value(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\r' | '\n' => {}
+            '\\' | '"' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
 pub fn multipart_body(
     boundary: &str,
     field_name: &str,
@@ -151,6 +173,10 @@ pub fn multipart_body(
     payload: impl Read,
     payload_length: u64,
 ) -> (impl Read, u64) {
+    let boundary = strip_header_crlf(boundary);
+    let field_name = escape_quoted_header_value(field_name);
+    let filename = escape_quoted_header_value(filename);
+    let content_type = strip_header_crlf(content_type);
     let header = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
     );
@@ -411,5 +437,25 @@ mod tests {
         let server = std::thread::spawn(move || receive_upload(listener));
         assert!(upload(&config, "a.mp4", "video/mp4", &b"short"[..], 100).is_err());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn multipart_body_sanitizes_header_control_chars_and_quotes() {
+        let payload = b"abc";
+        let (mut body, length) = multipart_body(
+            "bound\r\nX-Injected: 1",
+            "file\"\r\nname",
+            "shot\"\\test\r\nX-Evil: 2.png",
+            "image/png\r\nX-Bad: 3",
+            &payload[..],
+            payload.len() as u64,
+        );
+        let mut bytes = Vec::new();
+        body.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes.len() as u64, length);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains(
+            "Content-Disposition: form-data; name=\"file\\\"name\"; filename=\"shot\\\"\\\\testX-Evil: 2.png\"\r\nContent-Type: image/pngX-Bad: 3\r\n\r\nabc\r\n--boundX-Injected: 1--\r\n"
+        ));
     }
 }

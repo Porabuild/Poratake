@@ -84,7 +84,7 @@ jobs:
             macos_swift=true
           fi
 
-          if has_match '^(src/main/(Cargo\.(toml|lock)|app-gpui/|daemon-common/)|vendor/|\.cargo/|rust-toolchain\.toml$|clippy\.toml$|deny\.toml$|src/types/(daemon-contract|platform-capabilities)\.json$|scripts/generate-daemon-contract\.mjs$|\.github/(workflows/checks\.yml|actions/rust-cache/))'; then
+          if has_match '^(src/main/(Cargo\.(toml|lock)|app-gpui/|daemon-common/)|vendor/|\.cargo/|rust-toolchain\.toml$|clippy\.toml$|deny\.toml$|build/icon\.ico$|public/sounds/|src/types/(daemon-contract|platform-capabilities)\.json$|scripts/generate-daemon-contract\.mjs$|\.github/(workflows/checks\.yml|actions/rust-cache/))'; then
             rust_shared=true
           fi
 
@@ -97,7 +97,7 @@ jobs:
             linux=true
           fi
 
-          if [ "$rust_shared" = "true" ] || has_match '^(src/main/daemon-win/|scripts/check-daemon-win\.mjs$)'; then
+          if [ "$rust_shared" = "true" ] || has_match '^(src/main/daemon-win/|src/main/win_resource\.rs$|scripts/check-daemon-win\.mjs$)'; then
             windows=true
           fi
 
@@ -627,9 +627,9 @@ jobs:
       - name: Test Windows workspace
         run: cargo nextest run --locked --manifest-path src/main/Cargo.toml --workspace --no-fail-fast
 
-      - name: Test Windows clipboard image formats and staging frames
+      - name: Test Windows platform unit tests
         id: clipboard_formats
-        run: cargo test --locked --manifest-path src/main/Cargo.toml --package gpui_platform_windows --lib -- clipboard::tests window::tests::only_app_cloaked_windows_keep_receiving_staging_frames
+        run: cargo test --locked --manifest-path src/main/Cargo.toml --package gpui_platform_windows --lib
 
       - name: Test Direct3D 11 atlas
         run: cargo test --locked --manifest-path src/main/Cargo.toml --package gpui_renderer_d3d11 --lib -- directx_atlas::tests
