@@ -1,3 +1,4 @@
+use super::held_frame::HeldFrame;
 use super::recorder_types::{
     CaptureRect, RecorderError, RecorderState, RecorderStatus, RecordingConfig, RecordingResult,
     StagedAsset, recording_project_dir,
@@ -508,7 +509,7 @@ fn run_worker(
                     continue;
                 }
 
-                match runtime.write_frame(&frame, source_time) {
+                match runtime.write_frame(frame, source_time) {
                     Ok(Some(duration)) => {
                         if start_sender.is_some()
                             && let Err(error) = runtime.sync_with_first_frame(source_time)
@@ -622,6 +623,17 @@ fn run_worker(
             }
             Err(RecvTimeoutError::Timeout) => {
                 if start_sender.is_none() {
+                    if let Err(error) = runtime.write_held_frame(unsafe { MFGetSystemTime() }) {
+                        fail_worker(
+                            error,
+                            &mut runtime,
+                            &shared,
+                            &mut start_sender,
+                            &mut failure_sender,
+                            generation,
+                        );
+                        break;
+                    }
                     update_live_duration(
                         &mut runtime.timeline,
                         unsafe { MFGetSystemTime() },
@@ -736,6 +748,11 @@ fn handle_command(
                 let _ = response.send(Err(RecorderError::invalid_state(
                     "Cannot pause: recorder is paused",
                 )));
+                return false;
+            }
+
+            if let Err(error) = runtime.flush_held_frame(unsafe { MFGetSystemTime() }) {
+                let _ = response.send(Err(error));
                 return false;
             }
 
@@ -1018,6 +1035,7 @@ struct RecordingRuntime {
     frames: LatestFrameReceiver<Direct3D11CaptureFrame>,
     capture_controls: Receiver<FrameMessage>,
     timeline: VideoTimeline,
+    held_frame: HeldFrame<Direct3D11CaptureFrame>,
     follows_target: bool,
     output_path: PathBuf,
     container: String,
@@ -1119,6 +1137,7 @@ impl RecordingRuntime {
             None
         };
 
+        let timeline = VideoTimeline::new(frame_rate);
         Ok(Self {
             capture: Some(capture),
             encoder: Some(encoder),
@@ -1129,7 +1148,8 @@ impl RecordingRuntime {
             camera_clock: None,
             frames,
             capture_controls,
-            timeline: VideoTimeline::new(frame_rate),
+            held_frame: HeldFrame::new(timeline.frame_duration()),
+            timeline,
             follows_target,
             output_path: config.output_path.clone(),
             container: config.container.clone(),
@@ -1143,11 +1163,28 @@ impl RecordingRuntime {
             .start()
     }
 
+    fn write_held_frame(&mut self, now: i64) -> Result<(), RecorderError> {
+        let Some(frame) = self.held_frame.take_settled(now) else {
+            return Ok(());
+        };
+        self.write_frame(frame, now).map(|_| ())
+    }
+
+    fn flush_held_frame(&mut self, now: i64) -> Result<(), RecorderError> {
+        let Some(frame) = self.held_frame.take() else {
+            return Ok(());
+        };
+        self.write_frame(frame, now)?;
+        self.held_frame.clear();
+        Ok(())
+    }
+
     fn write_frame(
         &mut self,
-        frame: &Direct3D11CaptureFrame,
+        frame: Direct3D11CaptureFrame,
         source_time: i64,
     ) -> Result<Option<f64>, RecorderError> {
+        self.held_frame.clear();
         let content = frame.ContentSize().map_err(|error| {
             RecorderError::capture(format!("Failed to read captured frame size: {error}"))
         })?;
@@ -1160,6 +1197,7 @@ impl RecordingRuntime {
             return Ok(None);
         }
         let Some(timestamp) = self.timeline.timestamp_for(source_time) else {
+            self.held_frame.hold(frame, source_time);
             return Ok(None);
         };
 
@@ -1167,7 +1205,7 @@ impl RecordingRuntime {
             .encoder
             .as_mut()
             .ok_or_else(|| RecorderError::capture("Video encoder is unavailable"))?;
-        encoder.write(frame, content, timestamp, self.timeline.frame_duration())?;
+        encoder.write(&frame, content, timestamp, self.timeline.frame_duration())?;
         self.timeline.commit(timestamp);
         Ok(Some(self.timeline.duration()))
     }
@@ -1284,6 +1322,7 @@ impl RecordingRuntime {
     }
 
     fn finish(&mut self) -> Result<RecordingResult, RecorderError> {
+        self.held_frame.clear();
         self.timeline.observe(unsafe { MFGetSystemTime() });
         if let Some(capture) = self.capture.take() {
             capture.close();
@@ -1419,6 +1458,7 @@ impl RecordingRuntime {
     }
 
     fn abort(&mut self) {
+        self.held_frame.clear();
         if let Some(capture) = self.capture.take() {
             capture.close();
         }
@@ -1848,7 +1888,6 @@ pub(super) struct WindowsCapture {
     pool_state: WindowPoolState,
     target_window: Option<isize>,
     monitor_origin: POINT,
-    frame_rate: u32,
     dirty_regions_enabled: bool,
     frame_token: i64,
     closed_token: i64,
@@ -1955,10 +1994,7 @@ impl WindowsCapture {
                 ))
             })?;
         let _ = session.SetIsBorderRequired(false);
-        let _ = session.SetMinUpdateInterval(capture_update_interval(
-            frame_rate,
-            target.monitor.refresh_rate,
-        ));
+        let _ = session.SetMinUpdateInterval(capture_update_interval(frame_rate));
         let dirty_regions_enabled = session
             .SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly)
             .is_ok();
@@ -2018,7 +2054,6 @@ impl WindowsCapture {
                 },
                 target_window,
                 monitor_origin,
-                frame_rate,
                 dirty_regions_enabled,
                 frame_token,
                 closed_token,
@@ -2062,8 +2097,6 @@ impl WindowsCapture {
             unsafe { MonitorFromWindow(HWND(handle as *mut c_void), MONITOR_DEFAULTTONEAREST) };
         let next_monitor = monitor.0 as isize;
         let current_display_generation = crate::ui::display_change_generation();
-        let session = &self.session;
-        let frame_rate = self.frame_rate;
         let pool = &self.pool;
         let device = &self.device;
         let mut next_origin = self.monitor_origin;
@@ -2079,8 +2112,6 @@ impl WindowsCapture {
                     .ok_or_else(|| {
                         RecorderError::capture("Failed to resolve the window's current display")
                     })?;
-                let _ = session
-                    .SetMinUpdateInterval(capture_update_interval(frame_rate, target.refresh_rate));
                 next_origin = POINT {
                     x: target.rect.left,
                     y: target.rect.top,
@@ -2767,12 +2798,11 @@ mod tests {
     }
 
     #[test]
-    fn capture_updates_are_paced_only_when_whole_refreshes_are_skipped() {
-        assert_eq!(capture_update_interval(120, 360).Duration, 78_125);
-        assert_eq!(capture_update_interval(60, 120).Duration, 156_250);
-        assert_eq!(capture_update_interval(60, 60).Duration, 41_666);
-        assert_eq!(capture_update_interval(60, 144).Duration, 41_666);
-        assert_eq!(capture_update_interval(0, 60).Duration, 9_375_000);
+    fn capture_updates_arrive_twice_per_recorded_frame() {
+        assert_eq!(capture_update_interval(30).Duration, 145_833);
+        assert_eq!(capture_update_interval(60).Duration, 72_917);
+        assert_eq!(capture_update_interval(120).Duration, 36_458);
+        assert_eq!(capture_update_interval(0).Duration, 4_375_000);
     }
 
     #[test]
@@ -3204,26 +3234,142 @@ mod tests {
         assert_eq!(committed, 120);
     }
 
+    fn paced_timestamps(
+        frame_rate: u32,
+        source_times: impl IntoIterator<Item = i64>,
+    ) -> Vec<(i64, i64)> {
+        let mut timeline = VideoTimeline::new(frame_rate);
+        source_times
+            .into_iter()
+            .filter_map(|source_time| {
+                let timestamp = timeline.timestamp_for(source_time)?;
+                timeline.commit(timestamp);
+                Some((source_time, timestamp))
+            })
+            .collect()
+    }
+
+    fn assert_every_slot_is_filled(frames: &[(i64, i64)], frame_rate: i64) {
+        for (slot, (_, timestamp)) in frames.iter().enumerate() {
+            assert_eq!(*timestamp, slot as i64 * HNS_PER_SECOND_I64 / frame_rate);
+        }
+    }
+
     #[test]
     fn video_timeline_paces_144hz_capture_to_steady_60fps() {
-        let mut timeline = VideoTimeline::new(60);
         let origin = 50_000_000_i64;
-        let mut committed = 0_usize;
-        let mut previous = None;
+        let frames = paced_timestamps(
+            60,
+            (0..288_i64).map(|index| origin + (index * HNS_PER_SECOND_I64) / 144),
+        );
 
-        for index in 0..288_i64 {
-            let source_time = origin + (index * HNS_PER_SECOND_I64) / 144;
-            if let Some(timestamp) = timeline.timestamp_for(source_time) {
-                if let Some(last) = previous {
-                    assert!(timestamp > last);
-                }
-                timeline.commit(timestamp);
-                previous = Some(timestamp);
-                committed += 1;
-            }
+        assert_eq!(frames.len(), 121);
+        assert_every_slot_is_filled(&frames, 60);
+    }
+
+    #[test]
+    fn video_timeline_evens_out_a_variable_refresh_rate_source() {
+        let origin = 50_000_000_i64;
+        let intervals = [74_000_i64, 112_000, 89_000, 81_000, 126_000, 93_000, 70_000];
+        let mut source_time = origin;
+        let source_times = (0..1_200).map(|index| {
+            let current = source_time;
+            source_time += intervals[index % intervals.len()];
+            current
+        });
+        let frames = paced_timestamps(60, source_times);
+
+        assert_every_slot_is_filled(&frames, 60);
+        for (source_time, timestamp) in &frames {
+            assert!(
+                (source_time - origin - timestamp).abs() <= HNS_PER_SECOND_I64 / 60 * 5 / 8 + 1
+            );
         }
+    }
 
-        assert_eq!(committed, 120);
+    #[test]
+    fn video_timeline_keeps_every_frame_time_of_a_source_slower_than_the_target() {
+        let origin = 50_000_000_i64;
+        let intervals = [82_000_i64, 97_000, 89_000, 78_000, 101_000];
+        let mut source_time = origin;
+        let source_times = (0..600)
+            .map(|index| {
+                let current = source_time;
+                source_time += intervals[index % intervals.len()];
+                current
+            })
+            .collect::<Vec<_>>();
+        let settled = origin + HNS_PER_SECOND_I64;
+        let expected = source_times.iter().filter(|time| **time > settled).count();
+        let kept = paced_timestamps(120, source_times)
+            .into_iter()
+            .filter(|(source_time, _)| *source_time > settled)
+            .collect::<Vec<_>>();
+
+        assert_eq!(kept.len(), expected);
+        assert!(
+            kept.iter()
+                .all(|(source_time, timestamp)| source_time - origin == *timestamp)
+        );
+    }
+
+    #[test]
+    fn video_timeline_stays_ordered_and_bounded_when_the_source_crosses_the_target() {
+        let mut source_time = 50_000_000_i64;
+        let source_times = (0..4_000).map(|index| {
+            let current = source_time;
+            source_time += if index / 400 % 2 == 0 {
+                105_000
+            } else {
+                43_000
+            };
+            current
+        });
+        let frames = paced_timestamps(120, source_times);
+
+        assert!(
+            frames
+                .windows(2)
+                .all(|pair| pair[1].1 - pair[0].1 >= HNS_PER_SECOND_I64 / 240)
+        );
+        assert!(
+            frames
+                .windows(2)
+                .all(|pair| pair[1].1 - pair[0].1 <= HNS_PER_SECOND_I64 / 60 + 1)
+        );
+    }
+
+    #[test]
+    fn video_timeline_keeps_every_frame_of_a_60fps_source_that_sits_between_slots() {
+        let origin = 50_000_000_i64;
+        let half_slot = HNS_PER_SECOND_I64 / 120;
+        let source_times = std::iter::once(origin).chain((1..600_i64).map(|index| {
+            let jitter = if index % 2 == 0 { 8_000 } else { -8_000 };
+            origin + half_slot + index * HNS_PER_SECOND_I64 / 60 + jitter
+        }));
+
+        assert_eq!(paced_timestamps(60, source_times).len(), 600);
+    }
+
+    #[test]
+    fn video_timeline_stays_on_the_grid_when_motion_restarts_after_a_still_period() {
+        let origin = 50_000_000_i64;
+        let still = 3 * HNS_PER_SECOND_I64;
+        let source_times = (0..672_i64).map(|index| {
+            let pause = if index >= 336 { still } else { 0 };
+            origin + index * HNS_PER_SECOND_I64 / 112 + pause
+        });
+        let frames = paced_timestamps(60, source_times);
+        let restarted = frames
+            .iter()
+            .map(|(_, timestamp)| *timestamp)
+            .filter(|timestamp| *timestamp >= 2 * still)
+            .collect::<Vec<_>>();
+
+        assert!((179..=181).contains(&restarted.len()));
+        assert!(restarted.windows(2).all(|pair| {
+            (HNS_PER_SECOND_I64 / 60..=HNS_PER_SECOND_I64 / 60 + 1).contains(&(pair[1] - pair[0]))
+        }));
     }
 
     #[test]

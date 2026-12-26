@@ -1,3 +1,4 @@
+use super::held_frame::HeldFrame;
 use super::recorder_types::{RecorderError, RecordingConfig};
 use super::recording_audio::{AudioCaptureSet, AudioDevice, write_pcm16_audio_sample};
 use super::recording_codecs::{
@@ -1013,7 +1014,7 @@ fn run_replay_worker(
                         break;
                     }
                 };
-                match runtime.write_frame(&frame, dropped_prior, source_time) {
+                match runtime.write_frame(frame, dropped_prior, source_time) {
                     Ok(true) => {
                         if let Some(sender) = start_sender.take() {
                             runtime.sync_with_first_frame(source_time);
@@ -1091,7 +1092,7 @@ fn run_replay_worker(
             }
             Err(RecvTimeoutError::Timeout) => {
                 if start_sender.is_none()
-                    && let Err(error) = runtime.advance_idle_timeline(unsafe { MFGetSystemTime() })
+                    && let Err(error) = runtime.advance_without_frame(unsafe { MFGetSystemTime() })
                 {
                     fail_worker(
                         error,
@@ -1305,6 +1306,7 @@ struct ReplayRuntime {
     frames: LatestFrameReceiver<Direct3D11CaptureFrame>,
     capture_controls: Receiver<FrameMessage>,
     timeline: VideoTimeline,
+    held_frame: HeldFrame<Direct3D11CaptureFrame>,
     last_frame_source: i64,
     has_encoded_frame: bool,
     pending_dirty_change: bool,
@@ -1434,13 +1436,15 @@ impl ReplayRuntime {
         let mut hud = config.hud.clone();
         hud.monitor_point = anchor_point;
 
+        let timeline = VideoTimeline::new(frame_rate);
         Ok(Self {
             capture: Some(capture),
             encoder: Some(encoder),
             audio: Some(audio),
             frames,
             capture_controls,
-            timeline: VideoTimeline::new(frame_rate),
+            held_frame: HeldFrame::new(timeline.frame_duration()),
+            timeline,
             last_frame_source: 0,
             has_encoded_frame: false,
             pending_dirty_change: false,
@@ -1545,6 +1549,7 @@ impl ReplayRuntime {
         ) else {
             return false;
         };
+        self.held_frame.clear();
         if let Some(previous) = self.capture.replace(next_capture) {
             previous.close();
         }
@@ -1564,6 +1569,7 @@ impl ReplayRuntime {
         if !self.active_window_mode {
             return false;
         }
+        self.held_frame.clear();
         self.current_window_hwnd = None;
         self.pool_refresh_failures = 0;
         if let Some(previous) = self.capture.take() {
@@ -1643,12 +1649,20 @@ impl ReplayRuntime {
         Ok(refresh.recreated)
     }
 
+    fn write_held_frame(&mut self, now: i64) -> Result<(), RecorderError> {
+        let Some(frame) = self.held_frame.take_settled(now) else {
+            return Ok(());
+        };
+        self.write_frame(frame, false, now).map(|_| ())
+    }
+
     fn write_frame(
         &mut self,
-        frame: &Direct3D11CaptureFrame,
+        frame: Direct3D11CaptureFrame,
         dropped_prior: bool,
         source_time: i64,
     ) -> Result<bool, RecorderError> {
+        self.held_frame.clear();
         let content = frame.ContentSize().map_err(|error| {
             RecorderError::capture(format!("Failed to read captured frame size: {error}"))
         })?;
@@ -1677,7 +1691,7 @@ impl ReplayRuntime {
                 } else {
                     None
                 };
-                capture_frame_is_unchanged(frame, excluded)
+                capture_frame_is_unchanged(&frame, excluded)
             };
         if should_skip_unchanged_frame(
             self.has_encoded_frame,
@@ -1688,18 +1702,24 @@ impl ReplayRuntime {
             return Ok(false);
         }
         let Some(timestamp) = self.timeline.timestamp_for(source_time) else {
+            self.held_frame.hold(frame, source_time);
             return Ok(false);
         };
         let encoder = self
             .encoder
             .as_mut()
             .ok_or_else(|| RecorderError::capture("Instant replay encoder is unavailable"))?;
-        encoder.write(frame, content, timestamp, self.timeline.frame_duration())?;
+        encoder.write(&frame, content, timestamp, self.timeline.frame_duration())?;
         self.timeline.commit(timestamp);
         self.last_frame_source = source_time;
         self.has_encoded_frame = true;
         self.pending_dirty_change = false;
         Ok(true)
+    }
+
+    fn advance_without_frame(&mut self, now: i64) -> Result<(), RecorderError> {
+        self.write_held_frame(now)?;
+        self.advance_idle_timeline(now)
     }
 
     fn advance_idle_timeline(&mut self, now: i64) -> Result<(), RecorderError> {
@@ -1830,6 +1850,7 @@ impl ReplayRuntime {
 
     fn finish(&mut self) {
         self.foreground_watcher.take();
+        self.held_frame.clear();
         self.timeline.observe(unsafe { MFGetSystemTime() });
         if let Some(capture) = self.capture.take() {
             capture.close();
