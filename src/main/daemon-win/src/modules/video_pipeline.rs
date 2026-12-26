@@ -1,4 +1,5 @@
 use super::recorder_types::{CaptureRect, RecorderError};
+use super::source_cadence::SourceCadence;
 use crate::display_color::DisplayTransfer;
 use crate::mf::attribute_error;
 use crate::tone_map::{
@@ -63,7 +64,7 @@ use windows::core::{GUID, IUnknown, Interface, PCWSTR, implement};
 
 pub const HNS_PER_SECOND: f64 = 10_000_000.0;
 pub const HNS_PER_SECOND_I64: i64 = 10_000_000;
-pub const UNPACED_UPDATES_PER_FRAME: i64 = 4;
+pub const CAPTURE_UPDATES_PER_FRAME: i64 = 2;
 pub const ENCODER_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ENCODER_TEXTURE_COUNT: usize = 6;
 pub const MAX_SOURCE_VIEWS: usize = 8;
@@ -163,38 +164,29 @@ impl<K: Clone + Eq, V: Clone> BoundedViewCache<K, V> {
 pub struct VideoTimeline {
     frame_rate: i64,
     frame_duration: i64,
-    step_rem: i64,
     jitter_tolerance: i64,
+    cadence: SourceCadence,
     first_source: Option<i64>,
     last_source: i64,
     pause_start: Option<i64>,
     total_pause: i64,
     last_written: Option<i64>,
-    next_due_hns: i64,
-    next_due_rem: i64,
 }
 
 impl VideoTimeline {
     pub fn new(frame_rate: u32) -> Self {
         let frame_rate = i64::from(frame_rate.max(1));
         let frame_duration = (HNS_PER_SECOND_I64 / frame_rate).max(1);
-        let step_rem = if HNS_PER_SECOND_I64 >= frame_rate {
-            HNS_PER_SECOND_I64 % frame_rate
-        } else {
-            0
-        };
         Self {
             frame_rate,
             frame_duration,
-            step_rem,
             jitter_tolerance: frame_duration / 8,
+            cadence: SourceCadence::new(frame_rate),
             first_source: None,
             last_source: 0,
             pause_start: None,
             total_pause: 0,
             last_written: None,
-            next_due_hns: 0,
-            next_due_rem: 0,
         }
     }
 
@@ -215,39 +207,40 @@ impl VideoTimeline {
         self.resume(source_time);
         let first = *self.first_source.get_or_insert(source_time);
 
-        let timestamp = source_time
+        let elapsed = source_time
             .saturating_sub(first)
             .saturating_sub(self.total_pause)
             .max(0);
+        self.cadence.observe(elapsed);
+        let slot = self.nearest_slot(elapsed);
         let Some(last) = self.last_written else {
-            return Some(timestamp);
+            return Some(self.slot_timestamp(slot));
         };
-        let earliest = self.next_due_hns.saturating_sub(self.jitter_tolerance);
-        if timestamp <= last || timestamp < earliest {
-            return None;
+        if self.cadence.keeps_source_timing() {
+            let earliest = last.saturating_add(self.frame_duration / 2);
+            return (elapsed >= earliest).then_some(elapsed);
         }
-        Some(timestamp)
+        let last_slot = self.nearest_slot(last);
+        if slot > last_slot {
+            return Some(self.slot_timestamp(slot));
+        }
+        let early_slot = self.nearest_slot(elapsed.saturating_add(self.jitter_tolerance));
+        (early_slot > last_slot).then(|| self.slot_timestamp(early_slot))
     }
 
     pub fn commit(&mut self, timestamp: i64) {
-        let is_first = self.last_written.is_none();
         self.last_written = Some(timestamp);
-        if is_first {
-            self.next_due_hns = timestamp.saturating_add(self.frame_duration);
-            self.next_due_rem = self.step_rem;
-            return;
-        }
+    }
 
-        let total_rem = self.next_due_rem + self.step_rem;
-        self.next_due_hns = self
-            .next_due_hns
-            .saturating_add(self.frame_duration)
-            .saturating_add(total_rem / self.frame_rate);
-        self.next_due_rem = total_rem % self.frame_rate;
-        if self.next_due_hns <= timestamp {
-            self.next_due_hns = timestamp.saturating_add(self.frame_duration);
-            self.next_due_rem = self.step_rem;
-        }
+    fn nearest_slot(&self, elapsed: i64) -> i64 {
+        elapsed
+            .saturating_mul(self.frame_rate)
+            .saturating_add(HNS_PER_SECOND_I64 / 2)
+            / HNS_PER_SECOND_I64
+    }
+
+    fn slot_timestamp(&self, slot: i64) -> i64 {
+        slot.saturating_mul(HNS_PER_SECOND_I64) / self.frame_rate
     }
 
     pub fn frame_duration(&self) -> i64 {
@@ -316,17 +309,11 @@ pub fn display_refresh_rate(device: &[u16]) -> u32 {
     }
 }
 
-pub fn capture_update_interval(frame_rate: u32, refresh_rate: u32) -> TimeSpan {
-    let frame_rate = frame_rate.max(1);
-    let frame_duration = HNS_PER_SECOND_I64 / i64::from(frame_rate);
-    let skips_whole_refreshes =
-        refresh_rate > frame_rate && refresh_rate.is_multiple_of(frame_rate);
-    let duration = if skips_whole_refreshes {
-        frame_duration - frame_duration / 16
-    } else {
-        frame_duration / UNPACED_UPDATES_PER_FRAME
-    };
-    TimeSpan { Duration: duration }
+pub fn capture_update_interval(frame_rate: u32) -> TimeSpan {
+    let frame_duration = HNS_PER_SECOND_I64 / i64::from(frame_rate.max(1));
+    TimeSpan {
+        Duration: frame_duration / CAPTURE_UPDATES_PER_FRAME - frame_duration / 16,
+    }
 }
 
 pub struct WindowPoolRefresh {
