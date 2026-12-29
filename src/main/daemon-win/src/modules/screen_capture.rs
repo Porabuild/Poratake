@@ -1058,7 +1058,6 @@ impl RecordingRuntime {
             frame_rate,
         )?;
         let follows_target = layout.follows_target;
-        let mux_audio_stream = config.mux_audio && (config.include_audio || config.mic_enabled);
         let encoder_config = VideoEncoderConfig {
             width: layout.width,
             height: layout.height,
@@ -1068,7 +1067,7 @@ impl RecordingRuntime {
             bitrate_kbps: config.bitrate_kbps,
             quality_level: config.quality_level,
             quality_preset: config.quality_preset.clone(),
-            mux_audio: mux_audio_stream,
+            mux_audio: config.mux_audio,
         };
         let encoder = match MediaFoundationEncoder::new(
             &config.output_path,
@@ -2633,12 +2632,69 @@ mod tests {
         }
     }
 
-    #[test]
-    fn recordings_below_the_gpu_encoder_minimum_save_every_frame_in_order() {
+    fn test_h264_encoder_config(width: u32, height: u32, mux_audio: bool) -> VideoEncoderConfig {
+        VideoEncoderConfig {
+            width,
+            height,
+            frame_rate: 30,
+            codec: "h264".into(),
+            rate_control: None,
+            bitrate_kbps: None,
+            quality_level: None,
+            quality_preset: None,
+            mux_audio,
+        }
+    }
+
+    fn write_solid_test_frames(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        writer: &windows::Win32::Media::MediaFoundation::IMFSinkWriter,
+        stream: u32,
+        width: u32,
+        height: u32,
+        count: usize,
+        level: impl Fn(usize) -> u8,
+    ) {
         use super::super::video_pipeline::{
             create_bgra_textures, create_release_callbacks, create_tracked_texture_sample,
         };
 
+        let textures = create_bgra_textures(device, width, height, 6).unwrap();
+        let (callbacks, releases) = create_release_callbacks(6);
+        let mut lengths = vec![None; 6];
+        for index in 0..count {
+            let slot = match index < 6 {
+                true => index,
+                false => releases.recv_timeout(Duration::from_secs(5)).unwrap(),
+            };
+            let shade = level(index);
+            let pixels = [shade, shade, shade, 255].repeat((width * height) as usize);
+            unsafe {
+                context.UpdateSubresource(
+                    &textures[slot],
+                    0,
+                    None,
+                    pixels.as_ptr().cast(),
+                    width * 4,
+                    0,
+                );
+            }
+            let sample = create_tracked_texture_sample(
+                &textures[slot],
+                &callbacks[slot],
+                &mut lengths,
+                slot,
+                index as i64 * 333_333,
+                333_333,
+            )
+            .unwrap();
+            unsafe { writer.WriteSample(stream, &sample) }.unwrap();
+        }
+    }
+
+    #[test]
+    fn recordings_below_the_gpu_encoder_minimum_save_every_frame_in_order() {
         retain_media_foundation().unwrap();
         let (device, context, _) = create_d3d_device(None).unwrap();
         let manager = create_dxgi_device_manager(&device).unwrap();
@@ -2649,17 +2705,7 @@ mod tests {
 
         for (width, height) in [(64, 64), (100, 100), (144, 1080), (1920, 48)] {
             let path = directory.join(format!("{width}x{height}.mp4"));
-            let config = VideoEncoderConfig {
-                width,
-                height,
-                frame_rate: 30,
-                codec: "h264".into(),
-                rate_control: None,
-                bitrate_kbps: None,
-                quality_level: None,
-                quality_preset: None,
-                mux_audio: false,
-            };
+            let config = test_h264_encoder_config(width, height, false);
             let (writer, stream, _) = open_sink_writer_for_codec(
                 &path,
                 Some(&manager),
@@ -2668,37 +2714,7 @@ mod tests {
                 2_000_000,
             )
             .unwrap();
-            let textures = create_bgra_textures(&device, width, height, 6).unwrap();
-            let (callbacks, releases) = create_release_callbacks(6);
-            let mut lengths = vec![None; 6];
-            for index in 0..12 {
-                let slot = match index < 6 {
-                    true => index,
-                    false => releases.recv_timeout(Duration::from_secs(5)).unwrap(),
-                };
-                let pixels = [level(index), level(index), level(index), 255]
-                    .repeat((width * height) as usize);
-                unsafe {
-                    context.UpdateSubresource(
-                        &textures[slot],
-                        0,
-                        None,
-                        pixels.as_ptr().cast(),
-                        width * 4,
-                        0,
-                    );
-                }
-                let sample = create_tracked_texture_sample(
-                    &textures[slot],
-                    &callbacks[slot],
-                    &mut lengths,
-                    slot,
-                    index as i64 * 333_333,
-                    333_333,
-                )
-                .unwrap();
-                unsafe { writer.WriteSample(stream, &sample) }.unwrap();
-            }
+            write_solid_test_frames(&device, &context, &writer, stream, width, height, 12, level);
             unsafe { writer.Finalize() }.unwrap();
             drop(writer);
 
@@ -2714,6 +2730,147 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn muxed_recording_finalizes_valid_mp4_with_silent_and_audible_pcm() {
+        use windows::Win32::Media::MediaFoundation::{
+            MF_SOURCE_READER_FIRST_AUDIO_STREAM, MFAudioFormat_PCM, MFCreateMediaType,
+            MFCreateSourceReaderFromURL, MFMediaType_Audio,
+        };
+
+        retain_process_mta().unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("poratake-muxed-recording-{}", std::process::id()));
+        let samples = {
+            retain_media_foundation().unwrap();
+            let (device, context, _) = create_d3d_device(None).unwrap();
+            let manager = create_dxgi_device_manager(&device).unwrap();
+            std::fs::create_dir_all(&directory).unwrap();
+            let path = directory.join("muxed.mp4");
+            let (width, height) = (160_u32, 120_u32);
+            let config = test_h264_encoder_config(width, height, true);
+            let (writer, video_stream, audio_stream) = open_sink_writer_for_codec(
+                &path,
+                Some(&manager),
+                WindowsVideoCodec::H264,
+                &config,
+                2_000_000,
+            )
+            .unwrap();
+            let audio_stream = audio_stream.expect("muxed recording must include audio stream");
+            write_solid_test_frames(
+                &device,
+                &context,
+                &writer,
+                video_stream,
+                width,
+                height,
+                12,
+                |_| 80,
+            );
+            let silent_frames = 9_600_u32;
+            let silent_pcm = vec![0_u8; silent_frames as usize * 4];
+            write_pcm16_audio_sample(
+                &writer,
+                audio_stream,
+                &silent_pcm,
+                silent_frames,
+                0,
+                Some(2_000_000),
+            )
+            .unwrap();
+            let tone_frames = 9_600_u32;
+            let mut tone_pcm = Vec::with_capacity(tone_frames as usize * 4);
+            for frame in 0..tone_frames {
+                let phase = f64::from(frame) * 440.0 * std::f64::consts::TAU / 48_000.0;
+                let sample = (phase.sin() * 12_000.0) as i16;
+                tone_pcm.extend_from_slice(&sample.to_le_bytes());
+                tone_pcm.extend_from_slice(&sample.to_le_bytes());
+            }
+            write_pcm16_audio_sample(
+                &writer,
+                audio_stream,
+                &tone_pcm,
+                tone_frames,
+                2_000_000,
+                Some(2_000_000),
+            )
+            .unwrap();
+            unsafe { writer.Finalize() }.unwrap();
+            drop(writer);
+
+            let frames = read_center_levels(&path, width, height);
+            assert_eq!(frames.len(), 12);
+            assert_eq!(frames[0].0, 0);
+
+            let audio_stream_idx = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+            let mut samples = Vec::<i16>::new();
+            unsafe {
+                let reader = MFCreateSourceReaderFromURL(
+                    &windows::core::HSTRING::from(path.as_os_str()),
+                    None::<&IMFAttributes>,
+                )
+                .unwrap();
+                let pcm_type = MFCreateMediaType().unwrap();
+                pcm_type
+                    .SetGUID(
+                        &windows::Win32::Media::MediaFoundation::MF_MT_MAJOR_TYPE,
+                        &MFMediaType_Audio,
+                    )
+                    .unwrap();
+                pcm_type
+                    .SetGUID(
+                        &windows::Win32::Media::MediaFoundation::MF_MT_SUBTYPE,
+                        &MFAudioFormat_PCM,
+                    )
+                    .unwrap();
+                reader
+                    .SetCurrentMediaType(audio_stream_idx, None, &pcm_type)
+                    .unwrap();
+                loop {
+                    let (mut flags, mut time, mut sample) = (0, 0, None);
+                    reader
+                        .ReadSample(
+                            audio_stream_idx,
+                            0,
+                            None,
+                            Some(&mut flags),
+                            Some(&mut time),
+                            Some(&mut sample),
+                        )
+                        .unwrap();
+                    let Some(sample) = sample else {
+                        break;
+                    };
+                    let buffer = sample.ConvertToContiguousBuffer().unwrap();
+                    let (mut data, mut length) = (std::ptr::null_mut(), 0);
+                    buffer.Lock(&mut data, None, Some(&mut length)).unwrap();
+                    let bytes = std::slice::from_raw_parts(data, length as usize);
+                    samples.extend(
+                        bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|&pair| i16::from_le_bytes(pair)),
+                    );
+                    buffer.Unlock().unwrap();
+                }
+            }
+            samples
+        };
+        let _ = std::fs::remove_dir_all(directory);
+        let first_window = &samples[4_800..9_600];
+        let second_window = &samples[24_000..28_800];
+        let mean_abs = |slice: &[i16]| {
+            slice
+                .iter()
+                .map(|&v| f64::from(v.unsigned_abs()))
+                .sum::<f64>()
+                / slice.len() as f64
+        };
+        assert!(mean_abs(first_window) < 10.0);
+        assert!(mean_abs(second_window) > 1_000.0);
     }
 
     #[test]

@@ -1589,6 +1589,118 @@ struct RecordingTimelineTests {
         let directDecoded = decodedAudio(directURL)
         let mixedLevel = meanLevel(directDecoded, at: 0.05, samples: 480)
         precondition(mixedLevel > 0.55 && mixedLevel < 0.80, "Unexpected direct mixed audio level: \(mixedLevel)")
+
+        func feedDirectSystemAudio(_ recorder: ScreenCaptureRecorder, ticks: Range<Int>, fill: UInt8 = 0x22) {
+            for tick in ticks {
+                let sysSample = recorder.testAdjustedSample(
+                    audioSample(fill: fill),
+                    at: CMTime(value: 10_000 + Int64(tick), timescale: 100)
+                )!
+                recorder.testProcessSample(sysSample, type: .audio)
+            }
+        }
+
+        func feedDirectMicAudio(_ recorder: ScreenCaptureRecorder, ticks: Range<Int>, fill: UInt8 = 0x33) {
+            for tick in ticks {
+                let micSample = recorder.testAdjustedSample(
+                    audioSample(fill: fill),
+                    at: CMTime(value: Int64(tick), timescale: 100)
+                )!
+                recorder.testContinueMicrophone(micSample)
+            }
+        }
+
+        let mutedDirectURL = directDir.appendingPathComponent("direct-muted-start.mp4")
+        let mutedDirectRecorder = ScreenCaptureRecorder()
+        try! await mutedDirectRecorder.testConfigureDirectScreenWriter(
+            outputURL: mutedDirectURL,
+            size: 64,
+            codec: "h264",
+            container: "mp4",
+            bitrateKbps: 2_000,
+            fragmented: true,
+            includeAudio: false,
+            micEnabled: false
+        )
+        mutedDirectRecorder.testProcessSample(sample(at: 100, size: 64, fill: 0x44), type: .screen)
+        feedDirectSystemAudio(mutedDirectRecorder, ticks: 0..<220)
+        mutedDirectRecorder.testProcessSample(sample(at: 102, size: 64, fill: 0x44), type: .screen)
+        mutedDirectRecorder.testSetCameraClockTime(CMTime(value: 10_220, timescale: 100))
+        mutedDirectRecorder.testSetDirectMicActive(true)
+        mutedDirectRecorder.testSetCameraClockTime(CMTime(value: 103, timescale: 1))
+        feedDirectMicAudio(mutedDirectRecorder, ticks: 220..<240)
+        feedDirectSystemAudio(mutedDirectRecorder, ticks: 220..<240)
+        try! mutedDirectRecorder.setSystemAudio(enabled: true)
+        for tick in 240..<260 {
+            feedDirectMicAudio(mutedDirectRecorder, ticks: tick..<(tick + 1))
+            feedDirectSystemAudio(mutedDirectRecorder, ticks: tick..<(tick + 1))
+        }
+        mutedDirectRecorder.testSetDirectMicActive(false)
+        feedDirectSystemAudio(mutedDirectRecorder, ticks: 260..<280)
+        try! mutedDirectRecorder.setSystemAudio(enabled: false)
+        feedDirectSystemAudio(mutedDirectRecorder, ticks: 280..<300)
+        mutedDirectRecorder.testProcessSample(sample(at: 103, size: 64, fill: 0x44), type: .screen)
+        _ = try! await mutedDirectRecorder.stop()
+
+        let mutedDirectAsset = AVURLAsset(url: mutedDirectURL)
+        precondition(mutedDirectAsset.tracks(withMediaType: .video).count == 1)
+        precondition(mutedDirectAsset.tracks(withMediaType: .audio).count == 1)
+        let mutedDecoded = decodedAudio(mutedDirectURL)
+        for (time, audible) in [(0.50, false), (2.10, false), (2.30, true), (2.50, true), (2.70, true), (2.90, false)] {
+            let mean = meanLevel(mutedDecoded, at: time, samples: 480)
+            precondition(
+                audible ? mean > 0.15 : mean < 0.05,
+                "Unexpected direct muted-start audio level at \(time): \(mean)"
+            )
+        }
+        let mixedToggleLevel = meanLevel(mutedDecoded, at: 2.50, samples: 480)
+        let soloToggleLevel = meanLevel(mutedDecoded, at: 2.70, samples: 480)
+        precondition(mixedToggleLevel > soloToggleLevel + 0.15, "Expected mic+system level \(mixedToggleLevel) above solo system level \(soloToggleLevel)")
+
+        let alwaysMutedURL = directDir.appendingPathComponent("direct-always-muted.mp4")
+        let alwaysMutedRecorder = ScreenCaptureRecorder()
+        try! await alwaysMutedRecorder.testConfigureDirectScreenWriter(
+            outputURL: alwaysMutedURL,
+            size: 64,
+            codec: "h264",
+            container: "mp4",
+            bitrateKbps: 2_000,
+            fragmented: true,
+            includeAudio: false,
+            micEnabled: false
+        )
+        alwaysMutedRecorder.testProcessSample(sample(at: 100, size: 64, fill: 0x44), type: .screen)
+        feedDirectSystemAudio(alwaysMutedRecorder, ticks: 0..<260)
+        alwaysMutedRecorder.testProcessSample(sample(at: 103, size: 64, fill: 0x44), type: .screen)
+        _ = try! await alwaysMutedRecorder.stop()
+
+        let alwaysMutedAsset = AVURLAsset(url: alwaysMutedURL)
+        let alwaysMutedAudioTrack = alwaysMutedAsset.tracks(withMediaType: .audio)
+        precondition(alwaysMutedAudioTrack.count == 1)
+        precondition(CMTimeGetSeconds(alwaysMutedAudioTrack[0].timeRange.duration) >= 2.4)
+        let alwaysMutedDecoded = decodedAudio(alwaysMutedURL)
+        precondition(meanLevel(alwaysMutedDecoded, at: 1.0, samples: 480) < 0.05)
+
+        let zeroCallbackURL = directDir.appendingPathComponent("direct-zero-audio-callbacks.mp4")
+        let zeroCallbackRecorder = ScreenCaptureRecorder()
+        try! await zeroCallbackRecorder.testConfigureDirectScreenWriter(
+            outputURL: zeroCallbackURL,
+            size: 64,
+            codec: "h264",
+            container: "mp4",
+            bitrateKbps: 2_000,
+            fragmented: false,
+            includeAudio: false,
+            micEnabled: false
+        )
+        zeroCallbackRecorder.testProcessSample(sample(at: 100, size: 64, fill: 0x44), type: .screen)
+        zeroCallbackRecorder.testProcessSample(sample(at: 101, size: 64, fill: 0x44), type: .screen)
+        _ = try! await zeroCallbackRecorder.stop()
+
+        let zeroCallbackAsset = AVURLAsset(url: zeroCallbackURL)
+        precondition(zeroCallbackAsset.tracks(withMediaType: .audio).count == 1)
+        let zeroCallbackDecoded = decodedAudio(zeroCallbackURL)
+        precondition(meanLevel(zeroCallbackDecoded, at: 0.0, samples: 480) < 0.05)
         print("Direct mode capabilities, codec selection, scaling, defaults, and muxed MP4 passed")
     }
 }

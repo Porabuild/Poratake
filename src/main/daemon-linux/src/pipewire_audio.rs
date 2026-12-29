@@ -1187,6 +1187,24 @@ fn make_mixer_sink(mixer: Arc<PcmStreamMixer>, channel: MixerChannel) -> PcmSink
     Arc::new(move |samples| mixer.push_s16(channel, samples))
 }
 
+#[cfg(feature = "wayland")]
+fn probe_pipewire_available() -> Result<(), String> {
+    pipewire::init();
+    let main_loop = pipewire::main_loop::MainLoopRc::new(None)
+        .map_err(|error| format!("could not create PipeWire main loop: {error}"))?;
+    let context = pipewire::context::ContextRc::new(&main_loop, None)
+        .map_err(|error| format!("could not create PipeWire context: {error}"))?;
+    context
+        .connect_rc(None)
+        .map_err(|error| format!("could not connect to PipeWire daemon: {error}"))?;
+    Ok(())
+}
+
+#[cfg(not(feature = "wayland"))]
+fn probe_pipewire_available() -> Result<(), String> {
+    Err("PipeWire support is not enabled in this build".into())
+}
+
 pub(crate) struct DirectAudioPipeline {
     mixer: Arc<PcmStreamMixer>,
     fifo_path: PathBuf,
@@ -1199,6 +1217,8 @@ pub(crate) struct DirectAudioPipeline {
     stop: Arc<AtomicBool>,
     wake_write: Option<OwnedFd>,
     writer_join: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    allow_test_toggle_without_pipewire: bool,
 }
 
 impl DirectAudioPipeline {
@@ -1208,8 +1228,9 @@ impl DirectAudioPipeline {
         mic_device: Option<&str>,
         fifo_path: PathBuf,
     ) -> Result<Self, String> {
-        if !system_enabled && !mic_enabled {
-            return Err("no audio sources requested".into());
+        let requested_any = system_enabled || mic_enabled;
+        if !requested_any {
+            probe_pipewire_available()?;
         }
         let mixer = Arc::new(PcmStreamMixer::new());
         let paused = Arc::new(AtomicBool::new(false));
@@ -1256,7 +1277,7 @@ impl DirectAudioPipeline {
             None
         };
 
-        if system_stream.is_none() && mic_stream.is_none() {
+        if requested_any && system_stream.is_none() && mic_stream.is_none() {
             return Err(last_error.unwrap_or_else(|| "PipeWire audio unavailable".into()));
         }
 
@@ -1336,6 +1357,8 @@ impl DirectAudioPipeline {
             stop,
             wake_write: Some(wake_write),
             writer_join: Some(writer_join),
+            #[cfg(test)]
+            allow_test_toggle_without_pipewire: false,
         })
     }
 
@@ -1347,7 +1370,7 @@ impl DirectAudioPipeline {
         let paused = Arc::new(AtomicBool::new(mixer.is_paused()));
         let system_muted = Arc::new(AtomicBool::new(mixer.is_muted(MixerChannel::System)));
         let mic_muted = Arc::new(AtomicBool::new(mixer.is_muted(MixerChannel::Microphone)));
-        Self::spawn_fifo_writer(
+        let mut pipeline = Self::spawn_fifo_writer(
             mixer,
             fifo_path,
             paused,
@@ -1356,7 +1379,30 @@ impl DirectAudioPipeline {
             None,
             None,
             None,
-        )
+        )?;
+        pipeline.allow_test_toggle_without_pipewire = true;
+        Ok(pipeline)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_idle_fifo(
+        fifo_path: PathBuf,
+        mixer: Arc<PcmStreamMixer>,
+    ) -> Result<Self, String> {
+        mixer.set_muted(MixerChannel::System, true);
+        mixer.set_muted(MixerChannel::Microphone, true);
+        Self::for_test_fifo(fifo_path, mixer)
+    }
+
+    fn allows_test_toggle(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.allow_test_toggle_without_pipewire
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 
     pub(crate) fn fifo_path(&self) -> &Path {
@@ -1374,68 +1420,76 @@ impl DirectAudioPipeline {
         self.mixer.set_paused(paused);
     }
 
-    pub(crate) fn set_system_audio(&mut self, enabled: bool) {
-        self.system_muted.store(!enabled, Ordering::Release);
-        if let Some(stream) = self.system_stream.as_ref() {
-            stream.set_muted(!enabled);
-        }
-        self.mixer.set_muted(MixerChannel::System, !enabled);
-        if !enabled || self.system_stream.is_some() {
-            return;
-        }
-        match PipeWireAudioStream::open(
-            AudioCaptureTarget::SystemLoopback,
-            self.paused.clone(),
-            self.system_muted.clone(),
-            make_mixer_sink(self.mixer.clone(), MixerChannel::System),
-        ) {
-            Ok(stream) => self.system_stream = Some(stream),
-            Err(error) => {
-                eprintln!("[recorder] could not attach PipeWire system audio: {error}");
+    pub(crate) fn set_system_audio(&mut self, enabled: bool) -> Result<(), String> {
+        if !enabled {
+            self.system_muted.store(true, Ordering::Release);
+            if let Some(stream) = self.system_stream.as_ref() {
+                stream.set_muted(true);
             }
+            self.mixer.set_muted(MixerChannel::System, true);
+            return Ok(());
         }
+        if self.system_stream.is_none() && !self.allows_test_toggle() {
+            let stream = PipeWireAudioStream::open(
+                AudioCaptureTarget::SystemLoopback,
+                self.paused.clone(),
+                self.system_muted.clone(),
+                make_mixer_sink(self.mixer.clone(), MixerChannel::System),
+            )?;
+            self.system_stream = Some(stream);
+        }
+        self.system_muted.store(false, Ordering::Release);
+        if let Some(stream) = self.system_stream.as_ref() {
+            stream.set_muted(false);
+        }
+        self.mixer.set_muted(MixerChannel::System, false);
+        Ok(())
     }
 
-    pub(crate) fn set_microphone(&mut self, enabled: bool, device: Option<&str>) {
-        self.mic_muted.store(!enabled, Ordering::Release);
-        if let Some(stream) = self.mic_stream.as_ref() {
-            stream.set_muted(!enabled);
-        }
-        self.mixer.set_muted(MixerChannel::Microphone, !enabled);
+    pub(crate) fn set_microphone(
+        &mut self,
+        enabled: bool,
+        device: Option<&str>,
+    ) -> Result<(), String> {
         let desired = match device {
             Some(raw) => normalized_target_device(Some(raw)),
             None => self.mic_device.clone(),
         };
         if !enabled {
-            if device.is_some() {
+            self.mic_muted.store(true, Ordering::Release);
+            if let Some(stream) = self.mic_stream.as_ref() {
+                stream.set_muted(true);
+            }
+            self.mixer.set_muted(MixerChannel::Microphone, true);
+            if device.is_some() && self.mic_device != desired {
+                self.mic_stream = None;
                 self.mic_device = desired;
             }
-            return;
+            return Ok(());
         }
-        if self.mic_stream.is_some() && self.mic_device == desired {
-            return;
+        let needs_reopen = self.mic_stream.is_none() || self.mic_device != desired;
+        if needs_reopen && self.allows_test_toggle() {
+            self.mic_device = desired;
+        } else if needs_reopen {
+            let stream = PipeWireAudioStream::open(
+                AudioCaptureTarget::Microphone {
+                    device: desired.clone(),
+                },
+                self.paused.clone(),
+                self.mic_muted.clone(),
+                make_mixer_sink(self.mixer.clone(), MixerChannel::Microphone),
+            )?;
+            let previous = self.mic_stream.replace(stream);
+            drop(previous);
+            self.mixer.clear_channel(MixerChannel::Microphone);
+            self.mic_device = desired;
         }
-        match PipeWireAudioStream::open(
-            AudioCaptureTarget::Microphone {
-                device: desired.clone(),
-            },
-            self.paused.clone(),
-            self.mic_muted.clone(),
-            make_mixer_sink(self.mixer.clone(), MixerChannel::Microphone),
-        ) {
-            Ok(stream) => {
-                let previous = self.mic_stream.replace(stream);
-                drop(previous);
-                self.mixer.clear_channel(MixerChannel::Microphone);
-                self.mic_device = desired;
-            }
-            Err(error) => {
-                if self.mic_stream.is_none() {
-                    self.mic_device = desired;
-                }
-                eprintln!("[recorder] could not attach PipeWire microphone: {error}");
-            }
+        self.mic_muted.store(false, Ordering::Release);
+        if let Some(stream) = self.mic_stream.as_ref() {
+            stream.set_muted(false);
         }
+        self.mixer.set_muted(MixerChannel::Microphone, false);
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1698,6 +1752,50 @@ mod tests {
         track.kill();
     }
 
+    fn spawn_fifo_chunk_reader(
+        path: PathBuf,
+    ) -> (std::sync::mpsc::Receiver<Vec<u8>>, JoinHandle<()>) {
+        let (chunk_tx, chunk_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut file = std::fs::File::open(&path).expect("open fifo for read");
+            loop {
+                let mut chunk = vec![0_u8; MIX_CHUNK_FRAMES * AUDIO_BYTES_PER_FRAME];
+                if file.read_exact(&mut chunk).is_err() {
+                    break;
+                }
+                if chunk_tx.send(chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        (chunk_rx, reader)
+    }
+
+    fn decode_s16_chunk(bytes: &[u8]) -> Vec<i16> {
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| i16::from_le_bytes(pair))
+            .collect()
+    }
+
+    fn recv_chunk_with_sample(
+        chunks: &std::sync::mpsc::Receiver<Vec<u8>>,
+        expected: i16,
+    ) -> Vec<i16> {
+        for _ in 0..50 {
+            let chunk = chunks
+                .recv_timeout(Duration::from_secs(2))
+                .expect("fifo emitted chunk");
+            let samples = decode_s16_chunk(&chunk);
+            if samples.contains(&expected) {
+                return samples;
+            }
+        }
+        panic!("fifo did not emit expected sample {expected}");
+    }
+
     #[test]
     fn direct_audio_fifo_mixes_live_streams_and_closes_cleanly_with_or_without_reader() {
         let fifo_path = unique_temp_path("direct-fifo");
@@ -1709,31 +1807,16 @@ mod tests {
 
         let mut pipeline =
             DirectAudioPipeline::for_test_fifo(fifo_path.clone(), mixer).expect("fifo");
-        let (chunk_read_tx, chunk_read_rx) = std::sync::mpsc::channel();
-        let reader_path = fifo_path.clone();
-        let reader = std::thread::spawn(move || {
-            let mut file = std::fs::File::open(&reader_path).expect("open fifo for read");
-            let mut chunk = vec![0_u8; MIX_CHUNK_FRAMES * AUDIO_BYTES_PER_FRAME];
-            file.read_exact(&mut chunk).expect("read mixed chunk");
-            let _ = chunk_read_tx.send(());
-            let mut rest = Vec::new();
-            file.read_to_end(&mut rest).expect("read to eof");
-            (chunk, rest)
-        });
-
-        chunk_read_rx
+        let (chunks, reader) = spawn_fifo_chunk_reader(fifo_path.clone());
+        let first_chunk = chunks
             .recv_timeout(Duration::from_secs(2))
             .expect("reader received mixed chunk");
         pipeline.request_finalize();
-        let (first_chunk, _rest) = reader.join().expect("reader thread");
+        drop(chunks);
+        reader.join().expect("reader thread");
         pipeline.wait_finalized();
 
-        let first_samples: Vec<i16> = first_chunk
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| i16::from_le_bytes(pair))
-            .collect();
+        let first_samples = decode_s16_chunk(&first_chunk);
         assert_eq!(
             first_samples.len(),
             MIX_CHUNK_FRAMES * AUDIO_CHANNELS as usize
@@ -1748,6 +1831,69 @@ mod tests {
                 .expect("orphan fifo");
         orphan_pipeline.abort();
         assert!(!orphan_fifo.exists());
+    }
+
+    #[test]
+    fn direct_audio_pipeline_starts_idle_when_both_sources_start_off_and_toggles_mute_flags() {
+        let probe_fifo = unique_temp_path("direct-idle-probe");
+        let probe_result = DirectAudioPipeline::start(false, false, None, probe_fifo.clone());
+        #[cfg(not(feature = "wayland"))]
+        assert!(probe_result.is_err());
+        if let Ok(mut pipeline) = probe_result {
+            assert!(pipeline.is_system_muted());
+            assert!(pipeline.is_microphone_muted());
+            pipeline.abort();
+        }
+        assert!(!probe_fifo.exists());
+
+        let fifo_path = unique_temp_path("direct-idle-start");
+        let mixer = Arc::new(PcmStreamMixer::new());
+        let mut pipeline =
+            DirectAudioPipeline::for_test_idle_fifo(fifo_path.clone(), mixer.clone())
+                .expect("idle fifo");
+        assert!(pipeline.is_system_muted());
+        assert!(pipeline.is_microphone_muted());
+
+        let (chunks, reader) = spawn_fifo_chunk_reader(fifo_path.clone());
+        let first_chunk = chunks
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader received silent chunk");
+        assert!(first_chunk.iter().all(|&byte| byte == 0));
+
+        pipeline.set_system_audio(true).expect("enable system");
+        assert!(!pipeline.is_system_muted());
+        mixer.push_s16(
+            MixerChannel::System,
+            &vec![1_200_i16; MIX_CHUNK_FRAMES * AUDIO_CHANNELS as usize],
+        );
+        let sys_samples = recv_chunk_with_sample(&chunks, 1_200);
+        assert!(sys_samples.contains(&1_200));
+
+        pipeline.set_system_audio(false).expect("mute system");
+        assert!(pipeline.is_system_muted());
+
+        pipeline
+            .set_microphone(true, Some("usb-mic"))
+            .expect("enable microphone");
+        assert!(!pipeline.is_microphone_muted());
+        assert_eq!(pipeline.microphone_device(), Some("usb-mic"));
+        mixer.push_s16(
+            MixerChannel::Microphone,
+            &vec![800_i16; MIX_CHUNK_FRAMES * AUDIO_CHANNELS as usize],
+        );
+        let mic_samples = recv_chunk_with_sample(&chunks, 800);
+        assert!(mic_samples.contains(&800));
+
+        pipeline
+            .set_microphone(false, None)
+            .expect("mute microphone");
+        assert!(pipeline.is_microphone_muted());
+
+        pipeline.request_finalize();
+        drop(chunks);
+        reader.join().expect("reader thread");
+        pipeline.wait_finalized();
+        assert!(!fifo_path.exists());
     }
 
     #[test]

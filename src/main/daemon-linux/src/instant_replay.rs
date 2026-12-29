@@ -472,21 +472,32 @@ impl InstantReplayModule {
                     }
                     if let Some(include_audio) = wire.include_audio
                         && let Some(direct) = active.direct_audio.as_mut()
+                        && let Err(error) = direct.set_system_audio(include_audio)
                     {
-                        direct.set_system_audio(include_audio);
+                        eprintln!("[instant-replay] could not update system audio: {error}");
                     }
                     if wire.mic_enabled.is_some() || wire.mic_device_id.is_some() {
-                        if let Some(enabled) = wire.mic_enabled {
-                            active.mic_enabled = enabled;
-                        }
-                        if let Some(device_id) = wire.mic_device_id.clone() {
-                            active.mic_device_id = Some(device_id);
-                        }
-                        if let Some(direct) = active.direct_audio.as_mut() {
-                            direct.set_microphone(
-                                active.mic_enabled,
-                                active.mic_device_id.as_deref(),
-                            );
+                        let next_enabled = wire.mic_enabled.unwrap_or(active.mic_enabled);
+                        let next_device = wire
+                            .mic_device_id
+                            .clone()
+                            .or_else(|| active.mic_device_id.clone());
+                        let applied = match active.direct_audio.as_mut() {
+                            Some(direct) => {
+                                direct.set_microphone(next_enabled, next_device.as_deref())
+                            }
+                            None => Ok(()),
+                        };
+                        match applied {
+                            Ok(()) => {
+                                active.mic_enabled = next_enabled;
+                                active.mic_device_id = next_device;
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "[instant-replay] could not update microphone audio: {error}"
+                                );
+                            }
                         }
                     }
                     if active.control.frames.load(Ordering::Acquire) > 0 {

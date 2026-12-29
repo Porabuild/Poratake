@@ -195,12 +195,9 @@ impl ScreenRecorderModule {
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         let system_enabled = self.track_prefs.system_enabled(wire.include_audio);
         let mic_enabled = self.track_prefs.microphone_enabled(wire.mic_enabled);
-        let microphone_device = if mic_enabled {
-            self.track_prefs
-                .microphone_device(wire.mic_device_id.as_deref())
-        } else {
-            None
-        };
+        let microphone_device = self
+            .track_prefs
+            .microphone_device(wire.mic_device_id.as_deref());
         let camera_enabled =
             !options.is_direct && self.track_prefs.camera_enabled(wire.camera_enabled);
         let configured_camera_device = wire.camera_device_id.clone();
@@ -405,7 +402,6 @@ impl ScreenRecorderModule {
                 .any(|cap| cap.backend == "libx264");
             let (direct_audio, audio_sources, pcm_audio_input, has_pulse_muxed_audio) = if options
                 .mux_audio
-                && (system_enabled || mic_enabled)
             {
                 let fifo_path = direct_audio_fifo_path(generation);
                 match DirectAudioPipeline::start(
@@ -858,12 +854,15 @@ impl ScreenRecorderModule {
             return reply_error("INVALID_PARAMS", "invalid microphone params");
         };
         let device_id = params.device_id.clone();
+        let mut slot = self.recording.lock().unwrap();
+        if let Some(active) = slot.as_mut()
+            && let Err((code, message)) =
+                active.apply_microphone(params.enabled, device_id.as_deref())
+        {
+            return reply_error(code, &message);
+        }
         self.track_prefs
             .set_microphone(params.enabled, params.device_id);
-        let mut slot = self.recording.lock().unwrap();
-        if let Some(active) = slot.as_mut() {
-            active.apply_microphone(params.enabled, device_id.as_deref());
-        }
         toggle_reply(params.enabled)
     }
 
@@ -872,11 +871,13 @@ impl ScreenRecorderModule {
         let Ok(params) = params::<ScreenRecorderToggleRequest>(request) else {
             return reply_error("INVALID_PARAMS", "invalid toggle params");
         };
-        self.track_prefs.set_system(params.enabled);
         let mut slot = self.recording.lock().unwrap();
-        if let Some(active) = slot.as_mut() {
-            active.apply_system_audio(params.enabled);
+        if let Some(active) = slot.as_mut()
+            && let Err((code, message)) = active.apply_system_audio(params.enabled)
+        {
+            return reply_error(code, &message);
         }
+        self.track_prefs.set_system(params.enabled);
         toggle_reply(params.enabled)
     }
 
