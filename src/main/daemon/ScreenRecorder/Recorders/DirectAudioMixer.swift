@@ -51,8 +51,14 @@ final class DirectAudioMixer {
             guard !closed else { return }
             switch source {
             case .system:
+                if active && !systemActive {
+                    systemEndFrame = max(systemEndFrame, emittedFrame)
+                }
                 systemActive = active
             case .mic:
+                if active && !micActive {
+                    micEndFrame = max(micEndFrame, emittedFrame)
+                }
                 micActive = active
             }
             let target = flushTargetLocked()
@@ -109,13 +115,33 @@ final class DirectAudioMixer {
         }
     }
 
-    func flushAll() {
+    func advanceSilence(to endTime: CMTime) {
+        guard endTime.isNumeric, CMTimeCompare(endTime, .zero) > 0 else { return }
+        let scaledEnd = CMTimeConvertScale(endTime, timescale: Self.timescale, method: .roundHalfAwayFromZero)
+        guard scaledEnd.isNumeric, scaledEnd.value > 0 else { return }
+        mixerQueue.sync {
+            guard !closed, !systemActive, !micActive else { return }
+            if scaledEnd.value > emittedFrame {
+                emitUpToLocked(scaledEnd.value)
+            }
+            systemEndFrame = max(systemEndFrame, emittedFrame)
+            micEndFrame = max(micEndFrame, emittedFrame)
+        }
+    }
+
+    func flushAll(upTo endTime: CMTime? = nil) {
         mixerQueue.sync {
             guard !closed else { return }
             let pendingEnd = pendingSamples.isEmpty
                 ? emittedFrame
                 : bufferStartFrame + Int64(pendingSamples.count / Self.channelCount)
-            let finalFrame = max(emittedFrame, max(pendingEnd, max(systemEndFrame, micEndFrame)))
+            var finalFrame = max(emittedFrame, max(pendingEnd, max(systemEndFrame, micEndFrame)))
+            if let endTime, endTime.isNumeric, CMTimeCompare(endTime, .zero) > 0 {
+                let scaledEnd = CMTimeConvertScale(endTime, timescale: Self.timescale, method: .roundHalfAwayFromZero)
+                if scaledEnd.isNumeric {
+                    finalFrame = max(finalFrame, scaledEnd.value)
+                }
+            }
             if finalFrame > emittedFrame {
                 emitUpToLocked(finalFrame)
             } else if emittedFrame == 0 {

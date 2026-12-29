@@ -56,13 +56,20 @@ impl ActiveRecording {
         (elapsed_seconds(self) * f64::from(AUDIO_SAMPLE_RATE)).round() as u64
     }
 
-    pub(super) fn apply_system_audio(&mut self, enabled: bool) {
+    pub(super) fn apply_system_audio(
+        &mut self,
+        enabled: bool,
+    ) -> Result<(), (&'static str, String)> {
         if let Some(direct) = self.direct_audio.as_mut() {
-            direct.set_system_audio(enabled);
-            return;
+            return direct
+                .set_system_audio(enabled)
+                .map_err(|error| ("CAPTURE_ERROR", error));
         }
         if self.mux_audio {
-            return;
+            return Err((
+                "INVALID_STATE",
+                "System audio cannot be changed for this recording".into(),
+            ));
         }
         if let Some(track) = self
             .tracks
@@ -70,10 +77,10 @@ impl ActiveRecording {
             .find(|track| track.kind == TrackKind::System)
         {
             track.set_muted(!enabled);
-            return;
+            return Ok(());
         }
         if !enabled {
-            return;
+            return Ok(());
         }
         let output_directory = self.output_directory();
         if let Some(track) = spawn_track(
@@ -89,15 +96,24 @@ impl ActiveRecording {
         ) {
             self.tracks.push(track);
         }
+        Ok(())
     }
 
-    pub(super) fn apply_microphone(&mut self, enabled: bool, device_id: Option<&str>) {
+    pub(super) fn apply_microphone(
+        &mut self,
+        enabled: bool,
+        device_id: Option<&str>,
+    ) -> Result<(), (&'static str, String)> {
         if let Some(direct) = self.direct_audio.as_mut() {
-            direct.set_microphone(enabled, device_id);
-            return;
+            return direct
+                .set_microphone(enabled, device_id)
+                .map_err(|error| ("CAPTURE_ERROR", error));
         }
         if self.mux_audio {
-            return;
+            return Err((
+                "INVALID_STATE",
+                "Microphone cannot be changed for this recording".into(),
+            ));
         }
         if let Some(track) = self
             .tracks
@@ -108,10 +124,10 @@ impl ActiveRecording {
                 let _ = track.replace_device(device_id);
             }
             track.set_muted(!enabled);
-            return;
+            return Ok(());
         }
         if !enabled {
-            return;
+            return Ok(());
         }
         let output_directory = self.output_directory();
         if let Some(track) = spawn_track(
@@ -127,6 +143,7 @@ impl ActiveRecording {
         ) {
             self.tracks.push(track);
         }
+        Ok(())
     }
 
     pub(super) fn apply_camera(&mut self, enabled: bool, camera_hub: &CameraHub) {

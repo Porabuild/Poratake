@@ -1911,3 +1911,51 @@ fn live_mid_recording_toggles_update_direct_mode_audio_mixer_immediately() {
     drop(module);
     assert!(!fifo_path.exists());
 }
+
+#[test]
+fn direct_mode_without_pipewire_pipeline_rejects_live_audio_toggles() {
+    let mut module = ScreenRecorderModule::new(Backend::X11, Arc::new(CameraHub::new()));
+    *module.recording.lock().unwrap() = Some(ActiveRecording {
+        control: make_test_control(),
+        child: Arc::new(Mutex::new(ffmpeg_placeholder_child())),
+        stdin: Arc::new(Mutex::new(None)),
+        output_path: std::path::PathBuf::from("/tmp/direct-no-pipewire.mp4"),
+        ffmpeg_binary: std::path::PathBuf::from("ffmpeg"),
+        frame_rate: 60,
+        generation: 100,
+        pump_done: Some(std::sync::mpsc::channel().1),
+        tracks: Vec::new(),
+        input: None,
+        codec: Arc::new(Mutex::new(ffmpeg::LinuxVideoCodec::H264)),
+        container: "mp4",
+        is_direct: true,
+        mux_audio: true,
+        camera_device: None,
+        direct_audio: None,
+        has_pulse_muxed_audio: false,
+    });
+
+    let sys_reply = module.handle(&Request {
+        id: "sys-on".into(),
+        module: SCREEN_RECORDER_MODULE.into(),
+        method: ScreenRecorderMethod::SetSystemAudio.id().into(),
+        params: json_params(json!({ "enabled": true })),
+    });
+    match sys_reply {
+        Reply::Now(Err((code, _))) => assert_eq!(code, "INVALID_STATE"),
+        _ => panic!("expected INVALID_STATE error for system audio toggle"),
+    }
+    assert!(!module.track_prefs.system_enabled(false));
+
+    let mic_reply = module.handle(&Request {
+        id: "mic-on".into(),
+        module: SCREEN_RECORDER_MODULE.into(),
+        method: ScreenRecorderMethod::SetMicrophone.id().into(),
+        params: json_params(json!({ "enabled": true })),
+    });
+    match mic_reply {
+        Reply::Now(Err((code, _))) => assert_eq!(code, "INVALID_STATE"),
+        _ => panic!("expected INVALID_STATE error for microphone toggle"),
+    }
+    assert!(!module.track_prefs.microphone_enabled(false));
+}

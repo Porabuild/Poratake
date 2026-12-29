@@ -404,20 +404,34 @@ pub struct AudioCaptureSet {
 
 impl AudioCaptureSet {
     pub fn start(config: &RecordingConfig) -> Result<Self, RecorderError> {
-        let mode = match (config.mux_audio, config.include_audio || config.mic_enabled) {
-            (false, _) => {
-                let parent = config
-                    .output_path
-                    .parent()
-                    .ok_or_else(|| {
-                        RecorderError::configuration("Recording output has no parent directory")
-                    })?
-                    .to_path_buf();
-                AudioOutputMode::SeparateFiles { parent }
-            }
-            (true, true) => AudioOutputMode::Muxed(Arc::new(Mutex::new(MuxedAudioMixer::new()))),
-            (true, false) => AudioOutputMode::MuxedDisabled,
+        let mode = if config.mux_audio {
+            AudioOutputMode::Muxed(Arc::new(Mutex::new(MuxedAudioMixer::new())))
+        } else {
+            let parent = config
+                .output_path
+                .parent()
+                .ok_or_else(|| {
+                    RecorderError::configuration("Recording output has no parent directory")
+                })?
+                .to_path_buf();
+            AudioOutputMode::SeparateFiles { parent }
         };
+        Self::start_with_mode(config, mode)
+    }
+
+    pub fn start_instant_replay(config: &RecordingConfig) -> Result<Self, RecorderError> {
+        let mode = if config.mux_audio {
+            AudioOutputMode::Muxed(Arc::new(Mutex::new(MuxedAudioMixer::new())))
+        } else {
+            AudioOutputMode::MuxedDisabled
+        };
+        Self::start_with_mode(config, mode)
+    }
+
+    fn start_with_mode(
+        config: &RecordingConfig,
+        mode: AudioOutputMode,
+    ) -> Result<Self, RecorderError> {
         let mut set = Self {
             mode,
             clock: Arc::new(Mutex::new(AudioClockState::default())),
@@ -503,7 +517,7 @@ impl AudioCaptureSet {
             AudioOutputMode::Muxed(mixer) => AudioTrackTarget::Muxed(mixer.clone()),
             AudioOutputMode::MuxedDisabled => {
                 return Err(RecorderError::invalid_state(
-                    "Cannot enable audio mid-recording when Direct mode started without audio",
+                    "Cannot enable audio while Instant Replay is running without an audio stream",
                 ));
             }
         };
@@ -757,22 +771,23 @@ fn run_audio_worker(
         return;
     }
 
-    let _ = ready.send(Ok(()));
     let mut processor = AudioProcessor::new(sink, capture.format, clock);
     processor.set_active(true);
+    let _ = ready.send(Ok(()));
     let mut capture = Some(capture);
     let mut selected = Some(device);
     let mut fatal = false;
     let result = loop {
         match receive_audio_command(&commands, capture.is_some()) {
             Ok(Some(AudioCommand::Reconfigure(device, response))) => {
-                selected = device.clone();
-                let _ = response.send(reconfigure_capture(
-                    kind,
+                let result = apply_reconfigure_command(
                     device,
                     &mut capture,
+                    &mut selected,
                     &mut processor,
-                ));
+                    |target| open_wasapi_capture(kind, target),
+                );
+                let _ = response.send(result);
                 continue;
             }
             Ok(Some(AudioCommand::Stop(duration))) => {
@@ -817,6 +832,8 @@ fn run_audio_worker(
         match active.drain(&mut processor) {
             Ok(()) => {}
             Err(DrainError::DeviceLost) => {
+                capture = None;
+                processor.set_active(false);
                 let _ = reconfigure_capture(kind, selected.clone(), &mut capture, &mut processor);
             }
             Err(DrainError::Processing(error)) => {
@@ -880,24 +897,66 @@ fn should_drain(wait: WAIT_EVENT) -> bool {
     matches!(wait, WAIT_OBJECT_0 | WAIT_TIMEOUT)
 }
 
+fn reconfigure_with<C, F>(
+    device: Option<AudioDevice>,
+    capture: &mut Option<C>,
+    processor: &mut AudioProcessor,
+    open: F,
+) -> Result<(), RecorderError>
+where
+    F: FnOnce(&AudioDevice) -> Result<(C, AudioFormat), RecorderError>,
+{
+    let Some(device) = device else {
+        *capture = None;
+        processor.set_active(false);
+        return Ok(());
+    };
+
+    let (active, format) = open(&device)?;
+    *capture = None;
+    processor.set_active(false);
+    processor.switch_format(format);
+    processor.set_active(true);
+    *capture = Some(active);
+    Ok(())
+}
+
+fn apply_reconfigure_command<C, F>(
+    device: Option<AudioDevice>,
+    capture: &mut Option<C>,
+    selected: &mut Option<AudioDevice>,
+    processor: &mut AudioProcessor,
+    open: F,
+) -> Result<(), RecorderError>
+where
+    F: FnOnce(&AudioDevice) -> Result<(C, AudioFormat), RecorderError>,
+{
+    let result = reconfigure_with(device.clone(), capture, processor, open);
+    if result.is_ok() {
+        *selected = device;
+    }
+    result
+}
+
+fn open_wasapi_capture(
+    kind: AudioKind,
+    device: &AudioDevice,
+) -> Result<(WasapiCapture, AudioFormat), RecorderError> {
+    let mut active = WasapiCapture::new(kind, device.id.as_deref(), device.name.as_deref())?;
+    active.start()?;
+    let format = active.format;
+    Ok((active, format))
+}
+
 fn reconfigure_capture(
     kind: AudioKind,
     device: Option<AudioDevice>,
     capture: &mut Option<WasapiCapture>,
     processor: &mut AudioProcessor,
 ) -> Result<(), RecorderError> {
-    *capture = None;
-    processor.set_active(false);
-    let Some(device) = device else {
-        return Ok(());
-    };
-
-    let mut active = WasapiCapture::new(kind, device.id.as_deref(), device.name.as_deref())?;
-    active.start()?;
-    processor.switch_format(active.format);
-    processor.set_active(true);
-    *capture = Some(active);
-    Ok(())
+    reconfigure_with(device, capture, processor, |target| {
+        open_wasapi_capture(kind, target)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1625,7 +1684,10 @@ impl AudioProcessor {
                 break;
             }
             let missing = target - expected;
-            let frames = hns_to_frames_floor(missing, AAC_SAMPLE_RATE).min(SILENCE_CHUNK_FRAMES);
+            let frames = match self.sink.as_ref() {
+                Some(AudioSink::Muxed { .. }) => hns_to_frames_floor(missing, AAC_SAMPLE_RATE),
+                _ => hns_to_frames_floor(missing, AAC_SAMPLE_RATE).min(SILENCE_CHUNK_FRAMES),
+            };
             if frames == 0 {
                 break;
             }
@@ -2332,6 +2394,235 @@ mod tests {
         assert!(should_drain(WAIT_OBJECT_0));
         assert!(should_drain(WAIT_TIMEOUT));
         assert!(!should_drain(WAIT_FAILED));
+    }
+
+    #[test]
+    fn direct_mode_starts_muxed_audio_when_both_tracks_start_off() {
+        let config = RecordingConfig {
+            capture_rect: None,
+            display_id: None,
+            window_id: None,
+            frame_rate: 30,
+            output_path: std::env::temp_dir().join("poratake-direct-muted.mp4"),
+            keyboard_enabled: false,
+            include_audio: false,
+            mic_enabled: false,
+            mic_device_id: None,
+            mic_device_name: None,
+            camera_enabled: false,
+            camera_device_id: None,
+            camera_device_name: None,
+            container: "mp4".to_string(),
+            codec: "h264".to_string(),
+            rate_control: None,
+            bitrate_kbps: None,
+            quality_level: None,
+            quality_preset: None,
+            output_width: None,
+            output_height: None,
+            mux_audio: true,
+            capture_cursor: true,
+            track_cursor: false,
+        };
+
+        let mut direct = AudioCaptureSet::start(&config).expect("direct mode starts muxed mixer");
+        let chunks = direct.drain_muxed_chunks(frames_to_hns(2_048, AAC_SAMPLE_RATE), false);
+        assert_eq!(chunks.iter().map(|chunk| chunk.frames).sum::<u32>(), 2_048);
+        assert!(
+            chunks
+                .iter()
+                .flat_map(|chunk| chunk.pcm16.iter())
+                .all(|&byte| byte == 0)
+        );
+        assert!(direct.set_system_audio(false).is_ok());
+        assert!(direct.set_microphone(None).is_ok());
+        direct.abort();
+
+        let mut replay_config = config.clone();
+        replay_config.mux_audio = false;
+        let mut replay = AudioCaptureSet::start_instant_replay(&replay_config)
+            .expect("instant replay starts without audio stream");
+        let system_error = replay
+            .set_system_audio(true)
+            .expect_err("instant replay without audio stream rejects system audio");
+        assert_eq!(system_error.code, "INVALID_STATE");
+        let mic_error = replay
+            .set_microphone(Some(AudioDevice::default()))
+            .expect_err("instant replay without audio stream rejects microphone");
+        assert_eq!(mic_error.code, "INVALID_STATE");
+        replay.abort();
+    }
+
+    fn stereo_48k_i16_format() -> AudioFormat {
+        AudioFormat {
+            sample_rate: AAC_SAMPLE_RATE,
+            channels: AAC_CHANNELS,
+            bits_per_sample: AAC_BITS_PER_SAMPLE,
+            valid_bits_per_sample: AAC_BITS_PER_SAMPLE,
+            block_align: AAC_BLOCK_ALIGN,
+            channel_mask: Some(0x3),
+            floating_point: false,
+        }
+    }
+
+    fn muxed_system_processor() -> (Arc<Mutex<MuxedAudioMixer>>, AudioProcessor) {
+        let mixer = Arc::new(Mutex::new(MuxedAudioMixer::new()));
+        let clock = Arc::new(Mutex::new(AudioClockState::default()));
+        clock.lock().expect("lock clock").sync(0);
+        let processor = AudioProcessor::new(
+            AudioSink::Muxed {
+                kind: AudioKind::System,
+                mixer: mixer.clone(),
+            },
+            stereo_48k_i16_format(),
+            clock,
+        );
+        (mixer, processor)
+    }
+
+    #[test]
+    fn reconfigure_failure_preserves_prior_capture_and_selection() {
+        let good = AudioDevice {
+            id: Some("mic-a".into()),
+            name: Some("Mic A".into()),
+        };
+        let bad = AudioDevice {
+            id: Some("mic-b".into()),
+            name: Some("Mic B".into()),
+        };
+
+        let (mixer, mut processor) = muxed_system_processor();
+        let mut capture: Option<u32> = None;
+        let mut selected: Option<AudioDevice> = None;
+        let muted_error = apply_reconfigure_command(
+            Some(bad.clone()),
+            &mut capture,
+            &mut selected,
+            &mut processor,
+            |_| Err(RecorderError::configuration("device unavailable")),
+        )
+        .expect_err("failed enable from muted returns error");
+        assert_eq!(muted_error.code, "CONFIGURATION_ERROR");
+        assert_eq!(capture, None);
+        assert_eq!(selected, None);
+        assert!(!mixer.lock().expect("lock mixer").tracks[AudioKind::System.index()].active);
+
+        let mut capture = Some(1_u32);
+        let mut selected = Some(good.clone());
+        processor.set_active(true);
+        let switch_error = apply_reconfigure_command(
+            Some(bad),
+            &mut capture,
+            &mut selected,
+            &mut processor,
+            |_| Err(RecorderError::configuration("device unavailable")),
+        )
+        .expect_err("failed switch from active returns error");
+        assert_eq!(switch_error.code, "CONFIGURATION_ERROR");
+        assert_eq!(capture, Some(1_u32));
+        assert_eq!(selected, Some(good.clone()));
+        assert!(mixer.lock().expect("lock mixer").tracks[AudioKind::System.index()].active);
+
+        capture = None;
+        processor.set_active(false);
+        let reopen_error = reconfigure_with(selected.clone(), &mut capture, &mut processor, |_| {
+            Err(RecorderError::configuration("device still missing"))
+        })
+        .expect_err("failed device-lost reopen returns error");
+        assert_eq!(reopen_error.code, "CONFIGURATION_ERROR");
+        assert_eq!(capture, None);
+        assert_eq!(selected, Some(good));
+        assert!(!mixer.lock().expect("lock mixer").tracks[AudioKind::System.index()].active);
+    }
+
+    #[test]
+    fn muxed_audio_processor_supports_late_start_mute_and_resume_across_long_gaps() {
+        let format = stereo_48k_i16_format();
+        let (mixer, mut processor) = muxed_system_processor();
+        let pre_start_frames = 96 * AAC_FRAME_FRAMES;
+        let initial = mixer.lock().expect("lock mixer").drain_chunks(
+            u64_frames_to_hns_round(pre_start_frames, AAC_SAMPLE_RATE),
+            false,
+        );
+        assert_eq!(
+            initial
+                .iter()
+                .map(|chunk| u64::from(chunk.frames))
+                .sum::<u64>(),
+            pre_start_frames
+        );
+
+        processor.set_active(true);
+
+        let tone_frames = 480_u32;
+        let first_tone_start = pre_start_frames + 960;
+        let mut tone = encode_pcm16_pairs(&vec![(5_000, -5_000); tone_frames as usize]);
+        processor
+            .process(AudioPacket {
+                data: tone.as_mut_ptr(),
+                frames: tone_frames,
+                flags: 0,
+                qpc_position: u64_frames_to_hns_round(first_tone_start, AAC_SAMPLE_RATE),
+            })
+            .expect("process late-start tone");
+        assert_eq!(
+            processor.emitted_frames,
+            first_tone_start + u64::from(tone_frames)
+        );
+
+        processor.set_active(false);
+        let after_mute_end = pre_start_frames + 144 * AAC_FRAME_FRAMES;
+        let first_drain = mixer.lock().expect("lock mixer").drain_chunks(
+            u64_frames_to_hns_round(after_mute_end, AAC_SAMPLE_RATE),
+            false,
+        );
+        let first_pairs: Vec<(i16, i16)> = first_drain
+            .iter()
+            .flat_map(|chunk| pcm16_pairs(&chunk.pcm16))
+            .collect();
+        assert!(first_pairs[..960].iter().all(|&pair| pair == (0, 0)));
+        assert_eq!(first_pairs[960 + 479], (5_000, -5_000));
+        assert!(
+            first_pairs[960 + tone_frames as usize..]
+                .iter()
+                .all(|&pair| pair == (0, 0))
+        );
+
+        processor.switch_format(format);
+        processor.set_active(true);
+        let second_tone_start = after_mute_end + 960;
+        let mut second_tone = encode_pcm16_pairs(&vec![(7_000, -7_000); tone_frames as usize]);
+        processor
+            .process(AudioPacket {
+                data: second_tone.as_mut_ptr(),
+                frames: tone_frames,
+                flags: 0,
+                qpc_position: u64_frames_to_hns_round(second_tone_start, AAC_SAMPLE_RATE),
+            })
+            .expect("process resumed tone");
+        let second_drain = mixer.lock().expect("lock mixer").drain_chunks(
+            u64_frames_to_hns_round(second_tone_start + u64::from(tone_frames), AAC_SAMPLE_RATE),
+            true,
+        );
+        let second_pairs: Vec<(i16, i16)> = second_drain
+            .iter()
+            .flat_map(|chunk| pcm16_pairs(&chunk.pcm16))
+            .collect();
+        assert_eq!(second_pairs.len(), 960 + tone_frames as usize);
+        assert!(second_pairs[..960].iter().all(|&pair| pair == (0, 0)));
+        assert_eq!(second_pairs[960 + 479], (7_000, -7_000));
+
+        let (long_gap_mixer, mut long_gap_processor) = muxed_system_processor();
+        long_gap_processor
+            .fill_until(seconds_to_hns(600.0))
+            .expect("fill 600s muxed silence gap");
+        let expected_frames = 600_u64 * u64::from(AAC_SAMPLE_RATE);
+        assert_eq!(long_gap_processor.emitted_frames, expected_frames);
+        assert_eq!(
+            long_gap_mixer.lock().expect("lock mixer").tracks[AudioKind::System.index()]
+                .last_end_frame,
+            expected_frames
+        );
     }
 
     #[test]

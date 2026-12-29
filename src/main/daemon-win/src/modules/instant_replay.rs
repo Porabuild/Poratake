@@ -1177,7 +1177,7 @@ fn audio_recording_config(config: &ReplayConfig) -> RecordingConfig {
         quality_preset: config.quality_preset.clone(),
         output_width: config.output_width,
         output_height: config.output_height,
-        mux_audio: true,
+        mux_audio: config.include_audio || config.mic_enabled,
         capture_cursor: config.capture_cursor,
         track_cursor: false,
     }
@@ -1415,7 +1415,7 @@ impl ReplayRuntime {
                 return Err(error);
             }
         };
-        let audio = match AudioCaptureSet::start(&audio_recording_config(config)) {
+        let audio = match AudioCaptureSet::start_instant_replay(&audio_recording_config(config)) {
             Ok(audio) => audio,
             Err(error) => {
                 capture.close();
