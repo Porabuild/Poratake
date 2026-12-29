@@ -1789,7 +1789,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(2))
                 .expect("fifo emitted chunk");
             let samples = decode_s16_chunk(&chunk);
-            if samples.iter().any(|&sample| sample == expected) {
+            if samples.contains(&expected) {
                 return samples;
             }
         }
@@ -1867,7 +1867,7 @@ mod tests {
             &vec![1_200_i16; MIX_CHUNK_FRAMES * AUDIO_CHANNELS as usize],
         );
         let sys_samples = recv_chunk_with_sample(&chunks, 1_200);
-        assert!(sys_samples.iter().any(|&sample| sample == 1_200));
+        assert!(sys_samples.contains(&1_200));
 
         pipeline.set_system_audio(false).expect("mute system");
         assert!(pipeline.is_system_muted());
@@ -1882,7 +1882,7 @@ mod tests {
             &vec![800_i16; MIX_CHUNK_FRAMES * AUDIO_CHANNELS as usize],
         );
         let mic_samples = recv_chunk_with_sample(&chunks, 800);
-        assert!(mic_samples.iter().any(|&sample| sample == 800));
+        assert!(mic_samples.contains(&800));
 
         pipeline
             .set_microphone(false, None)
